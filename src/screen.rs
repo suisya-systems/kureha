@@ -1,5 +1,6 @@
-//! The part of `makiba screen model` kureha reads: its interface version and the pending entries
-//! the screen draws for the person (`answers.entries`, `merges`, `hand_merges`). Every other key
+//! The part of `makiba screen model` kureha reads. The output is `{"interface": N, "model": {...}}`:
+//! the interface version at the top, and under `"model"` the pending entries the screen draws for
+//! the person (`answers.entries`, `merges`, `hand_merges`) and `ready`. Every other key
 //! is ignored, and of an entry only its ids and the fields the ranking step uses are kept. The
 //! ranking also reads `ready.not_ready`, whose reasons say which work holds which.
 //!
@@ -89,9 +90,15 @@ impl Pending {
     }
 }
 
+/// The top level of the output: the version, and the model under it.
+#[derive(Deserialize)]
+struct Output {
+    interface: Option<i64>,
+    model: Option<Model>,
+}
+
 #[derive(Deserialize)]
 struct Model {
-    interface: Option<i64>,
     #[serde(default)]
     answers: Answers,
     #[serde(default)]
@@ -119,6 +126,16 @@ struct Entry {
     deadline: Option<Value>,
 }
 
+/// The ref (`project#n`) of an entry's `issue`. The screen states it as an object with the issue's
+/// `number` (its `repo` is the full repository name, not the project's name), or as text.
+fn issue_ref(issue: Option<Value>, project: Option<&str>) -> Option<String> {
+    match issue? {
+        Value::String(s) => Some(s),
+        Value::Object(o) => Some(format!("{}#{}", project?, o.get("number")?.as_i64()?)),
+        _ => None,
+    }
+}
+
 /// The pending entries of one `makiba screen model` output, in the screen's order.
 pub fn parse(text: &str) -> Result<Vec<Pending>, Error> {
     Ok(read(text)?.entries)
@@ -127,10 +144,11 @@ pub fn parse(text: &str) -> Result<Vec<Pending>, Error> {
 /// The pending entries of one `makiba screen model` output, in the screen's order, and its
 /// `ready.not_ready` list.
 pub fn read(text: &str) -> Result<View, Error> {
-    let model: Model = serde_json::from_str(text)?;
-    if model.interface != Some(INTERFACE) {
-        return Err(Error::Interface(model.interface));
+    let output: Output = serde_json::from_str(text)?;
+    if output.interface != Some(INTERFACE) {
+        return Err(Error::Interface(output.interface));
     }
+    let model = output.model.ok_or(Error::NoModel)?;
     let parts = [
         ("answer", model.answers.entries),
         ("merge", model.merges),
@@ -140,6 +158,7 @@ pub fn read(text: &str) -> Result<View, Error> {
         .into_iter()
         .flat_map(|(part, entries)| {
             entries.into_iter().filter_map(move |e| {
+                let issue = issue_ref(e.issue, e.project.as_deref());
                 Some(Pending {
                     part,
                     id: e.id?,
@@ -148,7 +167,7 @@ pub fn read(text: &str) -> Result<View, Error> {
                     age_s: e.age_s,
                     recommended_answer: e.recommended_answer,
                     stop_kind: e.stop_kind,
-                    issue: e.issue.and_then(|v| v.as_str().map(str::to_string)),
+                    issue,
                     deadline: e
                         .deadline
                         .and_then(|v| v.as_str().and_then(|s| s.parse().ok())),

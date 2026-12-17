@@ -11,6 +11,8 @@ pub enum Error {
     Json(serde_json::Error),
     /// The screen output carries an interface version kureha was not written for.
     Interface(Option<i64>),
+    /// The screen output has the interface kureha reads but no `"model"` part to read.
+    NoModel,
     /// Running `makiba screen model` failed.
     Command(String),
     /// A file or process step failed.
@@ -37,6 +39,11 @@ impl fmt::Display for Error {
                 crate::screen::INTERFACE
             ),
             Error::Interface(None) => write!(f, "screen output has no interface version"),
+            Error::NoModel => write!(
+                f,
+                "screen output has interface {i} but no \"model\" part; kureha reads {{\"interface\": {i}, \"model\": {{...}}}}",
+                i = crate::screen::INTERFACE
+            ),
             Error::Command(e) => write!(f, "makiba screen model failed: {e}"),
             Error::Io(e) => write!(f, "{e}"),
             Error::Config(e) => write!(f, "configuration: {e}"),

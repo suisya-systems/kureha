@@ -52,8 +52,8 @@ impl Log for Quiet {
 struct One;
 impl Source for One {
     fn read(&self) -> Result<String, Error> {
-        Ok(r#"{"interface": 2, "answers": {"entries": [
-            {"id": 1, "task_id": "r1-11", "project": "a", "age_s": 5}]}}"#
+        Ok(r#"{"interface": 2, "model": {"answers": {"entries": [
+            {"id": 1, "task_id": "r1-11", "project": "a", "age_s": 5}]}}}"#
             .to_string())
     }
 }

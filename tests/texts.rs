@@ -384,10 +384,10 @@ fn screen(count: i64) -> String {
         })
         .collect();
     format!(
-        r#"{{"interface": 2, "answers": {{"entries": [{}]}},
+        r#"{{"interface": 2, "model": {{"answers": {{"entries": [{}]}},
             "ready": {{"not_ready": [
               {{"ref": "a#30", "kind": "held", "reason": "held by a#11 still open"}}
-            ]}}}}"#,
+            ]}}}}}}"#,
         list.join(",")
     )
 }

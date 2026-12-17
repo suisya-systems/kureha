@@ -263,12 +263,12 @@ mod tests {
     #[test]
     fn an_item_listed_twice_is_counted_once_and_a_negative_age_is_now() {
         let view = crate::screen::read(
-            r#"{"interface": 2,
+            r#"{"interface": 2, "model": {
                 "answers": {"entries": [{"id": 1, "task_id": "r1-11", "project": "a", "age_s": -5}]},
                 "ready": {"not_ready": [
                     {"ref": "a#30", "kind": "held", "reason": "held by a#11 still open"},
                     {"ref": "a#30", "kind": "held", "reason": "held by a#11 still open"}
-                ]}}"#,
+                ]}}}"#,
         )
         .unwrap();
         let all = items(&view);
@@ -280,7 +280,7 @@ mod tests {
     #[test]
     fn a_reason_with_another_blocker_beside_the_holder_leaves_alone_not_known() {
         let view = crate::screen::read(
-            r#"{"interface": 2,
+            r#"{"interface": 2, "model": {
                 "answers": {"entries": [
                     {"id": 1, "task_id": "r1-11", "project": "a", "age_s": 5},
                     {"id": 2, "task_id": "r1-12", "project": "a", "age_s": 5}
@@ -288,7 +288,7 @@ mod tests {
                 "ready": {"not_ready": [
                     {"ref": "a#30", "kind": "held", "reason": "not approved; held by a#11 still open"},
                     {"ref": "a#31", "kind": "held", "reason": "held by a#12 still open"}
-                ]}}"#,
+                ]}}}"#,
         )
         .unwrap();
         let all = items(&view);
