@@ -1,0 +1,45 @@
+{
+  "_captured": "makiba 0.6.0 shape, makiba screen model, 2026-12-18; heading and recommended_answer values set by hand for this test",
+  "interface": 2,
+  "model": {
+    "answers": {
+      "entries": [
+        {
+          "id": 201,
+          "task_id": "r20-1",
+          "project": "alpha",
+          "age_s": 120,
+          "heading": "Question · Which queue should the nightly job use?",
+          "recommended_answer": "the slow queue",
+          "stop_kind": "design"
+        },
+        {
+          "id": 202,
+          "task_id": "r20-2",
+          "project": "alpha",
+          "age_s": 90,
+          "heading": "  Decision ·\n  Ship   the   change now?  \n",
+          "recommended_answer": "yes",
+          "stop_kind": "gate"
+        },
+        {
+          "id": 203,
+          "task_id": "r20-3",
+          "project": "alpha",
+          "age_s": 60,
+          "recommended_answer": "no",
+          "stop_kind": "design"
+        },
+        {
+          "id": 204,
+          "task_id": "r20-4",
+          "project": "alpha",
+          "age_s": 30,
+          "heading": "Question · This heading is far too long to read on one line of a direct message: it keeps going and going and going",
+          "recommended_answer": "yes",
+          "stop_kind": "design"
+        }
+      ]
+    }
+  }
+}
