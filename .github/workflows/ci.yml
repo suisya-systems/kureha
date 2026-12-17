@@ -20,18 +20,10 @@ jobs:
         with:
           persist-credentials: false
 
-      # While the repository has no Cargo.toml, every cargo step is skipped
-      # and the job still ends in success, so this check can be required now.
-      - name: Report missing crate
-        if: hashFiles('Cargo.toml') == ''
-        run: echo "No Cargo.toml yet; skipping the cargo steps."
-
       - name: Install rustfmt and clippy
-        if: hashFiles('Cargo.toml') != ''
         run: rustup component add rustfmt clippy
 
       - name: Cache cargo
-        if: hashFiles('Cargo.toml') != ''
         uses: actions/cache@v4
         with:
           path: |
@@ -44,13 +36,10 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Format
-        if: hashFiles('Cargo.toml') != ''
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        if: hashFiles('Cargo.toml') != ''
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Test
-        if: hashFiles('Cargo.toml') != ''
         run: cargo test --locked
