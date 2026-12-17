@@ -211,22 +211,72 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
     };
     match result {
         Ok(answer) => {
-            inner.outbox.enqueue(channel, with_stop(answer));
+            for part in answer_parts(&answer) {
+                inner.outbox.enqueue(channel, part);
+            }
         }
         Err(ModelError::GateClosed) => {
             send_direct(&inner, channel, Outgoing::text(CLOSED_REPLY)).await;
         }
         Err(ModelError::Stopped) => {}
         Err(ModelError::Failed(reason)) => {
-            inner
-                .outbox
-                .enqueue(channel, with_stop(format!("the model failed: {reason}")));
+            for part in answer_parts(&format!("the model failed: {reason}")) {
+                inner.outbox.enqueue(channel, part);
+            }
         }
     }
+}
+
+/// Discord refuses message content over this many characters.
+const MESSAGE_LIMIT: usize = 2000;
+
+/// The messages an answer goes out as, in order: parts of at most [`MESSAGE_LIMIT`] characters,
+/// the stop button on the last one only.
+fn answer_parts(answer: &str) -> Vec<Outgoing> {
+    let chars: Vec<char> = answer.chars().collect();
+    let mut parts: Vec<Outgoing> = chars
+        .chunks(MESSAGE_LIMIT)
+        .map(|c| Outgoing::text(c.iter().collect::<String>()))
+        .collect();
+    match parts.last_mut() {
+        Some(last) => last.buttons = with_stop("").buttons,
+        None => parts.push(with_stop(answer)),
+    }
+    parts
 }
 
 async fn send_direct<D: Discord, M: Model>(inner: &Inner<D, M>, channel: u64, msg: Outgoing) {
     if let Err(e) = inner.discord.send(channel, msg).await {
         inner.log.line(&format!("send failed: {e}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_answer_is_split_with_stop_on_the_last_part() {
+        // Multi-byte characters: the limit counts characters, not bytes.
+        let answer: String = "abcdé\n".chars().cycle().take(4500).collect();
+        let parts = answer_parts(&answer);
+        assert_eq!(parts.len(), 3);
+        for part in &parts {
+            assert!(part.text.chars().count() <= MESSAGE_LIMIT);
+            assert!(!part.text.is_empty());
+        }
+        let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(joined, answer);
+        let (last, rest) = parts.split_last().unwrap();
+        assert!(last.buttons.iter().any(|b| b.custom_id == STOP_ID));
+        assert!(rest.iter().all(|p| p.buttons.is_empty()));
+    }
+
+    #[test]
+    fn a_short_answer_is_one_message_with_stop() {
+        let parts = answer_parts("short");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].text, "short");
+        assert!(parts[0].buttons.iter().any(|b| b.custom_id == STOP_ID));
     }
 }
