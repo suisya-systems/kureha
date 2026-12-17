@@ -33,7 +33,16 @@ const LIMIT: usize = 2000;
 /// unblocks, cut to fit one Discord message. Every fixed part comes from the text table.
 pub fn message(view: &screen::View, new: usize) -> Outgoing {
     let ranked = order::ranked(&order::items(view));
-    let head = format!("{}\n", Text::PendingHead { new }.render());
+    // With nothing to order by, the list is in arrival order, and the heading says so.
+    let ordered = ranked
+        .iter()
+        .any(|i| i.pending.deadline.is_some() || i.affects.is_some() || i.alone.is_some());
+    let head = if ordered {
+        Text::PendingHead { new }
+    } else {
+        Text::PendingHeadUnordered { new }
+    };
+    let head = format!("{}\n", head.render());
     let foot = format!("\n{}", Text::PendingFooter.render());
     let mut text = head;
     let total = ranked.len();

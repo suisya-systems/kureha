@@ -222,6 +222,7 @@ fn the_table_holds_japanese_for_every_entry_and_every_text() {
         Text::NoteStopped,
         Text::ModelFailed,
         Text::PendingHead { new: 3 },
+        Text::PendingHeadUnordered { new: 3 },
         Text::PendingMore { n: 4 },
         Text::PendingFooter,
     ];
