@@ -250,7 +250,10 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
     if let Some(note) = note
         && let Some((channel, id)) = inner.outbox.end_note(note, end)
     {
-        edit_ended(&inner, channel, id, end).await;
+        // Its own task: stop aborts this work task, and the edit that removes the button, already
+        // taken off the outbox's list, must still be made.
+        let inner = inner.clone();
+        let _ = tokio::spawn(async move { edit_ended(&inner, channel, id, end).await }).await;
     }
 }
 
