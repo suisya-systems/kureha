@@ -66,6 +66,7 @@ const TABLE: &[Entry] = &[
     e("part_merge", "マージ"),
     e("part_hand_merge", "手動マージ"),
     e("unknown", "不明"),
+    e("absent", "なし"),
     e("age_unknown", "時刻不明"),
     e("no_deadline", "なし"),
     e("ago_seconds", "{n}秒前"),
@@ -172,10 +173,22 @@ fn template(name: &str) -> &'static str {
 }
 
 fn fill(name: &str, holes: &[(&str, String)]) -> String {
-    let mut out = template(name).to_string();
-    for (hole, value) in holes {
-        out = out.replace(&format!("{{{hole}}}"), value);
+    // One pass over the template: a value is never read again as a hole, whatever it holds.
+    let mut rest = template(name);
+    let mut out = String::new();
+    while let Some(open) = rest.find('{') {
+        let Some(close) = rest[open..].find('}') else {
+            break;
+        };
+        let hole = &rest[open + 1..open + close];
+        out.push_str(&rest[..open]);
+        match holes.iter().find(|(h, _)| *h == hole) {
+            Some((_, value)) => out.push_str(value),
+            None => out.push_str(&rest[open..=open + close]),
+        }
+        rest = &rest[open + close + 1..];
     }
+    out.push_str(rest);
     out
 }
 
@@ -214,8 +227,18 @@ pub fn pending_line(n: usize, item: &Item) -> String {
             ("n", n.to_string()),
             ("part", part),
             ("id", p.id.to_string()),
-            ("project", p.project.clone().unwrap_or_else(|| "-".into())),
-            ("task", p.task_id.clone().unwrap_or_else(|| "-".into())),
+            (
+                "project",
+                p.project
+                    .clone()
+                    .unwrap_or_else(|| template("absent").to_string()),
+            ),
+            (
+                "task",
+                p.task_id
+                    .clone()
+                    .unwrap_or_else(|| template("absent").to_string()),
+            ),
             (
                 "asked",
                 p.age_s
@@ -300,6 +323,28 @@ mod tests {
         assert!(ja.contains("2件取り消し"), "{ja}");
         assert!(ja.contains("1件は時間内に確認できませんでした"), "{ja}");
         assert!(is_from_table(&ja));
+    }
+
+    #[test]
+    fn a_value_that_looks_like_a_hole_is_not_filled_again() {
+        let text = fill(
+            "pending_line",
+            &[
+                ("n", "1".into()),
+                ("part", "回答".into()),
+                ("id", "2".into()),
+                ("project", "{task}".into()),
+                ("task", "{asked}".into()),
+                ("asked", "1分前".into()),
+                ("deadline", "なし".into()),
+                ("affects", "1".into()),
+                ("alone", "1".into()),
+            ],
+        );
+        assert!(
+            text.starts_with("1. 回答 #2 {task} {asked}   依頼: 1分前"),
+            "{text}"
+        );
     }
 
     #[test]
