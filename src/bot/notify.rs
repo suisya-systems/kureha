@@ -37,15 +37,16 @@ pub fn message(view: &screen::View, new: usize) -> Outgoing {
     let ordered = ranked
         .iter()
         .any(|i| i.pending.deadline.is_some() || i.affects.is_some() || i.alone.is_some());
+    // The list holds every current entry, so the heading counts those as well as the new ones.
+    let total = ranked.len();
     let head = if ordered {
-        Text::PendingHead { new }
+        Text::PendingHeadCounted { new, total }
     } else {
-        Text::PendingHeadUnordered { new }
+        Text::PendingHeadCountedUnordered { new, total }
     };
     let head = format!("{}\n", head.render());
     let foot = format!("\n{}", Text::PendingFooter.render());
     let mut text = head;
-    let total = ranked.len();
     for (n, item) in ranked.iter().enumerate() {
         let line = format!("{}\n", pending_line(n + 1, item));
         let more = format!("{}\n", Text::PendingMore { n: total - n }.render());

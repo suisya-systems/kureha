@@ -55,6 +55,14 @@ const TABLE: &[Entry] = &[
         "makiba に新しい保留が{new}件あります。どの保留にも期限も、決めると進められる作業の数もなかったため、順位は付けず、依頼の古い順に並べました：",
     ),
     e(
+        "pending_head_counted",
+        "makiba に新しい保留が{new}件あります。現在の保留は全部で{total}件です。現在の保留を、期限と、決めると進められる作業の多さの順に並べました：",
+    ),
+    e(
+        "pending_head_counted_unordered",
+        "makiba に新しい保留が{new}件あります。現在の保留は全部で{total}件です。どの保留にも期限も、決めると進められる作業の数もなかったため、順位は付けず、依頼の古い順に並べました：",
+    ),
+    e(
         "pending_more",
         "…ほか{n}件（`kureha order` で全て見られます）",
     ),
@@ -145,6 +153,17 @@ pub enum Text {
     PendingHeadUnordered {
         new: usize,
     },
+    /// The heading of the DM: how many entries are new, how many are pending in all (the entries
+    /// the list holds), and how the list is ordered.
+    PendingHeadCounted {
+        new: usize,
+        total: usize,
+    },
+    /// The same when no entry carries a deadline or a count to order by.
+    PendingHeadCountedUnordered {
+        new: usize,
+        total: usize,
+    },
     PendingMore {
         n: usize,
     },
@@ -167,6 +186,8 @@ impl Text {
             Text::ModelFailed => "model_failed",
             Text::PendingHead { .. } => "pending_head",
             Text::PendingHeadUnordered { .. } => "pending_head_unordered",
+            Text::PendingHeadCounted { .. } => "pending_head_counted",
+            Text::PendingHeadCountedUnordered { .. } => "pending_head_counted_unordered",
             Text::PendingMore { .. } => "pending_more",
             Text::PendingFooter => "pending_footer",
         }
@@ -191,6 +212,10 @@ impl Text {
             ],
             Text::PendingHead { new } | Text::PendingHeadUnordered { new } => {
                 vec![("new", new.to_string())]
+            }
+            Text::PendingHeadCounted { new, total }
+            | Text::PendingHeadCountedUnordered { new, total } => {
+                vec![("new", new.to_string()), ("total", total.to_string())]
             }
             Text::PendingMore { n } => vec![("n", n.to_string())],
             Text::Working => vec![("stop_words", stop_words_quoted())],
