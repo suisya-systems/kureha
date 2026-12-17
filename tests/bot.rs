@@ -252,7 +252,7 @@ async fn only_the_persons_dm_is_answered() {
     bot.handle(dm(PERSON, None, "hello")).await.unwrap();
     let answer = sent_text(next(&mut rx).await);
     assert_eq!(answer.text, "echo: hello");
-    assert!(has_stop_button(&answer));
+    assert!(!has_stop_button(&answer), "a finished answer has no button");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     quiet(&mut rx).await;
 }
@@ -284,7 +284,7 @@ async fn a_slow_answer_is_deferred_within_three_seconds() {
     release.notify_one();
     let answer = sent_text(next(&mut rx).await);
     assert_eq!(answer.text, "answer: slow");
-    assert!(has_stop_button(&answer));
+    assert!(!has_stop_button(&answer), "a finished answer has no button");
     work.await.unwrap();
 
     // A fast model: the answer directly, no working note.
