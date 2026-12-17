@@ -51,6 +51,10 @@ const TABLE: &[Entry] = &[
         "makiba に新しい保留が{new}件あります。現在の保留を、期限と、決めると進められる作業の多さの順に並べました：",
     ),
     e(
+        "pending_head_unordered",
+        "makiba に新しい保留が{new}件あります。どの保留にも期限も、決めると進められる作業の数もなかったため、順位は付けず、依頼の古い順に並べました：",
+    ),
+    e(
         "pending_more",
         "…ほか{n}件（`kureha order` で全て見られます）",
     ),
@@ -60,8 +64,10 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "pending_line",
-        "{n}. {part} #{id} {project} {task}   依頼: {asked}   期限: {deadline}   影響: {affects}   単独で着手可能にする数: {alone}",
+        "{n}. {part} #{id} {project} {task}   依頼: {asked}   期限: {deadline}",
     ),
+    e("pending_affects", "影響: {affects}"),
+    e("pending_alone", "単独で着手可能にする数: {alone}"),
     e(
         "pending_decide",
         "{line}   決めること: {heading}   推奨回答: {recommended}",
@@ -69,7 +75,6 @@ const TABLE: &[Entry] = &[
     e("part_answer", "回答"),
     e("part_merge", "マージ"),
     e("part_hand_merge", "手動マージ"),
-    e("unknown", "不明"),
     e("absent", "なし"),
     e("age_unknown", "時刻不明"),
     e("no_deadline", "なし"),
@@ -136,6 +141,10 @@ pub enum Text {
     PendingHead {
         new: usize,
     },
+    /// The heading when no entry carries a deadline or a count to order by.
+    PendingHeadUnordered {
+        new: usize,
+    },
     PendingMore {
         n: usize,
     },
@@ -157,6 +166,7 @@ impl Text {
             Text::NoteStopped => "note_stopped",
             Text::ModelFailed => "model_failed",
             Text::PendingHead { .. } => "pending_head",
+            Text::PendingHeadUnordered { .. } => "pending_head_unordered",
             Text::PendingMore { .. } => "pending_more",
             Text::PendingFooter => "pending_footer",
         }
@@ -179,7 +189,9 @@ impl Text {
                 ("asked", asked.to_string()),
                 ("left", left.to_string()),
             ],
-            Text::PendingHead { new } => vec![("new", new.to_string())],
+            Text::PendingHead { new } | Text::PendingHeadUnordered { new } => {
+                vec![("new", new.to_string())]
+            }
             Text::PendingMore { n } => vec![("n", n.to_string())],
             Text::Working => vec![("stop_words", stop_words_quoted())],
             _ => Vec::new(),
@@ -241,8 +253,6 @@ pub fn stop_reply(stopped: &Stopped, cancelled: usize) -> Text {
 /// One line of the pending-list DM: the entry's place in the list, then its fields.
 pub fn pending_line(n: usize, item: &Item) -> String {
     let p = &item.pending;
-    let count =
-        |c: Option<usize>| c.map_or_else(|| template("unknown").to_string(), |n| n.to_string());
     let part = match p.part {
         "answer" => template("part_answer").to_string(),
         "merge" => template("part_merge").to_string(),
@@ -277,10 +287,18 @@ pub fn pending_line(n: usize, item: &Item) -> String {
                 p.deadline
                     .map_or_else(|| template("no_deadline").to_string(), |d| d.to_string()),
             ),
-            ("affects", count(item.affects)),
-            ("alone", count(item.alone)),
         ],
     );
+    // A count kureha cannot know is left out of the line, never printed as unknown.
+    let mut line = line;
+    if let Some(n) = item.affects {
+        line.push_str("   ");
+        line.push_str(&fill("pending_affects", &[("affects", n.to_string())]));
+    }
+    if let Some(n) = item.alone {
+        line.push_str("   ");
+        line.push_str(&fill("pending_alone", &[("alone", n.to_string())]));
+    }
     // An entry with no usable heading keeps the line as it was.
     let Some(heading) = p.heading.as_deref().map(one_line).filter(|h| !h.is_empty()) else {
         return line;

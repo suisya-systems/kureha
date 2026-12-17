@@ -65,5 +65,6 @@ fn an_entry_with_no_heading_keeps_todays_line() {
     let line = text::pending_line(1, &items[2]);
     assert!(!line.contains("決めること"), "{line}");
     assert!(!line.contains("推奨回答"), "{line}");
-    assert!(line.ends_with("単独で着手可能にする数: 不明"), "{line}");
+    assert!(!line.contains("不明"), "{line}");
+    assert!(!line.contains("単独で着手可能にする数"), "{line}");
 }
