@@ -1,14 +1,44 @@
 //! The outbox: every send of work waits here and is sent by one sender task, one at a time.
 //! The gate is checked immediately before each send, the last point where a send can still be
 //! withheld; stop empties the queue.
+//!
+//! A "working" note is a send that carries the stop button and is edited without it when its
+//! work ends. The outbox tracks each note from its queueing to its end, so that the button never
+//! outlives the work whatever the order of the send and the end: ended before it is sent, the
+//! note is never sent; ended while it is being sent, it is edited as soon as it is sent.
 
 use super::{Children, Discord, Log, Outgoing};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
+/// What a queued send is, for [`Outbox::end_note`].
+pub type NoteToken = u64;
+
+enum NoteState {
+    /// Queued, or being sent.
+    Pending,
+    /// The work ended before the send finished; the text the note is edited to.
+    Ended(String),
+    /// Sent, with its channel and message id, and still carrying the button.
+    Sent(u64, u64),
+}
+
+struct Item {
+    channel: u64,
+    msg: Outgoing,
+    note: Option<NoteToken>,
+}
+
+#[derive(Default)]
+struct Notes {
+    next: NoteToken,
+    states: HashMap<NoteToken, NoteState>,
+}
+
 pub struct Outbox {
-    queue: Mutex<VecDeque<(u64, Outgoing)>>,
+    queue: Mutex<VecDeque<Item>>,
+    notes: Mutex<Notes>,
     ready: Notify,
     gate: Arc<Children>,
 }
@@ -17,6 +47,7 @@ impl Outbox {
     pub(super) fn new(gate: Arc<Children>) -> Self {
         Outbox {
             queue: Mutex::new(VecDeque::new()),
+            notes: Mutex::new(Notes::default()),
             ready: Notify::new(),
             gate,
         }
@@ -28,16 +59,76 @@ impl Outbox {
         if !self.gate.is_open() {
             return false;
         }
-        self.queue.lock().unwrap().push_back((channel, msg));
+        self.queue.lock().unwrap().push_back(Item {
+            channel,
+            msg,
+            note: None,
+        });
         self.ready.notify_one();
         true
+    }
+
+    /// Queues a note whose buttons are to be removed when its work ends; `None`, dropping it,
+    /// when the gate is closed.
+    pub(super) fn enqueue_note(&self, channel: u64, msg: Outgoing) -> Option<NoteToken> {
+        if !self.gate.is_open() {
+            return None;
+        }
+        let token = {
+            let mut notes = self.notes.lock().unwrap();
+            notes.next += 1;
+            let token = notes.next;
+            notes.states.insert(token, NoteState::Pending);
+            token
+        };
+        self.queue.lock().unwrap().push_back(Item {
+            channel,
+            msg,
+            note: Some(token),
+        });
+        self.ready.notify_one();
+        Some(token)
+    }
+
+    /// Ends a note's work with `text`. Returns the note's (channel, message id) when it is sent
+    /// and the caller is to edit it; otherwise the sender edits it, or drops it, by itself.
+    pub(super) fn end_note(&self, token: NoteToken, text: &str) -> Option<(u64, u64)> {
+        let mut notes = self.notes.lock().unwrap();
+        match notes.states.get(&token)? {
+            NoteState::Pending => {
+                notes
+                    .states
+                    .insert(token, NoteState::Ended(text.to_string()));
+                None
+            }
+            NoteState::Sent(channel, id) => {
+                let sent = (*channel, *id);
+                notes.states.remove(&token);
+                Some(sent)
+            }
+            NoteState::Ended(_) => None,
+        }
+    }
+
+    /// Ends every note not yet ended, as [`Outbox::end_note`] does each; returns the sent ones.
+    pub(super) fn end_all_notes(&self, text: &str) -> Vec<(u64, u64)> {
+        let tokens: Vec<NoteToken> = self.notes.lock().unwrap().states.keys().copied().collect();
+        tokens
+            .into_iter()
+            .filter_map(|t| self.end_note(t, text))
+            .collect()
     }
 
     /// Empties the queue; returns how many waiting sends it dropped.
     pub fn cancel_all(&self) -> usize {
         let mut queue = self.queue.lock().unwrap();
         let n = queue.len();
-        queue.clear();
+        let mut notes = self.notes.lock().unwrap();
+        for item in queue.drain(..) {
+            if let Some(token) = item.note {
+                notes.states.remove(&token);
+            }
+        }
         n
     }
 
@@ -50,8 +141,33 @@ impl Outbox {
         self.len() == 0
     }
 
-    fn pop(&self) -> Option<(u64, Outgoing)> {
+    fn pop(&self) -> Option<Item> {
         self.queue.lock().unwrap().pop_front()
+    }
+
+    /// Whether a note is still to be sent: not ended, not cancelled.
+    fn note_is_pending(&self, token: NoteToken) -> bool {
+        let mut notes = self.notes.lock().unwrap();
+        match notes.states.get(&token) {
+            Some(NoteState::Pending) => true,
+            _ => {
+                notes.states.remove(&token);
+                false
+            }
+        }
+    }
+
+    /// Records a note's send; returns what to edit it to when its work ended meanwhile.
+    fn note_sent(&self, token: NoteToken, channel: u64, id: Option<u64>) -> Option<(u64, String)> {
+        let mut notes = self.notes.lock().unwrap();
+        match (notes.states.remove(&token), id) {
+            (Some(NoteState::Pending), Some(id)) => {
+                notes.states.insert(token, NoteState::Sent(channel, id));
+                None
+            }
+            (Some(NoteState::Ended(text)), Some(id)) => Some((id, text)),
+            _ => None,
+        }
     }
 }
 
@@ -59,17 +175,40 @@ impl Outbox {
 pub(super) fn spawn_sender<D: Discord>(outbox: Arc<Outbox>, discord: Arc<D>, log: Arc<dyn Log>) {
     tokio::spawn(async move {
         loop {
-            let Some((channel, msg)) = outbox.pop() else {
+            let Some(item) = outbox.pop() else {
                 // `notify_one` keeps a permit, so an item queued since `pop` is not missed.
                 outbox.ready.notified().await;
                 continue;
             };
             // The last point where the send can be withheld.
             if !outbox.gate.is_open() {
+                if let Some(token) = item.note {
+                    outbox.note_sent(token, item.channel, None);
+                }
                 continue;
             }
-            if let Err(e) = discord.send(channel, msg).await {
-                log.line(&format!("send failed: {e}"));
+            let Item { channel, msg, note } = item;
+            let Some(token) = note else {
+                if let Err(e) = discord.send(channel, msg).await {
+                    log.line(&format!("send failed: {e}"));
+                }
+                continue;
+            };
+            if !outbox.note_is_pending(token) {
+                continue;
+            }
+            match discord.send_note(channel, msg).await {
+                Ok(id) => {
+                    if let Some((id, text)) = outbox.note_sent(token, channel, id)
+                        && let Err(e) = discord.edit(channel, id, Outgoing::text(text)).await
+                    {
+                        log.line(&format!("edit failed: {e}"));
+                    }
+                }
+                Err(e) => {
+                    outbox.note_sent(token, channel, None);
+                    log.line(&format!("send failed: {e}"));
+                }
             }
         }
     });

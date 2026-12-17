@@ -10,7 +10,8 @@ use crate::bot::config::Token;
 use serenity::all::{
     ButtonStyle, ChannelId, Context, CreateActionRow, CreateButton, CreateInteractionResponse,
     CreateInteractionResponseFollowup, CreateInteractionResponseMessage, CreateMessage,
-    EventHandler, GatewayIntents, Http, Interaction, InteractionId, Message,
+    EditMessage, EventHandler, GatewayIntents, Http, Interaction, InteractionId, Message,
+    MessageId,
 };
 use serenity::builder::Builder;
 use std::sync::Arc;
@@ -90,6 +91,28 @@ impl Discord for SerenityDiscord {
             .create_dm_channel(&*self.http)
             .await
             .map(|c| c.id.get())
+            .map_err(|e| e.to_string())
+    }
+
+    async fn send_note(&self, channel: u64, msg: Outgoing) -> Result<Option<u64>, String> {
+        let builder = CreateMessage::new()
+            .content(msg.text.clone())
+            .components(rows(&msg));
+        ChannelId::new(channel)
+            .send_message(&*self.http, builder)
+            .await
+            .map(|m| Some(m.id.get()))
+            .map_err(|e| e.to_string())
+    }
+
+    async fn edit(&self, channel: u64, id: u64, msg: Outgoing) -> Result<(), String> {
+        let builder = EditMessage::new()
+            .content(msg.text.clone())
+            .components(rows(&msg));
+        ChannelId::new(channel)
+            .edit_message(&*self.http, MessageId::new(id), builder)
+            .await
+            .map(|_| ())
             .map_err(|e| e.to_string())
     }
 

@@ -24,6 +24,11 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
         work.abort();
     }
 
+    // The aborted work cannot edit its note: no note keeps a stop button for work that is gone.
+    for (channel, id) in inner.outbox.end_all_notes("Stopped.") {
+        super::edit_ended(&inner, channel, id, "Stopped.").await;
+    }
+
     let text = if !stopped.was_open && stopped.asked == 0 && cancelled == 0 {
         "Already stopped.".to_string()
     } else {
