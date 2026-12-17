@@ -1,0 +1,39 @@
+{
+  "interface": 2,
+  "answers": {
+    "entries": [
+      {
+        "id": 101,
+        "task_id": "r10-1",
+        "project": "alpha",
+        "recommended_answer": "yes",
+        "stop_kind": null,
+        "age_s": 3900
+      },
+      {
+        "id": 102,
+        "task_id": null,
+        "project": "beta",
+        "recommended_answer": "no",
+        "stop_kind": "gate",
+        "age_s": 420
+      }
+    ]
+  },
+  "merges": [
+    {
+      "id": 103,
+      "task_id": "r10-2",
+      "project": "alpha",
+      "age_s": 360
+    }
+  ],
+  "hand_merges": [
+    {
+      "id": 104,
+      "task_id": "r10-3",
+      "project": "alpha",
+      "age_s": 30
+    }
+  ]
+}

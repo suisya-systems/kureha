@@ -1,0 +1,167 @@
+//! kureha's own SQLite file. Only kureha opens it; its schema is versioned by `user_version`.
+
+use crate::Error;
+use crate::screen::{self, Pending};
+use jiff::{SignedDuration, Timestamp};
+use rusqlite::{Connection, params};
+use std::path::Path;
+
+/// The migrations, in order; the database's `user_version` counts those applied.
+const MIGRATIONS: &[&str] = &["CREATE TABLE observation (
+        id                 INTEGER PRIMARY KEY,
+        source_id          INTEGER NOT NULL,
+        version            TEXT NOT NULL,
+        part               TEXT NOT NULL,
+        task_id            TEXT,
+        project            TEXT,
+        recommended_answer TEXT,
+        stop_kind          TEXT,
+        asked_at           TEXT,
+        observed_at        TEXT NOT NULL,
+        UNIQUE (source_id, version)
+    );"];
+
+/// The schema version a database has once opened.
+pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+
+/// One recorded observation of a pending entry, as first seen at this version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Observation {
+    pub source_id: i64,
+    pub version: String,
+    pub part: String,
+    pub task_id: Option<String>,
+    pub project: Option<String>,
+    pub recommended_answer: Option<String>,
+    pub stop_kind: Option<String>,
+    /// When makiba asked, as derived from the entry's age at its first observation.
+    pub asked_at: Option<Timestamp>,
+    pub observed_at: Timestamp,
+}
+
+/// Opens (or creates) the database at `path` and brings its schema up to date.
+pub fn open(path: &Path) -> Result<Connection, Error> {
+    let mut conn = Connection::open(path)?;
+    migrate(&mut conn)?;
+    Ok(conn)
+}
+
+fn migrate(conn: &mut Connection) -> Result<(), Error> {
+    let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if current > SCHEMA_VERSION {
+        return Err(Error::Schema(current));
+    }
+    for (done, sql) in MIGRATIONS.iter().enumerate() {
+        let version = done as i64 + 1;
+        if version <= current {
+            continue;
+        }
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", version)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+/// Records each pending entry of one `makiba screen model` output once per version; returns
+/// how many observations were new.
+pub fn import(conn: &mut Connection, text: &str, observed_at: Timestamp) -> Result<usize, Error> {
+    let entries = screen::parse(text)?;
+    record(conn, &entries, observed_at)
+}
+
+/// Records each entry once per (id, version); returns how many observations were new.
+pub fn record(
+    conn: &mut Connection,
+    entries: &[Pending],
+    observed_at: Timestamp,
+) -> Result<usize, Error> {
+    let tx = conn.transaction()?;
+    let mut added = 0;
+    {
+        let mut insert = tx.prepare(
+            "INSERT OR IGNORE INTO observation
+             (source_id, version, part, task_id, project, recommended_answer, stop_kind,
+              asked_at, observed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        for e in entries {
+            let asked_at = e
+                .age_s
+                .and_then(|s| observed_at.checked_sub(SignedDuration::from_secs(s)).ok())
+                .map(|t| t.to_string());
+            added += insert.execute(params![
+                e.id,
+                e.version(),
+                e.part,
+                e.task_id,
+                e.project,
+                e.recommended_answer,
+                e.stop_kind,
+                asked_at,
+                observed_at.to_string(),
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(added)
+}
+
+/// Every observation, in the order it was recorded.
+pub fn observations(conn: &Connection) -> Result<Vec<Observation>, Error> {
+    let mut stmt = conn.prepare(
+        "SELECT source_id, version, part, task_id, project, recommended_answer, stop_kind,
+                asked_at, observed_at
+         FROM observation ORDER BY id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            Observation {
+                source_id: r.get(0)?,
+                version: r.get(1)?,
+                part: r.get(2)?,
+                task_id: r.get(3)?,
+                project: r.get(4)?,
+                recommended_answer: r.get(5)?,
+                stop_kind: r.get(6)?,
+                asked_at: None,
+                observed_at: Timestamp::UNIX_EPOCH,
+            },
+            r.get::<_, Option<String>>(7)?,
+            r.get::<_, String>(8)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (mut o, asked_at, observed_at) = row?;
+        o.asked_at = asked_at.as_deref().map(parse_time).transpose()?;
+        o.observed_at = parse_time(&observed_at)?;
+        out.push(o);
+    }
+    Ok(out)
+}
+
+fn parse_time(s: &str) -> Result<Timestamp, Error> {
+    s.parse()
+        .map_err(|e: jiff::Error| Error::Command(format!("stored time {s:?}: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_database_of_a_newer_schema_is_refused() {
+        let path = std::env::temp_dir().join(format!("kureha-newer-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        let refused = matches!(open(&path), Err(Error::Schema(v)) if v == SCHEMA_VERSION + 1);
+        let _ = std::fs::remove_file(&path);
+        assert!(refused);
+    }
+}
