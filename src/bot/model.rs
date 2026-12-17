@@ -1,0 +1,299 @@
+//! The model, run as child processes, and the registry of those processes, which also holds
+//! the gate.
+//!
+//! Only the runner task that owns a child, while the child is not yet reaped, signals its
+//! process group: its pid, which is the group id, cannot be reused before the reap. Stop never
+//! signals a group itself; it asks each runner to.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
+use tokio::sync::{oneshot, watch};
+
+/// Why a model call gave no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelError {
+    /// The gate is closed: no model call is started.
+    GateClosed,
+    /// Stop killed the call: nothing is to be sent for it.
+    Stopped,
+    /// The model failed (it could not start, exited with an error, or printed no UTF-8).
+    Failed(String),
+}
+
+/// Asks the model. The children registry is passed so that a model run as a process registers
+/// there, where stop finds it.
+pub trait Model: Send + Sync + 'static {
+    fn ask(
+        &self,
+        children: &Arc<Children>,
+        prompt: String,
+    ) -> impl Future<Output = Result<String, ModelError>> + Send;
+}
+
+/// The model as a command: the prompt on its stdin, its stdout (trimmed) the answer.
+#[derive(Debug, Clone)]
+pub struct ChildModel {
+    argv: Vec<String>,
+}
+
+impl ChildModel {
+    pub fn new(argv: Vec<String>) -> Self {
+        ChildModel { argv }
+    }
+}
+
+impl Model for ChildModel {
+    async fn ask(&self, children: &Arc<Children>, prompt: String) -> Result<String, ModelError> {
+        let rx = children.run(&self.argv, prompt)?;
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => Err(ModelError::Stopped),
+        }
+    }
+}
+
+/// What a stop found and did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stopped {
+    /// Whether the gate was open before this stop.
+    pub was_open: bool,
+    /// How many runners were asked to kill their child.
+    pub asked: usize,
+    /// How many children were not reaped within the limit.
+    pub left: usize,
+}
+
+struct Entry {
+    pgid: i32,
+    kill: Option<oneshot::Sender<()>>,
+}
+
+struct State {
+    open: bool,
+    next_id: u64,
+    spawned: u64,
+    entries: HashMap<u64, Entry>,
+}
+
+/// The running model processes and the gate, under one lock.
+pub struct Children {
+    state: Mutex<State>,
+    count: watch::Sender<usize>,
+}
+
+impl Default for Children {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Children {
+    pub fn new() -> Self {
+        Children {
+            state: Mutex::new(State {
+                open: true,
+                next_id: 0,
+                spawned: 0,
+                entries: HashMap::new(),
+            }),
+            count: watch::Sender::new(0),
+        }
+    }
+
+    /// Whether the gate is open.
+    pub fn is_open(&self) -> bool {
+        self.state.lock().unwrap().open
+    }
+
+    /// How many model processes were started in all.
+    pub fn spawned(&self) -> u64 {
+        self.state.lock().unwrap().spawned
+    }
+
+    /// The pids (each also its process group id) of the model processes not yet reaped.
+    pub fn pids(&self) -> Vec<i32> {
+        let state = self.state.lock().unwrap();
+        let mut pids: Vec<i32> = state.entries.values().map(|e| e.pgid).collect();
+        pids.sort_unstable();
+        pids
+    }
+
+    /// Starts `argv` in a process group of its own with `prompt` on its stdin, unless the gate
+    /// is closed. The gate check and the registration happen under the lock `stop_all` takes,
+    /// so no process starts after a stop closed the gate.
+    pub fn run(
+        self: &Arc<Self>,
+        argv: &[String],
+        prompt: String,
+    ) -> Result<oneshot::Receiver<Result<String, ModelError>>, ModelError> {
+        let (program, args) = argv
+            .split_first()
+            .ok_or_else(|| ModelError::Failed("no model command".into()))?;
+        let mut state = self.state.lock().unwrap();
+        if !state.open {
+            return Err(ModelError::GateClosed);
+        }
+        let child = Command::new(program)
+            .args(args)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| ModelError::Failed(format!("{program}: {e}")))?;
+        let pgid = child
+            .id()
+            .and_then(|p| i32::try_from(p).ok())
+            .ok_or_else(|| ModelError::Failed("the model exited before it was seen".into()))?;
+        let id = state.next_id;
+        state.next_id += 1;
+        state.spawned += 1;
+        let (kill_tx, kill_rx) = oneshot::channel();
+        state.entries.insert(
+            id,
+            Entry {
+                pgid,
+                kill: Some(kill_tx),
+            },
+        );
+        self.count.send_replace(state.entries.len());
+        drop(state);
+
+        let (tx, rx) = oneshot::channel();
+        let guard = Guard {
+            children: self.clone(),
+            id,
+            pgid,
+            armed: true,
+        };
+        tokio::spawn(runner(guard, child, kill_rx, prompt, tx));
+        Ok(rx)
+    }
+
+    /// Closes the gate, asks every runner to kill its child's group, and waits at most `limit`
+    /// until every child is reaped.
+    pub async fn stop_all(&self, limit: Duration) -> Stopped {
+        let (was_open, asked) = {
+            let mut state = self.state.lock().unwrap();
+            let was_open = state.open;
+            state.open = false;
+            let mut asked = 0;
+            for entry in state.entries.values_mut() {
+                if let Some(kill) = entry.kill.take() {
+                    let _ = kill.send(());
+                    asked += 1;
+                }
+            }
+            (was_open, asked)
+        };
+        // The watch channel holds the count, so a removal before this wait is not missed.
+        let mut count = self.count.subscribe();
+        let reaped = tokio::time::timeout(limit, count.wait_for(|n| *n == 0))
+            .await
+            .is_ok();
+        let left = if reaped { 0 } else { *count.borrow() };
+        Stopped {
+            was_open,
+            asked,
+            left,
+        }
+    }
+
+    fn remove(&self, id: u64) {
+        let mut state = self.state.lock().unwrap();
+        state.entries.remove(&id);
+        self.count.send_replace(state.entries.len());
+    }
+}
+
+/// Sends SIGKILL to a process group. Refuses a group id below 2: 0 and 1 would name the
+/// caller's own group or init.
+fn kill_group(pgid: i32) {
+    if pgid < 2 {
+        return;
+    }
+    // SAFETY: killpg has no memory effects; the group's leader is unreaped (see the callers).
+    unsafe {
+        libc::killpg(pgid, libc::SIGKILL);
+    }
+}
+
+/// Removes a runner's entry when the runner ends, and kills the group if the runner ends
+/// (panic, or the runtime dropping it) while the child is not yet reaped.
+struct Guard {
+    children: Arc<Children>,
+    id: u64,
+    pgid: i32,
+    armed: bool,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if self.armed {
+            kill_group(self.pgid);
+        }
+        self.children.remove(self.id);
+    }
+}
+
+async fn runner(
+    mut guard: Guard,
+    mut child: Child,
+    kill: oneshot::Receiver<()>,
+    prompt: String,
+    tx: oneshot::Sender<Result<String, ModelError>>,
+) {
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    // Write and read at once, so a long prompt cannot block against a model that writes early.
+    let writer = tokio::spawn(async move {
+        if let Some(mut stdin) = stdin {
+            let _ = stdin.write_all(prompt.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+    });
+    let mut reader = tokio::spawn(async move {
+        let mut out = Vec::new();
+        if let Some(mut stdout) = stdout {
+            let _ = stdout.read_to_end(&mut out).await;
+        }
+        out
+    });
+
+    // A `wait` that has not returned Ready has not reaped the child.
+    let (status, killed) = tokio::select! {
+        status = child.wait() => (status, false),
+        _ = kill => {
+            kill_group(guard.pgid);
+            (child.wait().await, true)
+        }
+    };
+    guard.armed = false;
+
+    if killed {
+        writer.abort();
+        reader.abort();
+        // Dropping `tx` unsent tells the asker it was stopped.
+        return;
+    }
+    let out = match tokio::time::timeout(Duration::from_secs(2), &mut reader).await {
+        Ok(Ok(out)) => out,
+        // A descendant that left the group may hold stdout: take nothing more from it.
+        _ => Vec::new(),
+    };
+    reader.abort();
+    writer.abort();
+    let result = match status {
+        Err(e) => Err(ModelError::Failed(format!("wait: {e}"))),
+        Ok(s) if !s.success() => Err(ModelError::Failed(format!("the model exited with {s}"))),
+        Ok(_) => String::from_utf8(out)
+            .map(|s| s.trim().to_string())
+            .map_err(|_| ModelError::Failed("the model printed no UTF-8".into())),
+    };
+    let _ = tx.send(result);
+}

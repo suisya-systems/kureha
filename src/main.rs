@@ -3,25 +3,35 @@
 //! `kureha order`: the same, then print the pending list by arrival and ranked by deadline and
 //! dependencies (the recording line goes to stderr).
 //!
+//! `kureha bot`: run the Discord bot (the person's DM only, with stop).
+//!
 //! The database is `$KUREHA_DB` when set, else `$XDG_STATE_HOME/kureha/kureha.db`, else
 //! `$HOME/.local/state/kureha/kureha.db`.
+//!
+//! The bot reads `KUREHA_PERSON_ID`, `KUREHA_MODEL` (a JSON array) and the token file
+//! (`KUREHA_DISCORD_TOKEN_FILE`, else `$XDG_CONFIG_HOME/kureha/discord-token`, which must be
+//! readable by its owner alone).
 
 use jiff::Timestamp;
+use kureha::bot::{self, Bot, ChildModel, StderrLog};
 use kureha::{Error, order, screen, store};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let show_order = match args.as_slice() {
-        [] => false,
-        [a] if a == "order" => true,
+    let result = match args.as_slice() {
+        [] => run(false),
+        [a] if a == "order" => run(true),
+        [a] if a == "bot" => run_bot(),
         _ => {
-            eprintln!("usage: kureha [order]");
+            eprintln!("usage: kureha [order | bot]");
             return ExitCode::from(2);
         }
     };
-    match run(show_order) {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("kureha: {e}");
@@ -49,6 +59,25 @@ fn run(show_order: bool) -> Result<(), Error> {
         println!("recorded {added} new observation(s)");
     }
     Ok(())
+}
+
+fn run_bot() -> Result<(), Error> {
+    let person = bot::config::person_id()?;
+    let argv = bot::config::model_argv()?;
+    let token = bot::config::read_token(&bot::config::token_path()?)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        let config = bot::Config {
+            person,
+            defer_after: Duration::from_millis(2500),
+            stop_limit: Duration::from_secs(5),
+        };
+        let discord = Arc::new(bot::discord::SerenityDiscord::new(&token));
+        let bot = Bot::new(config, discord, ChildModel::new(argv), Arc::new(StderrLog));
+        bot::discord::run(token, bot).await
+    })
 }
 
 fn db_path() -> Result<PathBuf, Error> {
