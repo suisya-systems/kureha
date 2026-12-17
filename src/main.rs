@@ -65,10 +65,15 @@ fn run_bot() -> Result<(), Error> {
     let person = bot::config::person_id()?;
     let argv = bot::config::model_argv()?;
     let token = bot::config::read_token(&bot::config::token_path()?)?;
+    let db = db_path()?;
+    if let Some(dir) = db.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let conn = store::open(&db)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async move {
+    let result = runtime.block_on(async move {
         let config = bot::Config {
             person,
             defer_after: Duration::from_millis(2500),
@@ -76,8 +81,19 @@ fn run_bot() -> Result<(), Error> {
         };
         let discord = Arc::new(bot::discord::SerenityDiscord::new(&token));
         let bot = Bot::new(config, discord, ChildModel::new(argv), Arc::new(StderrLog));
-        bot::discord::run(token, bot).await
-    })
+        let announcer = bot.clone();
+        let announce = tokio::spawn(async move {
+            announcer
+                .announce_loop(Arc::new(bot::MakibaSource), conn, Duration::from_secs(60))
+                .await
+        });
+        let result = bot::discord::run(token, bot).await;
+        announce.abort();
+        result
+    });
+    // A `makiba screen model` read still running cannot be cancelled; do not wait for it.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
 }
 
 fn db_path() -> Result<PathBuf, Error> {

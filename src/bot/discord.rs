@@ -86,6 +86,14 @@ impl Discord for SerenityDiscord {
             .map_err(|e| e.to_string())
     }
 
+    async fn open_dm(&self, user: u64) -> Result<u64, String> {
+        serenity::model::id::UserId::new(user)
+            .create_dm_channel(&*self.http)
+            .await
+            .map(|c| c.id.get())
+            .map_err(|e| e.to_string())
+    }
+
     async fn send_note(&self, channel: u64, msg: Outgoing) -> Result<Option<u64>, String> {
         let builder = CreateMessage::new()
             .content(msg.text.clone())
