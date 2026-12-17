@@ -94,7 +94,9 @@ impl Pending {
 #[derive(Deserialize)]
 struct Output {
     interface: Option<i64>,
-    model: Option<Model>,
+    /// Read as a [`Model`] only after the interface is checked: another interface may shape it
+    /// differently.
+    model: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -148,7 +150,7 @@ pub fn read(text: &str) -> Result<View, Error> {
     if output.interface != Some(INTERFACE) {
         return Err(Error::Interface(output.interface));
     }
-    let model = output.model.ok_or(Error::NoModel)?;
+    let model: Model = serde_json::from_value(output.model.ok_or(Error::NoModel)?)?;
     let parts = [
         ("answer", model.answers.entries),
         ("merge", model.merges),
