@@ -4,7 +4,8 @@
 //! is ignored, and of an entry only its ids and the fields the ranking step uses are kept. The
 //! ranking also reads `ready.not_ready`, whose reasons say which work holds which.
 //!
-//! The fields read only for the ranking (`issue`, `deadline`, `ready`) are read leniently: a value
+//! The fields read only for the ranking or the DM line (`issue`, `deadline`, `heading`, `ready`)
+//! are read leniently: a value
 //! of another type reads as absent and never fails the read.
 
 use crate::Error;
@@ -29,6 +30,9 @@ pub struct Pending {
     pub age_s: Option<i64>,
     pub recommended_answer: Option<String>,
     pub stop_kind: Option<String>,
+    /// The kind and the question in the person's words, as `answers.entries[].heading` states it
+    /// (an answer entry only). Not part of [`Pending::version`].
+    pub heading: Option<String>,
     /// The ref of the work the entry belongs to (`project#n`), when the screen states one. Not
     /// part of [`Pending::version`].
     pub issue: Option<String>,
@@ -124,6 +128,8 @@ struct Entry {
     age_s: Option<i64>,
     recommended_answer: Option<String>,
     stop_kind: Option<String>,
+    /// Read leniently: a value that is not text reads as absent.
+    heading: Option<Value>,
     issue: Option<Value>,
     deadline: Option<Value>,
 }
@@ -169,6 +175,11 @@ pub fn read(text: &str) -> Result<View, Error> {
                     age_s: e.age_s,
                     recommended_answer: e.recommended_answer,
                     stop_kind: e.stop_kind,
+                    heading: if part == "answer" {
+                        e.heading.and_then(|v| v.as_str().map(str::to_string))
+                    } else {
+                        None
+                    },
                     issue,
                     deadline: e
                         .deadline
