@@ -73,7 +73,7 @@ fn run_bot() -> Result<(), Error> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async move {
+    let result = runtime.block_on(async move {
         let config = bot::Config {
             person,
             defer_after: Duration::from_millis(2500),
@@ -90,7 +90,10 @@ fn run_bot() -> Result<(), Error> {
         let result = bot::discord::run(token, bot).await;
         announce.abort();
         result
-    })
+    });
+    // A `makiba screen model` read still running cannot be cancelled; do not wait for it.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
 }
 
 fn db_path() -> Result<PathBuf, Error> {
