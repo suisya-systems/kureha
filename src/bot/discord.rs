@@ -26,6 +26,35 @@ impl SerenityDiscord {
             http: Arc::new(Http::new(token.expose())),
         }
     }
+
+    /// The same, with every call sent to `base_url` (`http://host:port`) instead of Discord; for
+    /// tests against a local double.
+    pub fn with_base_url(token: &Token, base_url: &str) -> Self {
+        SerenityDiscord {
+            http: Arc::new(
+                serenity::http::HttpBuilder::new(token.expose())
+                    .proxy(base_url)
+                    .ratelimiter_disabled(true)
+                    .build(),
+            ),
+        }
+    }
+
+    /// Makes sure the application id is known. This client is built apart from the gateway
+    /// client, so it never sees the id the gateway reports at Ready; a call that needs it (a
+    /// followup) would fail with "Application id was expected but missing". Ask Discord once.
+    async fn ensure_application_id(&self) -> Result<(), String> {
+        if self.http.application_id().is_some() {
+            return Ok(());
+        }
+        let app = self
+            .http
+            .get_current_application_info()
+            .await
+            .map_err(|e| format!("application id lookup: {e}"))?;
+        self.http.set_application_id(app.id);
+        Ok(())
+    }
 }
 
 fn rows(msg: &Outgoing) -> Vec<CreateActionRow> {
@@ -80,6 +109,7 @@ impl Discord for SerenityDiscord {
     }
 
     async fn followup(&self, interaction: &InteractionRef, msg: Outgoing) -> Result<(), String> {
+        self.ensure_application_id().await?;
         CreateInteractionResponseFollowup::new()
             .content(msg.text.clone())
             .components(rows(&msg))
