@@ -10,12 +10,14 @@ pub mod discord;
 mod event;
 mod filter;
 mod model;
+mod notify;
 mod outbox;
 mod stop;
 
 pub use event::{Button, Incoming, InteractionRef, Outgoing};
 pub use filter::{Ignored, filter};
 pub use model::{ChildModel, Children, Model, ModelError, Stopped};
+pub use notify::{MakibaSource, Source, message as pending_message};
 pub use outbox::Outbox;
 
 use std::future::Future;
@@ -37,6 +39,11 @@ pub const CLOSED_REPLY: &str =
 pub trait Discord: Send + Sync + 'static {
     /// Sends a message to a channel.
     fn send(&self, channel: u64, msg: Outgoing) -> impl Future<Output = Result<(), String>> + Send;
+    /// Opens (or finds) the DM channel with a user and returns its channel id. Only the
+    /// announcer of new pending entries uses it, and only for the person.
+    fn open_dm(&self, _user: u64) -> impl Future<Output = Result<u64, String>> + Send {
+        async { Err("this Discord cannot open a DM".to_string()) }
+    }
     /// Answers an interaction (a button press) with a message.
     fn respond(
         &self,
@@ -103,6 +110,8 @@ struct Inner<D, M> {
     outbox: Arc<Outbox>,
     /// The work tasks in flight; stop aborts them. Finished ones are dropped as new ones come.
     work: Mutex<Vec<AbortHandle>>,
+    /// The person's DM channel, once opened.
+    dm: Mutex<Option<u64>>,
 }
 
 impl<D: Discord, M: Model> Bot<D, M> {
@@ -120,6 +129,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 children,
                 outbox,
                 work: Mutex::new(Vec::new()),
+                dm: Mutex::new(None),
             }),
         }
     }

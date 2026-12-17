@@ -108,6 +108,15 @@ pub fn record(
     Ok(added)
 }
 
+/// Removes the observations recorded at exactly `observed_at`: takes back a [`record`] whose
+/// announcement could not be queued, so a later read sees those entries as new again.
+pub fn forget_at(conn: &Connection, observed_at: Timestamp) -> Result<usize, Error> {
+    Ok(conn.execute(
+        "DELETE FROM observation WHERE observed_at = ?1",
+        params![observed_at.to_string()],
+    )?)
+}
+
 /// Every observation, in the order it was recorded.
 pub fn observations(conn: &Connection) -> Result<Vec<Observation>, Error> {
     let mut stmt = conn.prepare(

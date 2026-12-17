@@ -1,0 +1,120 @@
+//! The first job (kureha#13): when makiba has a new pending entry, DM the person the ordered
+//! pending list, once per new observation.
+//!
+//! The message goes to the person's DM only, carries no button, and says that answers stay
+//! `makiba answer` in the person's own shell. kureha only reads makiba's screen; nothing is
+//! answered or approved from here.
+
+use super::{Bot, Discord, Model, Outgoing};
+use crate::{Error, order, screen, store};
+use jiff::Timestamp;
+use rusqlite::Connection;
+use std::sync::Arc;
+
+/// Where the bot reads makiba's pending entries: the text of one `makiba screen model` output.
+pub trait Source: Send + Sync + 'static {
+    fn read(&self) -> Result<String, Error>;
+}
+
+/// The real source: runs `makiba screen model`.
+pub struct MakibaSource;
+
+impl Source for MakibaSource {
+    fn read(&self) -> Result<String, Error> {
+        screen::read_from_makiba()
+    }
+}
+
+/// Discord refuses message content over this many characters.
+const LIMIT: usize = 2000;
+
+const FOOTER: &str =
+    "Nothing can be answered here: answers stay `makiba answer` in your own shell.";
+
+/// The one message announcing `new` new observations: the ranked list with what each entry
+/// unblocks, cut to fit one Discord message.
+pub fn message(view: &screen::View, new: usize) -> Outgoing {
+    let ranked = order::ranked(&order::items(view));
+    let head = format!(
+        "makiba has {new} new pending observation(s). Pending now, ranked by deadline and what deciding each unblocks:\n"
+    );
+    let foot = format!("\n{FOOTER}");
+    let mut text = head;
+    let total = ranked.len();
+    for (n, item) in ranked.iter().enumerate() {
+        let line = format!("{}. {}\n", n + 1, order::line(item));
+        let more = format!("… and {} more (run `kureha order`)\n", total - n);
+        let used = text.chars().count() + foot.chars().count();
+        if used + line.chars().count() + more.chars().count() > LIMIT {
+            text.push_str(&more);
+            break;
+        }
+        text.push_str(&line);
+    }
+    text.push_str(&foot);
+    Outgoing::text(text)
+}
+
+impl<D: Discord, M: Model> Bot<D, M> {
+    /// Reads the source once, records the observations, and when any is new queues one DM to the
+    /// person with the ordered list. Returns how many observations were new. Nothing is read or
+    /// recorded while the gate is closed.
+    pub async fn announce_pending<S: Source>(
+        &self,
+        source: &Arc<S>,
+        conn: &mut Connection,
+    ) -> Result<usize, Error> {
+        if !self.inner.children.is_open() {
+            return Ok(0);
+        }
+        let src = source.clone();
+        let text = tokio::task::spawn_blocking(move || src.read())
+            .await
+            .map_err(|e| Error::Command(e.to_string()))??;
+        let view = screen::read(&text)?;
+        // The DM is opened before anything is recorded: when it cannot be opened nothing is
+        // recorded, so the next read still sees the entries as new.
+        let known = *self.inner.dm.lock().unwrap();
+        let channel = match known {
+            Some(c) => c,
+            None => match self.inner.discord.open_dm(self.inner.config.person).await {
+                Ok(c) => {
+                    *self.inner.dm.lock().unwrap() = Some(c);
+                    c
+                }
+                Err(e) => {
+                    self.inner.log.line(&format!("could not open the DM: {e}"));
+                    return Ok(0);
+                }
+            },
+        };
+        // Stop may have closed the gate while the read was running: record nothing then.
+        if !self.inner.children.is_open() {
+            return Ok(0);
+        }
+        let at = Timestamp::now();
+        let new = store::record(conn, &view.entries, at)?;
+        // The gate can still close between the check above and here; the queue refuses then, and
+        // the record is taken back so that the entries are announced if kureha runs again.
+        if new > 0 && !self.inner.outbox.enqueue(channel, message(&view, new)) {
+            store::forget_at(conn, at)?;
+            return Ok(0);
+        }
+        Ok(new)
+    }
+
+    /// Announces new pending entries every `every`, until the task is dropped.
+    pub async fn announce_loop<S: Source>(
+        &self,
+        source: Arc<S>,
+        mut conn: Connection,
+        every: std::time::Duration,
+    ) {
+        loop {
+            if let Err(e) = self.announce_pending(&source, &mut conn).await {
+                self.inner.log.line(&format!("pending read failed: {e}"));
+            }
+            tokio::time::sleep(every).await;
+        }
+    }
+}
