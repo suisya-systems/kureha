@@ -1,23 +1,26 @@
 {
+  "_captured": "makiba 0.6.0 shape, makiba screen model, 2026-12-18; values set by hand for this test",
   "interface": 2,
-  "answers": {
-    "entries": [
+  "model": {
+    "answers": {
+      "entries": [
+        {
+          "id": 301,
+          "task_id": "r5-11",
+          "project": "alpha",
+          "recommended_answer": "yes",
+          "stop_kind": null,
+          "age_s": 600
+        }
+      ]
+    },
+    "merges": [
       {
-        "id": 301,
-        "task_id": "r5-11",
+        "id": 302,
+        "task_id": "r6-13",
         "project": "alpha",
-        "recommended_answer": "yes",
-        "stop_kind": null,
-        "age_s": 600
+        "age_s": 60
       }
     ]
-  },
-  "merges": [
-    {
-      "id": 302,
-      "task_id": "r6-13",
-      "project": "alpha",
-      "age_s": 60
-    }
-  ]
+  }
 }

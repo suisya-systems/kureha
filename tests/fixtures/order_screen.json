@@ -1,74 +1,77 @@
 {
+  "_captured": "makiba 0.6.0 shape, makiba screen model, 2026-12-18; values set by hand for this test",
   "interface": 2,
-  "answers": {
-    "entries": [
+  "model": {
+    "answers": {
+      "entries": [
+        {
+          "id": 201,
+          "task_id": "r5-11",
+          "project": "alpha",
+          "recommended_answer": "yes",
+          "stop_kind": null,
+          "age_s": 600
+        },
+        {
+          "id": 202,
+          "task_id": "r5-12",
+          "project": "alpha",
+          "recommended_answer": "no",
+          "stop_kind": "gate",
+          "age_s": 3000,
+          "deadline": "2026-12-18T09:00:00Z"
+        },
+        {
+          "id": 203,
+          "task_id": null,
+          "project": "beta",
+          "recommended_answer": "yes",
+          "stop_kind": null,
+          "age_s": 5000
+        },
+        {
+          "id": 204,
+          "task_id": "kureha-ci",
+          "project": "alpha",
+          "issue": "alpha#20",
+          "recommended_answer": "yes",
+          "stop_kind": null,
+          "age_s": 100,
+          "deadline": "next week"
+        }
+      ]
+    },
+    "merges": [
       {
-        "id": 201,
-        "task_id": "r5-11",
+        "id": 205,
+        "task_id": "r6-13",
         "project": "alpha",
-        "recommended_answer": "yes",
-        "stop_kind": null,
-        "age_s": 600
-      },
-      {
-        "id": 202,
-        "task_id": "r5-12",
-        "project": "alpha",
-        "recommended_answer": "no",
-        "stop_kind": "gate",
-        "age_s": 3000,
-        "deadline": "2026-12-18T09:00:00Z"
-      },
-      {
-        "id": 203,
-        "task_id": null,
-        "project": "beta",
-        "recommended_answer": "yes",
-        "stop_kind": null,
-        "age_s": 5000
-      },
-      {
-        "id": 204,
-        "task_id": "kureha-ci",
-        "project": "alpha",
-        "issue": "alpha#20",
-        "recommended_answer": "yes",
-        "stop_kind": null,
-        "age_s": 100,
-        "deadline": "next week"
+        "repo": "example/alpha",
+        "pr": 13,
+        "age_s": 4000,
+        "deadline": 42
       }
-    ]
-  },
-  "merges": [
-    {
-      "id": 205,
-      "task_id": "r6-13",
-      "project": "alpha",
-      "repo": "example/alpha",
-      "pr": 13,
-      "age_s": 4000,
-      "deadline": 42
+    ],
+    "hand_merges": [
+      {
+        "id": 206,
+        "task_id": "r7-14b",
+        "project": "gamma",
+        "age_s": 50
+      }
+    ],
+    "ready": {
+      "state": "listed",
+      "rows": [],
+      "not_ready": [
+        {"ref": "alpha#30", "kind": "held", "reason": "held by alpha#11 still open"},
+        {"ref": "alpha#31", "kind": "held", "reason": "held by alpha#11 still open; held by alpha#13 still open"},
+        {"ref": "alpha#32", "kind": "held", "reason": "held by alpha#20 still open"},
+        {"ref": "alpha#33", "kind": "held", "reason": "held by alpha#20 still open"},
+        {"ref": "alpha#34", "kind": "not_approved", "reason": "not approved"},
+        {"ref": "alpha#35", "kind": "held", "reason": "held by alpha#11 still open"},
+        {"ref": "gamma#40", "kind": "held", "reason": "held by gamma#14 still open"}
+      ]
     }
-  ],
-  "hand_merges": [
-    {
-      "id": 206,
-      "task_id": "r7-14b",
-      "project": "gamma",
-      "age_s": 50
-    }
-  ],
-  "ready": {
-    "state": "listed",
-    "rows": [],
-    "not_ready": [
-      {"ref": "alpha#30", "kind": "held", "reason": "held by alpha#11 still open"},
-      {"ref": "alpha#31", "kind": "held", "reason": "held by alpha#11 still open; held by alpha#13 still open"},
-      {"ref": "alpha#32", "kind": "held", "reason": "held by alpha#20 still open"},
-      {"ref": "alpha#33", "kind": "held", "reason": "held by alpha#20 still open"},
-      {"ref": "alpha#34", "kind": "not_approved", "reason": "not approved"},
-      {"ref": "alpha#35", "kind": "held", "reason": "held by alpha#11 still open"},
-      {"ref": "gamma#40", "kind": "held", "reason": "held by gamma#14 still open"}
-    ]
   }
 }

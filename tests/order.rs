@@ -136,11 +136,7 @@ fn without_a_not_ready_list_every_entry_is_not_known() {
 
 #[test]
 fn a_ready_part_of_another_type_is_not_known() {
-    let text = NO_READY.replacen(
-        "\"interface\": 2,",
-        "\"interface\": 2,\n  \"ready\": \"listed\",",
-        1,
-    );
+    let text = NO_READY.replacen("\"model\": {", "\"model\": {\n  \"ready\": \"listed\",", 1);
     assert!(text.contains("\"ready\": \"listed\""));
     let all = items(&text);
     assert_eq!(all.len(), 2);

@@ -1,31 +1,34 @@
 {
+  "_captured": "makiba 0.6.0 shape, makiba screen model, 2026-12-18; values set by hand for this test",
   "interface": 2,
-  "answers": {
-    "entries": [
-      {
-        "id": 501,
-        "task_id": "r5-11",
-        "project": "alpha",
-        "recommended_answer": "yes",
-        "stop_kind": null,
-        "age_s": 600
-      },
-      {
-        "id": 502,
-        "task_id": "r5-12",
-        "project": "alpha",
-        "recommended_answer": "yes",
-        "stop_kind": null,
-        "age_s": 60
-      }
-    ]
-  },
-  "ready": {
-    "state": "listed",
-    "rows": [],
-    "not_ready": [
-      {"ref": "alpha#30", "kind": "held", "reason": "held by alpha#12 still open"},
-      {"ref": "alpha#31", "kind": "held", "reason": 7}
-    ]
+  "model": {
+    "answers": {
+      "entries": [
+        {
+          "id": 501,
+          "task_id": "r5-11",
+          "project": "alpha",
+          "recommended_answer": "yes",
+          "stop_kind": null,
+          "age_s": 600
+        },
+        {
+          "id": 502,
+          "task_id": "r5-12",
+          "project": "alpha",
+          "recommended_answer": "yes",
+          "stop_kind": null,
+          "age_s": 60
+        }
+      ]
+    },
+    "ready": {
+      "state": "listed",
+      "rows": [],
+      "not_ready": [
+        {"ref": "alpha#30", "kind": "held", "reason": "held by alpha#12 still open"},
+        {"ref": "alpha#31", "kind": "held", "reason": 7}
+      ]
+    }
   }
 }
