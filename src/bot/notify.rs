@@ -5,6 +5,7 @@
 //! `makiba answer` in the person's own shell. kureha only reads makiba's screen; nothing is
 //! answered or approved from here.
 
+use super::text::{Text, pending_line};
 use super::{Bot, Discord, Model, Outgoing};
 use crate::{Error, order, screen, store};
 use jiff::Timestamp;
@@ -28,22 +29,17 @@ impl Source for MakibaSource {
 /// Discord refuses message content over this many characters.
 const LIMIT: usize = 2000;
 
-const FOOTER: &str =
-    "Nothing can be answered here: answers stay `makiba answer` in your own shell.";
-
 /// The one message announcing `new` new observations: the ranked list with what each entry
-/// unblocks, cut to fit one Discord message.
+/// unblocks, cut to fit one Discord message. Every fixed part comes from the text table.
 pub fn message(view: &screen::View, new: usize) -> Outgoing {
     let ranked = order::ranked(&order::items(view));
-    let head = format!(
-        "makiba has {new} new pending observation(s). Pending now, ranked by deadline and what deciding each unblocks:\n"
-    );
-    let foot = format!("\n{FOOTER}");
+    let head = format!("{}\n", Text::PendingHead { new }.render());
+    let foot = format!("\n{}", Text::PendingFooter.render());
     let mut text = head;
     let total = ranked.len();
     for (n, item) in ranked.iter().enumerate() {
-        let line = format!("{}. {}\n", n + 1, order::line(item));
-        let more = format!("… and {} more (run `kureha order`)\n", total - n);
+        let line = format!("{}\n", pending_line(n + 1, item));
+        let more = format!("{}\n", Text::PendingMore { n: total - n }.render());
         let used = text.chars().count() + foot.chars().count();
         if used + line.chars().count() + more.chars().count() > LIMIT {
             text.push_str(&more);
@@ -52,7 +48,7 @@ pub fn message(view: &screen::View, new: usize) -> Outgoing {
         text.push_str(&line);
     }
     text.push_str(&foot);
-    Outgoing::text(text)
+    Outgoing::composed(text)
 }
 
 impl<D: Discord, M: Model> Bot<D, M> {

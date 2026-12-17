@@ -13,12 +13,15 @@ mod model;
 mod notify;
 mod outbox;
 mod stop;
+pub mod text;
 
 pub use event::{Button, Incoming, InteractionRef, Outgoing};
 pub use filter::{Ignored, filter};
 pub use model::{ChildModel, Children, Model, ModelError, Stopped};
 pub use notify::{MakibaSource, Source, message as pending_message};
 pub use outbox::Outbox;
+
+use text::Text;
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -27,13 +30,6 @@ use tokio::task::{AbortHandle, JoinHandle};
 
 /// The custom id of the stop button.
 pub const STOP_ID: &str = "kureha:stop";
-
-/// The note sent when the model takes longer than [`Config::defer_after`].
-pub const WORKING_NOTE: &str = "Working on it… (press stop or say \"stop\" to stop everything)";
-
-/// The reply to work asked for while the gate is closed.
-pub const CLOSED_REPLY: &str =
-    "The gate is closed: kureha was stopped. Restart kureha to open the gate again.";
 
 /// The outward calls the bot makes to Discord.
 pub trait Discord: Send + Sync + 'static {
@@ -183,7 +179,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             Incoming::Button { interaction, .. } => tokio::spawn(async move {
                 if let Err(e) = inner
                     .discord
-                    .respond(&interaction, Outgoing::text("unknown button"))
+                    .respond(&interaction, Outgoing::fixed(Text::UnknownButton))
                     .await
                 {
                     inner.log.line(&format!("respond failed: {e}"));
@@ -212,20 +208,9 @@ fn is_stop_word(text: &str) -> bool {
     text.trim().eq_ignore_ascii_case("stop")
 }
 
-/// An answer or note of the work path: it carries the stop button.
-fn with_stop(text: impl Into<String>) -> Outgoing {
-    Outgoing {
-        text: text.into(),
-        buttons: vec![Button {
-            custom_id: STOP_ID.to_string(),
-            label: "stop".to_string(),
-        }],
-    }
-}
-
 async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, text: String) {
     if !inner.children.is_open() {
-        send_direct(&inner, channel, Outgoing::text(CLOSED_REPLY)).await;
+        send_direct(&inner, channel, Outgoing::fixed(Text::Closed)).await;
         return;
     }
     let ask = inner.model.ask(&inner.children, text);
@@ -234,7 +219,7 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
     let result = tokio::select! {
         r = &mut ask => r,
         _ = tokio::time::sleep(inner.config.defer_after) => {
-            note = inner.outbox.enqueue_note(channel, with_stop(WORKING_NOTE));
+            note = inner.outbox.enqueue_note(channel, Outgoing::fixed_with_stop(Text::Working));
             ask.await
         }
     };
@@ -243,22 +228,25 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
             for part in answer_parts(&answer) {
                 inner.outbox.enqueue(channel, part);
             }
-            NOTE_DONE
+            Text::NoteDone
         }
         Err(ModelError::GateClosed) => {
-            send_direct(&inner, channel, Outgoing::text(CLOSED_REPLY)).await;
-            NOTE_STOPPED
+            send_direct(&inner, channel, Outgoing::fixed(Text::Closed)).await;
+            Text::NoteStopped
         }
-        Err(ModelError::Stopped) => NOTE_STOPPED,
+        Err(ModelError::Stopped) => Text::NoteStopped,
         Err(ModelError::Failed(reason)) => {
-            for part in answer_parts(&format!("the model failed: {reason}")) {
-                inner.outbox.enqueue(channel, part);
-            }
-            NOTE_FAILED
+            // The reason is English process detail: it goes to the log, the person reads the
+            // fixed Japanese text.
+            inner.log.line(&format!("model failed: {reason}"));
+            inner
+                .outbox
+                .enqueue(channel, Outgoing::fixed(Text::ModelFailed));
+            Text::NoteFailed
         }
     };
     if let Some(note) = note
-        && let Some((channel, id)) = inner.outbox.end_note(note, end)
+        && let Some((channel, id)) = inner.outbox.end_note(note, end.clone())
     {
         // Its own task: stop aborts this work task, and the edit that removes the button, already
         // taken off the outbox's list, must still be made.
@@ -268,16 +256,11 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
 }
 
 /// Edits a sent note to show the end of its work, without any button.
-async fn edit_ended<D: Discord, M: Model>(inner: &Inner<D, M>, channel: u64, id: u64, text: &str) {
-    if let Err(e) = inner.discord.edit(channel, id, Outgoing::text(text)).await {
+async fn edit_ended<D: Discord, M: Model>(inner: &Inner<D, M>, channel: u64, id: u64, text: Text) {
+    if let Err(e) = inner.discord.edit(channel, id, Outgoing::fixed(text)).await {
         inner.log.line(&format!("edit failed: {e}"));
     }
 }
-
-/// The text a "working" note is edited to when its work ends.
-const NOTE_DONE: &str = "Done.";
-const NOTE_FAILED: &str = "Failed.";
-const NOTE_STOPPED: &str = "Stopped.";
 
 /// Discord refuses message content over this many characters.
 const MESSAGE_LIMIT: usize = 2000;
@@ -288,10 +271,10 @@ fn answer_parts(answer: &str) -> Vec<Outgoing> {
     let chars: Vec<char> = answer.chars().collect();
     let mut parts: Vec<Outgoing> = chars
         .chunks(MESSAGE_LIMIT)
-        .map(|c| Outgoing::text(c.iter().collect::<String>()))
+        .map(|c| Outgoing::model_answer(c.iter().collect::<String>()))
         .collect();
     if parts.is_empty() {
-        parts.push(Outgoing::text(answer));
+        parts.push(Outgoing::model_answer(answer));
     }
     parts
 }

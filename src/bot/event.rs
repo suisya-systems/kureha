@@ -1,5 +1,7 @@
 //! The values the bot core reads and writes, free of any Discord library type.
 
+use super::text::Text;
+
 /// An event from Discord, as the adapter hands it to the bot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Incoming {
@@ -65,10 +67,37 @@ pub struct Outgoing {
 }
 
 impl Outgoing {
-    /// A message with no buttons.
-    pub fn text(text: impl Into<String>) -> Self {
+    /// A fixed message, in the person's language, with no buttons.
+    pub fn fixed(text: Text) -> Self {
+        Outgoing {
+            text: text.render(),
+            buttons: Vec::new(),
+        }
+    }
+
+    /// A fixed message that carries the stop button.
+    pub fn fixed_with_stop(text: Text) -> Self {
+        Outgoing {
+            text: text.render(),
+            buttons: vec![Button {
+                custom_id: super::STOP_ID.to_string(),
+                label: Text::StopLabel.render(),
+            }],
+        }
+    }
+
+    /// The model's own answer text, shown as it is, with no buttons. Not a fixed text.
+    pub fn model_answer(text: impl Into<String>) -> Self {
         Outgoing {
             text: text.into(),
+            buttons: Vec::new(),
+        }
+    }
+
+    /// A fixed message already composed from table texts (the pending list).
+    pub(super) fn composed(text: String) -> Self {
+        Outgoing {
+            text,
             buttons: Vec::new(),
         }
     }

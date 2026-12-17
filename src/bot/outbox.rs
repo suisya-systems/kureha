@@ -7,6 +7,7 @@
 //! outlives the work whatever the order of the send and the end: ended before it is sent, the
 //! note is never sent; ended while it is being sent, it is edited as soon as it is sent.
 
+use super::text::Text;
 use super::{Children, Discord, Log, Outgoing};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -19,7 +20,7 @@ enum NoteState {
     /// Queued, or being sent.
     Pending,
     /// The work ended before the send finished; the text the note is edited to.
-    Ended(String),
+    Ended(Text),
     /// Sent, with its channel and message id, and still carrying the button.
     Sent(u64, u64),
 }
@@ -92,13 +93,11 @@ impl Outbox {
 
     /// Ends a note's work with `text`. Returns the note's (channel, message id) when it is sent
     /// and the caller is to edit it; otherwise the sender edits it, or drops it, by itself.
-    pub(super) fn end_note(&self, token: NoteToken, text: &str) -> Option<(u64, u64)> {
+    pub(super) fn end_note(&self, token: NoteToken, text: Text) -> Option<(u64, u64)> {
         let mut notes = self.notes.lock().unwrap();
         match notes.states.get(&token)? {
             NoteState::Pending => {
-                notes
-                    .states
-                    .insert(token, NoteState::Ended(text.to_string()));
+                notes.states.insert(token, NoteState::Ended(text));
                 None
             }
             NoteState::Sent(channel, id) => {
@@ -111,11 +110,11 @@ impl Outbox {
     }
 
     /// Ends every note not yet ended, as [`Outbox::end_note`] does each; returns the sent ones.
-    pub(super) fn end_all_notes(&self, text: &str) -> Vec<(u64, u64)> {
+    pub(super) fn end_all_notes(&self, text: Text) -> Vec<(u64, u64)> {
         let tokens: Vec<NoteToken> = self.notes.lock().unwrap().states.keys().copied().collect();
         tokens
             .into_iter()
-            .filter_map(|t| self.end_note(t, text))
+            .filter_map(|t| self.end_note(t, text.clone()))
             .collect()
     }
 
@@ -158,7 +157,7 @@ impl Outbox {
     }
 
     /// Records a note's send; returns what to edit it to when its work ended meanwhile.
-    fn note_sent(&self, token: NoteToken, channel: u64, id: Option<u64>) -> Option<(u64, String)> {
+    fn note_sent(&self, token: NoteToken, channel: u64, id: Option<u64>) -> Option<(u64, Text)> {
         let mut notes = self.notes.lock().unwrap();
         match (notes.states.remove(&token), id) {
             (Some(NoteState::Pending), Some(id)) => {
@@ -200,7 +199,7 @@ pub(super) fn spawn_sender<D: Discord>(outbox: Arc<Outbox>, discord: Arc<D>, log
             match discord.send_note(channel, msg).await {
                 Ok(id) => {
                     if let Some((id, text)) = outbox.note_sent(token, channel, id)
-                        && let Err(e) = discord.edit(channel, id, Outgoing::text(text)).await
+                        && let Err(e) = discord.edit(channel, id, Outgoing::fixed(text)).await
                     {
                         log.line(&format!("edit failed: {e}"));
                     }
