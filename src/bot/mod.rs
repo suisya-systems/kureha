@@ -37,6 +37,24 @@ pub const CLOSED_REPLY: &str =
 pub trait Discord: Send + Sync + 'static {
     /// Sends a message to a channel.
     fn send(&self, channel: u64, msg: Outgoing) -> impl Future<Output = Result<(), String>> + Send;
+    /// Sends a message that is edited later, and returns its id when the transport has one.
+    /// The default sends it plainly and knows no id, so it is never edited.
+    fn send_note(
+        &self,
+        channel: u64,
+        msg: Outgoing,
+    ) -> impl Future<Output = Result<Option<u64>, String>> + Send {
+        async move { self.send(channel, msg).await.map(|()| None) }
+    }
+    /// Replaces a sent message's text and buttons; a message with no buttons loses its component.
+    fn edit(
+        &self,
+        _channel: u64,
+        _id: u64,
+        _msg: Outgoing,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        async { Ok(()) }
+    }
     /// Answers an interaction (a button press) with a message.
     fn respond(
         &self,
@@ -202,45 +220,65 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
     }
     let ask = inner.model.ask(&inner.children, text);
     tokio::pin!(ask);
+    let mut note = None;
     let result = tokio::select! {
         r = &mut ask => r,
         _ = tokio::time::sleep(inner.config.defer_after) => {
-            inner.outbox.enqueue(channel, with_stop(WORKING_NOTE));
+            note = inner.outbox.enqueue_note(channel, with_stop(WORKING_NOTE));
             ask.await
         }
     };
-    match result {
+    let end = match result {
         Ok(answer) => {
             for part in answer_parts(&answer) {
                 inner.outbox.enqueue(channel, part);
             }
+            NOTE_DONE
         }
         Err(ModelError::GateClosed) => {
             send_direct(&inner, channel, Outgoing::text(CLOSED_REPLY)).await;
+            NOTE_STOPPED
         }
-        Err(ModelError::Stopped) => {}
+        Err(ModelError::Stopped) => NOTE_STOPPED,
         Err(ModelError::Failed(reason)) => {
             for part in answer_parts(&format!("the model failed: {reason}")) {
                 inner.outbox.enqueue(channel, part);
             }
+            NOTE_FAILED
         }
+    };
+    if let Some(note) = note
+        && let Some((channel, id)) = inner.outbox.end_note(note, end)
+    {
+        edit_ended(&inner, channel, id, end).await;
     }
 }
+
+/// Edits a sent note to show the end of its work, without any button.
+async fn edit_ended<D: Discord, M: Model>(inner: &Inner<D, M>, channel: u64, id: u64, text: &str) {
+    if let Err(e) = inner.discord.edit(channel, id, Outgoing::text(text)).await {
+        inner.log.line(&format!("edit failed: {e}"));
+    }
+}
+
+/// The text a "working" note is edited to when its work ends.
+const NOTE_DONE: &str = "Done.";
+const NOTE_FAILED: &str = "Failed.";
+const NOTE_STOPPED: &str = "Stopped.";
 
 /// Discord refuses message content over this many characters.
 const MESSAGE_LIMIT: usize = 2000;
 
 /// The messages an answer goes out as, in order: parts of at most [`MESSAGE_LIMIT`] characters,
-/// the stop button on the last one only.
+/// none carrying a button: an answer is finished work.
 fn answer_parts(answer: &str) -> Vec<Outgoing> {
     let chars: Vec<char> = answer.chars().collect();
     let mut parts: Vec<Outgoing> = chars
         .chunks(MESSAGE_LIMIT)
         .map(|c| Outgoing::text(c.iter().collect::<String>()))
         .collect();
-    match parts.last_mut() {
-        Some(last) => last.buttons = with_stop("").buttons,
-        None => parts.push(with_stop(answer)),
+    if parts.is_empty() {
+        parts.push(Outgoing::text(answer));
     }
     parts
 }
@@ -256,7 +294,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_long_answer_is_split_with_stop_on_the_last_part() {
+    fn a_long_answer_is_split_with_no_button_on_any_part() {
         // Multi-byte characters: the limit counts characters, not bytes.
         let answer: String = "abcdé\n".chars().cycle().take(4500).collect();
         let parts = answer_parts(&answer);
@@ -267,16 +305,14 @@ mod tests {
         }
         let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
         assert_eq!(joined, answer);
-        let (last, rest) = parts.split_last().unwrap();
-        assert!(last.buttons.iter().any(|b| b.custom_id == STOP_ID));
-        assert!(rest.iter().all(|p| p.buttons.is_empty()));
+        assert!(parts.iter().all(|p| p.buttons.is_empty()));
     }
 
     #[test]
-    fn a_short_answer_is_one_message_with_stop() {
+    fn a_short_answer_is_one_message_with_no_button() {
         let parts = answer_parts("short");
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].text, "short");
-        assert!(parts[0].buttons.iter().any(|b| b.custom_id == STOP_ID));
+        assert!(parts[0].buttons.is_empty());
     }
 }
