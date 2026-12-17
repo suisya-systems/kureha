@@ -40,6 +40,8 @@ pub struct Pending {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotReady {
     pub r#ref: Option<String>,
+    /// The screen's kind of the item, such as `held`; `None` when it is not text.
+    pub kind: Option<String>,
     /// `None` when the item is not an object or its reason is not text.
     pub reason: Option<String>,
 }
@@ -164,6 +166,7 @@ pub fn read(text: &str) -> Result<View, Error> {
                 .iter()
                 .map(|item| NotReady {
                     r#ref: text_of(item.get("ref")),
+                    kind: text_of(item.get("kind")),
                     reason: text_of(item.get("reason")),
                 })
                 .collect()

@@ -22,10 +22,14 @@ pub struct Item {
 
 /// The entries of `view`, in the screen's order, with their counts.
 pub fn items(view: &View) -> Vec<Item> {
-    let held: Option<Vec<Vec<String>>> = view
-        .not_ready
-        .as_ref()
-        .and_then(|list| list.iter().map(holders_of).collect());
+    // An item listed twice under the same ref is one piece of work, counted once.
+    let held: Option<Vec<Vec<String>>> = view.not_ready.as_ref().and_then(|list| {
+        let mut seen = std::collections::BTreeSet::new();
+        list.iter()
+            .filter(|item| item.r#ref.as_ref().is_none_or(|r| seen.insert(r.clone())))
+            .map(holders_of)
+            .collect()
+    });
     view.entries
         .iter()
         .map(|p| {
@@ -112,7 +116,7 @@ pub fn render(view: &View) -> String {
 }
 
 fn ago(s: i64) -> String {
-    match s {
+    match s.max(0) {
         s if s < 60 => format!("{s}s ago"),
         s if s < 3600 => format!("{}m ago", s / 60),
         s if s < 86400 => format!("{}h ago", s / 3600),
@@ -139,22 +143,30 @@ fn own_ref(p: &Pending) -> Option<String> {
 }
 
 /// The holders a not-ready item's reason names; `None` when the reason cannot be read: it is not
-/// text, or a `held by` in it is not followed by one ref and ` still open`.
+/// text; a `held by` in it, in any case, is not the phrase `held by <ref> still open` starting a
+/// word; or the item's kind is `held` and no holder is read.
 fn holders_of(item: &NotReady) -> Option<Vec<String>> {
     const HELD: &str = "held by ";
     const OPEN: &str = " still open";
     let reason = item.reason.as_deref()?;
+    // ASCII lowering keeps every byte index, so an index of `lower` is one of `reason`.
+    let lower = reason.to_ascii_lowercase();
     let mut holders = Vec::new();
-    let mut rest = reason;
-    while let Some(at) = rest.find(HELD) {
-        let after = &rest[at + HELD.len()..];
+    for (at, _) in lower.match_indices("held by") {
+        let starts_word = at == 0 || matches!(reason.as_bytes()[at - 1], b' ' | b';' | b',' | b'(');
+        if !starts_word || !reason[at..].starts_with(HELD) {
+            return None;
+        }
+        let after = &reason[at + HELD.len()..];
         let end = after.find(' ').unwrap_or(after.len());
         let (holder, tail) = after.split_at(end);
         if holder.is_empty() || !tail.starts_with(OPEN) {
             return None;
         }
         holders.push(holder.to_string());
-        rest = &tail[OPEN.len()..];
+    }
+    if holders.is_empty() && item.kind.as_deref() == Some("held") {
+        return None;
     }
     Some(holders)
 }
@@ -166,6 +178,7 @@ mod tests {
     fn reason(s: &str) -> NotReady {
         NotReady {
             r#ref: None,
+            kind: None,
             reason: Some(s.to_string()),
         }
     }
@@ -179,5 +192,43 @@ mod tests {
         assert_eq!(holders_of(&reason("not approved")), Some(vec![]));
         assert_eq!(holders_of(&reason("held by a#1 and a#2 still open")), None);
         assert_eq!(holders_of(&reason("held by a#1")), None);
+    }
+
+    #[test]
+    fn a_held_item_whose_holder_cannot_be_read_is_not_known() {
+        let held = |s: &str| NotReady {
+            r#ref: None,
+            kind: Some("held".to_string()),
+            reason: Some(s.to_string()),
+        };
+        assert_eq!(holders_of(&held("Held by a#1 still open")), None);
+        assert_eq!(holders_of(&held("waiting on a#1")), None);
+        assert_eq!(holders_of(&reason("Held by a#1 still open")), None);
+        assert_eq!(
+            holders_of(&held("held by a#1 still open")),
+            Some(vec!["a#1".to_string()])
+        );
+    }
+
+    #[test]
+    fn an_item_listed_twice_is_counted_once_and_a_negative_age_is_now() {
+        let view = crate::screen::read(
+            r#"{"interface": 2,
+                "answers": {"entries": [{"id": 1, "task_id": "r1-11", "project": "a", "age_s": -5}]},
+                "ready": {"not_ready": [
+                    {"ref": "a#30", "kind": "held", "reason": "held by a#11 still open"},
+                    {"ref": "a#30", "kind": "held", "reason": "held by a#11 still open"}
+                ]}}"#,
+        )
+        .unwrap();
+        let all = items(&view);
+        assert_eq!(all[0].affects, Some(1));
+        assert_eq!(all[0].alone, Some(1));
+        assert!(line(&all[0]).contains("asked 0s ago"), "{}", line(&all[0]));
+    }
+
+    #[test]
+    fn held_by_inside_another_word_names_no_holder() {
+        assert_eq!(holders_of(&reason("withheld by a#1 still open")), None);
     }
 }
