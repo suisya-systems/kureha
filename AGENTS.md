@@ -8,7 +8,10 @@
 - Where the fields kureha uses sit (`src/screen.rs`):
   - `interface`: at the top level, beside `model`.
   - `model.answers.entries[]`: the pending questions (`id`, `task_id`, `project`, `age_s`,
-    `recommended_answer`, `stop_kind`, `issue`). `issue` is an object (`number`, `repo`, ...) in
+    `recommended_answer`, `stop_kind`, `heading`, `issue`). `heading` is the kind and the question
+    in the person's words, one line; kureha shows it, trimmed, with the recommended answer on the
+    entry's DM line, and an entry without one (or with a non-text one) keeps the line without it.
+    `issue` is an object (`number`, `repo`, ...) in
     the real output; kureha's ref is `<project>#<number>`.
   - `model.merges[]` and `model.hand_merges[]`: pending merges. `hand_merges` is sent only when it
     has something to say, so it can be absent. A real capture with entries there is still missing.

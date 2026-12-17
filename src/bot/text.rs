@@ -62,6 +62,10 @@ const TABLE: &[Entry] = &[
         "pending_line",
         "{n}. {part} #{id} {project} {task}   依頼: {asked}   期限: {deadline}   影響: {affects}   単独で着手可能にする数: {alone}",
     ),
+    e(
+        "pending_decide",
+        "{line}   決めること: {heading}   推奨回答: {recommended}",
+    ),
     e("part_answer", "回答"),
     e("part_merge", "マージ"),
     e("part_hand_merge", "手動マージ"),
@@ -221,7 +225,7 @@ pub fn pending_line(n: usize, item: &Item) -> String {
         "hand_merge" => template("part_hand_merge").to_string(),
         other => other.to_string(),
     };
-    fill(
+    let line = fill(
         "pending_line",
         &[
             ("n", n.to_string()),
@@ -252,7 +256,41 @@ pub fn pending_line(n: usize, item: &Item) -> String {
             ("affects", count(item.affects)),
             ("alone", count(item.alone)),
         ],
+    );
+    // An entry with no usable heading keeps the line as it was.
+    let Some(heading) = p.heading.as_deref().map(one_line).filter(|h| !h.is_empty()) else {
+        return line;
+    };
+    fill(
+        "pending_decide",
+        &[
+            ("line", line),
+            ("heading", heading),
+            (
+                "recommended",
+                p.recommended_answer
+                    .as_deref()
+                    .map(one_line)
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or_else(|| template("absent").to_string()),
+            ),
+        ],
     )
+}
+
+/// The longest a heading or recommendation is shown, in characters.
+const SHOWN: usize = 80;
+
+/// `s` as one trimmed line: every run of white space is one space, and a long text is cut.
+fn one_line(s: &str) -> String {
+    let joined = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.chars().count() > SHOWN {
+        let mut cut: String = joined.chars().take(SHOWN - 1).collect();
+        cut.push('…');
+        cut
+    } else {
+        joined
+    }
 }
 
 fn ago(s: i64) -> String {
