@@ -40,7 +40,11 @@ fn run(show_order: bool) -> Result<(), Error> {
     let added = store::import(&mut conn, &text, Timestamp::now())?;
     if show_order {
         eprintln!("recorded {added} new observation(s)");
-        print!("{}", order::render(&screen::read(&text)?));
+        // A closed stdout (`kureha order | head`) is an error, not a panic.
+        std::io::Write::write_all(
+            &mut std::io::stdout().lock(),
+            order::render(&screen::read(&text)?).as_bytes(),
+        )?;
     } else {
         println!("recorded {added} new observation(s)");
     }
