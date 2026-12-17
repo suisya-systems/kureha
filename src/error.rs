@@ -5,6 +5,8 @@ use std::fmt;
 pub enum Error {
     /// The own database refused a step.
     Sql(rusqlite::Error),
+    /// The own database was written by a newer kureha: its schema version is above this one's.
+    Schema(i64),
     /// The screen output was not the JSON expected.
     Json(serde_json::Error),
     /// The screen output carries an interface version kureha was not written for.
@@ -19,6 +21,11 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Sql(e) => write!(f, "database: {e}"),
+            Error::Schema(v) => write!(
+                f,
+                "database has schema version {v}; this kureha knows up to {}",
+                crate::store::SCHEMA_VERSION
+            ),
             Error::Json(e) => write!(f, "screen output is not the expected JSON: {e}"),
             Error::Interface(Some(v)) => write!(
                 f,

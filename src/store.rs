@@ -48,6 +48,9 @@ pub fn open(path: &Path) -> Result<Connection, Error> {
 
 fn migrate(conn: &mut Connection) -> Result<(), Error> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if current > SCHEMA_VERSION {
+        return Err(Error::Schema(current));
+    }
     for (done, sql) in MIGRATIONS.iter().enumerate() {
         let version = done as i64 + 1;
         if version <= current {
@@ -142,4 +145,23 @@ pub fn observations(conn: &Connection) -> Result<Vec<Observation>, Error> {
 fn parse_time(s: &str) -> Result<Timestamp, Error> {
     s.parse()
         .map_err(|e: jiff::Error| Error::Command(format!("stored time {s:?}: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_database_of_a_newer_schema_is_refused() {
+        let path = std::env::temp_dir().join(format!("kureha-newer-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        let refused = matches!(open(&path), Err(Error::Schema(v)) if v == SCHEMA_VERSION + 1);
+        let _ = std::fs::remove_file(&path);
+        assert!(refused);
+    }
 }
