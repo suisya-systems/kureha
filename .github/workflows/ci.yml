@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # While the repository has no Cargo.toml, every cargo step is skipped
+      # and the job still ends in success, so this check can be required now.
+      - name: Report missing crate
+        if: hashFiles('Cargo.toml') == ''
+        run: echo "No Cargo.toml yet; skipping the cargo steps."
+
+      - name: Install rustfmt and clippy
+        if: hashFiles('Cargo.toml') != ''
+        run: rustup component add rustfmt clippy
+
+      - name: Cache cargo
+        if: hashFiles('Cargo.toml') != ''
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Format
+        if: hashFiles('Cargo.toml') != ''
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        if: hashFiles('Cargo.toml') != ''
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        if: hashFiles('Cargo.toml') != ''
+        run: cargo test --locked
