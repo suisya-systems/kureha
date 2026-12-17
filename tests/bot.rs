@@ -4,6 +4,7 @@
 //! open until the test releases it. Models are in-process stand-ins, except in the stop tests,
 //! where the model is a real child process (`sleep 600`) that stop must kill.
 
+use kureha::bot::text::Text;
 use kureha::bot::{
     Bot, ChildModel, Children, Config, Discord, Incoming, InteractionRef, Log, Model, ModelError,
     Outgoing, STOP_ID,
@@ -276,7 +277,7 @@ async fn a_slow_answer_is_deferred_within_three_seconds() {
         "the working note came after {:?}",
         start.elapsed()
     );
-    assert!(note.text.starts_with("Working on it"), "{}", note.text);
+    assert_eq!(note.text, Text::Working.render());
     assert!(has_stop_button(&note), "the working note carries stop");
 
     tokio::time::sleep(Duration::from_secs(10)).await;
@@ -331,11 +332,14 @@ async fn a_model_call_held_open() -> HeldOpen {
         Call::Held { msg } => msg,
         other => panic!("expected the working note held open, got {other:?}"),
     };
-    assert!(note.text.starts_with("Working on it"), "{}", note.text);
+    assert_eq!(note.text, Text::Working.render());
     let pid = wait_for("the model child", || bot.children().pids().first().copied()).await;
     assert_eq!(bot.children().spawned(), 1);
-    assert!(bot.outbox().enqueue(CHANNEL, Outgoing::text("queued 1")));
-    assert!(bot.outbox().enqueue(CHANNEL, Outgoing::text("queued 2")));
+    assert!(
+        bot.outbox()
+            .enqueue(CHANNEL, Outgoing::fixed(Text::Working))
+    );
+    assert!(bot.outbox().enqueue(CHANNEL, Outgoing::fixed(Text::Closed)));
     HeldOpen {
         bot,
         rx,
@@ -361,7 +365,7 @@ async fn assert_stopped(h: &mut HeldOpen) {
 
     h.bot.handle(dm(PERSON, None, "think again")).await.unwrap();
     let closed = sent_text(next(&mut h.rx).await);
-    assert!(closed.text.contains("gate is closed"), "{}", closed.text);
+    assert_eq!(closed.text, Text::Closed.render());
     assert_eq!(
         h.bot.children().spawned(),
         1,
@@ -383,24 +387,23 @@ async fn stop_with_a_model_call_held_open() {
         "stop took {:?}",
         t0.elapsed()
     );
-    assert!(reply.text.starts_with("Stopped."), "{}", reply.text);
-    assert!(reply.text.contains("Gate closed"), "{}", reply.text);
-    assert!(
-        reply.text.contains("2 waiting sends cancelled"),
-        "{}",
-        reply.text
+    assert_eq!(
+        reply.text,
+        Text::Stopped {
+            cancelled: 2,
+            asked: 1
+        }
+        .render()
     );
-    assert!(
-        reply.text.contains("1 model processes asked to stop"),
-        "{}",
-        reply.text
-    );
+    assert!(reply.text.contains("2件取り消し"), "{}", reply.text);
+    assert!(reply.text.contains("プロセス1件"), "{}", reply.text);
 
     assert_stopped(&mut h).await;
 
     h.bot.handle(dm(PERSON, None, "stop")).await.unwrap();
     let again = sent_text(next(&mut h.rx).await);
-    assert_eq!(again.text, "Already stopped.");
+    assert_eq!(again.text, Text::AlreadyStopped.render());
+    assert_eq!(again.text, "すでに停止しています。");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -426,17 +429,16 @@ async fn the_stop_button_stops_the_same_way() {
         Call::Followup { id, msg } => {
             assert_eq!(id, 77);
             assert!(t0.elapsed() < Duration::from_secs(8));
-            assert!(msg.text.starts_with("Stopped."), "{}", msg.text);
-            assert!(
-                msg.text.contains("2 waiting sends cancelled"),
-                "{}",
-                msg.text
+            assert_eq!(
+                msg.text,
+                Text::Stopped {
+                    cancelled: 2,
+                    asked: 1
+                }
+                .render()
             );
-            assert!(
-                msg.text.contains("1 model processes asked to stop"),
-                "{}",
-                msg.text
-            );
+            assert!(msg.text.contains("2件取り消し"), "{}", msg.text);
+            assert!(msg.text.contains("プロセス1件"), "{}", msg.text);
         }
         other => panic!("expected the stop result as a follow-up, got {other:?}"),
     }

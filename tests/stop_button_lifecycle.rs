@@ -207,7 +207,7 @@ async fn the_note_loses_its_button_when_the_answer_is_sent() {
         .expect("the note is edited when the work ends");
     assert_eq!(edited_id, id);
     assert!(ended.buttons.is_empty(), "the edited note has no component");
-    assert!(ended.text.contains("Done"), "{}", ended.text);
+    assert_eq!(ended.text, "完了しました。");
 }
 
 #[tokio::test(start_paused = true)]
@@ -250,10 +250,9 @@ async fn a_failed_model_edits_the_note_without_a_button() {
             _ => None,
         })
         .expect("the failure is sent");
-    assert!(
-        failure.text.contains("the model failed"),
-        "{}",
-        failure.text
+    assert_eq!(
+        failure.text,
+        "モデルの処理に失敗しました。詳細は kureha のログにあります。"
     );
     assert!(!has_stop_button(&failure));
     let (edited_id, ended) = calls
@@ -265,7 +264,7 @@ async fn a_failed_model_edits_the_note_without_a_button() {
         .expect("the note is edited");
     assert_eq!(edited_id, id);
     assert!(ended.buttons.is_empty());
-    assert!(ended.text.contains("Failed"), "{}", ended.text);
+    assert_eq!(ended.text, "失敗しました。");
 }
 
 #[tokio::test(start_paused = true)]
@@ -288,10 +287,10 @@ async fn stop_removes_the_button_from_the_running_note() {
         .expect("the note is edited by stop");
     assert_eq!(edited_id, id);
     assert!(ended.buttons.is_empty());
-    assert!(ended.text.contains("Stopped"), "{}", ended.text);
+    assert_eq!(ended.text, "停止しました。");
     assert!(
         calls.iter().any(|c| matches!(c,
-            Call::Send { msg, .. } if msg.text.starts_with("Stopped."))),
+            Call::Send { msg, .. } if msg.text.starts_with("停止しました。ゲートを閉じました。"))),
         "stop still replies: {calls:?}"
     );
 }

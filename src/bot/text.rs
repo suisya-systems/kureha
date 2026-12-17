@@ -1,0 +1,368 @@
+//! Every fixed text the bot shows the person, in one table, in the person's language
+//! (Japanese). A later language is one more column here and a choice in [`Text::render`]; no
+//! fixed text shown in Discord is written anywhere else.
+//!
+//! A table entry is a whole message. A `{name}` in it is a hole filled with a value: a count, or
+//! another table entry's text. The model's own answer text is not fixed text and is not here.
+
+use super::Stopped;
+use crate::order::Item;
+
+/// One entry of the table: the name it is found by and its Japanese template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Entry {
+    pub name: &'static str,
+    pub ja: &'static str,
+}
+
+const fn e(name: &'static str, ja: &'static str) -> Entry {
+    Entry { name, ja }
+}
+
+const TABLE: &[Entry] = &[
+    e(
+        "working",
+        "処理中です…（停止ボタンか「stop」で全て停止できます）",
+    ),
+    e(
+        "closed",
+        "ゲートが閉じています：kureha は停止しました。再び開くには kureha を再起動してください。",
+    ),
+    e("unknown_button", "不明なボタンです"),
+    e("stop_label", "停止"),
+    e("already_stopped", "すでに停止しています。"),
+    e(
+        "stopped",
+        "停止しました。ゲートを閉じました。待機中の送信を{cancelled}件取り消し、モデルのプロセス{asked}件に停止を依頼しました。再び開くには kureha を再起動してください。",
+    ),
+    e(
+        "stopped_left",
+        "停止しました。ゲートを閉じました。待機中の送信を{cancelled}件取り消し、モデルのプロセス{asked}件に停止を依頼しました。{left}件は時間内に確認できませんでした。再び開くには kureha を再起動してください。",
+    ),
+    e("note_done", "完了しました。"),
+    e("note_failed", "失敗しました。"),
+    e("note_stopped", "停止しました。"),
+    e(
+        "model_failed",
+        "モデルの処理に失敗しました。詳細は kureha のログにあります。",
+    ),
+    e(
+        "pending_head",
+        "makiba に新しい保留が{new}件あります。現在の保留を、期限と、決めると進められる作業の多さの順に並べました：",
+    ),
+    e(
+        "pending_more",
+        "…ほか{n}件（`kureha order` で全て見られます）",
+    ),
+    e(
+        "pending_footer",
+        "ここからは回答できません。回答は、あなた自身のシェルでの `makiba answer` で行います。",
+    ),
+    e(
+        "pending_line",
+        "{n}. {part} #{id} {project} {task}   依頼: {asked}   期限: {deadline}   影響: {affects}   単独で着手可能にする数: {alone}",
+    ),
+    e("part_answer", "回答"),
+    e("part_merge", "マージ"),
+    e("part_hand_merge", "手動マージ"),
+    e("unknown", "不明"),
+    e("absent", "なし"),
+    e("age_unknown", "時刻不明"),
+    e("no_deadline", "なし"),
+    e("ago_seconds", "{n}秒前"),
+    e("ago_minutes", "{n}分前"),
+    e("ago_hours", "{n}時間前"),
+    e("ago_days", "{n}日前"),
+];
+
+/// The whole table, for tests and for anything that must walk it.
+pub fn table() -> &'static [Entry] {
+    TABLE
+}
+
+/// A fixed text, named. [`Text::render`] gives what the person reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Text {
+    /// The note sent when the model is slow.
+    Working,
+    /// The reply to work asked for while the gate is closed.
+    Closed,
+    UnknownButton,
+    /// The label of the stop button.
+    StopLabel,
+    AlreadyStopped,
+    Stopped {
+        cancelled: usize,
+        asked: usize,
+    },
+    StoppedLeft {
+        cancelled: usize,
+        asked: usize,
+        left: usize,
+    },
+    /// What a working note is edited to when its work ends.
+    NoteDone,
+    NoteFailed,
+    NoteStopped,
+    /// The reply when the model failed; the reason goes to the log, not here.
+    ModelFailed,
+    PendingHead {
+        new: usize,
+    },
+    PendingMore {
+        n: usize,
+    },
+    PendingFooter,
+}
+
+impl Text {
+    fn name(&self) -> &'static str {
+        match self {
+            Text::Working => "working",
+            Text::Closed => "closed",
+            Text::UnknownButton => "unknown_button",
+            Text::StopLabel => "stop_label",
+            Text::AlreadyStopped => "already_stopped",
+            Text::Stopped { .. } => "stopped",
+            Text::StoppedLeft { .. } => "stopped_left",
+            Text::NoteDone => "note_done",
+            Text::NoteFailed => "note_failed",
+            Text::NoteStopped => "note_stopped",
+            Text::ModelFailed => "model_failed",
+            Text::PendingHead { .. } => "pending_head",
+            Text::PendingMore { .. } => "pending_more",
+            Text::PendingFooter => "pending_footer",
+        }
+    }
+
+    fn holes(&self) -> Vec<(&'static str, String)> {
+        match self {
+            Text::Stopped { cancelled, asked } => {
+                vec![
+                    ("cancelled", cancelled.to_string()),
+                    ("asked", asked.to_string()),
+                ]
+            }
+            Text::StoppedLeft {
+                cancelled,
+                asked,
+                left,
+            } => vec![
+                ("cancelled", cancelled.to_string()),
+                ("asked", asked.to_string()),
+                ("left", left.to_string()),
+            ],
+            Text::PendingHead { new } => vec![("new", new.to_string())],
+            Text::PendingMore { n } => vec![("n", n.to_string())],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The text in the person's language.
+    pub fn render(&self) -> String {
+        fill(self.name(), &self.holes())
+    }
+}
+
+fn template(name: &str) -> &'static str {
+    TABLE
+        .iter()
+        .find(|e| e.name == name)
+        .unwrap_or_else(|| panic!("no text named {name}"))
+        .ja
+}
+
+fn fill(name: &str, holes: &[(&str, String)]) -> String {
+    // One pass over the template: a value is never read again as a hole, whatever it holds.
+    let mut rest = template(name);
+    let mut out = String::new();
+    while let Some(open) = rest.find('{') {
+        let Some(close) = rest[open..].find('}') else {
+            break;
+        };
+        let hole = &rest[open + 1..open + close];
+        out.push_str(&rest[..open]);
+        match holes.iter().find(|(h, _)| *h == hole) {
+            Some((_, value)) => out.push_str(value),
+            None => out.push_str(&rest[open..=open + close]),
+        }
+        rest = &rest[open + close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Which text a stop reply is: from what the stop found and how many waiting sends it dropped.
+pub fn stop_reply(stopped: &Stopped, cancelled: usize) -> Text {
+    if !stopped.was_open && stopped.asked == 0 && cancelled == 0 {
+        Text::AlreadyStopped
+    } else if stopped.left > 0 {
+        Text::StoppedLeft {
+            cancelled,
+            asked: stopped.asked,
+            left: stopped.left,
+        }
+    } else {
+        Text::Stopped {
+            cancelled,
+            asked: stopped.asked,
+        }
+    }
+}
+
+/// One line of the pending-list DM: the entry's place in the list, then its fields.
+pub fn pending_line(n: usize, item: &Item) -> String {
+    let p = &item.pending;
+    let count =
+        |c: Option<usize>| c.map_or_else(|| template("unknown").to_string(), |n| n.to_string());
+    let part = match p.part {
+        "answer" => template("part_answer").to_string(),
+        "merge" => template("part_merge").to_string(),
+        "hand_merge" => template("part_hand_merge").to_string(),
+        other => other.to_string(),
+    };
+    fill(
+        "pending_line",
+        &[
+            ("n", n.to_string()),
+            ("part", part),
+            ("id", p.id.to_string()),
+            (
+                "project",
+                p.project
+                    .clone()
+                    .unwrap_or_else(|| template("absent").to_string()),
+            ),
+            (
+                "task",
+                p.task_id
+                    .clone()
+                    .unwrap_or_else(|| template("absent").to_string()),
+            ),
+            (
+                "asked",
+                p.age_s
+                    .map_or_else(|| template("age_unknown").to_string(), ago),
+            ),
+            (
+                "deadline",
+                p.deadline
+                    .map_or_else(|| template("no_deadline").to_string(), |d| d.to_string()),
+            ),
+            ("affects", count(item.affects)),
+            ("alone", count(item.alone)),
+        ],
+    )
+}
+
+fn ago(s: i64) -> String {
+    let (name, n) = match s.max(0) {
+        s if s < 60 => ("ago_seconds", s),
+        s if s < 3600 => ("ago_minutes", s / 60),
+        s if s < 86400 => ("ago_hours", s / 3600),
+        s => ("ago_days", s / 86400),
+    };
+    fill(name, &[("n", n.to_string())])
+}
+
+/// Whether `text` is a rendering of the template `ja`: its literal parts in order, each hole
+/// filled with something. For tests of what was sent.
+pub fn matches(ja: &str, text: &str) -> bool {
+    let mut segments = Vec::new();
+    let mut rest = ja;
+    while let Some(open) = rest.find('{') {
+        let Some(close) = rest[open..].find('}') else {
+            break;
+        };
+        segments.push(&rest[..open]);
+        rest = &rest[open + close + 1..];
+    }
+    segments.push(rest);
+    let (first, tail) = segments.split_first().unwrap();
+    let Some(mut at) = text.strip_prefix(first) else {
+        return false;
+    };
+    let Some((last, middle)) = tail.split_last() else {
+        return at.is_empty();
+    };
+    for seg in middle {
+        let Some(i) = at.find(seg) else {
+            return false;
+        };
+        at = &at[i + seg.len()..];
+    }
+    at.len() >= last.len() && at.ends_with(last)
+}
+
+/// Whether `text` is a rendering of some whole-message table entry.
+pub fn is_from_table(text: &str) -> bool {
+    TABLE.iter().any(|e| matches(e.ja, text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_that_left_a_child_unconfirmed_says_so() {
+        let stopped = Stopped {
+            was_open: true,
+            asked: 1,
+            left: 1,
+        };
+        let text = stop_reply(&stopped, 2);
+        assert_eq!(
+            text,
+            Text::StoppedLeft {
+                cancelled: 2,
+                asked: 1,
+                left: 1
+            }
+        );
+        let ja = text.render();
+        assert!(ja.contains("2件取り消し"), "{ja}");
+        assert!(ja.contains("1件は時間内に確認できませんでした"), "{ja}");
+        assert!(is_from_table(&ja));
+    }
+
+    #[test]
+    fn a_value_that_looks_like_a_hole_is_not_filled_again() {
+        let text = fill(
+            "pending_line",
+            &[
+                ("n", "1".into()),
+                ("part", "回答".into()),
+                ("id", "2".into()),
+                ("project", "{task}".into()),
+                ("task", "{asked}".into()),
+                ("asked", "1分前".into()),
+                ("deadline", "なし".into()),
+                ("affects", "1".into()),
+                ("alone", "1".into()),
+            ],
+        );
+        assert!(
+            text.starts_with("1. 回答 #2 {task} {asked}   依頼: 1分前"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_second_stop_is_already_stopped() {
+        let stopped = Stopped {
+            was_open: false,
+            asked: 0,
+            left: 0,
+        };
+        assert_eq!(stop_reply(&stopped, 0), Text::AlreadyStopped);
+    }
+
+    #[test]
+    fn the_matcher_needs_the_literal_parts_in_order() {
+        assert!(matches("a{x}b{y}c", "a1b2c"));
+        assert!(!matches("a{x}b{y}c", "a1c2b"));
+        assert!(!matches("a{x}b", "b"));
+        assert!(matches("abc", "abc"));
+        assert!(!matches("abc", "abcd"));
+    }
+}

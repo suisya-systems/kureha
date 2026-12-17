@@ -160,7 +160,7 @@ async fn the_stop_button_is_answered_with_the_application_id() {
         .iter()
         .find(|(m, p, _)| m == "POST" && p.contains(&format!("/webhooks/{APP_ID}/tok77")))
         .unwrap_or_else(|| panic!("no follow-up reached the double: {reqs:?}"));
-    assert!(followup.2.contains("Stopped."), "{}", followup.2);
+    assert!(followup.2.contains("停止しました。"), "{}", followup.2);
     assert!(
         reqs.iter()
             .any(|(m, p, _)| m == "POST" && p.contains("/interactions/77/tok77/callback")),
