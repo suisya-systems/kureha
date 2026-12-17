@@ -22,7 +22,7 @@ const fn e(name: &'static str, ja: &'static str) -> Entry {
 const TABLE: &[Entry] = &[
     e(
         "working",
-        "処理中です…（停止ボタンか「stop」で全て停止できます）",
+        "処理中です…（停止ボタンか、{stop_words}と送ると全て停止できます）",
     ),
     e(
         "closed",
@@ -82,6 +82,29 @@ const TABLE: &[Entry] = &[
 /// The whole table, for tests and for anything that must walk it.
 pub fn table() -> &'static [Entry] {
     TABLE
+}
+
+/// The words that stop everything, each matched as a whole message after trimming (ASCII case is
+/// ignored). A later language adds its own words here, one group per language; the busy note
+/// names all of them.
+pub const STOP_WORDS: &[&str] = &[
+    // English
+    "stop",
+    // Japanese: teishi, tomete, sutoppu
+    "停止",
+    "止めて",
+    "ストップ",
+];
+
+/// Whether a message is, as a whole after trimming, one of the stop words.
+pub fn is_stop_word(text: &str) -> bool {
+    let text = text.trim();
+    STOP_WORDS.iter().any(|w| text.eq_ignore_ascii_case(w))
+}
+
+/// The stop words as the busy note shows them: each in its own corner brackets.
+fn stop_words_quoted() -> String {
+    STOP_WORDS.iter().map(|w| format!("「{w}」")).collect()
 }
 
 /// A fixed text, named. [`Text::render`] gives what the person reads.
@@ -158,6 +181,7 @@ impl Text {
             ],
             Text::PendingHead { new } => vec![("new", new.to_string())],
             Text::PendingMore { n } => vec![("n", n.to_string())],
+            Text::Working => vec![("stop_words", stop_words_quoted())],
             _ => Vec::new(),
         }
     }

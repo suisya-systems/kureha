@@ -1,5 +1,5 @@
 //! The Discord bot: it answers the person's DM only, replies within 3 seconds (a "working" note
-//! when the model is slower), and stops everything at once on the word `stop` or the stop button,
+//! when the model is slower), and stops everything at once on a stop word (`text::STOP_WORDS`) or the stop button,
 //! without asking the model.
 //!
 //! This module is the transport-free core, driven by [`Incoming`] values and talking to Discord
@@ -21,7 +21,7 @@ pub use model::{ChildModel, Children, Model, ModelError, Stopped};
 pub use notify::{MakibaSource, Source, message as pending_message};
 pub use outbox::Outbox;
 
-use text::Text;
+use text::{Text, is_stop_word};
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -202,10 +202,6 @@ impl<D: Discord, M: Model> Bot<D, M> {
             .stop_all(self.inner.config.stop_limit)
             .await
     }
-}
-
-fn is_stop_word(text: &str) -> bool {
-    text.trim().eq_ignore_ascii_case("stop")
 }
 
 async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, text: String) {
