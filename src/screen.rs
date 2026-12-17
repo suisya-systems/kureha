@@ -1,9 +1,15 @@
 //! The part of `makiba screen model` kureha reads: its interface version and the pending entries
 //! the screen draws for the person (`answers.entries`, `merges`, `hand_merges`). Every other key
-//! is ignored, and of an entry only its ids and the fields the ranking step uses are kept.
+//! is ignored, and of an entry only its ids and the fields the ranking step uses are kept. The
+//! ranking also reads `ready.not_ready`, whose reasons say which work holds which.
+//!
+//! The fields read only for the ranking (`issue`, `deadline`, `ready`) are read leniently: a value
+//! of another type reads as absent and never fails the read.
 
 use crate::Error;
+use jiff::Timestamp;
 use serde::Deserialize;
+use serde_json::Value;
 use std::process::Command;
 
 /// The interface version of `makiba screen` output this reader was written for.
@@ -22,6 +28,31 @@ pub struct Pending {
     pub age_s: Option<i64>,
     pub recommended_answer: Option<String>,
     pub stop_kind: Option<String>,
+    /// The ref of the work the entry belongs to (`project#n`), when the screen states one. Not
+    /// part of [`Pending::version`].
+    pub issue: Option<String>,
+    /// When the decision is due, when the screen states one as a time. Not part of
+    /// [`Pending::version`].
+    pub deadline: Option<Timestamp>,
+}
+
+/// One item of `ready.not_ready`: work that cannot start yet, and the screen's reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotReady {
+    pub r#ref: Option<String>,
+    /// The screen's kind of the item, such as `held`; `None` when it is not text.
+    pub kind: Option<String>,
+    /// `None` when the item is not an object or its reason is not text.
+    pub reason: Option<String>,
+}
+
+/// What the ranking reads of one `makiba screen model` output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct View {
+    /// The pending entries, in the screen's order.
+    pub entries: Vec<Pending>,
+    /// `ready.not_ready`; `None` when `ready` or its `not_ready` is absent or not a list.
+    pub not_ready: Option<Vec<NotReady>>,
 }
 
 impl Pending {
@@ -67,6 +98,7 @@ struct Model {
     merges: Vec<Entry>,
     #[serde(default)]
     hand_merges: Vec<Entry>,
+    ready: Option<Value>,
 }
 
 #[derive(Deserialize, Default)]
@@ -83,10 +115,18 @@ struct Entry {
     age_s: Option<i64>,
     recommended_answer: Option<String>,
     stop_kind: Option<String>,
+    issue: Option<Value>,
+    deadline: Option<Value>,
 }
 
 /// The pending entries of one `makiba screen model` output, in the screen's order.
 pub fn parse(text: &str) -> Result<Vec<Pending>, Error> {
+    Ok(read(text)?.entries)
+}
+
+/// The pending entries of one `makiba screen model` output, in the screen's order, and its
+/// `ready.not_ready` list.
+pub fn read(text: &str) -> Result<View, Error> {
     let model: Model = serde_json::from_str(text)?;
     if model.interface != Some(INTERFACE) {
         return Err(Error::Interface(model.interface));
@@ -96,7 +136,7 @@ pub fn parse(text: &str) -> Result<Vec<Pending>, Error> {
         ("merge", model.merges),
         ("hand_merge", model.hand_merges),
     ];
-    Ok(parts
+    let entries = parts
         .into_iter()
         .flat_map(|(part, entries)| {
             entries.into_iter().filter_map(move |e| {
@@ -108,10 +148,34 @@ pub fn parse(text: &str) -> Result<Vec<Pending>, Error> {
                     age_s: e.age_s,
                     recommended_answer: e.recommended_answer,
                     stop_kind: e.stop_kind,
+                    issue: e.issue.and_then(|v| v.as_str().map(str::to_string)),
+                    deadline: e
+                        .deadline
+                        .and_then(|v| v.as_str().and_then(|s| s.parse().ok())),
                 })
             })
         })
-        .collect())
+        .collect();
+    let not_ready = model
+        .ready
+        .as_ref()
+        .and_then(|r| r.get("not_ready"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| NotReady {
+                    r#ref: text_of(item.get("ref")),
+                    kind: text_of(item.get("kind")),
+                    reason: text_of(item.get("reason")),
+                })
+                .collect()
+        });
+    Ok(View { entries, not_ready })
+}
+
+fn text_of(value: Option<&Value>) -> Option<String> {
+    value.and_then(Value::as_str).map(str::to_string)
 }
 
 /// Runs `makiba screen model` and returns what it printed.

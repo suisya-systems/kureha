@@ -3,6 +3,7 @@
 //! makiba's own database or files.
 
 pub mod error;
+pub mod order;
 pub mod screen;
 pub mod store;
 
