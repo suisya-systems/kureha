@@ -1,0 +1,23 @@
+{
+  "interface": 2,
+  "answers": {
+    "entries": [
+      {
+        "id": 301,
+        "task_id": "r5-11",
+        "project": "alpha",
+        "recommended_answer": "yes",
+        "stop_kind": null,
+        "age_s": 600
+      }
+    ]
+  },
+  "merges": [
+    {
+      "id": 302,
+      "task_id": "r6-13",
+      "project": "alpha",
+      "age_s": 60
+    }
+  ]
+}
