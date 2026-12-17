@@ -117,14 +117,14 @@ async fn a_new_entry_sends_one_dm_with_the_ordered_list_and_its_unblocks() {
     assert_ne!(channel, dm_of(OTHER));
     assert!(msg.buttons.is_empty(), "no approve, decline or stop button");
     assert!(msg.text.chars().count() <= 2000);
-    assert!(msg.text.contains("makiba answer"), "{}", msg.text);
+    assert!(msg.text.contains("`makiba answer`"), "{}", msg.text);
     // Ranked: r1-11 unblocks a#30 and sorts before r1-12.
     let first = msg.text.find("r1-11").expect("r1-11 listed");
     let second = msg.text.find("r1-12").expect("r1-12 listed");
     assert!(first < second, "{}", msg.text);
-    assert!(msg.text.contains("affects: 1"), "{}", msg.text);
+    assert!(msg.text.contains("影響: 1"), "{}", msg.text);
     assert!(
-        msg.text.contains("alone makes startable: 1"),
+        msg.text.contains("単独で着手可能にする数: 1"),
         "{}",
         msg.text
     );
@@ -170,7 +170,7 @@ async fn a_long_list_is_cut_to_one_message() {
     bot.announce_pending(&source, &mut conn).await.unwrap();
     let (_, msg) = next(&mut rx).await;
     assert!(msg.text.chars().count() <= 2000);
-    assert!(msg.text.contains("more"), "{}", msg.text);
-    assert!(msg.text.contains("makiba answer"));
+    assert!(msg.text.contains("ほか"), "{}", msg.text);
+    assert!(msg.text.contains("`makiba answer`"));
     quiet(&mut rx).await;
 }
