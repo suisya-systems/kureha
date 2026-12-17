@@ -15,6 +15,10 @@ pub enum Error {
     Command(String),
     /// A file or process step failed.
     Io(std::io::Error),
+    /// The bot's configuration is missing or wrong. Never holds the token.
+    Config(String),
+    /// The Discord gateway client failed.
+    Gateway(String),
 }
 
 impl fmt::Display for Error {
@@ -35,6 +39,8 @@ impl fmt::Display for Error {
             Error::Interface(None) => write!(f, "screen output has no interface version"),
             Error::Command(e) => write!(f, "makiba screen model failed: {e}"),
             Error::Io(e) => write!(f, "{e}"),
+            Error::Config(e) => write!(f, "configuration: {e}"),
+            Error::Gateway(e) => write!(f, "discord: {e}"),
         }
     }
 }

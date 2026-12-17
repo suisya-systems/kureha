@@ -1,0 +1,128 @@
+//! What `kureha bot` reads at start: the person's id, the model command and the bot token.
+//!
+//! The token comes only from a file readable by its owner alone, never from an environment
+//! variable or an argument, which other processes of the user can read. It is held in [`Token`],
+//! which never prints it.
+
+use crate::Error;
+use std::fmt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+/// The bot token. `Debug` and `Display` print `<redacted>`.
+pub struct Token(String);
+
+impl Token {
+    /// The token itself, for the Discord client only.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl fmt::Display for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// Reads the token from `path`, refusing a file that group or others can read. No error names
+/// the file's content.
+pub fn read_token(path: &Path) -> Result<Token, Error> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| Error::Config(format!("token file {}: {e}", path.display())))?;
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(Error::Config(format!(
+            "token file {} is readable by group or others; chmod 600 it",
+            path.display()
+        )));
+    }
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| Error::Config(format!("token file {}: {e}", path.display())))?;
+    let token = raw.trim();
+    if token.is_empty() {
+        return Err(Error::Config(format!(
+            "token file {} is empty",
+            path.display()
+        )));
+    }
+    Ok(Token(token.to_string()))
+}
+
+/// Where the token file is: `KUREHA_DISCORD_TOKEN_FILE`, else
+/// `$XDG_CONFIG_HOME/kureha/discord-token`, else `$HOME/.config/kureha/discord-token`.
+pub fn token_path() -> Result<PathBuf, Error> {
+    if let Some(p) = var("KUREHA_DISCORD_TOKEN_FILE") {
+        return Ok(PathBuf::from(p));
+    }
+    let config = match (var("XDG_CONFIG_HOME"), var("HOME")) {
+        (Some(c), _) => PathBuf::from(c),
+        (None, Some(h)) => PathBuf::from(h).join(".config"),
+        (None, None) => {
+            return Err(Error::Config(
+                "neither KUREHA_DISCORD_TOKEN_FILE, XDG_CONFIG_HOME nor HOME is set".into(),
+            ));
+        }
+    };
+    Ok(config.join("kureha/discord-token"))
+}
+
+/// The person's Discord user id, from `KUREHA_PERSON_ID`.
+pub fn person_id() -> Result<u64, Error> {
+    let raw = var("KUREHA_PERSON_ID")
+        .ok_or_else(|| Error::Config("KUREHA_PERSON_ID is not set".into()))?;
+    raw.to_string_lossy()
+        .trim()
+        .parse()
+        .map_err(|_| Error::Config("KUREHA_PERSON_ID is not a Discord user id".into()))
+}
+
+/// The model command, from `KUREHA_MODEL` as a JSON array of strings.
+pub fn model_argv() -> Result<Vec<String>, Error> {
+    let raw = var("KUREHA_MODEL").ok_or_else(|| Error::Config("KUREHA_MODEL is not set".into()))?;
+    let argv: Vec<String> = serde_json::from_str(&raw.to_string_lossy())
+        .map_err(|_| Error::Config("KUREHA_MODEL is not a JSON array of strings".into()))?;
+    if argv.is_empty() {
+        return Err(Error::Config("KUREHA_MODEL is empty".into()));
+    }
+    Ok(argv)
+}
+
+fn var(k: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(k).filter(|v| !v.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(name: &str, mode: u32, content: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("kureha-{name}-{}", std::process::id()));
+        std::fs::write(&path, content).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_token_file_readable_by_others_is_refused_without_naming_the_token() {
+        let path = file("open-token", 0o644, "secret-value\n");
+        let err = read_token(&path).unwrap_err().to_string();
+        let _ = std::fs::remove_file(&path);
+        assert!(err.contains("readable by group or others"), "{err}");
+        assert!(!err.contains("secret-value"));
+    }
+
+    #[test]
+    fn a_private_token_file_is_read_and_never_printed() {
+        let path = file("private-token", 0o600, "secret-value\n");
+        let token = read_token(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(token.expose(), "secret-value");
+        assert_eq!(format!("{token} {token:?}"), "<redacted> <redacted>");
+    }
+}
