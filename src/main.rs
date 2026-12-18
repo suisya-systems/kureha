@@ -14,7 +14,9 @@
 //! The database is `$KUREHA_DB` when set, else `$XDG_STATE_HOME/kureha/kureha.db`, else
 //! `$HOME/.local/state/kureha/kureha.db`.
 //!
-//! The bot reads `KUREHA_DAILY_CAP` (model calls a day, default 200), `KUREHA_PERSON_ID`,
+//! The bot reads `KUREHA_DAILY_CAP` (model calls a day, default 200),
+//! `KUREHA_UNREADABLE_MINUTES` (how long makiba may stay unreadable before the person is told,
+//! default 10), `KUREHA_PERSON_ID`,
 //! `KUREHA_MODEL` (a JSON array) and the token file
 //! (`KUREHA_DISCORD_TOKEN_FILE`, else `$XDG_CONFIG_HOME/kureha/discord-token`, which must be
 //! readable by its owner alone).
@@ -109,6 +111,7 @@ fn run_bot() -> Result<(), Error> {
     let argv = bot::config::model_argv()?;
     let token = bot::config::read_token(&bot::config::token_path()?)?;
     let daily_cap = bot::config::daily_cap()?;
+    let unreadable_limit = bot::config::unreadable_limit()?;
     let db = db_path()?;
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir)?;
@@ -135,6 +138,7 @@ fn run_bot() -> Result<(), Error> {
             events,
         );
         bot.set_daily_cap(daily_cap);
+        bot.set_unreadable_limit(unreadable_limit);
         let announcer = bot.clone();
         let announce = tokio::spawn(async move {
             announcer
