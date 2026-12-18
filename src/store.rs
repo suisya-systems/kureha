@@ -68,15 +68,25 @@ const MIGRATIONS: &[&str] = &[
     );
     INSERT INTO present (source_id, observation_id)
         SELECT source_id, MAX(id) FROM observation GROUP BY source_id;",
+    // The pending-list DMs, kept from their queueing to their send, so that a kill between the
+    // two loses none: `queued` rows are sent at the next start. `sent` and `dropped` are final.
+    "CREATE TABLE notice (
+        id         INTEGER PRIMARY KEY,
+        state      TEXT NOT NULL CHECK (state IN ('queued', 'sent', 'dropped')),
+        body       TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        sent_at    TEXT,
+        CHECK ((state = 'sent') = (sent_at IS NOT NULL))
+    );",
 ];
 
 /// The kinds of event kureha writes.
 pub mod kind {
     pub const OBSERVATION_RECORDED: &str = "observation_recorded";
-    /// A recorded observation taken back because its notice could not be queued.
-    pub const OBSERVATION_WITHDRAWN: &str = "observation_withdrawn";
     pub const NOTICE_QUEUED: &str = "notice_queued";
     pub const NOTICE_SENT: &str = "notice_sent";
+    /// A queued notice the person's stop cancelled: it is not sent, not even after a restart.
+    pub const NOTICE_DROPPED: &str = "notice_dropped";
     pub const SEND_FAILED: &str = "send_failed";
     pub const STOP: &str = "stop";
     pub const START: &str = "start";
@@ -164,6 +174,82 @@ impl EventLog {
             eprintln!("kureha: could not write the {kind} event: {e}");
         }
     }
+
+    /// Marks a queued notice `sent`, with its `notice_sent` event, in one transaction; called
+    /// once Discord has accepted the send. When the write fails the row stays `queued` and the
+    /// notice is sent again at the next start: a second DM to the person is accepted (the rule
+    /// that a send is never repeated is for sends to others).
+    pub fn notice_sent(&self, id: i64, reference: &str, detail: &str) {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut write = || -> Result<(), Error> {
+            let tx = conn.transaction()?;
+            let now = Timestamp::now();
+            tx.execute(
+                "UPDATE notice SET state = 'sent', sent_at = ?2 WHERE id = ?1 AND state = 'queued'",
+                params![id, now.to_string()],
+            )?;
+            append(&tx, now, kind::NOTICE_SENT, reference, detail)?;
+            tx.commit()?;
+            Ok(())
+        };
+        if let Err(e) = write() {
+            eprintln!("kureha: could not mark notice {id} sent: {e}");
+        }
+    }
+
+    /// Marks the queued notices a stop cancelled `dropped`, each with a `notice_dropped` event,
+    /// in one transaction. On an error nothing is marked and the error is returned.
+    pub fn notices_dropped(&self, dropped: &[(i64, String)]) -> Result<(), Error> {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn.transaction()?;
+        let now = Timestamp::now();
+        for (id, reference) in dropped {
+            tx.execute(
+                "UPDATE notice SET state = 'dropped' WHERE id = ?1 AND state = 'queued'",
+                params![id],
+            )?;
+            append(
+                &tx,
+                now,
+                kind::NOTICE_DROPPED,
+                reference,
+                "cancelled by stop",
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+/// A notice still to be sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedNotice {
+    pub id: i64,
+    pub body: String,
+    pub created_at: Timestamp,
+}
+
+/// The `queued` notices, oldest first.
+pub fn queued_notices(conn: &Connection) -> Result<Vec<QueuedNotice>, Error> {
+    let mut stmt =
+        conn.prepare("SELECT id, body, created_at FROM notice WHERE state = 'queued' ORDER BY id")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, body, created_at) = row?;
+        out.push(QueuedNotice {
+            id,
+            body,
+            created_at: parse_time(&created_at)?,
+        });
+    }
+    Ok(out)
 }
 
 /// The schema version a database has once opened.
@@ -259,6 +345,84 @@ pub fn record(
     observed_at: Timestamp,
 ) -> Result<usize, Error> {
     let tx = conn.transaction()?;
+    let added = record_in(&tx, entries, observed_at)?;
+    tx.commit()?;
+    Ok(added)
+}
+
+/// How many observations [`record`] would add for these entries now, by the same rule; nothing
+/// is kept.
+pub fn would_record(
+    conn: &mut Connection,
+    entries: &[Pending],
+    observed_at: Timestamp,
+) -> Result<usize, Error> {
+    let tx = conn.transaction()?;
+    let added = record_in(&tx, entries, observed_at)?;
+    tx.rollback()?;
+    Ok(added)
+}
+
+/// A notice queued with the observations it announces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Queued {
+    /// The `notice` row, when one was written (see [`record_and_queue`]).
+    pub id: Option<i64>,
+    pub body: String,
+    /// The event reference of the notice.
+    pub reference: String,
+}
+
+/// Records the entries as [`record`] does and, when any observation is new, queues the notice
+/// announcing them in the same transaction: its `notice_queued` event and, when `durable`, its
+/// `notice` row in state `queued`. `body` is given the number of new observations. Returns that
+/// number and the queued notice, if any.
+///
+/// Only a caller that can later mark the row `sent` or `dropped` asks for `durable`.
+pub fn record_and_queue(
+    conn: &mut Connection,
+    entries: &[Pending],
+    observed_at: Timestamp,
+    durable: bool,
+    detail: impl FnOnce(usize) -> String,
+    body: impl FnOnce(usize) -> String,
+) -> Result<(usize, Option<Queued>), Error> {
+    let tx = conn.transaction()?;
+    let added = record_in(&tx, entries, observed_at)?;
+    let queued = if added > 0 {
+        let body = body(added);
+        let reference = notice_ref(observed_at);
+        let id = if durable {
+            tx.execute(
+                "INSERT INTO notice (state, body, created_at) VALUES ('queued', ?1, ?2)",
+                params![body, observed_at.to_string()],
+            )?;
+            Some(tx.last_insert_rowid())
+        } else {
+            None
+        };
+        append(
+            &tx,
+            observed_at,
+            kind::NOTICE_QUEUED,
+            &reference,
+            &detail(added),
+        )?;
+        Some(Queued {
+            id,
+            body,
+            reference,
+        })
+    } else {
+        None
+    };
+    tx.commit()?;
+    Ok((added, queued))
+}
+
+/// The observations of one read, inside the caller's transaction. `prev_present` is still
+/// written for each new observation; since #36 nothing takes a record back, so nothing reads it.
+fn record_in(tx: &Connection, entries: &[Pending], observed_at: Timestamp) -> Result<usize, Error> {
     let mut added = 0;
     {
         let mut insert = tx.prepare(
@@ -324,7 +488,7 @@ pub fn record(
             )?;
             shown.insert(e.id, (obs, version.clone()));
             append(
-                &tx,
+                tx,
                 observed_at,
                 kind::OBSERVATION_RECORDED,
                 &format!("{}:{}", e.part, e.id),
@@ -344,7 +508,7 @@ pub fn record(
         for (id, part, version) in gone.into_iter().filter(|(id, ..)| !seen.contains(id)) {
             tx.execute("DELETE FROM present WHERE source_id = ?1", params![id])?;
             append(
-                &tx,
+                tx,
                 observed_at,
                 kind::GONE,
                 &format!("{part}:{id}"),
@@ -352,44 +516,7 @@ pub fn record(
             )?;
         }
     }
-    tx.commit()?;
     Ok(added)
-}
-
-/// Removes the observations recorded at exactly `observed_at`: takes back a [`record`] whose
-/// announcement could not be queued, so a later read sees those entries as new again.
-pub fn forget_at(conn: &Connection, observed_at: Timestamp) -> Result<usize, Error> {
-    let tx = conn.unchecked_transaction()?;
-    // An entry that was present at another version when this read recorded it goes back to the
-    // observation it was present at, so it is still shown as present (and goes `gone` if the next
-    // read lacks it); one that was absent before (first seen, or returned after `gone`) is not.
-    tx.execute(
-        "UPDATE present SET observation_id =
-             (SELECT o.prev_present FROM observation o WHERE o.id = present.observation_id)
-         WHERE observation_id IN
-             (SELECT id FROM observation WHERE observed_at = ?1 AND prev_present IS NOT NULL)",
-        params![observed_at.to_string()],
-    )?;
-    tx.execute(
-        "DELETE FROM present WHERE observation_id IN
-         (SELECT id FROM observation WHERE observed_at = ?1)",
-        params![observed_at.to_string()],
-    )?;
-    let n = tx.execute(
-        "DELETE FROM observation WHERE observed_at = ?1",
-        params![observed_at.to_string()],
-    )?;
-    if n > 0 {
-        append(
-            &tx,
-            Timestamp::now(),
-            kind::OBSERVATION_WITHDRAWN,
-            &notice_ref(observed_at),
-            &format!("{n} observation(s) taken back: the notice could not be queued"),
-        )?;
-    }
-    tx.commit()?;
-    Ok(n)
 }
 
 /// Every observation, in the order it was recorded.
