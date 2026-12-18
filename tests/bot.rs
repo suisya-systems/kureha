@@ -219,6 +219,33 @@ async fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
 }
 
 #[tokio::test]
+async fn child_sees_no_kureha_variable_and_an_empty_folder() {
+    // SAFETY: the variable is unique to this test; no other test reads it.
+    unsafe {
+        std::env::set_var("KUREHA_DB", "/secret/db");
+        std::env::set_var("KUREHA_ONLY_HERE_TOKEN_FILE", "/secret/token");
+    }
+    let children = Arc::new(Children::new());
+    let model = ChildModel::new(vec![
+        "sh".into(),
+        "-c".into(),
+        "env; echo ---; ls -A".into(),
+    ]);
+    let out = model.ask(&children, String::new()).await.unwrap();
+    let (env, ls) = out.split_once("---").expect("both listings");
+    assert!(!env.contains("KUREHA"), "the child's environment: {env}");
+    assert!(!env.contains("/secret"), "the child's environment: {env}");
+    for line in env.lines() {
+        let name = line.split('=').next().unwrap();
+        assert!(
+            ["PATH", "HOME", "LANG", "PWD", "OLDPWD", "SHLVL", "_"].contains(&name),
+            "unexpected variable {name}"
+        );
+    }
+    assert_eq!(ls.trim(), "", "the child's working folder is not empty");
+}
+
+#[tokio::test]
 async fn only_the_persons_dm_is_answered() {
     let (discord, mut rx) = StandIn::new();
     let calls = Arc::new(AtomicUsize::new(0));
