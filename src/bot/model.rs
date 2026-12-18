@@ -22,6 +22,8 @@ pub enum ModelError {
     GateClosed,
     /// Stop killed the call: nothing is to be sent for it.
     Stopped,
+    /// The call's own deadline passed: its child, if any, was killed and reaped.
+    TimedOut,
     /// The model failed (it could not start, exited with an error, or printed no UTF-8).
     Failed(String),
 }
@@ -34,6 +36,22 @@ pub trait Model: Send + Sync + 'static {
         children: &Arc<Children>,
         prompt: String,
     ) -> impl Future<Output = Result<String, ModelError>> + Send;
+
+    /// Like `ask`, but ends with `TimedOut` once `deadline` passes. The default only drops the
+    /// wait; a model run as a process overrides it so that its child is killed too.
+    fn ask_within(
+        &self,
+        children: &Arc<Children>,
+        prompt: String,
+        deadline: Duration,
+    ) -> impl Future<Output = Result<String, ModelError>> + Send {
+        let ask = self.ask(children, prompt);
+        async move {
+            tokio::time::timeout(deadline, ask)
+                .await
+                .unwrap_or(Err(ModelError::TimedOut))
+        }
+    }
 }
 
 /// The model as a command: the prompt on its stdin, its stdout (trimmed) the answer.
@@ -50,7 +68,20 @@ impl ChildModel {
 
 impl Model for ChildModel {
     async fn ask(&self, children: &Arc<Children>, prompt: String) -> Result<String, ModelError> {
-        let rx = children.run(&self.argv, prompt)?;
+        let rx = children.run(&self.argv, prompt, None)?;
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => Err(ModelError::Stopped),
+        }
+    }
+
+    async fn ask_within(
+        &self,
+        children: &Arc<Children>,
+        prompt: String,
+        deadline: Duration,
+    ) -> Result<String, ModelError> {
+        let rx = children.run(&self.argv, prompt, Some(deadline))?;
         match rx.await {
             Ok(result) => result,
             Err(_) => Err(ModelError::Stopped),
@@ -137,11 +168,14 @@ impl Children {
 
     /// Starts `argv` in a process group of its own with `prompt` on its stdin, unless the gate
     /// is closed. The gate check and the registration happen under the lock `stop_all` takes,
-    /// so no process starts after a stop closed the gate.
+    /// so no process starts after a stop closed the gate. With a `deadline`, the runner kills
+    /// and reaps this child's group when it passes and answers `TimedOut`; nothing else is
+    /// touched and the gate stays open.
     pub fn run(
         self: &Arc<Self>,
         argv: &[String],
         prompt: String,
+        deadline: Option<Duration>,
     ) -> Result<oneshot::Receiver<Result<String, ModelError>>, ModelError> {
         let (program, args) = argv
             .split_first()
@@ -197,7 +231,7 @@ impl Children {
             armed: true,
             _dir: dir,
         };
-        tokio::spawn(runner(guard, child, kill_rx, prompt, tx));
+        tokio::spawn(runner(guard, child, kill_rx, prompt, deadline, tx));
         Ok(rx)
     }
 
@@ -298,6 +332,7 @@ async fn runner(
     mut child: Child,
     kill: oneshot::Receiver<()>,
     prompt: String,
+    deadline: Option<Duration>,
     tx: oneshot::Sender<Result<String, ModelError>>,
 ) {
     let stdin = child.stdin.take();
@@ -318,11 +353,23 @@ async fn runner(
     });
 
     // A `wait` that has not returned Ready has not reaped the child.
-    let (status, killed) = tokio::select! {
-        status = child.wait() => (status, false),
+    // One absolute deadline for the whole call, output collection included.
+    let end = deadline.map(|d| tokio::time::Instant::now() + d);
+    let expiry = async {
+        match end {
+            Some(end) => tokio::time::sleep_until(end).await,
+            None => std::future::pending().await,
+        }
+    };
+    let (status, killed, timed_out) = tokio::select! {
+        status = child.wait() => (status, false, false),
         _ = kill => {
             kill_group(guard.pgid);
-            (child.wait().await, true)
+            (child.wait().await, true, false)
+        }
+        _ = expiry => {
+            kill_group(guard.pgid);
+            (child.wait().await, true, true)
         }
     };
     guard.armed = false;
@@ -330,11 +377,27 @@ async fn runner(
     if killed {
         writer.abort();
         reader.abort();
+        if timed_out {
+            let _ = tx.send(Err(ModelError::TimedOut));
+        }
         // Dropping `tx` unsent tells the asker it was stopped.
         return;
     }
-    let out = match tokio::time::timeout(Duration::from_secs(2), &mut reader).await {
+    let grace = Duration::from_secs(2);
+    let budget = match end {
+        Some(end) => grace.min(end.saturating_duration_since(tokio::time::Instant::now())),
+        None => grace,
+    };
+    let out = match tokio::time::timeout(budget, &mut reader).await {
         Ok(Ok(out)) => out,
+        // The deadline, not the grace, ended the wait: the call is late. The leader is already
+        // reaped, so its group is not signalled.
+        _ if end.is_some_and(|end| tokio::time::Instant::now() >= end) => {
+            reader.abort();
+            writer.abort();
+            let _ = tx.send(Err(ModelError::TimedOut));
+            return;
+        }
         // A descendant that left the group may hold stdout: take nothing more from it.
         _ => Vec::new(),
     };

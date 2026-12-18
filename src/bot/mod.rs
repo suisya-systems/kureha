@@ -257,6 +257,14 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
             Text::NoteStopped
         }
         Err(ModelError::Stopped) => Text::NoteStopped,
+        Err(ModelError::TimedOut) => {
+            // No deadline is set on this call; it is told the same as a failure.
+            inner.log.line("model timed out");
+            inner
+                .outbox
+                .enqueue(channel, Outgoing::fixed(Text::ModelFailed));
+            Text::NoteFailed
+        }
         Err(ModelError::Failed(reason)) => {
             // The reason is English process detail: it goes to the log, the person reads the
             // fixed Japanese text.

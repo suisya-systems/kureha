@@ -157,20 +157,21 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let Some(handed) = why::handed(view) else {
             return BTreeMap::new();
         };
-        let ask = self
-            .inner
-            .model
-            .ask(&self.inner.children, handed.prompt.clone());
-        let answer = match tokio::time::timeout(why::LIMIT, ask).await {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(ModelError::Failed(reason))) => {
+        // The deadline ends the model's child too, not only this wait.
+        let ask =
+            self.inner
+                .model
+                .ask_within(&self.inner.children, handed.prompt.clone(), why::LIMIT);
+        let answer = match ask.await {
+            Ok(answer) => answer,
+            Err(ModelError::Failed(reason)) => {
                 self.inner
                     .log
                     .line(&format!("why now: model failed: {reason}"));
                 return BTreeMap::new();
             }
-            Ok(Err(_)) => return BTreeMap::new(),
-            Err(_) => {
+            Err(ModelError::GateClosed | ModelError::Stopped) => return BTreeMap::new(),
+            Err(ModelError::TimedOut) => {
                 self.inner.log.line("why now: the model passed its limit");
                 return BTreeMap::new();
             }
