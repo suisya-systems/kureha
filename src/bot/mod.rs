@@ -14,6 +14,7 @@ mod notify;
 mod outbox;
 mod stop;
 pub mod text;
+pub mod why;
 
 pub use event::{Button, Incoming, InteractionRef, Outgoing};
 pub use filter::{Ignored, filter};
