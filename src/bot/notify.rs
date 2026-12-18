@@ -102,9 +102,27 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let new = store::record(conn, &view.entries, at)?;
         // The gate can still close between the check above and here; the queue refuses then, and
         // the record is taken back so that the entries are announced if kureha runs again.
-        if new > 0 && !self.inner.outbox.enqueue(channel, message(&view, new)) {
-            store::forget_at(conn, at)?;
-            return Ok(0);
+        if new > 0 {
+            let mut written = Ok(());
+            let queued = self.inner.outbox.enqueue_notice(
+                channel,
+                message(&view, new),
+                store::notice_ref(at),
+                || {
+                    written = store::append(
+                        conn,
+                        Timestamp::now(),
+                        store::kind::NOTICE_QUEUED,
+                        &store::notice_ref(at),
+                        &format!("{new} new observation(s), to channel {channel}"),
+                    );
+                },
+            );
+            if !queued {
+                store::forget_at(conn, at)?;
+                return Ok(0);
+            }
+            written?;
         }
         Ok(new)
     }

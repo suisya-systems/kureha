@@ -9,6 +9,7 @@
 
 use super::text::Text;
 use super::{Children, Discord, Log, Outgoing};
+use crate::store::{EventLog, kind};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
@@ -29,6 +30,8 @@ struct Item {
     channel: u64,
     msg: Outgoing,
     note: Option<NoteToken>,
+    /// The event reference of a notice (see [`Outbox::enqueue_notice`]).
+    notice: Option<String>,
 }
 
 #[derive(Default)]
@@ -64,7 +67,34 @@ impl Outbox {
             channel,
             msg,
             note: None,
+            notice: None,
         });
+        self.ready.notify_one();
+        true
+    }
+
+    /// Queues a notice and runs `queued` while the queue is still locked, so that whatever it
+    /// writes comes before anything the sender writes about the same notice. Returns false,
+    /// dropping it and not running `queued`, when the gate is closed.
+    pub fn enqueue_notice(
+        &self,
+        channel: u64,
+        msg: Outgoing,
+        reference: String,
+        queued: impl FnOnce(),
+    ) -> bool {
+        if !self.gate.is_open() {
+            return false;
+        }
+        let mut queue = self.queue.lock().unwrap();
+        queue.push_back(Item {
+            channel,
+            msg,
+            note: None,
+            notice: Some(reference),
+        });
+        queued();
+        drop(queue);
         self.ready.notify_one();
         true
     }
@@ -86,6 +116,7 @@ impl Outbox {
             channel,
             msg,
             note: Some(token),
+            notice: None,
         });
         self.ready.notify_one();
         Some(token)
@@ -171,7 +202,17 @@ impl Outbox {
 }
 
 /// Starts the one sender task; it runs as long as the runtime does.
-pub(super) fn spawn_sender<D: Discord>(outbox: Arc<Outbox>, discord: Arc<D>, log: Arc<dyn Log>) {
+pub(super) fn spawn_sender<D: Discord>(
+    outbox: Arc<Outbox>,
+    discord: Arc<D>,
+    log: Arc<dyn Log>,
+    events: Option<Arc<EventLog>>,
+) {
+    let event = move |kind: &str, reference: &str, detail: &str| {
+        if let Some(events) = &events {
+            events.record(kind, reference, detail);
+        }
+    };
     tokio::spawn(async move {
         loop {
             let Some(item) = outbox.pop() else {
@@ -186,10 +227,23 @@ pub(super) fn spawn_sender<D: Discord>(outbox: Arc<Outbox>, discord: Arc<D>, log
                 }
                 continue;
             }
-            let Item { channel, msg, note } = item;
+            let Item {
+                channel,
+                msg,
+                note,
+                notice,
+            } = item;
+            let reference = notice.clone().unwrap_or_else(|| "reply".to_string());
             let Some(token) = note else {
-                if let Err(e) = discord.send(channel, msg).await {
-                    log.line(&format!("send failed: {e}"));
+                match discord.send(channel, msg).await {
+                    Ok(()) if notice.is_some() => {
+                        event(kind::NOTICE_SENT, &reference, &format!("channel {channel}"))
+                    }
+                    Ok(()) => {}
+                    Err(e) => {
+                        log.line(&format!("send failed: {e}"));
+                        event(kind::SEND_FAILED, &reference, &e);
+                    }
                 }
                 continue;
             };
@@ -207,6 +261,7 @@ pub(super) fn spawn_sender<D: Discord>(outbox: Arc<Outbox>, discord: Arc<D>, log
                 Err(e) => {
                     outbox.note_sent(token, channel, None);
                     log.line(&format!("send failed: {e}"));
+                    event(kind::SEND_FAILED, &reference, &e);
                 }
             }
         }
