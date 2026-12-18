@@ -70,6 +70,48 @@ fn a_taken_back_record_leaves_the_entry_present_at_its_earlier_version() {
 }
 
 #[test]
+fn a_taken_back_record_restores_the_version_the_entry_was_present_at() {
+    let path = fresh_db("unique_forget_abac");
+    let mut conn = store::open(&path).unwrap();
+    let with = |answer: &str| {
+        let mut v: serde_json::Value = serde_json::from_str(V1).unwrap();
+        v["model"]["answers"]["entries"][1]["recommended_answer"] = answer.into();
+        v.to_string()
+    };
+    let (a, b, c) = (with("yes"), with("no"), with("maybe"));
+    store::import(&mut conn, &a, at("2026-12-17T09:00:00Z")).unwrap();
+    let version_a = store::observations(&conn)
+        .unwrap()
+        .into_iter()
+        .find(|o| o.source_id == 102)
+        .unwrap()
+        .version;
+    store::import(&mut conn, &b, at("2026-12-17T09:01:00Z")).unwrap();
+    // Back to A while present: not a new observation.
+    assert_eq!(
+        store::import(&mut conn, &a, at("2026-12-17T09:02:00Z")).unwrap(),
+        0
+    );
+    // C is recorded, then taken back: the entry is present at A again, not at B.
+    let t = at("2026-12-17T09:03:00Z");
+    assert_eq!(store::import(&mut conn, &c, t).unwrap(), 1);
+    store::forget_at(&conn, t).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(&a).unwrap();
+    v["model"]["answers"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|e| e["id"] != 102);
+    store::import(&mut conn, &v.to_string(), at("2026-12-17T09:10:00Z")).unwrap();
+    let gone: Vec<_> = store::events(&conn, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "gone")
+        .collect();
+    assert_eq!(gone.len(), 1);
+    assert_eq!(gone[0].detail, format!("version {version_a}"));
+}
+
+#[test]
 fn a_taken_back_return_is_observed_again_by_the_next_read() {
     let path = fresh_db("unique_forget_return");
     let mut conn = store::open(&path).unwrap();

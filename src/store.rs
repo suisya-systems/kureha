@@ -50,9 +50,9 @@ const MIGRATIONS: &[&str] = &[
         asked_at           TEXT,
         observed_at        TEXT NOT NULL,
         appearance         INTEGER NOT NULL DEFAULT 0,
-        -- 1 when the entry was present, at another version, when this was recorded: taking the
-        -- record back puts the entry back to that version; otherwise it was absent before.
-        from_present       INTEGER NOT NULL DEFAULT 0,
+        -- The observation the entry was present at, at another version, when this was recorded:
+        -- taking the record back puts the entry back to it. NULL: it was absent before.
+        prev_present       INTEGER,
         UNIQUE (source_id, version, appearance)
     );
     INSERT INTO observation_new
@@ -264,24 +264,24 @@ pub fn record(
         let mut insert = tx.prepare(
             "INSERT INTO observation
              (source_id, version, part, task_id, project, recommended_answer, stop_kind,
-              asked_at, observed_at, from_present, appearance)
+              asked_at, observed_at, prev_present, appearance)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                      (SELECT COUNT(*) FROM observation WHERE source_id = ?1 AND version = ?2))",
         )?;
-        // What the last good read showed: the entry's id, and the version it showed.
-        let mut shown: std::collections::HashMap<i64, String> = {
+        // What the last good read showed: the entry's id, its observation and that one's version.
+        let mut shown: std::collections::HashMap<i64, (i64, String)> = {
             let mut stmt = tx.prepare(
-                "SELECT p.source_id, o.version FROM present p
+                "SELECT p.source_id, o.id, o.version FROM present p
                  JOIN observation o ON o.id = p.observation_id",
             )?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
             rows.collect::<Result<_, _>>()?
         };
         let mut seen = std::collections::HashSet::new();
         for e in entries {
             seen.insert(e.id);
             let version = e.version();
-            if shown.get(&e.id) == Some(&version) {
+            if shown.get(&e.id).is_some_and(|(_, v)| *v == version) {
                 continue;
             }
             // An entry still present that goes back to a version it had is not a new
@@ -297,7 +297,7 @@ pub fn record(
                         "UPDATE present SET observation_id = ?2 WHERE source_id = ?1",
                         params![e.id, obs],
                     )?;
-                    *slot = version;
+                    *slot = (obs, version);
                     continue;
                 }
             }
@@ -315,13 +315,14 @@ pub fn record(
                 e.stop_kind,
                 asked_at,
                 observed_at.to_string(),
-                shown.contains_key(&e.id),
+                shown.get(&e.id).map(|(obs, _)| *obs),
             ])?;
+            let obs = tx.last_insert_rowid();
             tx.execute(
                 "INSERT OR REPLACE INTO present (source_id, observation_id) VALUES (?1, ?2)",
-                params![e.id, tx.last_insert_rowid()],
+                params![e.id, obs],
             )?;
-            shown.insert(e.id, version.clone());
+            shown.insert(e.id, (obs, version.clone()));
             append(
                 &tx,
                 observed_at,
@@ -359,16 +360,14 @@ pub fn record(
 /// announcement could not be queued, so a later read sees those entries as new again.
 pub fn forget_at(conn: &Connection, observed_at: Timestamp) -> Result<usize, Error> {
     let tx = conn.unchecked_transaction()?;
-    // An entry that was present at another version when this read recorded it goes back to its
-    // earlier observation, so it is still shown as present (and goes `gone` if the next read
-    // lacks it); one that was absent before (first seen, or returned after `gone`) is not present.
+    // An entry that was present at another version when this read recorded it goes back to the
+    // observation it was present at, so it is still shown as present (and goes `gone` if the next
+    // read lacks it); one that was absent before (first seen, or returned after `gone`) is not.
     tx.execute(
-        "UPDATE present SET observation_id = COALESCE(
-             (SELECT MAX(o.id) FROM observation o
-              WHERE o.source_id = present.source_id AND o.observed_at <> ?1),
-             observation_id)
+        "UPDATE present SET observation_id =
+             (SELECT o.prev_present FROM observation o WHERE o.id = present.observation_id)
          WHERE observation_id IN
-             (SELECT id FROM observation WHERE observed_at = ?1 AND from_present = 1)",
+             (SELECT id FROM observation WHERE observed_at = ?1 AND prev_present IS NOT NULL)",
         params![observed_at.to_string()],
     )?;
     tx.execute(
