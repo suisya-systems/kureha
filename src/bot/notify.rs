@@ -17,6 +17,10 @@ use std::sync::Arc;
 /// Where the bot reads makiba's pending entries: the text of one `makiba screen model` output.
 pub trait Source: Send + Sync + 'static {
     fn read(&self) -> Result<String, Error>;
+    /// What the source is called, to keep when it was last read well.
+    fn name(&self) -> &'static str {
+        "makiba screen model"
+    }
 }
 
 /// The real source: runs `makiba screen model`.
@@ -86,10 +90,19 @@ impl<D: Discord, M: Model> Bot<D, M> {
             return Ok(0);
         }
         let src = source.clone();
-        let text = tokio::task::spawn_blocking(move || src.read())
+        let read = tokio::task::spawn_blocking(move || src.read())
             .await
-            .map_err(|e| Error::Command(e.to_string()))??;
-        let view = screen::read(&text)?;
+            .map_err(|e| Error::Command(e.to_string()))
+            .and_then(|r| r)
+            .and_then(|text| screen::read(&text));
+        let view = match read {
+            Ok(view) => view,
+            Err(e) => {
+                self.source_failed(source.name(), &e).await;
+                return Err(e);
+            }
+        };
+        self.source_read(source.name(), view.entries.len()).await;
         // The DM is opened before anything is recorded: when it cannot be opened nothing is
         // recorded, so the next read still sees the entries as new.
         let Some(channel) = self.dm_channel().await else {
@@ -173,6 +186,61 @@ impl<D: Discord, M: Model> Bot<D, M> {
             n += 1;
         }
         Ok(Some(n))
+    }
+
+    /// A read of `source` failed: once it has failed since its last good read for longer than the
+    /// limit, the person gets one DM with the error. No DM per failed read.
+    async fn source_failed(&self, source: &str, error: &Error) {
+        let (due, limit) = {
+            let mut health = self.inner.health.lock().unwrap();
+            (
+                health.failed(source, tokio::time::Instant::now()),
+                health.limit(),
+            )
+        };
+        if !due || !self.inner.children.is_open() {
+            return;
+        }
+        let Some(channel) = self.dm_channel().await else {
+            return;
+        };
+        let text = Text::SourceUnreadable {
+            minutes: limit.as_secs().div_ceil(60),
+            error: error.to_string(),
+        };
+        // Told only once the send is queued; a closed gate leaves it for the next failed read.
+        if self
+            .inner
+            .outbox
+            .enqueue(channel, Outgoing::composed(text.render()))
+        {
+            self.inner.health.lock().unwrap().set_told(source, true);
+        }
+    }
+
+    /// `source` was read: when the person was told it is unreadable, one DM says how many entries
+    /// are pending now.
+    async fn source_read(&self, source: &str, pending: usize) {
+        let back = self
+            .inner
+            .health
+            .lock()
+            .unwrap()
+            .good(source, tokio::time::Instant::now());
+        if !back || !self.inner.children.is_open() {
+            return;
+        }
+        let Some(channel) = self.dm_channel().await else {
+            return;
+        };
+        let text = Text::SourceRecovered { pending };
+        if self
+            .inner
+            .outbox
+            .enqueue(channel, Outgoing::composed(text.render()))
+        {
+            self.inner.health.lock().unwrap().set_told(source, false);
+        }
     }
 
     /// The person's DM channel, opened once; `None`, logged, when it cannot be opened.

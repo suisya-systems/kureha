@@ -10,6 +10,7 @@ pub mod config;
 pub mod discord;
 mod event;
 mod filter;
+mod health;
 mod model;
 mod notify;
 mod outbox;
@@ -133,6 +134,8 @@ struct Inner<D, M> {
     events: Option<Arc<EventLog>>,
     /// The day's cap of model calls and how many were taken today.
     cap: Mutex<cap::DailyCap>,
+    /// Whether each source of pending entries can be read, and whether the person was told.
+    health: Mutex<health::Health>,
 }
 
 impl<D: Discord, M: Model> Inner<D, M> {
@@ -194,6 +197,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
         self.inner.cap.lock().unwrap().set_limit(cap);
     }
 
+    /// Sets how long a source may stay unreadable before the person is told (default 10
+    /// minutes).
+    pub fn set_unreadable_limit(&self, limit: Duration) {
+        self.inner.health.lock().unwrap().set_limit(limit);
+    }
+
     /// Makes the bot and starts its outbox sender. Must be called inside a tokio runtime.
     pub fn new(config: Config, discord: Arc<D>, model: M, log: Arc<dyn Log>) -> Self {
         Self::build(config, discord, model, log, None)
@@ -236,6 +245,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 dm: Mutex::new(None),
                 events,
                 cap: Mutex::new(daily),
+                health: Mutex::new(health::Health::new()),
             }),
         }
     }
