@@ -9,6 +9,7 @@
 
 use super::text::Text;
 use super::{Children, Discord, Log, Outgoing};
+use crate::store::{EventLog, kind};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
@@ -29,6 +30,8 @@ struct Item {
     channel: u64,
     msg: Outgoing,
     note: Option<NoteToken>,
+    /// The event reference of a notice (see [`Outbox::enqueue_notice`]).
+    notice: Option<String>,
 }
 
 #[derive(Default)]
@@ -64,9 +67,42 @@ impl Outbox {
             channel,
             msg,
             note: None,
+            notice: None,
         });
         self.ready.notify_one();
         true
+    }
+
+    /// Runs `queued` (no lock held), then queues the notice, so that whatever `queued` writes
+    /// comes before anything the sender writes about the same notice. Returns `Ok(false)`,
+    /// dropping the notice, when the gate is closed (before `queued`, which then does not run,
+    /// or after it); when `queued` fails its error is returned and the notice is not queued.
+    pub fn enqueue_notice<E>(
+        &self,
+        channel: u64,
+        msg: Outgoing,
+        reference: String,
+        queued: impl FnOnce() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if !self.gate.is_open() {
+            return Ok(false);
+        }
+        // The write is made with no lock held, so a slow log cannot hold up a stop's cancel.
+        queued()?;
+        let mut queue = self.queue.lock().unwrap();
+        // Stop may have closed the gate meanwhile; the caller then takes its record back.
+        if !self.gate.is_open() {
+            return Ok(false);
+        }
+        queue.push_back(Item {
+            channel,
+            msg,
+            note: None,
+            notice: Some(reference),
+        });
+        drop(queue);
+        self.ready.notify_one();
+        Ok(true)
     }
 
     /// Queues a note whose buttons are to be removed when its work ends; `None`, dropping it,
@@ -86,6 +122,7 @@ impl Outbox {
             channel,
             msg,
             note: Some(token),
+            notice: None,
         });
         self.ready.notify_one();
         Some(token)
@@ -171,7 +208,17 @@ impl Outbox {
 }
 
 /// Starts the one sender task; it runs as long as the runtime does.
-pub(super) fn spawn_sender<D: Discord>(outbox: Arc<Outbox>, discord: Arc<D>, log: Arc<dyn Log>) {
+pub(super) fn spawn_sender<D: Discord>(
+    outbox: Arc<Outbox>,
+    discord: Arc<D>,
+    log: Arc<dyn Log>,
+    events: Option<Arc<EventLog>>,
+) {
+    let event = move |kind: &str, reference: &str, detail: &str| {
+        if let Some(events) = &events {
+            events.record(kind, reference, detail);
+        }
+    };
     tokio::spawn(async move {
         loop {
             let Some(item) = outbox.pop() else {
@@ -186,10 +233,23 @@ pub(super) fn spawn_sender<D: Discord>(outbox: Arc<Outbox>, discord: Arc<D>, log
                 }
                 continue;
             }
-            let Item { channel, msg, note } = item;
+            let Item {
+                channel,
+                msg,
+                note,
+                notice,
+            } = item;
+            let reference = notice.clone().unwrap_or_else(|| "reply".to_string());
             let Some(token) = note else {
-                if let Err(e) = discord.send(channel, msg).await {
-                    log.line(&format!("send failed: {e}"));
+                match discord.send(channel, msg).await {
+                    Ok(()) if notice.is_some() => {
+                        event(kind::NOTICE_SENT, &reference, &format!("channel {channel}"))
+                    }
+                    Ok(()) => {}
+                    Err(e) => {
+                        log.line(&format!("send failed: {e}"));
+                        event(kind::SEND_FAILED, &reference, &e);
+                    }
                 }
                 continue;
             };
@@ -207,6 +267,7 @@ pub(super) fn spawn_sender<D: Discord>(outbox: Arc<Outbox>, discord: Arc<D>, log
                 Err(e) => {
                     outbox.note_sent(token, channel, None);
                     log.line(&format!("send failed: {e}"));
+                    event(kind::SEND_FAILED, &reference, &e);
                 }
             }
         }
