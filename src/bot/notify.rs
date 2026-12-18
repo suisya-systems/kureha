@@ -5,11 +5,12 @@
 //! `makiba answer` in the person's own shell. kureha only reads makiba's screen; nothing is
 //! answered or approved from here.
 
-use super::text::{Text, pending_line};
-use super::{Bot, Discord, Model, Outgoing};
+use super::text::{Text, pending_line, with_why};
+use super::{Bot, Discord, Model, ModelError, Outgoing, why};
 use crate::{Error, order, screen, store};
 use jiff::Timestamp;
 use rusqlite::Connection;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Where the bot reads makiba's pending entries: the text of one `makiba screen model` output.
@@ -32,6 +33,12 @@ const LIMIT: usize = 2000;
 /// The one message announcing `new` new observations: the ranked list with what each entry
 /// unblocks, cut to fit one Discord message. Every fixed part comes from the text table.
 pub fn message(view: &screen::View, new: usize) -> Outgoing {
+    message_with(view, new, &BTreeMap::new())
+}
+
+/// As [`message`], with the model's checked "why now" under the entry whose makiba id it is
+/// keyed by.
+pub fn message_with(view: &screen::View, new: usize, why: &BTreeMap<i64, String>) -> Outgoing {
     let ranked = order::ranked(&order::items(view));
     // With nothing to order by, the list is in arrival order, and the heading says so.
     let ordered = ranked
@@ -48,7 +55,11 @@ pub fn message(view: &screen::View, new: usize) -> Outgoing {
     let foot = format!("\n{}", Text::PendingFooter.render());
     let mut text = head;
     for (n, item) in ranked.iter().enumerate() {
-        let line = format!("{}\n", pending_line(n + 1, item));
+        let mut line = pending_line(n + 1, item);
+        if let Some(why) = why.get(&item.pending.id) {
+            line = with_why(line, why);
+        }
+        line.push('\n');
         let more = format!("{}\n", Text::PendingMore { n: total - n }.render());
         let used = text.chars().count() + foot.chars().count();
         if used + line.chars().count() + more.chars().count() > LIMIT {
@@ -103,11 +114,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
         // The gate can still close between the check above and here; the queue refuses then, and
         // the record is taken back so that the entries are announced if kureha runs again.
         if new > 0 {
+            let why = self.why_now(source, &view).await;
             // The queued event is written before the notice is published to the sender; when it
             // cannot be written the notice is not queued and the record is taken back as well.
             let queued = self.inner.outbox.enqueue_notice(
                 channel,
-                message(&view, new),
+                message_with(&view, new, &why),
                 store::notice_ref(at),
                 || {
                     store::append(
@@ -132,6 +144,55 @@ impl<D: Discord, M: Model> Bot<D, M> {
             }
         }
         Ok(new)
+    }
+
+    /// The model's checked "why now" per entry, from one model call. Empty when the call fails,
+    /// the gate is closed, the limit passes, the answer does not read through the schema, or the
+    /// source cannot be read again to see which entries are still current.
+    async fn why_now<S: Source>(
+        &self,
+        source: &Arc<S>,
+        view: &screen::View,
+    ) -> BTreeMap<i64, String> {
+        let Some(handed) = why::handed(view) else {
+            return BTreeMap::new();
+        };
+        let ask = self
+            .inner
+            .model
+            .ask(&self.inner.children, handed.prompt.clone());
+        let answer = match tokio::time::timeout(why::LIMIT, ask).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(ModelError::Failed(reason))) => {
+                self.inner
+                    .log
+                    .line(&format!("why now: model failed: {reason}"));
+                return BTreeMap::new();
+            }
+            Ok(Err(_)) => return BTreeMap::new(),
+            Err(_) => {
+                self.inner.log.line("why now: the model passed its limit");
+                return BTreeMap::new();
+            }
+        };
+        // Which entries are current is read again now: the model took time.
+        let src = source.clone();
+        // The read is bounded too: a stalled one must not hold the DM back.
+        let read = tokio::time::timeout(
+            why::REREAD_LIMIT,
+            tokio::task::spawn_blocking(move || src.read()),
+        )
+        .await;
+        let current: Option<BTreeSet<i64>> = read
+            .ok()
+            .and_then(Result::ok)
+            .and_then(Result::ok)
+            .and_then(|text| screen::read(&text).ok())
+            .map(|v| handed.current(&v));
+        match current {
+            Some(current) => why::shown(&answer, &handed.ids, &current),
+            None => BTreeMap::new(),
+        }
     }
 
     /// Announces new pending entries every `every`, until the task is dropped.

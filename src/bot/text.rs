@@ -80,6 +80,7 @@ const TABLE: &[Entry] = &[
         "pending_decide",
         "{line}   決めること: {heading}   推奨回答: {recommended}",
     ),
+    e("pending_why", "   なぜ今: {why}"),
     e("part_answer", "回答"),
     e("part_merge", "マージ"),
     e("part_hand_merge", "手動マージ"),
@@ -337,6 +338,16 @@ pub fn pending_line(n: usize, item: &Item) -> String {
             ),
         ],
     )
+}
+
+/// `line` with the model's checked "why now" under it, cut to one line; an empty one adds
+/// nothing.
+pub fn with_why(line: String, why: &str) -> String {
+    let why = one_line(why);
+    if why.is_empty() {
+        return line;
+    }
+    format!("{line}\n{}", fill("pending_why", &[("why", why)]))
 }
 
 /// The longest a heading or recommendation is shown, in characters.

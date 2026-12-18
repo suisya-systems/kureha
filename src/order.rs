@@ -133,7 +133,7 @@ fn ago(s: i64) -> String {
 
 /// The entry's own ref: its stated issue, else `<project>#<n>` from a task id `r<range>-<n>`
 /// with an optional letter suffix.
-fn own_ref(p: &Pending) -> Option<String> {
+pub fn own_ref(p: &Pending) -> Option<String> {
     if let Some(issue) = &p.issue {
         return Some(issue.clone());
     }

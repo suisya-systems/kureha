@@ -7,6 +7,8 @@ pub enum Error {
     Sql(rusqlite::Error),
     /// The own database was written by a newer kureha: its schema version is above this one's.
     Schema(i64),
+    /// A copy of the database could not be written.
+    Backup(String),
     /// The screen output was not the JSON expected.
     Json(serde_json::Error),
     /// The screen output carries an interface version kureha was not written for.
@@ -32,6 +34,7 @@ impl fmt::Display for Error {
                 "database has schema version {v}; this kureha knows up to {}",
                 crate::store::SCHEMA_VERSION
             ),
+            Error::Backup(e) => write!(f, "backup failed: {e}"),
             Error::Json(e) => write!(f, "screen output is not the expected JSON: {e}"),
             Error::Interface(Some(v)) => write!(
                 f,

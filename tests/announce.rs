@@ -174,3 +174,163 @@ async fn a_long_list_is_cut_to_one_message() {
     assert!(msg.text.contains("`makiba answer`"));
     quiet(&mut rx).await;
 }
+
+// kureha#7: the DM carries the model's checked "why now" under each entry, and goes out without
+// it whenever the model gives nothing usable.
+
+/// A model that answers with a fixed result, counts its calls, and runs a hook while it is asked.
+struct Scripted {
+    answer: Result<String, ModelError>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    hook: Box<dyn Fn() + Send + Sync>,
+    hang: bool,
+}
+
+impl Model for Scripted {
+    async fn ask(&self, _: &Arc<Children>, _: String) -> Result<String, ModelError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        (self.hook)();
+        if self.hang {
+            std::future::pending::<()>().await;
+        }
+        self.answer.clone()
+    }
+}
+
+fn proposals(list: &[(i64, &str)]) -> String {
+    let items: Vec<String> = list
+        .iter()
+        .map(|(id, why)| {
+            format!(r#"{{"decide": "d", "why_now": "{why}", "observation_ids": [{id}]}}"#)
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+struct Rig {
+    bot: Bot<StandIn, Scripted>,
+    rx: mpsc::UnboundedReceiver<(u64, Outgoing)>,
+    conn: rusqlite::Connection,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn rig(
+    source: &Arc<Pending>,
+    answer: Result<String, ModelError>,
+    hook: impl Fn(&Pending) + Send + Sync + 'static,
+    hang: bool,
+) -> Rig {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let src = source.clone();
+    let model = Scripted {
+        answer,
+        calls: calls.clone(),
+        hook: Box::new(move || hook(&src)),
+        hang,
+    };
+    let config = Config {
+        person: PERSON,
+        defer_after: Duration::from_secs(3),
+        stop_limit: Duration::from_secs(5),
+    };
+    Rig {
+        bot: Bot::new(config, Arc::new(StandIn(tx)), model, Arc::new(Quiet)),
+        rx,
+        conn: store::open(std::path::Path::new(":memory:")).unwrap(),
+        calls,
+    }
+}
+
+/// The text of the one DM an announce sends, for a model that gives nothing.
+async fn dm_without_why(entries: &[(i64, &str)]) -> String {
+    let source = Arc::new(Pending(Mutex::new(screen(entries))));
+    let mut r = rig(&source, Err(ModelError::Failed("no".into())), |_| {}, false);
+    r.bot.announce_pending(&source, &mut r.conn).await.unwrap();
+    next(&mut r.rx).await.1.text
+}
+
+#[tokio::test]
+async fn why_now_of_a_stale_id_is_not_shown_and_the_dm_still_goes() {
+    let entries = [(1, "r1-11"), (2, "r1-12")];
+    let source = Arc::new(Pending(Mutex::new(screen(&entries))));
+    // While the model works, entry 2 is answered and leaves the screen.
+    let answer = proposals(&[(1, "WHY-ONE"), (2, "WHY-GONE"), (99, "WHY-NEVER-HANDED")]);
+    let mut r = rig(
+        &source,
+        Ok(answer),
+        |s| *s.0.lock().unwrap() = screen(&[(1, "r1-11")]),
+        false,
+    );
+    assert_eq!(
+        r.bot.announce_pending(&source, &mut r.conn).await.unwrap(),
+        2
+    );
+    let (channel, msg) = next(&mut r.rx).await;
+    assert_eq!(channel, dm_of(PERSON));
+    // The valid one is under its entry; the stale and the never-handed ones are not shown.
+    assert!(msg.text.contains("なぜ今: WHY-ONE"), "{}", msg.text);
+    assert!(!msg.text.contains("WHY-GONE"), "{}", msg.text);
+    assert!(!msg.text.contains("WHY-NEVER-HANDED"), "{}", msg.text);
+    // The DM still lists both entries, with the counts the program computed.
+    assert!(msg.text.contains("r1-11") && msg.text.contains("r1-12"));
+    assert!(msg.text.contains("影響: 1"), "{}", msg.text);
+    let line = msg.text.find("r1-11").unwrap();
+    let why = msg.text.find("WHY-ONE").unwrap();
+    let next_entry = msg.text.find("r1-12").unwrap();
+    assert!(line < why && why < next_entry, "{}", msg.text);
+    assert_eq!(r.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    quiet(&mut r.rx).await;
+}
+
+#[tokio::test]
+async fn one_model_call_serves_the_whole_dm_and_each_why_is_cut_to_one_line() {
+    let entries = [(1, "r1-11"), (2, "r1-12"), (3, "r1-13")];
+    let source = Arc::new(Pending(Mutex::new(screen(&entries))));
+    let long = format!("first\\nsecond {}", "あ".repeat(300));
+    let answer = proposals(&[(1, "A-WHY"), (3, &long)]);
+    let mut r = rig(&source, Ok(answer), |_| {}, false);
+    r.bot.announce_pending(&source, &mut r.conn).await.unwrap();
+    let (_, msg) = next(&mut r.rx).await;
+    assert_eq!(r.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(msg.text.contains("なぜ今: A-WHY"), "{}", msg.text);
+    let shown = msg
+        .text
+        .lines()
+        .find(|l| l.contains("なぜ今: first second"))
+        .unwrap_or_else(|| panic!("{}", msg.text));
+    assert!(shown.chars().count() < 120, "{shown}");
+    assert!(msg.text.chars().count() <= 2000);
+    quiet(&mut r.rx).await;
+}
+
+#[tokio::test]
+async fn a_model_that_fails_or_answers_badly_leaves_the_dm_as_it_was() {
+    let entries = [(1, "r1-11"), (2, "r1-12")];
+    let plain = dm_without_why(&entries).await;
+    assert!(!plain.contains("なぜ今"), "{plain}");
+    for answer in [
+        Err(ModelError::GateClosed),
+        Ok("not json".to_string()),
+        Ok(r#"[{"decide":"d","why_now":"W","observation_ids":[1],"approve":true}]"#.to_string()),
+        Ok(r#"[{"decide":"d","why_now":"W","observation_ids":[1,2]}]"#.to_string()),
+        Ok(r#"[{"decide":"d","why_now":"W","observation_ids":[]}]"#.to_string()),
+    ] {
+        let source = Arc::new(Pending(Mutex::new(screen(&entries))));
+        let mut r = rig(&source, answer.clone(), |_| {}, false);
+        r.bot.announce_pending(&source, &mut r.conn).await.unwrap();
+        assert_eq!(next(&mut r.rx).await.1.text, plain, "{answer:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_model_past_twenty_seconds_leaves_the_dm_as_it_was() {
+    let entries = [(1, "r1-11")];
+    let plain = dm_without_why(&entries).await;
+    let source = Arc::new(Pending(Mutex::new(screen(&entries))));
+    let mut r = rig(&source, Ok(proposals(&[(1, "LATE")])), |_| {}, true);
+    r.bot.announce_pending(&source, &mut r.conn).await.unwrap();
+    let (_, msg) = r.rx.recv().await.unwrap();
+    assert_eq!(msg.text, plain);
+    assert_eq!(r.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

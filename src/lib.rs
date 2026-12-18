@@ -5,6 +5,7 @@
 //! `kureha bot` is the person's conversation entry: a Discord bot that answers the person's DM
 //! only, and stops everything at once without asking the model ([`bot`]).
 
+pub mod backup;
 pub mod bot;
 pub mod doctor;
 pub mod error;
