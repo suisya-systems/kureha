@@ -5,7 +5,7 @@
 //! database, as `kureha bot` would at start.
 
 use crate::{Error, bot, screen, store};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// The result of one check.
@@ -24,9 +24,10 @@ impl Check {
 
     /// `ok   <what>: <found>` or `FAIL <what>: <found> -- <what to do>`.
     pub fn line(&self) -> String {
+        let one = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         match &self.todo {
-            None => format!("ok   {}: {}", self.what, self.found),
-            Some(todo) => format!("FAIL {}: {} -- {todo}", self.what, self.found),
+            None => format!("ok   {}: {}", self.what, one(&self.found)),
+            Some(todo) => format!("FAIL {}: {} -- {}", self.what, one(&self.found), one(todo)),
         }
     }
 }
@@ -142,7 +143,12 @@ fn database() -> Check {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        store::open(&path)?;
+        let mut conn = store::open(&path)?;
+        // A real write (it needs the journal file too): set `user_version` to its own value.
+        let tx = conn.transaction()?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        tx.pragma_update(None, "user_version", version)?;
+        tx.commit()?;
         Ok(())
     })();
     match opened {
@@ -158,7 +164,12 @@ fn database() -> Check {
 /// The file `word` names as a program: a path with a slash as it is, a bare name on `PATH`.
 fn find_executable(word: &str) -> Option<PathBuf> {
     let is_exec = |p: &Path| {
-        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
+            return false;
+        };
+        std::fs::metadata(p).is_ok_and(|m| m.is_file())
+            // SAFETY: `c` is a valid NUL-terminated path for the call.
+            && unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0
     };
     if word.contains('/') {
         let p = PathBuf::from(word);
