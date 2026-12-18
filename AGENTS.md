@@ -23,3 +23,13 @@
   makiba). A fixture whose values had to be set by hand (such as a `ready` reason, which the
   capture replaces by `<text>`) keeps the real shape and says so in its capture line.
 - No name, path or host of anyone's machine goes into a fixture.
+
+## The "why now" under a DM entry
+
+- The pending-list DM makes one model call (`KUREHA_MODEL`, 20 s limit, `src/bot/why.rs`). The
+  model is handed each entry's id, heading, recommendation, age and blockers, and the schema of
+  `kureha schema proposal`; its answer is read through that schema, and a `why_now` is shown only
+  when its proposal names exactly one entry whose id was handed over and is still on the screen
+  when the answer arrives. Counts, ages and refs on the line come from the program only.
+- A failed model, a closed gate, the limit, or an answer that does not read leaves the DM as it
+  was before: no "why now", the DM still goes.
