@@ -73,10 +73,10 @@ impl Outbox {
         true
     }
 
-    /// Queues a notice after `queued` succeeded, with the queue locked, so that whatever it
-    /// writes comes before anything the sender writes about the same notice. Returns
-    /// `Ok(false)`, dropping it and not running `queued`, when the gate is closed; when `queued`
-    /// fails its error is returned and the notice is not queued.
+    /// Runs `queued` (no lock held), then queues the notice, so that whatever `queued` writes
+    /// comes before anything the sender writes about the same notice. Returns `Ok(false)`,
+    /// dropping the notice, when the gate is closed (before `queued`, which then does not run,
+    /// or after it); when `queued` fails its error is returned and the notice is not queued.
     pub fn enqueue_notice<E>(
         &self,
         channel: u64,
@@ -87,8 +87,13 @@ impl Outbox {
         if !self.gate.is_open() {
             return Ok(false);
         }
-        let mut queue = self.queue.lock().unwrap();
+        // The write is made with no lock held, so a slow log cannot hold up a stop's cancel.
         queued()?;
+        let mut queue = self.queue.lock().unwrap();
+        // Stop may have closed the gate meanwhile; the caller then takes its record back.
+        if !self.gate.is_open() {
+            return Ok(false);
+        }
         queue.push_back(Item {
             channel,
             msg,
