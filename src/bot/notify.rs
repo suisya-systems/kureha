@@ -36,7 +36,7 @@ pub fn message(view: &screen::View, new: usize) -> Outgoing {
     // With nothing to order by, the list is in arrival order, and the heading says so.
     let ordered = ranked
         .iter()
-        .any(|i| i.pending.deadline.is_some() || i.affects.is_some() || i.alone.is_some());
+        .any(|i| i.affects.is_some() || i.alone.is_some());
     // The list holds every current entry, so the heading counts those as well as the new ones.
     let total = ranked.len();
     let head = if ordered {

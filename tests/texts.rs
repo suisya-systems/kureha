@@ -419,7 +419,7 @@ async fn the_pending_list_dm_is_all_table_text() {
         if count == 2 {
             assert!(
                 dm.contains(
-                    "1. 回答 #1 a r1-11   依頼: 1分前   期限: なし   影響: 1   単独で着手可能にする数: 1"
+                    "1. 回答 #1 a r1-11   依頼: 1分前   影響: 1   単独で着手可能にする数: 1"
                 ),
                 "{dm}"
             );

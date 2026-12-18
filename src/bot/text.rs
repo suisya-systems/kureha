@@ -48,19 +48,19 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "pending_head",
-        "makiba に新しい保留が{new}件あります。現在の保留を、期限と、決めると進められる作業の多さの順に並べました：",
+        "makiba に新しい保留が{new}件あります。現在の保留を、決めると進められる作業の多さの順に並べました：",
     ),
     e(
         "pending_head_unordered",
-        "makiba に新しい保留が{new}件あります。どの保留にも期限も、決めると進められる作業の数もなかったため、順位は付けず、依頼の古い順に並べました：",
+        "makiba に新しい保留が{new}件あります。どの保留にも、決めると進められる作業の数がなかったため、順位は付けず、依頼の古い順に並べました：",
     ),
     e(
         "pending_head_counted",
-        "makiba に新しい保留が{new}件あります。現在の保留は全部で{total}件です。現在の保留を、期限と、決めると進められる作業の多さの順に並べました：",
+        "makiba に新しい保留が{new}件あります。現在の保留は全部で{total}件です。現在の保留を、決めると進められる作業の多さの順に並べました：",
     ),
     e(
         "pending_head_counted_unordered",
-        "makiba に新しい保留が{new}件あります。現在の保留は全部で{total}件です。どの保留にも期限も、決めると進められる作業の数もなかったため、順位は付けず、依頼の古い順に並べました：",
+        "makiba に新しい保留が{new}件あります。現在の保留は全部で{total}件です。どの保留にも、決めると進められる作業の数がなかったため、順位は付けず、依頼の古い順に並べました：",
     ),
     e(
         "pending_more",
@@ -72,7 +72,7 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "pending_line",
-        "{n}. {part} #{id} {project} {task}   依頼: {asked}   期限: {deadline}",
+        "{n}. {part} #{id} {project} {task}   依頼: {asked}",
     ),
     e("pending_affects", "影響: {affects}"),
     e("pending_alone", "単独で着手可能にする数: {alone}"),
@@ -85,7 +85,6 @@ const TABLE: &[Entry] = &[
     e("part_hand_merge", "手動マージ"),
     e("absent", "なし"),
     e("age_unknown", "時刻不明"),
-    e("no_deadline", "なし"),
     e("ago_seconds", "{n}秒前"),
     e("ago_minutes", "{n}分前"),
     e("ago_hours", "{n}時間前"),
@@ -149,7 +148,7 @@ pub enum Text {
     PendingHead {
         new: usize,
     },
-    /// The heading when no entry carries a deadline or a count to order by.
+    /// The heading when no entry carries a count to order by.
     PendingHeadUnordered {
         new: usize,
     },
@@ -159,7 +158,7 @@ pub enum Text {
         new: usize,
         total: usize,
     },
-    /// The same when no entry carries a deadline or a count to order by.
+    /// The same when no entry carries a count to order by.
     PendingHeadCountedUnordered {
         new: usize,
         total: usize,
@@ -307,11 +306,6 @@ pub fn pending_line(n: usize, item: &Item) -> String {
                 p.age_s
                     .map_or_else(|| template("age_unknown").to_string(), ago),
             ),
-            (
-                "deadline",
-                p.deadline
-                    .map_or_else(|| template("no_deadline").to_string(), |d| d.to_string()),
-            ),
         ],
     );
     // A count kureha cannot know is left out of the line, never printed as unknown.
@@ -441,7 +435,6 @@ mod tests {
                 ("project", "{task}".into()),
                 ("task", "{asked}".into()),
                 ("asked", "1分前".into()),
-                ("deadline", "なし".into()),
                 ("affects", "1".into()),
                 ("alone", "1".into()),
             ],

@@ -4,12 +4,11 @@
 //! is ignored, and of an entry only its ids and the fields the ranking step uses are kept. The
 //! ranking also reads `ready.not_ready`, whose reasons say which work holds which.
 //!
-//! The fields read only for the ranking or the DM line (`issue`, `deadline`, `heading`, `ready`)
+//! The fields read only for the ranking or the DM line (`issue`, `heading`, `ready`)
 //! are read leniently: a value
 //! of another type reads as absent and never fails the read.
 
 use crate::Error;
-use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::Value;
 use std::process::Command;
@@ -36,9 +35,6 @@ pub struct Pending {
     /// The ref of the work the entry belongs to (`project#n`), when the screen states one. Not
     /// part of [`Pending::version`].
     pub issue: Option<String>,
-    /// When the decision is due, when the screen states one as a time. Not part of
-    /// [`Pending::version`].
-    pub deadline: Option<Timestamp>,
 }
 
 /// One item of `ready.not_ready`: work that cannot start yet, and the screen's reason.
@@ -131,7 +127,6 @@ struct Entry {
     /// Read leniently: a value that is not text reads as absent.
     heading: Option<Value>,
     issue: Option<Value>,
-    deadline: Option<Value>,
 }
 
 /// The ref (`project#n`) of an entry's `issue`. The screen states it as an object with the issue's
@@ -181,9 +176,6 @@ pub fn read(text: &str) -> Result<View, Error> {
                         None
                     },
                     issue,
-                    deadline: e
-                        .deadline
-                        .and_then(|v| v.as_str().and_then(|s| s.parse().ok())),
                 })
             })
         })

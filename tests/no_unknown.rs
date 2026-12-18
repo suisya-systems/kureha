@@ -19,7 +19,8 @@ fn an_entry_without_the_data_has_no_unknown_field() {
 fn an_entry_with_the_data_shows_the_value() {
     let m = pending_message(&screen::read(SOME_KNOWN).unwrap(), 4);
     assert!(!m.text.contains("不明"), "{}", m.text);
-    assert!(m.text.contains("期限: 2026-12-18"), "{}", m.text);
+    assert!(m.text.contains("影響:"), "{}", m.text);
+    assert!(!m.text.contains("期限"), "{}", m.text);
 }
 
 #[test]

@@ -1,5 +1,5 @@
-//! The ordering experiment (kureha#2): the same pending list by arrival, and ranked by deadline and
-//! by what each entry unblocks.
+//! The ordering experiment (kureha#2): the same pending list by arrival, and ranked by what each
+//! entry unblocks.
 //!
 //! What an entry unblocks is read only from the reason text of `ready.not_ready`
 //! ("held by <ref> still open"). An entry's own ref is its `issue` when the screen states one,
@@ -79,19 +79,12 @@ pub fn arrival(items: &[Item]) -> Vec<Item> {
     out
 }
 
-/// An entry with a deadline before one without, earlier deadline first; then alone makes
-/// startable, then affects, more first (not known below every count); then arrival order.
+/// Alone makes startable, more first (not known below every count); then affects, more first;
+/// then arrival order.
 pub fn ranked(items: &[Item]) -> Vec<Item> {
     let mut out = arrival(items);
     // A stable sort keeps arrival order among equal keys.
-    out.sort_by_key(|i| {
-        (
-            i.pending.deadline.is_none(),
-            i.pending.deadline,
-            Reverse(i.alone),
-            Reverse(i.affects),
-        )
-    });
+    out.sort_by_key(|i| (Reverse(i.alone), Reverse(i.affects)));
     out
 }
 
@@ -100,13 +93,12 @@ pub fn line(item: &Item) -> String {
     let p = &item.pending;
     let count = |c: Option<usize>| c.map_or("not known".to_string(), |n| n.to_string());
     format!(
-        "{} #{} {} {}   asked {}   deadline: {}   affects: {}   alone makes startable: {}",
+        "{} #{} {} {}   asked {}   affects: {}   alone makes startable: {}",
         p.part,
         p.id,
         p.project.as_deref().unwrap_or("-"),
         p.task_id.as_deref().unwrap_or("-"),
         p.age_s.map_or("at a time not known".to_string(), ago),
-        p.deadline.map_or("none".to_string(), |d| d.to_string()),
         count(item.affects),
         count(item.alone),
     )
@@ -126,7 +118,7 @@ pub fn render(view: &View) -> String {
         }
     };
     section("(a) arrival order", arrival(&all));
-    section("(b) by deadline and dependencies", ranked(&all));
+    section("(b) by what each unblocks", ranked(&all));
     out
 }
 
