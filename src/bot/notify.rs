@@ -86,10 +86,17 @@ impl<D: Discord, M: Model> Bot<D, M> {
             return Ok(0);
         }
         let src = source.clone();
-        let text = tokio::task::spawn_blocking(move || src.read())
+        let read = tokio::task::spawn_blocking(move || src.read())
             .await
-            .map_err(|e| Error::Command(e.to_string()))??;
-        let view = screen::read(&text)?;
+            .map_err(|e| Error::Command(e.to_string()))
+            .and_then(|r| r);
+        let view = read.and_then(|text| screen::read(&text));
+        // What `kureha week` counts as the time the source was unreadable.
+        if let Some(events) = self.inner.events.clone() {
+            let readable = view.is_ok();
+            let _ = tokio::task::spawn_blocking(move || events.source_read(readable)).await;
+        }
+        let view = view?;
         // The DM is opened before anything is recorded: when it cannot be opened nothing is
         // recorded, so the next read still sees the entries as new.
         let Some(channel) = self.dm_channel().await else {

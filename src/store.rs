@@ -98,6 +98,11 @@ pub mod kind {
     pub const START: &str = "start";
     /// An entry the last good read showed and this one does not: answered, or otherwise gone.
     pub const GONE: &str = "gone";
+    /// The source could not be read; written once when it turns unreadable, not at each failed
+    /// read.
+    pub const SOURCE_UNREADABLE: &str = "source_unreadable";
+    /// The source was read again after a `source_unreadable`.
+    pub const SOURCE_READABLE: &str = "source_readable";
     pub const BACKUP_WRITTEN: &str = "backup_written";
     pub const BACKUP_FAILED: &str = "backup_failed";
     /// One model call; its detail is `duration_ms=<n> outcome=<what>`, its ref what it was for.
@@ -211,6 +216,36 @@ impl EventLog {
             }
         }
         Ok(n)
+    }
+
+    /// Records that the source could (`readable`) or could not be read, writing an event only
+    /// when that differs from what the log last said, so a long outage is one interval.
+    pub fn source_read(&self, readable: bool) {
+        let last: rusqlite::Result<Option<String>> = {
+            let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+            conn.query_row(
+                "SELECT kind FROM event WHERE kind IN (?1, ?2) ORDER BY id DESC LIMIT 1",
+                params![kind::SOURCE_UNREADABLE, kind::SOURCE_READABLE],
+                |r| r.get(0),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })
+        };
+        let down = match last {
+            Ok(k) => k.as_deref() == Some(kind::SOURCE_UNREADABLE),
+            Err(e) => {
+                eprintln!("kureha: could not read the source state: {e}");
+                return;
+            }
+        };
+        if readable && down {
+            self.record(kind::SOURCE_READABLE, "makiba", "");
+        } else if !readable && !down {
+            self.record(kind::SOURCE_UNREADABLE, "makiba", "");
+        }
     }
 
     /// Marks a queued notice `sent`, with its `notice_sent` event, in one transaction; called
@@ -530,7 +565,10 @@ fn record_in(tx: &Connection, entries: &[Pending], observed_at: Timestamp) -> Re
                 observed_at,
                 kind::OBSERVATION_RECORDED,
                 &format!("{}:{}", e.part, e.id),
-                &format!("version {version}"),
+                &match &asked_at {
+                    Some(t) => format!("version {version} asked_at={t}"),
+                    None => format!("version {version}"),
+                },
             )?;
             added += 1;
         }

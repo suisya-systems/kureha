@@ -13,5 +13,6 @@ pub mod order;
 pub mod proposal;
 pub mod screen;
 pub mod store;
+pub mod week;
 
 pub use error::Error;
