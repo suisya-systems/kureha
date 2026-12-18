@@ -1,7 +1,6 @@
 //! The ordering experiment (kureha#2, slice (a) and (b)): the same pending list by arrival, and
-//! ranked by deadline and dependencies, read from stand-in `makiba screen model` outputs.
+//! ranked by what each entry unblocks, read from stand-in `makiba screen model` outputs.
 
-use jiff::Timestamp;
 use kureha::{order, screen, store};
 
 const MAIN: &str = include_str!("fixtures/order_screen.json");
@@ -87,33 +86,27 @@ fn an_entry_with_no_ref_is_not_known() {
 }
 
 #[test]
-fn rank_is_deadline_then_alone_then_affects_then_arrival() {
+fn rank_is_alone_then_affects_then_arrival() {
     let all = items(MAIN);
-    // 202 has the only valid deadline; 201 and 204 both alone-start 2, 201 affects more;
-    // 206 alone-starts 1; 205 alone-starts 0; 203 is not known and ranks last.
+    // 201 and 204 both alone-start 2, 201 affects more; 206 alone-starts 1; 205 alone-starts 0;
+    // 202 affects nothing (a known 0) and follows 205; 203 is not known and ranks last.
     assert_eq!(
         ids(&order::ranked(&all)),
-        vec![202, 201, 204, 206, 205, 203]
+        vec![201, 204, 206, 205, 202, 203]
     );
 }
 
 #[test]
-fn a_deadline_that_is_not_a_time_reads_as_none_and_fails_nothing() {
+fn a_deadline_in_the_output_is_ignored_and_fails_nothing() {
     let view = screen::read(MAIN).unwrap();
     let of = |id: i64| view.entries.iter().find(|p| p.id == id).unwrap();
-    assert_eq!(
-        of(202).deadline,
-        Some("2026-12-18T09:00:00Z".parse::<Timestamp>().unwrap())
-    );
-    assert_eq!(of(204).deadline, None); // "next week"
-    assert_eq!(of(205).deadline, None); // 42
     assert_eq!(of(204).issue.as_deref(), Some("alpha#20"));
 
     let all = order::items(&view);
-    let line = order::line(item(&all, 204));
-    assert_eq!(field(&line, "deadline: "), "none", "{line}");
-    let line = order::line(item(&all, 202));
-    assert_eq!(field(&line, "deadline: "), "2026-12-18T09:00:00Z", "{line}");
+    for it in &all {
+        let line = order::line(it);
+        assert!(!line.contains("deadline"), "{line}");
+    }
 
     // The plain recording path reads the same output without error.
     let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("order_main.db");
@@ -170,7 +163,7 @@ fn render_prints_both_orders_of_the_same_list() {
     let text = order::render(&screen::read(MAIN).unwrap());
     let a = text.find("== (a) arrival order").expect("section (a)");
     let b = text
-        .find("== (b) by deadline and dependencies")
+        .find("== (b) by what each unblocks")
         .expect("section (b)");
     assert!(a < b);
     let order_in = |section: &str| -> Vec<i64> {
@@ -183,5 +176,5 @@ fn render_prints_both_orders_of_the_same_list() {
             .collect()
     };
     assert_eq!(order_in(&text[a..b]), vec![203, 205, 202, 201, 204, 206]);
-    assert_eq!(order_in(&text[b..]), vec![202, 201, 204, 206, 205, 203]);
+    assert_eq!(order_in(&text[b..]), vec![201, 204, 206, 205, 202, 203]);
 }

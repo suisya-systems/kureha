@@ -1,7 +1,7 @@
 //! `kureha`: read makiba's pending entries once and record new observations of them.
 //!
-//! `kureha order`: the same, then print the pending list by arrival and ranked by deadline and
-//! dependencies (the recording line goes to stderr).
+//! `kureha order`: the same, then print the pending list by arrival and ranked by what each
+//! entry unblocks (the recording line goes to stderr).
 //!
 //! `kureha bot`: run the Discord bot (the person's DM only, with stop).
 //!
