@@ -33,6 +33,41 @@ const MIGRATIONS: &[&str] = &[
         BEGIN SELECT RAISE(ABORT, 'event is append-only'); END;
     CREATE TRIGGER event_is_append_only_d BEFORE DELETE ON event
         BEGIN SELECT RAISE(ABORT, 'event is append-only'); END;",
+    // What the last good read showed: one row per entry, naming the observation of the version it
+    // showed. An entry that comes back after a `gone` is a new observation of the same version,
+    // told apart by `appearance` (how many times that version came back), so the database still
+    // refuses a second row for one (source_id, version, appearance). The rows present at the
+    // upgrade are the latest observation of each entry.
+    "CREATE TABLE observation_new (
+        id                 INTEGER PRIMARY KEY,
+        source_id          INTEGER NOT NULL,
+        version            TEXT NOT NULL,
+        part               TEXT NOT NULL,
+        task_id            TEXT,
+        project            TEXT,
+        recommended_answer TEXT,
+        stop_kind          TEXT,
+        asked_at           TEXT,
+        observed_at        TEXT NOT NULL,
+        appearance         INTEGER NOT NULL DEFAULT 0,
+        -- The observation the entry was present at, at another version, when this was recorded:
+        -- taking the record back puts the entry back to it. NULL: it was absent before.
+        prev_present       INTEGER,
+        UNIQUE (source_id, version, appearance)
+    );
+    INSERT INTO observation_new
+        (id, source_id, version, part, task_id, project, recommended_answer, stop_kind,
+         asked_at, observed_at)
+        SELECT id, source_id, version, part, task_id, project, recommended_answer, stop_kind,
+               asked_at, observed_at FROM observation;
+    DROP TABLE observation;
+    ALTER TABLE observation_new RENAME TO observation;
+    CREATE TABLE present (
+        source_id      INTEGER PRIMARY KEY,
+        observation_id INTEGER NOT NULL
+    );
+    INSERT INTO present (source_id, observation_id)
+        SELECT source_id, MAX(id) FROM observation GROUP BY source_id;",
 ];
 
 /// The kinds of event kureha writes.
@@ -45,6 +80,8 @@ pub mod kind {
     pub const SEND_FAILED: &str = "send_failed";
     pub const STOP: &str = "stop";
     pub const START: &str = "start";
+    /// An entry the last good read showed and this one does not: answered, or otherwise gone.
+    pub const GONE: &str = "gone";
     pub const BACKUP_WRITTEN: &str = "backup_written";
     pub const BACKUP_FAILED: &str = "backup_failed";
 }
@@ -225,18 +262,50 @@ pub fn record(
     let mut added = 0;
     {
         let mut insert = tx.prepare(
-            "INSERT OR IGNORE INTO observation
+            "INSERT INTO observation
              (source_id, version, part, task_id, project, recommended_answer, stop_kind,
-              asked_at, observed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+              asked_at, observed_at, prev_present, appearance)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                     (SELECT COUNT(*) FROM observation WHERE source_id = ?1 AND version = ?2))",
         )?;
+        // What the last good read showed: the entry's id, its observation and that one's version.
+        let mut shown: std::collections::HashMap<i64, (i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT p.source_id, o.id, o.version FROM present p
+                 JOIN observation o ON o.id = p.observation_id",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let mut seen = std::collections::HashSet::new();
         for e in entries {
+            seen.insert(e.id);
+            let version = e.version();
+            if shown.get(&e.id).is_some_and(|(_, v)| *v == version) {
+                continue;
+            }
+            // An entry still present that goes back to a version it had is not a new
+            // observation: only a return after `gone` is.
+            if let Some(slot) = shown.get_mut(&e.id) {
+                let earlier: Option<i64> = tx.query_row(
+                    "SELECT MAX(id) FROM observation WHERE source_id = ?1 AND version = ?2",
+                    params![e.id, version],
+                    |r| r.get(0),
+                )?;
+                if let Some(obs) = earlier {
+                    tx.execute(
+                        "UPDATE present SET observation_id = ?2 WHERE source_id = ?1",
+                        params![e.id, obs],
+                    )?;
+                    *slot = (obs, version);
+                    continue;
+                }
+            }
             let asked_at = e
                 .age_s
                 .and_then(|s| observed_at.checked_sub(SignedDuration::from_secs(s)).ok())
                 .map(|t| t.to_string());
-            let version = e.version();
-            let new = insert.execute(params![
+            insert.execute(params![
                 e.id,
                 version,
                 e.part,
@@ -246,17 +315,41 @@ pub fn record(
                 e.stop_kind,
                 asked_at,
                 observed_at.to_string(),
+                shown.get(&e.id).map(|(obs, _)| *obs),
             ])?;
-            if new > 0 {
-                append(
-                    &tx,
-                    observed_at,
-                    kind::OBSERVATION_RECORDED,
-                    &format!("{}:{}", e.part, e.id),
-                    &format!("version {version}"),
-                )?;
-            }
-            added += new;
+            let obs = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT OR REPLACE INTO present (source_id, observation_id) VALUES (?1, ?2)",
+                params![e.id, obs],
+            )?;
+            shown.insert(e.id, (obs, version.clone()));
+            append(
+                &tx,
+                observed_at,
+                kind::OBSERVATION_RECORDED,
+                &format!("{}:{}", e.part, e.id),
+                &format!("version {version}"),
+            )?;
+            added += 1;
+        }
+        // An entry the last read showed and this one does not is gone, once: it leaves `present`.
+        let gone: Vec<(i64, String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT p.source_id, o.part, o.version FROM present p
+                 JOIN observation o ON o.id = p.observation_id ORDER BY p.source_id",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for (id, part, version) in gone.into_iter().filter(|(id, ..)| !seen.contains(id)) {
+            tx.execute("DELETE FROM present WHERE source_id = ?1", params![id])?;
+            append(
+                &tx,
+                observed_at,
+                kind::GONE,
+                &format!("{part}:{id}"),
+                &format!("version {version}"),
+            )?;
         }
     }
     tx.commit()?;
@@ -267,6 +360,21 @@ pub fn record(
 /// announcement could not be queued, so a later read sees those entries as new again.
 pub fn forget_at(conn: &Connection, observed_at: Timestamp) -> Result<usize, Error> {
     let tx = conn.unchecked_transaction()?;
+    // An entry that was present at another version when this read recorded it goes back to the
+    // observation it was present at, so it is still shown as present (and goes `gone` if the next
+    // read lacks it); one that was absent before (first seen, or returned after `gone`) is not.
+    tx.execute(
+        "UPDATE present SET observation_id =
+             (SELECT o.prev_present FROM observation o WHERE o.id = present.observation_id)
+         WHERE observation_id IN
+             (SELECT id FROM observation WHERE observed_at = ?1 AND prev_present IS NOT NULL)",
+        params![observed_at.to_string()],
+    )?;
+    tx.execute(
+        "DELETE FROM present WHERE observation_id IN
+         (SELECT id FROM observation WHERE observed_at = ?1)",
+        params![observed_at.to_string()],
+    )?;
     let n = tx.execute(
         "DELETE FROM observation WHERE observed_at = ?1",
         params![observed_at.to_string()],
