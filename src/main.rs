@@ -114,6 +114,7 @@ fn run_bot() -> Result<(), Error> {
     let conn = store::open(&db)?;
     let events = Arc::new(store::EventLog::open(&db)?);
     events.record(store::kind::START, "bot", "");
+    let events_for_backup = Arc::clone(&events);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -137,8 +138,14 @@ fn run_bot() -> Result<(), Error> {
                 .announce_loop(Arc::new(bot::MakibaSource), conn, Duration::from_secs(60))
                 .await
         });
+        let backup = tokio::spawn(kureha::backup::daily_loop(
+            db,
+            events_for_backup,
+            Duration::from_secs(600),
+        ));
         let result = bot::discord::run(token, bot).await;
         announce.abort();
+        backup.abort();
         result
     });
     // A `makiba screen model` read still running cannot be cancelled; do not wait for it.

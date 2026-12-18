@@ -4,7 +4,7 @@ use crate::Error;
 use crate::screen::{self, Pending};
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, params};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The migrations, in order; the database's `user_version` counts those applied.
 const MIGRATIONS: &[&str] = &[
@@ -45,6 +45,8 @@ pub mod kind {
     pub const SEND_FAILED: &str = "send_failed";
     pub const STOP: &str = "stop";
     pub const START: &str = "start";
+    pub const BACKUP_WRITTEN: &str = "backup_written";
+    pub const BACKUP_FAILED: &str = "backup_failed";
 }
 
 /// One line of the event log.
@@ -176,6 +178,22 @@ fn migrate(conn: &mut Connection) -> Result<(), Error> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if current > SCHEMA_VERSION {
         return Err(Error::Schema(current));
+    }
+    // A database with data in it gets a copy before its first pending migration; when the copy
+    // cannot be written no migration runs. A new database (version 0) has nothing to lose.
+    if current > 0
+        && current < SCHEMA_VERSION
+        && let Some(db) = conn.path().filter(|p| !p.is_empty()).map(PathBuf::from)
+    {
+        crate::backup::copy(conn, &crate::backup::before_path(&db, SCHEMA_VERSION)).map_err(
+            |e| match e {
+                Error::Backup(why) => Error::Backup(format!(
+                    "could not back up the database before migrating it from schema version \
+                     {current} to {SCHEMA_VERSION}, so no migration was run: {why}"
+                )),
+                other => other,
+            },
+        )?;
     }
     for (done, sql) in MIGRATIONS.iter().enumerate() {
         let version = done as i64 + 1;
