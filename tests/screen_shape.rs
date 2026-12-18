@@ -92,3 +92,99 @@ fn every_screen_fixture_carries_its_capture_line_and_the_wrapper() {
     }
     assert!(seen >= 1);
 }
+
+/// Fields `src/screen.rs` reads that no real capture carries yet: they exist only in fixtures
+/// whose `_captured` line says "set by hand". Each names the work that will make it real.
+const ONLY_IN_HAND_SET_FIXTURES: &[(&str, &str)] = &[(
+    "hand_merges",
+    // makiba sends it only when it has something to say. The Issue is the follow-up "Capture a
+    // real `makiba screen model` with a hand merge pending"; its number goes here once filed.
+    "follow-up: capture a real output with a hand merge pending",
+)];
+
+/// Every field name `src/screen.rs` reads: the fields of its serde structs and each literal key
+/// given to `.get("...")`.
+fn fields_read() -> std::collections::BTreeSet<String> {
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/screen.rs"))
+        .unwrap();
+    let mut out = std::collections::BTreeSet::new();
+    for name in ["Output", "Model", "Answers", "Entry"] {
+        let head = format!("struct {name} {{");
+        let at = src
+            .find(&head)
+            .unwrap_or_else(|| panic!("no struct {name}"));
+        let body = &src[at + head.len()..];
+        let body = &body[..body.find("\n}").unwrap()];
+        for line in body.lines() {
+            let line = line.trim();
+            if line.starts_with("//") || line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            let field = line
+                .split(':')
+                .next()
+                .unwrap()
+                .trim()
+                .trim_start_matches("r#");
+            out.insert(field.to_string());
+        }
+    }
+    for part in src.split(".get(\"").skip(1) {
+        out.insert(part.split('"').next().unwrap().to_string());
+    }
+    out
+}
+
+fn keys_of(value: &serde_json::Value, into: &mut std::collections::BTreeSet<String>) {
+    match value {
+        serde_json::Value::Object(o) => {
+            for (k, v) in o {
+                into.insert(k.clone());
+                keys_of(v, into);
+            }
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|v| keys_of(v, into)),
+        _ => {}
+    }
+}
+
+#[test]
+fn every_field_read_is_in_a_real_capture() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let (mut real, mut by_hand) = (Default::default(), Default::default());
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let hand = value
+            .get("_captured")
+            .and_then(|v| v.as_str())
+            .is_some_and(|l| l.contains("set by hand"));
+        keys_of(&value, if hand { &mut by_hand } else { &mut real });
+    }
+    let read = fields_read();
+    // The reader must be seen to find fields at all.
+    assert!(
+        read.contains("task_id") && read.contains("reason"),
+        "{read:?}"
+    );
+    let missing: Vec<&String> = read
+        .iter()
+        .filter(|f| !real.contains(*f) && !ONLY_IN_HAND_SET_FIXTURES.iter().any(|(a, _)| a == f))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "read by src/screen.rs but in no real capture (and not in the allow-list): {missing:?}"
+    );
+    for (field, issue) in ONLY_IN_HAND_SET_FIXTURES {
+        assert!(
+            !real.contains(*field),
+            "{field} is in a real capture: drop it from the allow-list"
+        );
+        assert!(by_hand.contains(*field), "{field} is in no fixture at all");
+        assert!(!issue.is_empty(), "{field} names no Issue");
+    }
+}
