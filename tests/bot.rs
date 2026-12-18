@@ -218,20 +218,109 @@ async fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+const PROBE_MODE: &str = "KUREHA_TEST_PROBE_MODE";
+const PROBE_BEGIN: &str = "<<probe";
+const PROBE_END: &str = "probe>>";
+
+/// Runs `model_child_probe` in a fresh process of this test binary, so the bot's variables
+/// are that process's own environment and this process's environment is never written.
+/// `tmp` is the probe's temp folder, which the model child's folder is made under.
+fn run_probe(mode: &str, tmp: &std::path::Path) -> String {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "model_child_probe", "--nocapture"])
+        .args(["--test-threads", "1"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("TMPDIR", tmp)
+        .env("KUREHA_DB", "/secret/db")
+        .env("KUREHA_ONLY_HERE_TOKEN_FILE", "/secret/token")
+        .env(PROBE_MODE, mode)
+        .output()
+        .expect("run the probe process");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "probe {mode} failed: {stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (_, rest) = stdout.split_once(PROBE_BEGIN).expect("probe output");
+    let (body, _) = rest.split_once(PROBE_END).expect("probe output end");
+    body.to_string()
+}
+
+fn fresh_tmp(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("kureha-probe-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    dir
+}
+
+fn entries(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect()
+}
+
+/// Only the body of the two tests below: it runs in a process of its own, given its variables
+/// by its parent, and is skipped in a normal run.
 #[tokio::test]
-async fn child_sees_no_kureha_variable_and_an_empty_folder() {
-    // SAFETY: the variable is unique to this test; no other test reads it.
-    unsafe {
-        std::env::set_var("KUREHA_DB", "/secret/db");
-        std::env::set_var("KUREHA_ONLY_HERE_TOKEN_FILE", "/secret/token");
-    }
+#[ignore = "run by the tests that start it in a process of its own"]
+async fn model_child_probe() {
+    let Ok(mode) = std::env::var(PROBE_MODE) else {
+        return;
+    };
     let children = Arc::new(Children::new());
-    let model = ChildModel::new(vec![
-        "sh".into(),
-        "-c".into(),
-        "env; echo ---; ls -A".into(),
-    ]);
-    let out = model.ask(&children, String::new()).await.unwrap();
+    let tmp = std::env::temp_dir();
+    let report = match mode.as_str() {
+        "env" => {
+            let model = ChildModel::new(vec![
+                "sh".into(),
+                "-c".into(),
+                "env; echo ---; ls -A".into(),
+            ]);
+            model.ask(&children, String::new()).await.unwrap()
+        }
+        "stop" => {
+            let model = Arc::new(ChildModel::new(vec!["sleep".into(), "600".into()]));
+            let (c, m) = (children.clone(), model.clone());
+            let call = tokio::spawn(async move { m.ask(&c, String::new()).await });
+            wait_for("the model child", || children.pids().first().copied()).await;
+            assert_eq!(
+                entries(&tmp).len(),
+                1,
+                "the model child's folder exists while it runs"
+            );
+            let stopped = children.stop_all(Duration::from_secs(8)).await;
+            assert_eq!(stopped.left, 0);
+            assert!(matches!(call.await.unwrap(), Err(ModelError::Stopped)));
+            String::new()
+        }
+        other => panic!("unknown probe mode {other}"),
+    };
+    // The folder goes when the runner ends, just after the child is reaped.
+    wait_for("the model child's folder to go", || {
+        entries(&tmp).is_empty().then_some(())
+    })
+    .await;
+    println!("{PROBE_BEGIN}{report}{PROBE_END}");
+}
+
+#[test]
+fn the_model_childs_folder_is_gone_after_a_stop() {
+    let tmp = fresh_tmp("stop");
+    run_probe("stop", &tmp);
+    assert!(entries(&tmp).is_empty(), "left: {:?}", entries(&tmp));
+    std::fs::remove_dir(&tmp).unwrap();
+}
+
+#[test]
+fn child_sees_no_kureha_variable_and_an_empty_folder() {
+    let tmp = fresh_tmp("env");
+    let out = run_probe("env", &tmp);
+    // A normal exit: its temp folder is gone.
+    assert!(entries(&tmp).is_empty(), "left: {:?}", entries(&tmp));
+    std::fs::remove_dir(&tmp).unwrap();
     let (env, ls) = out.split_once("---").expect("both listings");
     assert!(!env.contains("KUREHA"), "the child's environment: {env}");
     assert!(!env.contains("/secret"), "the child's environment: {env}");
