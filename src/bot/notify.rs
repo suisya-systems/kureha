@@ -103,26 +103,33 @@ impl<D: Discord, M: Model> Bot<D, M> {
         // The gate can still close between the check above and here; the queue refuses then, and
         // the record is taken back so that the entries are announced if kureha runs again.
         if new > 0 {
-            let mut written = Ok(());
+            // The queued event is written before the notice is published to the sender; when it
+            // cannot be written the notice is not queued and the record is taken back as well.
             let queued = self.inner.outbox.enqueue_notice(
                 channel,
                 message(&view, new),
                 store::notice_ref(at),
                 || {
-                    written = store::append(
+                    store::append(
                         conn,
                         Timestamp::now(),
                         store::kind::NOTICE_QUEUED,
                         &store::notice_ref(at),
                         &format!("{new} new observation(s), to channel {channel}"),
-                    );
+                    )
                 },
             );
-            if !queued {
-                store::forget_at(conn, at)?;
-                return Ok(0);
+            match queued {
+                Ok(true) => {}
+                Ok(false) => {
+                    store::forget_at(conn, at)?;
+                    return Ok(0);
+                }
+                Err(e) => {
+                    store::forget_at(conn, at)?;
+                    return Err(e);
+                }
             }
-            written?;
         }
         Ok(new)
     }

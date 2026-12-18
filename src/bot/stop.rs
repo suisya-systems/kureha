@@ -20,17 +20,19 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
         inner.log.line(&format!("defer failed: {e}"));
     }
 
+    let stopped = inner.children.stop_all(inner.config.stop_limit).await;
+    let cancelled = inner.outbox.cancel_all();
+    for work in inner.work.lock().unwrap().drain(..) {
+        work.abort();
+    }
+
+    // Written only after everything is stopped, so a slow or contended log cannot delay a stop.
     if let Some(events) = &inner.events {
         let how = match &origin {
             Origin::Channel(_) => "stop word",
             Origin::Interaction(_) => "stop button",
         };
         events.record(kind::STOP, "bot", how);
-    }
-    let stopped = inner.children.stop_all(inner.config.stop_limit).await;
-    let cancelled = inner.outbox.cancel_all();
-    for work in inner.work.lock().unwrap().drain(..) {
-        work.abort();
     }
 
     // The aborted work cannot edit its note: no note keeps a stop button for work that is gone.

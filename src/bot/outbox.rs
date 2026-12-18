@@ -73,30 +73,31 @@ impl Outbox {
         true
     }
 
-    /// Queues a notice and runs `queued` while the queue is still locked, so that whatever it
-    /// writes comes before anything the sender writes about the same notice. Returns false,
-    /// dropping it and not running `queued`, when the gate is closed.
-    pub fn enqueue_notice(
+    /// Queues a notice after `queued` succeeded, with the queue locked, so that whatever it
+    /// writes comes before anything the sender writes about the same notice. Returns
+    /// `Ok(false)`, dropping it and not running `queued`, when the gate is closed; when `queued`
+    /// fails its error is returned and the notice is not queued.
+    pub fn enqueue_notice<E>(
         &self,
         channel: u64,
         msg: Outgoing,
         reference: String,
-        queued: impl FnOnce(),
-    ) -> bool {
+        queued: impl FnOnce() -> Result<(), E>,
+    ) -> Result<bool, E> {
         if !self.gate.is_open() {
-            return false;
+            return Ok(false);
         }
         let mut queue = self.queue.lock().unwrap();
+        queued()?;
         queue.push_back(Item {
             channel,
             msg,
             note: None,
             notice: Some(reference),
         });
-        queued();
         drop(queue);
         self.ready.notify_one();
-        true
+        Ok(true)
     }
 
     /// Queues a note whose buttons are to be removed when its work ends; `None`, dropping it,
