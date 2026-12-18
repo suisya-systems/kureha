@@ -50,6 +50,9 @@ const MIGRATIONS: &[&str] = &[
         asked_at           TEXT,
         observed_at        TEXT NOT NULL,
         appearance         INTEGER NOT NULL DEFAULT 0,
+        -- 1 when the entry was present, at another version, when this was recorded: taking the
+        -- record back puts the entry back to that version; otherwise it was absent before.
+        from_present       INTEGER NOT NULL DEFAULT 0,
         UNIQUE (source_id, version, appearance)
     );
     INSERT INTO observation_new
@@ -261,8 +264,8 @@ pub fn record(
         let mut insert = tx.prepare(
             "INSERT INTO observation
              (source_id, version, part, task_id, project, recommended_answer, stop_kind,
-              asked_at, observed_at, appearance)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+              asked_at, observed_at, from_present, appearance)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                      (SELECT COUNT(*) FROM observation WHERE source_id = ?1 AND version = ?2))",
         )?;
         // What the last good read showed: the entry's id, and the version it showed.
@@ -312,6 +315,7 @@ pub fn record(
                 e.stop_kind,
                 asked_at,
                 observed_at.to_string(),
+                shown.contains_key(&e.id),
             ])?;
             tx.execute(
                 "INSERT OR REPLACE INTO present (source_id, observation_id) VALUES (?1, ?2)",
@@ -355,15 +359,16 @@ pub fn record(
 /// announcement could not be queued, so a later read sees those entries as new again.
 pub fn forget_at(conn: &Connection, observed_at: Timestamp) -> Result<usize, Error> {
     let tx = conn.unchecked_transaction()?;
-    // An entry that an earlier read recorded goes back to that observation, so it is still shown
-    // as present (and goes `gone` if the next read lacks it); one this read first recorded has
-    // none to go back to and is not present.
+    // An entry that was present at another version when this read recorded it goes back to its
+    // earlier observation, so it is still shown as present (and goes `gone` if the next read
+    // lacks it); one that was absent before (first seen, or returned after `gone`) is not present.
     tx.execute(
         "UPDATE present SET observation_id = COALESCE(
              (SELECT MAX(o.id) FROM observation o
               WHERE o.source_id = present.source_id AND o.observed_at <> ?1),
              observation_id)
-         WHERE observation_id IN (SELECT id FROM observation WHERE observed_at = ?1)",
+         WHERE observation_id IN
+             (SELECT id FROM observation WHERE observed_at = ?1 AND from_present = 1)",
         params![observed_at.to_string()],
     )?;
     tx.execute(

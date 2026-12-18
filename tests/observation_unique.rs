@@ -70,6 +70,34 @@ fn a_taken_back_record_leaves_the_entry_present_at_its_earlier_version() {
 }
 
 #[test]
+fn a_taken_back_return_is_observed_again_by_the_next_read() {
+    let path = fresh_db("unique_forget_return");
+    let mut conn = store::open(&path).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(V1).unwrap();
+    v["model"]["answers"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|e| e["id"] != 102);
+    store::import(&mut conn, V1, at("2026-12-17T09:00:00Z")).unwrap();
+    store::import(&mut conn, &v.to_string(), at("2026-12-17T09:05:00Z")).unwrap();
+    // 102 returns at the same version; its notice could not be queued, so the record goes back.
+    let t = at("2026-12-17T09:10:00Z");
+    assert_eq!(store::import(&mut conn, V1, t).unwrap(), 1);
+    store::forget_at(&conn, t).unwrap();
+    // The next unchanged read observes the return again, and no second `gone` is written.
+    assert_eq!(
+        store::import(&mut conn, V1, at("2026-12-17T09:15:00Z")).unwrap(),
+        1
+    );
+    let gone = store::events(&conn, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "gone")
+        .count();
+    assert_eq!(gone, 1);
+}
+
+#[test]
 fn the_database_refuses_a_duplicate_observation() {
     let path = fresh_db("unique_direct");
     let mut conn = store::open(&path).unwrap();
