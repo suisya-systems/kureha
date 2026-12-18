@@ -355,6 +355,17 @@ pub fn record(
 /// announcement could not be queued, so a later read sees those entries as new again.
 pub fn forget_at(conn: &Connection, observed_at: Timestamp) -> Result<usize, Error> {
     let tx = conn.unchecked_transaction()?;
+    // An entry that an earlier read recorded goes back to that observation, so it is still shown
+    // as present (and goes `gone` if the next read lacks it); one this read first recorded has
+    // none to go back to and is not present.
+    tx.execute(
+        "UPDATE present SET observation_id = COALESCE(
+             (SELECT MAX(o.id) FROM observation o
+              WHERE o.source_id = present.source_id AND o.observed_at <> ?1),
+             observation_id)
+         WHERE observation_id IN (SELECT id FROM observation WHERE observed_at = ?1)",
+        params![observed_at.to_string()],
+    )?;
     tx.execute(
         "DELETE FROM present WHERE observation_id IN
          (SELECT id FROM observation WHERE observed_at = ?1)",

@@ -8,6 +8,7 @@ use rusqlite::Connection;
 use std::path::PathBuf;
 
 const V1: &str = include_str!("fixtures/screen_model_v1.json");
+const V2: &str = include_str!("fixtures/screen_model_v2.json");
 
 fn fresh_db(name: &str) -> PathBuf {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.db"));
@@ -34,6 +35,38 @@ fn the_same_entry_read_twice_while_present_makes_one_row() {
         0
     );
     assert_eq!(store::observations(&conn).unwrap().len(), 3);
+}
+
+#[test]
+fn a_taken_back_record_leaves_the_entry_present_at_its_earlier_version() {
+    let path = fresh_db("unique_forget");
+    let mut conn = store::open(&path).unwrap();
+    let t1 = at("2026-12-17T09:05:00Z");
+    store::import(&mut conn, V1, at("2026-12-17T09:00:00Z")).unwrap();
+    let v1_102 = store::observations(&conn)
+        .unwrap()
+        .into_iter()
+        .find(|o| o.source_id == 102)
+        .unwrap()
+        .version;
+    // 102 changes version at t1, then that record is taken back (its notice was not queued).
+    assert_eq!(store::import(&mut conn, V2, t1).unwrap(), 2);
+    store::forget_at(&conn, t1).unwrap();
+    // A good read without 102 and 104: 102 is gone at the version it was last recorded at.
+    let mut v: serde_json::Value = serde_json::from_str(V1).unwrap();
+    v["model"]["answers"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|e| e["id"] != 102);
+    store::import(&mut conn, &v.to_string(), at("2026-12-17T09:10:00Z")).unwrap();
+    let gone: Vec<_> = store::events(&conn, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "gone")
+        .collect();
+    assert_eq!(gone.len(), 1);
+    assert_eq!(gone[0].reference, "answer:102");
+    assert_eq!(gone[0].detail, format!("version {v1_102}"));
 }
 
 #[test]
