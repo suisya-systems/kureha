@@ -93,6 +93,18 @@ pub fn model_argv() -> Result<Vec<String>, Error> {
     Ok(argv)
 }
 
+/// The day's cap of model calls, from `KUREHA_DAILY_CAP` (a whole number; default 200).
+pub fn daily_cap() -> Result<u32, Error> {
+    match var("KUREHA_DAILY_CAP") {
+        None => Ok(super::cap::DEFAULT_DAILY_CAP),
+        Some(raw) => raw
+            .to_string_lossy()
+            .trim()
+            .parse()
+            .map_err(|_| Error::Config("KUREHA_DAILY_CAP is not a whole number".into())),
+    }
+}
+
 fn var(k: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(k).filter(|v| !v.is_empty())
 }

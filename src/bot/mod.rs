@@ -5,6 +5,7 @@
 //! This module is the transport-free core, driven by [`Incoming`] values and talking to Discord
 //! through the [`Discord`] trait; [`discord`] adapts it to serenity.
 
+mod cap;
 pub mod config;
 pub mod discord;
 mod event;
@@ -22,7 +23,7 @@ pub use model::{ChildModel, Children, Model, ModelError, Stopped};
 pub use notify::{MakibaSource, Source, message as pending_message};
 pub use outbox::Outbox;
 
-use crate::store::EventLog;
+use crate::store::{self, EventLog};
 use text::{Text, is_stop_word};
 
 use std::future::Future;
@@ -130,9 +131,62 @@ struct Inner<D, M> {
     dm: Mutex<Option<u64>>,
     /// Where the notice sends, failures and stops are written down, when kureha keeps a log.
     events: Option<Arc<EventLog>>,
+    /// The day's cap of model calls and how many were taken today.
+    cap: Mutex<cap::DailyCap>,
+}
+
+impl<D: Discord, M: Model> Inner<D, M> {
+    /// Every model call goes through here: past the day's cap no child is started, and each
+    /// call is written to the event log with its duration. `what` says what it is for.
+    async fn ask_model(
+        &self,
+        what: &'static str,
+        prompt: String,
+        deadline: Option<Duration>,
+    ) -> Result<String, ModelError> {
+        if !self.children.is_open() {
+            return Err(ModelError::GateClosed);
+        }
+        let cap = {
+            let mut cap = self.cap.lock().unwrap();
+            if cap.take(cap::today()) {
+                None
+            } else {
+                Some(cap.limit())
+            }
+        };
+        if let Some(limit) = cap {
+            if let Some(events) = &self.events {
+                events.record(
+                    store::kind::MODEL_CAP_REACHED,
+                    what,
+                    &format!("cap={limit}"),
+                );
+            }
+            return Err(ModelError::CapReached(limit));
+        }
+        let mut record = cap::CallRecord::start(self.events.clone(), what);
+        let result = match deadline {
+            Some(d) => self.model.ask_within(&self.children, prompt, d).await,
+            None => self.model.ask(&self.children, prompt).await,
+        };
+        record.finish(match &result {
+            Ok(_) => "ok",
+            Err(ModelError::Failed(_)) => "failed",
+            Err(ModelError::TimedOut) => "timed_out",
+            Err(ModelError::Stopped) => "stopped",
+            Err(ModelError::GateClosed | ModelError::CapReached(_)) => "refused",
+        });
+        result
+    }
 }
 
 impl<D: Discord, M: Model> Bot<D, M> {
+    /// Sets the day's cap of model calls (default [`cap::DEFAULT_DAILY_CAP`]).
+    pub fn set_daily_cap(&self, cap: u32) {
+        self.inner.cap.lock().unwrap().set_limit(cap);
+    }
+
     /// Makes the bot and starts its outbox sender. Must be called inside a tokio runtime.
     pub fn new(config: Config, discord: Arc<D>, model: M, log: Arc<dyn Log>) -> Self {
         Self::build(config, discord, model, log, None)
@@ -156,6 +210,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
         log: Arc<dyn Log>,
         events: Option<Arc<EventLog>>,
     ) -> Self {
+        let mut daily = cap::DailyCap::new(cap::DEFAULT_DAILY_CAP);
+        if let Some(events) = &events {
+            daily.seed(cap::today(), cap::calls_today(events));
+        }
         let children = Arc::new(Children::new());
         let outbox = Arc::new(Outbox::new(children.clone()));
         outbox::spawn_sender(outbox.clone(), discord.clone(), log.clone(), events.clone());
@@ -170,6 +228,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 work: Mutex::new(Vec::new()),
                 dm: Mutex::new(None),
                 events,
+                cap: Mutex::new(daily),
             }),
         }
     }
@@ -235,7 +294,7 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
         send_direct(&inner, channel, Outgoing::fixed(Text::Closed)).await;
         return;
     }
-    let ask = inner.model.ask(&inner.children, text);
+    let ask = inner.ask_model("dm", text, None);
     tokio::pin!(ask);
     let mut note = None;
     let result = tokio::select! {
@@ -257,6 +316,12 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
             Text::NoteStopped
         }
         Err(ModelError::Stopped) => Text::NoteStopped,
+        Err(ModelError::CapReached(cap)) => {
+            inner
+                .outbox
+                .enqueue(channel, Outgoing::fixed(Text::CapReached { cap }));
+            Text::NoteFailed
+        }
         Err(ModelError::TimedOut) => {
             // No deadline is set on this call; it is told the same as a failure.
             inner.log.line("model timed out");

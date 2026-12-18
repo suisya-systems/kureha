@@ -14,7 +14,8 @@
 //! The database is `$KUREHA_DB` when set, else `$XDG_STATE_HOME/kureha/kureha.db`, else
 //! `$HOME/.local/state/kureha/kureha.db`.
 //!
-//! The bot reads `KUREHA_PERSON_ID`, `KUREHA_MODEL` (a JSON array) and the token file
+//! The bot reads `KUREHA_DAILY_CAP` (model calls a day, default 200), `KUREHA_PERSON_ID`,
+//! `KUREHA_MODEL` (a JSON array) and the token file
 //! (`KUREHA_DISCORD_TOKEN_FILE`, else `$XDG_CONFIG_HOME/kureha/discord-token`, which must be
 //! readable by its owner alone).
 
@@ -107,6 +108,7 @@ fn run_bot() -> Result<(), Error> {
     let person = bot::config::person_id()?;
     let argv = bot::config::model_argv()?;
     let token = bot::config::read_token(&bot::config::token_path()?)?;
+    let daily_cap = bot::config::daily_cap()?;
     let db = db_path()?;
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir)?;
@@ -132,6 +134,7 @@ fn run_bot() -> Result<(), Error> {
             Arc::new(StderrLog),
             events,
         );
+        bot.set_daily_cap(daily_cap);
         let announcer = bot.clone();
         let announce = tokio::spawn(async move {
             announcer

@@ -84,6 +84,10 @@ pub mod kind {
     pub const GONE: &str = "gone";
     pub const BACKUP_WRITTEN: &str = "backup_written";
     pub const BACKUP_FAILED: &str = "backup_failed";
+    /// One model call; its detail is `duration_ms=<n> outcome=<what>`, its ref what it was for.
+    pub const MODEL_CALL: &str = "model_call";
+    /// A model call refused because the day's cap was used up; no child was started.
+    pub const MODEL_CAP_REACHED: &str = "model_cap_reached";
 }
 
 /// One line of the event log.
@@ -163,6 +167,15 @@ impl EventLog {
         if let Err(e) = append(&conn, Timestamp::now(), kind, reference, detail) {
             eprintln!("kureha: could not write the {kind} event: {e}");
         }
+    }
+
+    /// How many events of `kind` were written at or after `since`; none when the log cannot be
+    /// read.
+    pub fn count_since(&self, kind: &str, since: Timestamp) -> u32 {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let n = events(&conn, Some(since))
+            .map_or(0, |all| all.iter().filter(|e| e.kind == kind).count());
+        u32::try_from(n).unwrap_or(u32::MAX)
     }
 }
 

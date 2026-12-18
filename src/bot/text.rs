@@ -47,6 +47,10 @@ const TABLE: &[Entry] = &[
         "モデルの処理に失敗しました。詳細は kureha のログにあります。",
     ),
     e(
+        "cap_reached",
+        "今日のモデル呼び出しの上限（{cap}回）に達したため、回答できません。上限は明日の0時（この端末のローカル時刻）にリセットされます。",
+    ),
+    e(
         "pending_head",
         "makiba に新しい保留が{new}件あります。現在の保留を、決めると進められる作業の多さの順に並べました：",
     ),
@@ -146,6 +150,10 @@ pub enum Text {
     NoteStopped,
     /// The reply when the model failed; the reason goes to the log, not here.
     ModelFailed,
+    /// The reply when the day's cap of model calls is used up.
+    CapReached {
+        cap: u32,
+    },
     PendingHead {
         new: usize,
     },
@@ -184,6 +192,7 @@ impl Text {
             Text::NoteFailed => "note_failed",
             Text::NoteStopped => "note_stopped",
             Text::ModelFailed => "model_failed",
+            Text::CapReached { .. } => "cap_reached",
             Text::PendingHead { .. } => "pending_head",
             Text::PendingHeadUnordered { .. } => "pending_head_unordered",
             Text::PendingHeadCounted { .. } => "pending_head_counted",
@@ -218,6 +227,7 @@ impl Text {
                 vec![("new", new.to_string()), ("total", total.to_string())]
             }
             Text::PendingMore { n } => vec![("n", n.to_string())],
+            Text::CapReached { cap } => vec![("cap", cap.to_string())],
             Text::Working => vec![("stop_words", stop_words_quoted())],
             _ => Vec::new(),
         }

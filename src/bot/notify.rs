@@ -158,10 +158,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
             return BTreeMap::new();
         };
         // The deadline ends the model's child too, not only this wait.
-        let ask =
-            self.inner
-                .model
-                .ask_within(&self.inner.children, handed.prompt.clone(), why::LIMIT);
+        let ask = self
+            .inner
+            .ask_model("why_now", handed.prompt.clone(), Some(why::LIMIT));
         let answer = match ask.await {
             Ok(answer) => answer,
             Err(ModelError::Failed(reason)) => {
@@ -170,7 +169,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     .line(&format!("why now: model failed: {reason}"));
                 return BTreeMap::new();
             }
-            Err(ModelError::GateClosed | ModelError::Stopped) => return BTreeMap::new(),
+            // Past the day's cap the "why now" is left out without a word to the person.
+            Err(ModelError::GateClosed | ModelError::Stopped | ModelError::CapReached(_)) => {
+                return BTreeMap::new();
+            }
             Err(ModelError::TimedOut) => {
                 self.inner.log.line("why now: the model passed its limit");
                 return BTreeMap::new();
