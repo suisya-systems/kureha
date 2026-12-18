@@ -165,6 +165,10 @@ impl<D: Discord, M: Model> Inner<D, M> {
             }
             return Err(ModelError::CapReached(limit));
         }
+        // Written down before the child starts, so a kill and a restart cannot hand the call back.
+        if let Some(events) = &self.events {
+            events.reserve_call(jiff::Timestamp::now());
+        }
         let mut record = cap::CallRecord::start(self.events.clone(), what);
         let result = match deadline {
             Some(d) => self.model.ask_within(&self.children, prompt, d).await,

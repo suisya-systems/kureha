@@ -68,6 +68,11 @@ const MIGRATIONS: &[&str] = &[
     );
     INSERT INTO present (source_id, observation_id)
         SELECT source_id, MAX(id) FROM observation GROUP BY source_id;",
+    // Each model call, written down before it starts: what the day's cap counts.
+    "CREATE TABLE model_start (
+        id INTEGER PRIMARY KEY,
+        at TEXT NOT NULL
+    );",
 ];
 
 /// The kinds of event kureha writes.
@@ -169,22 +174,31 @@ impl EventLog {
         }
     }
 
-    /// How many events of `kind` began at or after `since`; none when the log cannot be read.
-    /// An event began when its detail's `started=<time>` says, else when it was written.
-    pub fn count_since(&self, kind: &str, since: Timestamp) -> u32 {
+    /// Writes down, before a model call starts, that it is about to: this is what the day's cap
+    /// counts, so a call killed with the program is still counted after a restart. A failed
+    /// write goes to stderr and the call goes on.
+    pub fn reserve_call(&self, at: Timestamp) {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        let began = |e: &Event| {
-            e.detail
-                .split_whitespace()
-                .find_map(|w| w.strip_prefix("started="))
-                .and_then(|t| t.parse::<Timestamp>().ok())
-                .unwrap_or(e.at)
-        };
-        let n = events(&conn, Some(since)).map_or(0, |all| {
-            all.iter()
-                .filter(|e| e.kind == kind && began(e) >= since)
-                .count()
-        });
+        if let Err(e) = conn.execute(
+            "INSERT INTO model_start (at) VALUES (?1)",
+            params![at.to_string()],
+        ) {
+            eprintln!("kureha: could not write down a model call: {e}");
+        }
+    }
+
+    /// How many model calls were written down at or after `since`; none when they cannot be
+    /// read.
+    pub fn calls_since(&self, since: Timestamp) -> u32 {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let times: Vec<String> = conn
+            .prepare("SELECT at FROM model_start")
+            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+            .unwrap_or_default();
+        let n = times
+            .iter()
+            .filter(|t| t.parse::<Timestamp>().is_ok_and(|t| t >= since))
+            .count();
         u32::try_from(n).unwrap_or(u32::MAX)
     }
 }

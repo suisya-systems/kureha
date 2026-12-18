@@ -5,9 +5,10 @@
 //!
 //! A day is the local calendar day. A call is counted when it is about to start, so calls in
 //! flight together cannot pass the cap; the cap is held by the program, never by the model.
-//! The count survives a restart through the events, each of which says when its call began, so
-//! a call over midnight counts on the day it began. A call still running when the program is
-//! killed leaves no event and is not counted after the restart.
+//! The count survives a restart: each call is written down (`EventLog::reserve_call`) before
+//! its child starts, so a call killed with the program still counts, and a call over midnight
+//! counts on the day it began. The `model_call` event, with the duration, is written when the
+//! call ends.
 
 use crate::store::{self, EventLog};
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
@@ -77,7 +78,7 @@ pub fn day_start() -> Timestamp {
 
 /// How many model calls the log holds since the local day began.
 pub fn calls_today(events: &EventLog) -> u32 {
-    events.count_since(store::kind::MODEL_CALL, day_start())
+    events.calls_since(day_start())
 }
 
 /// Writes the call's event when dropped, so a call whose task stop aborts is written too.
@@ -85,8 +86,6 @@ pub struct CallRecord {
     events: Option<Arc<EventLog>>,
     what: &'static str,
     start: Instant,
-    /// When the call began: it counts against that day, whenever it ends.
-    started_at: Timestamp,
     outcome: &'static str,
 }
 
@@ -96,7 +95,6 @@ impl CallRecord {
             events,
             what,
             start: Instant::now(),
-            started_at: Timestamp::now(),
             outcome: "dropped",
         }
     }
@@ -113,8 +111,7 @@ impl Drop for CallRecord {
                 store::kind::MODEL_CALL,
                 self.what,
                 &format!(
-                    "started={} duration_ms={} outcome={}",
-                    self.started_at,
+                    "duration_ms={} outcome={}",
                     self.start.elapsed().as_millis(),
                     self.outcome
                 ),
@@ -140,26 +137,24 @@ mod tests {
     }
 
     #[test]
-    fn a_call_that_began_before_the_day_is_not_counted_after_a_restart() {
+    fn a_call_killed_before_it_ended_still_counts_after_a_restart_and_one_from_yesterday_does_not()
+    {
         let dir = std::env::temp_dir().join(format!("kureha-cap-unit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
-        let log = EventLog::open(&dir.join("k.db")).unwrap();
+        let path = dir.join("k.db");
         let start = day_start();
-        let before: Timestamp = Timestamp::from_second(start.as_second() - 60).unwrap();
-        let kind = store::kind::MODEL_CALL;
-        // Written now, but begun a minute before the day: yesterday's call.
-        log.record(
-            kind,
-            "dm",
-            &format!("started={before} duration_ms=90000 outcome=ok"),
-        );
-        log.record(
-            kind,
-            "dm",
-            &format!("started={start} duration_ms=5 outcome=ok"),
-        );
-        assert_eq!(log.count_since(kind, start), 1);
+        {
+            let log = EventLog::open(&path).unwrap();
+            log.reserve_call(Timestamp::from_second(start.as_second() - 60).unwrap());
+            // Reserved, and the program is killed: no `model_call` event is ever written.
+            log.reserve_call(Timestamp::now());
+        }
+        let restarted = EventLog::open(&path).unwrap();
+        assert_eq!(calls_today(&restarted), 1);
+        let mut cap = DailyCap::new(1);
+        cap.seed(today(), calls_today(&restarted));
+        assert!(!cap.take(today()), "the killed call used the cap");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
