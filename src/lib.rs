@@ -9,6 +9,7 @@ pub mod bot;
 pub mod doctor;
 pub mod error;
 pub mod order;
+pub mod proposal;
 pub mod screen;
 pub mod store;
 
