@@ -166,8 +166,11 @@ impl<D: Discord, M: Model> Inner<D, M> {
             return Err(ModelError::CapReached(limit));
         }
         // Written down before the child starts, so a kill and a restart cannot hand the call back.
-        if let Some(events) = &self.events {
-            events.reserve_call(jiff::Timestamp::now());
+        // When it cannot be written down, no child starts: the count would not hold.
+        if let Some(events) = &self.events
+            && let Err(e) = events.reserve_call(jiff::Timestamp::now())
+        {
+            return Err(ModelError::Failed(format!("could not count the call: {e}")));
         }
         let mut record = cap::CallRecord::start(self.events.clone(), what);
         let result = match deadline {

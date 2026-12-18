@@ -175,31 +175,31 @@ impl EventLog {
     }
 
     /// Writes down, before a model call starts, that it is about to: this is what the day's cap
-    /// counts, so a call killed with the program is still counted after a restart. A failed
-    /// write goes to stderr and the call goes on.
-    pub fn reserve_call(&self, at: Timestamp) {
+    /// counts, so a call killed with the program is still counted after a restart. The caller
+    /// starts no call when this fails.
+    pub fn reserve_call(&self, at: Timestamp) -> Result<(), Error> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        if let Err(e) = conn.execute(
+        conn.execute(
             "INSERT INTO model_start (at) VALUES (?1)",
             params![at.to_string()],
-        ) {
-            eprintln!("kureha: could not write down a model call: {e}");
-        }
+        )?;
+        Ok(())
     }
 
-    /// How many model calls were written down at or after `since`; none when they cannot be
-    /// read.
-    pub fn calls_since(&self, since: Timestamp) -> u32 {
+    /// How many model calls were written down at or after `since`.
+    pub fn calls_since(&self, since: Timestamp) -> Result<u32, Error> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let times: Vec<String> = conn
-            .prepare("SELECT at FROM model_start")
-            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
-            .unwrap_or_default();
-        let n = times
-            .iter()
-            .filter(|t| t.parse::<Timestamp>().is_ok_and(|t| t >= since))
-            .count();
-        u32::try_from(n).unwrap_or(u32::MAX)
+            .prepare("SELECT at FROM model_start")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut n: u32 = 0;
+        for t in &times {
+            if parse_time(t)? >= since {
+                n = n.saturating_add(1);
+            }
+        }
+        Ok(n)
     }
 }
 

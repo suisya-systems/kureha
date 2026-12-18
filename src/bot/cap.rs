@@ -76,9 +76,13 @@ pub fn day_start() -> Timestamp {
         .unwrap_or(now)
 }
 
-/// How many model calls the log holds since the local day began.
+/// How many model calls were written down since the local day began. When they cannot be read
+/// the answer is "all of them", so no call starts on a count that is not known.
 pub fn calls_today(events: &EventLog) -> u32 {
-    events.calls_since(day_start())
+    events.calls_since(day_start()).unwrap_or_else(|e| {
+        eprintln!("kureha: could not count today's model calls, so none will start: {e}");
+        u32::MAX
+    })
 }
 
 /// Writes the call's event when dropped, so a call whose task stop aborts is written too.
@@ -146,9 +150,10 @@ mod tests {
         let start = day_start();
         {
             let log = EventLog::open(&path).unwrap();
-            log.reserve_call(Timestamp::from_second(start.as_second() - 60).unwrap());
+            let yesterday = Timestamp::from_second(start.as_second() - 60).unwrap();
+            log.reserve_call(yesterday).unwrap();
             // Reserved, and the program is killed: no `model_call` event is ever written.
-            log.reserve_call(Timestamp::now());
+            log.reserve_call(Timestamp::now()).unwrap();
         }
         let restarted = EventLog::open(&path).unwrap();
         assert_eq!(calls_today(&restarted), 1);
