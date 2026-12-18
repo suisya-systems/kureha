@@ -11,6 +11,7 @@ pub mod config;
 pub mod discord;
 mod event;
 mod filter;
+mod health;
 mod model;
 mod notify;
 mod outbox;
@@ -141,6 +142,8 @@ struct Inner<D, M> {
     /// What the stops dropped since the gate closed, for a bot without an event log (one with
     /// a log keeps this in its gate row).
     dropped: Mutex<store::Dropped>,
+    /// Whether each source of pending entries can be read, and whether the person was told.
+    health: Mutex<health::Health>,
 }
 
 impl<D: Discord, M: Model> Inner<D, M> {
@@ -200,6 +203,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
     /// Sets the day's cap of model calls (default [`cap::DEFAULT_DAILY_CAP`]).
     pub fn set_daily_cap(&self, cap: u32) {
         self.inner.cap.lock().unwrap().set_limit(cap);
+    }
+
+    /// Sets how long a source may stay unreadable before the person is told (default 10
+    /// minutes).
+    pub fn set_unreadable_limit(&self, limit: Duration) {
+        self.inner.health.lock().unwrap().set_limit(limit);
     }
 
     /// Makes the bot and starts its outbox sender. Must be called inside a tokio runtime.
@@ -262,6 +271,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 cap: Mutex::new(daily),
                 gate_op: tokio::sync::Mutex::new(()),
                 dropped: Mutex::new(store::Dropped::default()),
+                health: Mutex::new(health::Health::new()),
             }),
         }
     }

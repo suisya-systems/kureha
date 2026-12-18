@@ -72,6 +72,14 @@ const TABLE: &[Entry] = &[
         "今日のモデル呼び出しの上限（{cap}回）に達したため、回答できません。上限は明日の0時（この端末のローカル時刻）にリセットされます。",
     ),
     e(
+        "source_unreadable",
+        "makiba を{minutes}分以上読めていません。保留が増えていても気づけない状態です。kureha が受け取ったエラー：{error}",
+    ),
+    e(
+        "source_recovered",
+        "makiba をまた読めるようになりました。現在の保留は{pending}件です。",
+    ),
+    e(
         "pending_head",
         "makiba に新しい保留が{new}件あります。現在の保留を、決めると進められる作業の多さの順に並べました：",
     ),
@@ -217,6 +225,16 @@ pub enum Text {
     CapReached {
         cap: u32,
     },
+    /// Sent once when a source has been unreadable for `minutes` minutes; `error` is the text
+    /// kureha got.
+    SourceUnreadable {
+        minutes: u64,
+        error: String,
+    },
+    /// Sent once when a source that was reported unreadable reads again.
+    SourceRecovered {
+        pending: usize,
+    },
     PendingHead {
         new: usize,
     },
@@ -262,6 +280,8 @@ impl Text {
             Text::NoteStopped => "note_stopped",
             Text::ModelFailed => "model_failed",
             Text::CapReached { .. } => "cap_reached",
+            Text::SourceUnreadable { .. } => "source_unreadable",
+            Text::SourceRecovered { .. } => "source_recovered",
             Text::PendingHead { .. } => "pending_head",
             Text::PendingHeadUnordered { .. } => "pending_head_unordered",
             Text::PendingHeadCounted { .. } => "pending_head_counted",
@@ -319,6 +339,10 @@ impl Text {
             }
             Text::PendingMore { n } | Text::StopDropUnsaved { n } => vec![("n", n.to_string())],
             Text::CapReached { cap } => vec![("cap", cap.to_string())],
+            Text::SourceUnreadable { minutes, error } => {
+                vec![("minutes", minutes.to_string()), ("error", error.clone())]
+            }
+            Text::SourceRecovered { pending } => vec![("pending", pending.to_string())],
             Text::Working => vec![("stop_words", stop_words_quoted())],
             _ => Vec::new(),
         }
