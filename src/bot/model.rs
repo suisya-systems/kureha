@@ -271,6 +271,8 @@ impl TempDir {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        // A folder left by a crashed bot whose pid was reused: start from an empty one.
+        let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir(&path)?;
         Ok(TempDir(path))
     }
