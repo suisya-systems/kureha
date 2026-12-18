@@ -561,3 +561,31 @@ async fn the_stop_button_stops_the_same_way() {
 
     assert_stopped(&mut h).await;
 }
+
+// kureha#40: past the day's cap of model calls no child is started, and the DM says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn call_past_the_daily_cap_starts_no_child() {
+    let (discord, mut rx) = StandIn::new();
+    let bot = Bot::new(
+        config(Duration::from_millis(2500)),
+        discord,
+        ChildModel::new(vec!["cat".to_string()]),
+        Arc::new(Lines::default()),
+    );
+    bot.set_daily_cap(2);
+
+    for text in ["one", "two"] {
+        bot.handle(dm(PERSON, None, text)).await.unwrap();
+        assert_eq!(sent_text(next(&mut rx).await).text, text);
+    }
+    assert_eq!(bot.children().spawned(), 2);
+
+    bot.handle(dm(PERSON, None, "three")).await.unwrap();
+    let refused = sent_text(next(&mut rx).await);
+    assert_eq!(refused.text, Text::CapReached { cap: 2 }.render());
+    assert!(refused.text.contains('2'), "{}", refused.text);
+    assert!(!has_stop_button(&refused));
+    assert_eq!(bot.children().spawned(), 2, "no child past the cap");
+    assert!(bot.children().pids().is_empty());
+    quiet(&mut rx).await;
+}
