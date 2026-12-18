@@ -29,6 +29,8 @@ fn doctor(dir: &Path, model: &str, db: &Path, makiba_body: &str) -> String {
     let token = dir.join("token");
     std::fs::write(&token, "tok\n").unwrap();
     chmod(&token, 0o600);
+    // A test fixture: it runs the built kureha binary, not product code (kureha#63).
+    #[allow(clippy::disallowed_methods)]
     let out = Command::new(env!("CARGO_BIN_EXE_kureha"))
         .arg("doctor")
         .env_clear()
