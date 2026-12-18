@@ -7,6 +7,8 @@
 //!
 //! `kureha bot`: run the Discord bot (the person's DM only, with stop).
 //!
+//! `kureha schema proposal`: print the JSON schema of a proposal from the AI.
+//!
 //! The database is `$KUREHA_DB` when set, else `$XDG_STATE_HOME/kureha/kureha.db`, else
 //! `$HOME/.local/state/kureha/kureha.db`.
 //!
@@ -30,8 +32,9 @@ fn main() -> ExitCode {
         [a] if a == "bot" => run_bot(),
         [a] if a == "events" => run_events(None),
         [a, flag, t] if a == "events" && flag == "--since" => run_events(Some(t)),
+        [a, b] if a == "schema" && b == "proposal" => print_proposal_schema(),
         _ => {
-            eprintln!("usage: kureha [order | bot | events [--since <time>]]");
+            eprintln!("usage: kureha [order | bot | events [--since <time>] | schema proposal]");
             return ExitCode::from(2);
         }
     };
@@ -83,6 +86,15 @@ fn run_events(since: Option<&String>) -> Result<(), Error> {
         ));
     }
     std::io::Write::write_all(&mut std::io::stdout().lock(), out.as_bytes())?;
+    Ok(())
+}
+
+fn print_proposal_schema() -> Result<(), Error> {
+    let text = serde_json::to_string_pretty(&kureha::proposal::schema())?;
+    std::io::Write::write_all(
+        &mut std::io::stdout().lock(),
+        format!("{text}\n").as_bytes(),
+    )?;
     Ok(())
 }
 
