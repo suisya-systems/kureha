@@ -39,6 +39,26 @@ pub struct Observation {
     pub observed_at: Timestamp,
 }
 
+/// Where the database is: `$KUREHA_DB` when set, else `$XDG_STATE_HOME/kureha/kureha.db`, else
+/// `$HOME/.local/state/kureha/kureha.db`.
+pub fn db_path() -> Result<std::path::PathBuf, Error> {
+    use std::path::PathBuf;
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+    if let Some(p) = var("KUREHA_DB") {
+        return Ok(PathBuf::from(p));
+    }
+    let state = match (var("XDG_STATE_HOME"), var("HOME")) {
+        (Some(s), _) => PathBuf::from(s),
+        (None, Some(h)) => PathBuf::from(h).join(".local/state"),
+        (None, None) => {
+            return Err(Error::Command(
+                "neither KUREHA_DB, XDG_STATE_HOME nor HOME is set".into(),
+            ));
+        }
+    };
+    Ok(state.join("kureha/kureha.db"))
+}
+
 /// Opens (or creates) the database at `path` and brings its schema up to date.
 pub fn open(path: &Path) -> Result<Connection, Error> {
     let mut conn = Connection::open(path)?;

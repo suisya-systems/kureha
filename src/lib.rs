@@ -6,6 +6,7 @@
 //! only, and stops everything at once without asking the model ([`bot`]).
 
 pub mod bot;
+pub mod doctor;
 pub mod error;
 pub mod order;
 pub mod screen;

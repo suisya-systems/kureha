@@ -1,0 +1,170 @@
+//! `kureha doctor`: every check the bot needs to start, run in one pass, one line each.
+//!
+//! It never prints the token, never calls Discord and never runs the model (the model check is
+//! only "the first word is an executable"). The database check opens (and so creates) the
+//! database, as `kureha bot` would at start.
+
+use crate::{Error, bot, screen, store};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+/// The result of one check.
+pub struct Check {
+    pub what: &'static str,
+    /// What was found (what is in place when it passed, what is wrong when it failed).
+    pub found: String,
+    /// What to do about it; `None` when the check passed.
+    pub todo: Option<String>,
+}
+
+impl Check {
+    pub fn passed(&self) -> bool {
+        self.todo.is_none()
+    }
+
+    /// `ok   <what>: <found>` or `FAIL <what>: <found> -- <what to do>`.
+    pub fn line(&self) -> String {
+        match &self.todo {
+            None => format!("ok   {}: {}", self.what, self.found),
+            Some(todo) => format!("FAIL {}: {} -- {todo}", self.what, self.found),
+        }
+    }
+}
+
+fn pass(what: &'static str, found: impl Into<String>) -> Check {
+    Check {
+        what,
+        found: found.into(),
+        todo: None,
+    }
+}
+
+fn fail(what: &'static str, found: impl Into<String>, todo: impl Into<String>) -> Check {
+    Check {
+        what,
+        found: found.into(),
+        todo: Some(todo.into()),
+    }
+}
+
+/// Runs every check, in a fixed order, whatever fails before.
+pub fn run() -> Vec<Check> {
+    vec![person(), model(), token(), makiba(), database()]
+}
+
+fn person() -> Check {
+    const WHAT: &str = "KUREHA_PERSON_ID";
+    match bot::config::person_id() {
+        Ok(_) => pass(WHAT, "set"),
+        Err(e) => fail(
+            WHAT,
+            e.to_string(),
+            "set it to the person's numeric Discord user id",
+        ),
+    }
+}
+
+fn model() -> Check {
+    const WHAT: &str = "KUREHA_MODEL";
+    let argv = match bot::config::model_argv() {
+        Ok(a) => a,
+        Err(e) => {
+            return fail(
+                WHAT,
+                e.to_string(),
+                "set it to a JSON array of strings, the model command",
+            );
+        }
+    };
+    match find_executable(&argv[0]) {
+        Some(p) => pass(WHAT, format!("{} is executable", p.display())),
+        None => fail(
+            WHAT,
+            format!("{} is not an executable", argv[0]),
+            "put the first word on PATH or give its full path",
+        ),
+    }
+}
+
+fn token() -> Check {
+    const WHAT: &str = "Discord token file";
+    let path = match bot::config::token_path() {
+        Ok(p) => p,
+        Err(e) => {
+            return fail(WHAT, e.to_string(), "set KUREHA_DISCORD_TOKEN_FILE or HOME");
+        }
+    };
+    // `read_token` errors never hold the token; the token itself is dropped here unprinted.
+    match bot::config::read_token(&path) {
+        Ok(_) => pass(WHAT, format!("{} is private and not empty", path.display())),
+        Err(e) => fail(
+            WHAT,
+            e.to_string(),
+            format!("put the bot token in {} and chmod 600 it", path.display()),
+        ),
+    }
+}
+
+fn makiba() -> Check {
+    const WHAT: &str = "makiba on PATH";
+    let text = match screen::read_from_makiba() {
+        Ok(t) => t,
+        Err(e) => return fail(WHAT, e.to_string(), "install makiba and put it on PATH"),
+    };
+    match screen::read(&text) {
+        Ok(_) => pass(
+            WHAT,
+            format!(
+                "`makiba screen model` gives interface {}",
+                screen::INTERFACE
+            ),
+        ),
+        Err(e) => fail(
+            WHAT,
+            e.to_string(),
+            format!(
+                "use a makiba whose screen is interface {}",
+                screen::INTERFACE
+            ),
+        ),
+    }
+}
+
+fn database() -> Check {
+    const WHAT: &str = "database";
+    let path = match store::db_path() {
+        Ok(p) => p,
+        Err(e) => {
+            return fail(WHAT, e.to_string(), "set KUREHA_DB, XDG_STATE_HOME or HOME");
+        }
+    };
+    let opened = (|| -> Result<(), Error> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        store::open(&path)?;
+        Ok(())
+    })();
+    match opened {
+        Ok(()) => pass(WHAT, format!("{} is writable", path.display())),
+        Err(e) => fail(
+            WHAT,
+            format!("{}: {e}", path.display()),
+            "make its folder writable, or set KUREHA_DB to a writable path",
+        ),
+    }
+}
+
+/// The file `word` names as a program: a path with a slash as it is, a bare name on `PATH`.
+fn find_executable(word: &str) -> Option<PathBuf> {
+    let is_exec = |p: &Path| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if word.contains('/') {
+        let p = PathBuf::from(word);
+        return is_exec(&p).then_some(p);
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|d| d.join(word))
+        .find(|p| is_exec(p))
+}
