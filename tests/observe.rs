@@ -101,3 +101,70 @@ fn an_output_of_another_interface_version_is_refused() {
     assert!(store::import(&mut conn, &other, at("2026-12-17T09:00:00Z")).is_err());
     assert!(store::observations(&conn).unwrap().is_empty());
 }
+
+/// `V1` without entry 102.
+fn v1_without_102() -> String {
+    let mut v: serde_json::Value = serde_json::from_str(V1).unwrap();
+    let entries = v["model"]["answers"]["entries"].as_array_mut().unwrap();
+    entries.retain(|e| e["id"] != 102);
+    v.to_string()
+}
+
+fn gone_events(conn: &rusqlite::Connection) -> Vec<store::Event> {
+    store::events(conn, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "gone")
+        .collect()
+}
+
+#[test]
+fn entry_absent_from_a_good_read_is_gone_once() {
+    let path = fresh_db("gone_once");
+    let mut conn = store::open(&path).unwrap();
+    let without = v1_without_102();
+
+    store::import(&mut conn, V1, at("2026-12-17T09:00:00Z")).unwrap();
+    assert!(gone_events(&conn).is_empty());
+    let version = store::observations(&conn)
+        .unwrap()
+        .into_iter()
+        .find(|o| o.source_id == 102)
+        .unwrap()
+        .version;
+
+    // 102 is absent from a good read: one `gone` event with its id and version.
+    assert_eq!(
+        store::import(&mut conn, &without, at("2026-12-17T09:05:00Z")).unwrap(),
+        0
+    );
+    let gone = gone_events(&conn);
+    assert_eq!(gone.len(), 1);
+    assert_eq!(gone[0].reference, "answer:102");
+    assert_eq!(gone[0].detail, format!("version {version}"));
+    assert_eq!(gone[0].at, at("2026-12-17T09:05:00Z"));
+
+    // Absent again: still once.
+    store::import(&mut conn, &without, at("2026-12-17T09:10:00Z")).unwrap();
+    assert_eq!(gone_events(&conn).len(), 1);
+
+    // A read that failed or returned another interface writes nothing, and concludes nothing.
+    let before = store::events(&conn, None).unwrap().len();
+    let other = V1.replacen("\"interface\": 2", "\"interface\": 3", 1);
+    assert!(store::import(&mut conn, "not json", at("2026-12-17T09:12:00Z")).is_err());
+    assert!(store::import(&mut conn, &other, at("2026-12-17T09:13:00Z")).is_err());
+    assert_eq!(store::events(&conn, None).unwrap().len(), before);
+
+    // 102 comes back: a new observation, even at the same version, and nothing else is gone.
+    assert_eq!(
+        store::import(&mut conn, V1, at("2026-12-17T09:15:00Z")).unwrap(),
+        1
+    );
+    assert_eq!(gone_events(&conn).len(), 1);
+    let rows = store::observations(&conn).unwrap();
+    assert_eq!(rows.iter().filter(|r| r.source_id == 102).count(), 2);
+
+    // Absent again after coming back: a second event.
+    store::import(&mut conn, &without, at("2026-12-17T09:20:00Z")).unwrap();
+    assert_eq!(gone_events(&conn).len(), 2);
+}
