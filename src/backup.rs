@@ -10,6 +10,7 @@ use jiff::{Timestamp, tz::TimeZone};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// How many daily copies are kept.
@@ -33,7 +34,16 @@ pub fn daily_path(db: &Path, date: &str) -> PathBuf {
 
 /// Writes a whole copy of `conn`'s database to `dest`, replacing a copy already there.
 pub fn copy(conn: &Connection, dest: &Path) -> Result<(), Error> {
-    let tmp = beside(dest, ".tmp");
+    // A name of its own per copy: two copies at once never touch each other's output.
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let tmp = beside(
+        dest,
+        &format!(
+            ".{}-{}.tmp",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ),
+    );
     let _ = std::fs::remove_file(&tmp);
     let written = conn
         .execute("VACUUM INTO ?1", [tmp.to_string_lossy().as_ref()])
@@ -51,13 +61,16 @@ pub fn copy(conn: &Connection, dest: &Path) -> Result<(), Error> {
 pub fn daily(db: &Path, now: Timestamp, zone: &TimeZone) -> Result<Option<PathBuf>, Error> {
     let today = zone.to_datetime(now).date().to_string();
     let dest = daily_path(db, &today);
-    if dest.exists() {
-        return Ok(None);
-    }
-    let conn = Connection::open(db)?;
-    copy(&conn, &dest)?;
+    let written = if dest.exists() {
+        None
+    } else {
+        let conn = Connection::open(db)?;
+        copy(&conn, &dest)?;
+        Some(dest)
+    };
+    // Also when today's copy exists: a prune that failed earlier is retried at the next check.
     prune(db)?;
-    Ok(Some(dest))
+    Ok(written)
 }
 
 /// Removes all but the newest [`KEEP_DAILY`] daily copies of `db`.
@@ -189,6 +202,54 @@ mod tests {
         let dest = d.join("copy");
         std::fs::create_dir_all(dest.join("x")).unwrap();
         assert!(matches!(copy(&conn, &dest), Err(Error::Backup(_))));
-        assert!(!d.join("copy.tmp").exists());
+        let leftovers = std::fs::read_dir(&d)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn copies_made_at_once_are_each_whole() {
+        let d = dir("concurrent");
+        let db = d.join("kureha.db");
+        drop(store::open(&db).unwrap());
+        let dest = d.join("copy");
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let (db, dest) = (db.clone(), dest.clone());
+                std::thread::spawn(move || copy(&Connection::open(&db).unwrap(), &dest).unwrap())
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let c = Connection::open(&dest).unwrap();
+        let v: i64 = c
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, store::SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_prune_that_failed_is_retried_when_the_days_copy_exists() {
+        let d = dir("prune-retry");
+        let db = d.join("kureha.db");
+        drop(store::open(&db).unwrap());
+        let utc = TimeZone::UTC;
+        for day in 1..=9 {
+            std::fs::write(d.join(format!("kureha.db.daily.2026-12-{day:02}")), b"x").unwrap();
+        }
+        // Today's copy exists and nine are there: nothing is written, the extra two go.
+        assert_eq!(daily(&db, at("2026-12-09T03:00:00Z"), &utc).unwrap(), None);
+        let names = daily_names(&d);
+        assert_eq!(names.len(), KEEP_DAILY);
+        assert_eq!(names[0], "kureha.db.daily.2026-12-03");
     }
 }
