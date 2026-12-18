@@ -35,6 +35,19 @@ impl Source for MakibaSource {
 /// Discord refuses message content over this many characters.
 const LIMIT: usize = 2000;
 
+/// The most characters of an error text one DM carries (Discord refuses over [`LIMIT`]).
+const ERROR_LIMIT: usize = 600;
+
+/// `text` cut to [`ERROR_LIMIT`] characters, with an ellipsis when it was cut.
+fn excerpt(text: &str) -> String {
+    if text.chars().count() <= ERROR_LIMIT {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(ERROR_LIMIT).collect();
+    cut.push('…');
+    cut
+}
+
 /// The one message announcing `new` new observations: the ranked list with what each entry
 /// unblocks, cut to fit one Discord message. Every fixed part comes from the text table.
 pub fn message(view: &screen::View, new: usize) -> Outgoing {
@@ -206,7 +219,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         let text = Text::SourceUnreadable {
             minutes: limit.as_secs().div_ceil(60),
-            error: error.to_string(),
+            error: excerpt(&error.to_string()),
         };
         // Told only once the send is queued; a closed gate leaves it for the next failed read.
         if self
@@ -339,5 +352,18 @@ impl<D: Discord, M: Model> Bot<D, M> {
             }
             tokio::time::sleep(every).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_error_is_cut_to_fit_one_dm_on_a_character_boundary() {
+        let cut = excerpt(&"失".repeat(5000));
+        assert_eq!(cut.chars().count(), ERROR_LIMIT + 1);
+        assert!(cut.ends_with('…'));
+        assert_eq!(excerpt("short"), "short");
     }
 }
