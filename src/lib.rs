@@ -8,6 +8,7 @@
 pub mod bot;
 pub mod error;
 pub mod order;
+pub mod proposal;
 pub mod screen;
 pub mod store;
 

@@ -5,6 +5,8 @@
 //!
 //! `kureha bot`: run the Discord bot (the person's DM only, with stop).
 //!
+//! `kureha schema proposal`: print the JSON schema of a proposal from the AI.
+//!
 //! The database is `$KUREHA_DB` when set, else `$XDG_STATE_HOME/kureha/kureha.db`, else
 //! `$HOME/.local/state/kureha/kureha.db`.
 //!
@@ -26,8 +28,9 @@ fn main() -> ExitCode {
         [] => run(false),
         [a] if a == "order" => run(true),
         [a] if a == "bot" => run_bot(),
+        [a, b] if a == "schema" && b == "proposal" => print_proposal_schema(),
         _ => {
-            eprintln!("usage: kureha [order | bot]");
+            eprintln!("usage: kureha [order | bot | schema proposal]");
             return ExitCode::from(2);
         }
     };
@@ -58,6 +61,15 @@ fn run(show_order: bool) -> Result<(), Error> {
     } else {
         println!("recorded {added} new observation(s)");
     }
+    Ok(())
+}
+
+fn print_proposal_schema() -> Result<(), Error> {
+    let text = serde_json::to_string_pretty(&kureha::proposal::schema())?;
+    std::io::Write::write_all(
+        &mut std::io::stdout().lock(),
+        format!("{text}\n").as_bytes(),
+    )?;
     Ok(())
 }
 
