@@ -5,6 +5,9 @@
 //!
 //! A day is the local calendar day. A call is counted when it is about to start, so calls in
 //! flight together cannot pass the cap; the cap is held by the program, never by the model.
+//! The count survives a restart through the events, each of which says when its call began, so
+//! a call over midnight counts on the day it began. A call still running when the program is
+//! killed leaves no event and is not counted after the restart.
 
 use crate::store::{self, EventLog};
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
@@ -82,6 +85,8 @@ pub struct CallRecord {
     events: Option<Arc<EventLog>>,
     what: &'static str,
     start: Instant,
+    /// When the call began: it counts against that day, whenever it ends.
+    started_at: Timestamp,
     outcome: &'static str,
 }
 
@@ -91,6 +96,7 @@ impl CallRecord {
             events,
             what,
             start: Instant::now(),
+            started_at: Timestamp::now(),
             outcome: "dropped",
         }
     }
@@ -107,7 +113,8 @@ impl Drop for CallRecord {
                 store::kind::MODEL_CALL,
                 self.what,
                 &format!(
-                    "duration_ms={} outcome={}",
+                    "started={} duration_ms={} outcome={}",
+                    self.started_at,
                     self.start.elapsed().as_millis(),
                     self.outcome
                 ),
@@ -130,6 +137,30 @@ mod tests {
         assert!(cap.take(day(1)) && cap.take(day(1)));
         assert!(!cap.take(day(1)));
         assert!(cap.take(day(2)));
+    }
+
+    #[test]
+    fn a_call_that_began_before_the_day_is_not_counted_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("kureha-cap-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let log = EventLog::open(&dir.join("k.db")).unwrap();
+        let start = day_start();
+        let before: Timestamp = Timestamp::from_second(start.as_second() - 60).unwrap();
+        let kind = store::kind::MODEL_CALL;
+        // Written now, but begun a minute before the day: yesterday's call.
+        log.record(
+            kind,
+            "dm",
+            &format!("started={before} duration_ms=90000 outcome=ok"),
+        );
+        log.record(
+            kind,
+            "dm",
+            &format!("started={start} duration_ms=5 outcome=ok"),
+        );
+        assert_eq!(log.count_since(kind, start), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
