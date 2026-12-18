@@ -7,6 +7,8 @@
 //!
 //! `kureha bot`: run the Discord bot (the person's DM only, with stop).
 //!
+//! `kureha doctor`: check, in one run, everything the bot needs to start; one line per check.
+//!
 //! `kureha schema proposal`: print the JSON schema of a proposal from the AI.
 //!
 //! The database is `$KUREHA_DB` when set, else `$XDG_STATE_HOME/kureha/kureha.db`, else
@@ -18,7 +20,7 @@
 
 use jiff::Timestamp;
 use kureha::bot::{self, Bot, ChildModel, StderrLog};
-use kureha::{Error, order, screen, store};
+use kureha::{Error, doctor, order, screen, store};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -30,11 +32,14 @@ fn main() -> ExitCode {
         [] => run(false),
         [a] if a == "order" => run(true),
         [a] if a == "bot" => run_bot(),
+        [a] if a == "doctor" => return run_doctor(),
         [a] if a == "events" => run_events(None),
         [a, flag, t] if a == "events" && flag == "--since" => run_events(Some(t)),
         [a, b] if a == "schema" && b == "proposal" => print_proposal_schema(),
         _ => {
-            eprintln!("usage: kureha [order | bot | events [--since <time>] | schema proposal]");
+            eprintln!(
+                "usage: kureha [order | bot | doctor | events [--since <time>] | schema proposal]"
+            );
             return ExitCode::from(2);
         }
     };
@@ -142,18 +147,18 @@ fn run_bot() -> Result<(), Error> {
 }
 
 fn db_path() -> Result<PathBuf, Error> {
-    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
-    if let Some(p) = var("KUREHA_DB") {
-        return Ok(PathBuf::from(p));
+    store::db_path()
+}
+
+/// Prints one line per check, all of them; fails when any check failed.
+fn run_doctor() -> ExitCode {
+    let checks = doctor::run();
+    for c in &checks {
+        println!("{}", c.line());
     }
-    let state = match (var("XDG_STATE_HOME"), var("HOME")) {
-        (Some(s), _) => PathBuf::from(s),
-        (None, Some(h)) => PathBuf::from(h).join(".local/state"),
-        (None, None) => {
-            return Err(Error::Command(
-                "neither KUREHA_DB, XDG_STATE_HOME nor HOME is set".into(),
-            ));
-        }
-    };
-    Ok(state.join("kureha/kureha.db"))
+    if checks.iter().all(doctor::Check::passed) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
