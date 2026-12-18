@@ -30,8 +30,15 @@ struct Item {
     channel: u64,
     msg: Outgoing,
     note: Option<NoteToken>,
-    /// The event reference of a notice (see [`Outbox::enqueue_notice`]).
-    notice: Option<String>,
+    /// A notice (see [`Outbox::enqueue_notice`]).
+    notice: Option<Notice>,
+}
+
+/// A queued notice: its `notice` row when it has one, and its event reference.
+#[derive(Debug, Clone)]
+pub(super) struct Notice {
+    pub(super) id: Option<i64>,
+    pub(super) reference: String,
 }
 
 #[derive(Default)]
@@ -73,36 +80,24 @@ impl Outbox {
         true
     }
 
-    /// Runs `queued` (no lock held), then queues the notice, so that whatever `queued` writes
-    /// comes before anything the sender writes about the same notice. Returns `Ok(false)`,
-    /// dropping the notice, when the gate is closed (before `queued`, which then does not run,
-    /// or after it); when `queued` fails its error is returned and the notice is not queued.
-    pub fn enqueue_notice<E>(
-        &self,
-        channel: u64,
-        msg: Outgoing,
-        reference: String,
-        queued: impl FnOnce() -> Result<(), E>,
-    ) -> Result<bool, E> {
-        if !self.gate.is_open() {
-            return Ok(false);
-        }
-        // The write is made with no lock held, so a slow log cannot hold up a stop's cancel.
-        queued()?;
+    /// Queues a notice whose queueing is already written down. Returns false, leaving it out,
+    /// when the gate is closed; its row, if it has one, then stays `queued` and is sent at the
+    /// next start.
+    pub(super) fn enqueue_notice(&self, channel: u64, msg: Outgoing, notice: Notice) -> bool {
         let mut queue = self.queue.lock().unwrap();
-        // Stop may have closed the gate meanwhile; the caller then takes its record back.
+        // Checked under the queue's lock, which stop's cancel takes too.
         if !self.gate.is_open() {
-            return Ok(false);
+            return false;
         }
         queue.push_back(Item {
             channel,
             msg,
             note: None,
-            notice: Some(reference),
+            notice: Some(notice),
         });
         drop(queue);
         self.ready.notify_one();
-        Ok(true)
+        true
     }
 
     /// Queues a note whose buttons are to be removed when its work ends; `None`, dropping it,
@@ -157,15 +152,29 @@ impl Outbox {
 
     /// Empties the queue; returns how many waiting sends it dropped.
     pub fn cancel_all(&self) -> usize {
+        self.cancel_all_notices().0
+    }
+
+    /// Empties the queue; returns how many waiting sends it dropped, and the notices among them
+    /// that have a row, as (id, event reference).
+    pub(super) fn cancel_all_notices(&self) -> (usize, Vec<(i64, String)>) {
         let mut queue = self.queue.lock().unwrap();
         let n = queue.len();
         let mut notes = self.notes.lock().unwrap();
+        let mut notices = Vec::new();
         for item in queue.drain(..) {
             if let Some(token) = item.note {
                 notes.states.remove(&token);
             }
+            if let Some(Notice {
+                id: Some(id),
+                reference,
+            }) = item.notice
+            {
+                notices.push((id, reference));
+            }
         }
-        n
+        (n, notices)
     }
 
     /// How many sends are waiting.
@@ -177,8 +186,17 @@ impl Outbox {
         self.len() == 0
     }
 
+    /// The next send, or `None` while the queue is empty or the gate is closed: the last point
+    /// where a send can be withheld. A closed gate leaves the queue as it is, under the queue's
+    /// lock, so a stop's cancel (which comes after the gate closes) finds every waiting send,
+    /// counts it and marks its notice dropped; at a shutdown its notice stays `queued` for the
+    /// next start.
     fn pop(&self) -> Option<Item> {
-        self.queue.lock().unwrap().pop_front()
+        let mut queue = self.queue.lock().unwrap();
+        if !self.gate.is_open() {
+            return None;
+        }
+        queue.pop_front()
     }
 
     /// Whether a note is still to be sent: not ended, not cancelled.
@@ -214,38 +232,47 @@ pub(super) fn spawn_sender<D: Discord>(
     log: Arc<dyn Log>,
     events: Option<Arc<EventLog>>,
 ) {
+    let log_for = events.clone();
     let event = move |kind: &str, reference: &str, detail: &str| {
-        if let Some(events) = &events {
+        if let Some(events) = &log_for {
             events.record(kind, reference, detail);
         }
     };
     tokio::spawn(async move {
         loop {
             let Some(item) = outbox.pop() else {
-                // `notify_one` keeps a permit, so an item queued since `pop` is not missed.
+                // `notify_one` keeps a permit, so an item queued since `pop` is not missed. With
+                // the gate closed nothing is queued again, so the sender waits for good.
                 outbox.ready.notified().await;
                 continue;
             };
-            // The last point where the send can be withheld.
-            if !outbox.gate.is_open() {
-                if let Some(token) = item.note {
-                    outbox.note_sent(token, item.channel, None);
-                }
-                continue;
-            }
             let Item {
                 channel,
                 msg,
                 note,
                 notice,
             } = item;
-            let reference = notice.clone().unwrap_or_else(|| "reply".to_string());
+            let reference = notice
+                .as_ref()
+                .map(|n| n.reference.clone())
+                .unwrap_or_else(|| "reply".to_string());
             let Some(token) = note else {
                 match discord.send(channel, msg).await {
-                    Ok(()) if notice.is_some() => {
-                        event(kind::NOTICE_SENT, &reference, &format!("channel {channel}"))
-                    }
-                    Ok(()) => {}
+                    // Discord accepted it: only now is the row marked `sent`. A kill before the
+                    // mark leaves it `queued`, so the person may get this DM twice; accepted.
+                    Ok(()) => match (&notice, &events) {
+                        (
+                            Some(Notice {
+                                id: Some(id),
+                                reference,
+                            }),
+                            Some(events),
+                        ) => events.notice_sent(*id, reference, &format!("channel {channel}")),
+                        (Some(_), _) => {
+                            event(kind::NOTICE_SENT, &reference, &format!("channel {channel}"))
+                        }
+                        (None, _) => {}
+                    },
                     Err(e) => {
                         log.line(&format!("send failed: {e}"));
                         event(kind::SEND_FAILED, &reference, &e);
@@ -272,4 +299,30 @@ pub(super) fn spawn_sender<D: Discord>(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// The gate closes at the start of a stop, which then waits for the model processes before
+    /// it empties the queue. A notice still waiting then must be left for that cancel to count
+    /// and mark dropped, not taken by the sender and thrown away unmarked.
+    #[tokio::test]
+    async fn a_closed_gate_leaves_a_waiting_notice_to_the_stops_cancel() {
+        let gate = Arc::new(Children::new());
+        let outbox = Outbox::new(gate.clone());
+        let notice = Notice {
+            id: Some(5),
+            reference: "pending-dm@x".into(),
+        };
+        assert!(outbox.enqueue_notice(1, Outgoing::fixed(Text::NoteDone), notice));
+        gate.stop_all(Duration::from_secs(1)).await;
+        assert!(outbox.pop().is_none());
+        assert_eq!(
+            outbox.cancel_all_notices(),
+            (1, vec![(5, "pending-dm@x".to_string())])
+        );
+    }
 }

@@ -39,6 +39,10 @@ const TABLE: &[Entry] = &[
         "stopped_left",
         "停止しました。ゲートを閉じました。待機中の送信を{cancelled}件取り消し、モデルのプロセス{asked}件に停止を依頼しました。{left}件は時間内に確認できませんでした。再び開くには kureha を再起動してください。",
     ),
+    e(
+        "stop_drop_unsaved",
+        "取り消した送信のうち{n}件は記録できませんでした。kureha を再起動すると、それらが送られることがあります。",
+    ),
     e("note_done", "完了しました。"),
     e("note_failed", "失敗しました。"),
     e("note_stopped", "停止しました。"),
@@ -144,6 +148,10 @@ pub enum Text {
         asked: usize,
         left: usize,
     },
+    /// Sent after the stop reply when `n` cancelled notices could not be marked dropped.
+    StopDropUnsaved {
+        n: usize,
+    },
     /// What a working note is edited to when its work ends.
     NoteDone,
     NoteFailed,
@@ -188,6 +196,7 @@ impl Text {
             Text::AlreadyStopped => "already_stopped",
             Text::Stopped { .. } => "stopped",
             Text::StoppedLeft { .. } => "stopped_left",
+            Text::StopDropUnsaved { .. } => "stop_drop_unsaved",
             Text::NoteDone => "note_done",
             Text::NoteFailed => "note_failed",
             Text::NoteStopped => "note_stopped",
@@ -226,7 +235,7 @@ impl Text {
             | Text::PendingHeadCountedUnordered { new, total } => {
                 vec![("new", new.to_string()), ("total", total.to_string())]
             }
-            Text::PendingMore { n } => vec![("n", n.to_string())],
+            Text::PendingMore { n } | Text::StopDropUnsaved { n } => vec![("n", n.to_string())],
             Text::CapReached { cap } => vec![("cap", cap.to_string())],
             Text::Working => vec![("stop_words", stop_words_quoted())],
             _ => Vec::new(),

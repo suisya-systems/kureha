@@ -5,6 +5,7 @@
 //! `makiba answer` in the person's own shell. kureha only reads makiba's screen; nothing is
 //! answered or approved from here.
 
+use super::outbox::Notice;
 use super::text::{Text, pending_line, with_why};
 use super::{Bot, Discord, Model, ModelError, Outgoing, why};
 use crate::{Error, order, screen, store};
@@ -91,59 +92,105 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let view = screen::read(&text)?;
         // The DM is opened before anything is recorded: when it cannot be opened nothing is
         // recorded, so the next read still sees the entries as new.
-        let known = *self.inner.dm.lock().unwrap();
-        let channel = match known {
-            Some(c) => c,
-            None => match self.inner.discord.open_dm(self.inner.config.person).await {
-                Ok(c) => {
-                    *self.inner.dm.lock().unwrap() = Some(c);
-                    c
-                }
-                Err(e) => {
-                    self.inner.log.line(&format!("could not open the DM: {e}"));
-                    return Ok(0);
-                }
-            },
+        let Some(channel) = self.dm_channel().await else {
+            return Ok(0);
         };
         // Stop may have closed the gate while the read was running: record nothing then.
         if !self.inner.children.is_open() {
             return Ok(0);
         }
+        // The "why now" is asked before anything is written: the model call cannot sit inside
+        // the transaction that records the observations and queues their notice.
+        let why = if store::would_record(conn, &view.entries, Timestamp::now())? > 0 {
+            self.why_now(source, &view).await
+        } else {
+            BTreeMap::new()
+        };
+        if !self.inner.children.is_open() {
+            return Ok(0);
+        }
+        // The observations and their notice are written in one transaction. Only a bot with an
+        // event log writes the notice's row: that log is what marks it `sent` or `dropped`.
+        let durable = self.inner.events.is_some();
         let at = Timestamp::now();
-        let new = store::record(conn, &view.entries, at)?;
-        // The gate can still close between the check above and here; the queue refuses then, and
-        // the record is taken back so that the entries are announced if kureha runs again.
-        if new > 0 {
-            let why = self.why_now(source, &view).await;
-            // The queued event is written before the notice is published to the sender; when it
-            // cannot be written the notice is not queued and the record is taken back as well.
-            let queued = self.inner.outbox.enqueue_notice(
+        let (new, queued) = store::record_and_queue(
+            conn,
+            &view.entries,
+            at,
+            durable,
+            |new| format!("{new} new observation(s), to channel {channel}"),
+            |new| message_with(&view, new, &why).text,
+        )?;
+        if let Some(q) = queued {
+            // A gate closed since the check refuses it; its row stays `queued` and is sent at the
+            // next start.
+            self.inner.outbox.enqueue_notice(
                 channel,
-                message_with(&view, new, &why),
-                store::notice_ref(at),
-                || {
-                    store::append(
-                        conn,
-                        Timestamp::now(),
-                        store::kind::NOTICE_QUEUED,
-                        &store::notice_ref(at),
-                        &format!("{new} new observation(s), to channel {channel}"),
-                    )
+                Outgoing::composed(q.body),
+                Notice {
+                    id: q.id,
+                    reference: q.reference,
                 },
             );
-            match queued {
-                Ok(true) => {}
-                Ok(false) => {
-                    store::forget_at(conn, at)?;
-                    return Ok(0);
-                }
-                Err(e) => {
-                    store::forget_at(conn, at)?;
-                    return Err(e);
-                }
-            }
         }
         Ok(new)
+    }
+
+    /// Hands the notices left `queued` by an earlier run to the sender, oldest first. `None`
+    /// when it could not be done now (the gate is closed, or the DM cannot be opened); a bot
+    /// without an event log writes no notice row and has none to send (`Some(0)`).
+    ///
+    /// A row is `queued` until Discord has accepted its send and the mark is written, so one
+    /// whose send result is not known is sent again here: the person may get that DM twice,
+    /// which is accepted (the rule that a send is never repeated is for sends to others).
+    pub async fn resend_queued(&self, conn: &mut Connection) -> Result<Option<usize>, Error> {
+        if self.inner.events.is_none() {
+            return Ok(Some(0));
+        }
+        if !self.inner.children.is_open() {
+            return Ok(None);
+        }
+        let queued = store::queued_notices(conn)?;
+        if queued.is_empty() {
+            return Ok(Some(0));
+        }
+        let Some(channel) = self.dm_channel().await else {
+            return Ok(None);
+        };
+        let mut n = 0;
+        for q in queued {
+            let notice = Notice {
+                id: Some(q.id),
+                reference: store::notice_ref(q.created_at),
+            };
+            if !self
+                .inner
+                .outbox
+                .enqueue_notice(channel, Outgoing::composed(q.body), notice)
+            {
+                break;
+            }
+            n += 1;
+        }
+        Ok(Some(n))
+    }
+
+    /// The person's DM channel, opened once; `None`, logged, when it cannot be opened.
+    async fn dm_channel(&self) -> Option<u64> {
+        let known = *self.inner.dm.lock().unwrap();
+        if known.is_some() {
+            return known;
+        }
+        match self.inner.discord.open_dm(self.inner.config.person).await {
+            Ok(c) => {
+                *self.inner.dm.lock().unwrap() = Some(c);
+                Some(c)
+            }
+            Err(e) => {
+                self.inner.log.line(&format!("could not open the DM: {e}"));
+                None
+            }
+        }
     }
 
     /// The model's checked "why now" per entry, from one model call. Empty when the call fails,
@@ -198,15 +245,28 @@ impl<D: Discord, M: Model> Bot<D, M> {
         }
     }
 
-    /// Announces new pending entries every `every`, until the task is dropped.
+    /// Announces new pending entries every `every`, until the task is dropped. First, once, the
+    /// notices an earlier run left `queued` are handed to the sender; nothing new is announced
+    /// before that, so no notice is queued twice in one run.
     pub async fn announce_loop<S: Source>(
         &self,
         source: Arc<S>,
         mut conn: Connection,
         every: std::time::Duration,
     ) {
+        let mut replayed = false;
         loop {
-            if let Err(e) = self.announce_pending(&source, &mut conn).await {
+            if !replayed {
+                match self.resend_queued(&mut conn).await {
+                    Ok(Some(_)) => replayed = true,
+                    Ok(None) => {}
+                    Err(e) => self
+                        .inner
+                        .log
+                        .line(&format!("queued notices could not be read: {e}")),
+                }
+            }
+            if replayed && let Err(e) = self.announce_pending(&source, &mut conn).await {
                 self.inner.log.line(&format!("pending read failed: {e}"));
             }
             tokio::time::sleep(every).await;
