@@ -353,9 +353,11 @@ async fn runner(
     });
 
     // A `wait` that has not returned Ready has not reaped the child.
+    // One absolute deadline for the whole call, output collection included.
+    let end = deadline.map(|d| tokio::time::Instant::now() + d);
     let expiry = async {
-        match deadline {
-            Some(d) => tokio::time::sleep(d).await,
+        match end {
+            Some(end) => tokio::time::sleep_until(end).await,
             None => std::future::pending().await,
         }
     };
@@ -381,8 +383,21 @@ async fn runner(
         // Dropping `tx` unsent tells the asker it was stopped.
         return;
     }
-    let out = match tokio::time::timeout(Duration::from_secs(2), &mut reader).await {
+    let grace = Duration::from_secs(2);
+    let budget = match end {
+        Some(end) => grace.min(end.saturating_duration_since(tokio::time::Instant::now())),
+        None => grace,
+    };
+    let out = match tokio::time::timeout(budget, &mut reader).await {
         Ok(Ok(out)) => out,
+        // The deadline, not the grace, ended the wait: the call is late. The leader is already
+        // reaped, so its group is not signalled.
+        _ if end.is_some_and(|end| tokio::time::Instant::now() >= end) => {
+            reader.abort();
+            writer.abort();
+            let _ = tx.send(Err(ModelError::TimedOut));
+            return;
+        }
         // A descendant that left the group may hold stdout: take nothing more from it.
         _ => Vec::new(),
     };
