@@ -110,10 +110,12 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
             d.calls += dropped.calls;
         }
     }
+    // The aborted work cannot edit its note: no note keeps a stop button for work that is gone.
+    // The notes are taken while the lock is held, so none belongs to work begun after a resume.
+    let ended = inner.outbox.end_all_notes(Text::NoteStopped);
     drop(op);
 
-    // The aborted work cannot edit its note: no note keeps a stop button for work that is gone.
-    for (channel, id) in inner.outbox.end_all_notes(Text::NoteStopped) {
+    for (channel, id) in ended {
         super::edit_ended(&inner, channel, id, Text::NoteStopped).await;
     }
 
