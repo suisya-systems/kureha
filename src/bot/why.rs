@@ -15,6 +15,10 @@ use std::time::Duration;
 /// The longest the DM waits for the model; after it the DM goes out without a "why now".
 pub const LIMIT: Duration = Duration::from_secs(20);
 
+/// The longest the DM waits for the second read of the screen that tells which entries are still
+/// current.
+pub const REREAD_LIMIT: Duration = Duration::from_secs(3);
+
 /// What is handed to the model for one DM.
 pub struct Handed {
     /// The whole prompt, for the model's stdin.

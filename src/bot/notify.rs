@@ -174,9 +174,15 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         // Which entries are current is read again now: the model took time.
         let src = source.clone();
-        let current: Option<BTreeSet<i64>> = tokio::task::spawn_blocking(move || src.read())
-            .await
+        // The read is bounded too: a stalled one must not hold the DM back.
+        let read = tokio::time::timeout(
+            why::REREAD_LIMIT,
+            tokio::task::spawn_blocking(move || src.read()),
+        )
+        .await;
+        let current: Option<BTreeSet<i64>> = read
             .ok()
+            .and_then(Result::ok)
             .and_then(Result::ok)
             .and_then(|text| screen::read(&text).ok())
             .map(|v| v.entries.iter().map(|e| e.id).collect());
