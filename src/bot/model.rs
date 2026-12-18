@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -84,7 +85,11 @@ struct State {
 pub struct Children {
     state: Mutex<State>,
     count: watch::Sender<usize>,
+    env_allow: Vec<String>,
 }
+
+/// The variables a model child gets from the bot's environment; every other one is cleared.
+pub const DEFAULT_ENV_ALLOW: [&str; 3] = ["PATH", "HOME", "LANG"];
 
 impl Default for Children {
     fn default() -> Self {
@@ -102,7 +107,14 @@ impl Children {
                 entries: HashMap::new(),
             }),
             count: watch::Sender::new(0),
+            env_allow: DEFAULT_ENV_ALLOW.iter().map(|s| s.to_string()).collect(),
         }
+    }
+
+    /// Replaces the allow-list of variables a model child inherits.
+    pub fn with_env_allow(mut self, names: Vec<String>) -> Self {
+        self.env_allow = names;
+        self
     }
 
     /// Whether the gate is open.
@@ -138,8 +150,21 @@ impl Children {
         if !state.open {
             return Err(ModelError::GateClosed);
         }
-        let child = Command::new(program)
+        // ponytail: this closes the environment and the working folder only. A child of the
+        // same user can still open the DB or the token file by path. Decision D3 (Landlock,
+        // before phase 3) is the upgrade path that closes the file-system side.
+        let dir = TempDir::new()
+            .map_err(|e| ModelError::Failed(format!("no working folder for {program}: {e}")))?;
+        let mut command = Command::new(program);
+        command.env_clear();
+        for name in &self.env_allow {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let child = command
             .args(args)
+            .current_dir(&dir.0)
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -170,6 +195,7 @@ impl Children {
             id,
             pgid,
             armed: true,
+            _dir: dir,
         };
         tokio::spawn(runner(guard, child, kill_rx, prompt, tx));
         Ok(rx)
@@ -230,6 +256,30 @@ struct Guard {
     id: u64,
     pgid: i32,
     armed: bool,
+    /// Dropped last: the folder goes when the runner ends, after the child is reaped or killed.
+    _dir: TempDir,
+}
+
+/// A fresh empty folder under the temp folder, removed on drop.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new() -> std::io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "kureha-model-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path)?;
+        Ok(TempDir(path))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 impl Drop for Guard {
