@@ -1,6 +1,7 @@
 //! kureha#13: the failure paths of the announcer: a DM that cannot be opened and a closed gate
 //! record nothing, so the entries are announced later.
 
+use kureha::bot::text::Text;
 use kureha::bot::{Bot, Children, Config, Discord, InteractionRef, Log, Model, ModelError};
 use kureha::bot::{Outgoing, Source};
 use kureha::{Error, store};
@@ -105,4 +106,73 @@ async fn a_closed_gate_records_and_sends_nothing() {
     assert!(store::observations(&conn).unwrap().is_empty());
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(rx.try_recv().is_err());
+}
+
+/// A source that can be made unreadable, with the error text kureha would get.
+struct Flaky(AtomicBool);
+
+impl Source for Flaky {
+    fn read(&self) -> Result<String, Error> {
+        if self.0.load(Ordering::SeqCst) {
+            Err(Error::Command("makiba: not found on PATH".into()))
+        } else {
+            One.read()
+        }
+    }
+}
+
+/// Everything queued so far, after the sender has had its turn (the clock is paused).
+async fn drain(rx: &mut Sent) -> Vec<String> {
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut out = Vec::new();
+    while let Ok((_, msg)) = rx.try_recv() {
+        out.push(msg.text);
+    }
+    out
+}
+
+#[tokio::test(start_paused = true)]
+async fn unreadable_source_is_told_once_and_recovery_once() {
+    let (bot, _discord, mut rx) = setup();
+    let mut conn = store::open(std::path::Path::new(":memory:")).unwrap();
+    let source = Arc::new(Flaky(AtomicBool::new(false)));
+
+    // A good read: nothing to tell.
+    assert_eq!(bot.announce_pending(&source, &mut conn).await.unwrap(), 1);
+    assert_eq!(drain(&mut rx).await.len(), 1);
+
+    // Unreadable, but under the limit (10 minutes by default): no DM, however many reads fail.
+    source.0.store(true, Ordering::SeqCst);
+    for _ in 0..3 {
+        assert!(bot.announce_pending(&source, &mut conn).await.is_err());
+        tokio::time::advance(Duration::from_secs(150)).await;
+    }
+    assert!(drain(&mut rx).await.is_empty());
+
+    // Past the limit: one DM that names the error text; the failed reads after it say nothing.
+    tokio::time::advance(Duration::from_secs(200)).await;
+    assert!(bot.announce_pending(&source, &mut conn).await.is_err());
+    let told = drain(&mut rx).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("makiba screen model failed: makiba: not found on PATH"));
+    for _ in 0..5 {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(bot.announce_pending(&source, &mut conn).await.is_err());
+    }
+    assert!(drain(&mut rx).await.is_empty());
+
+    // Readable again: one DM says how many entries are pending now; later reads say nothing.
+    source.0.store(false, Ordering::SeqCst);
+    bot.announce_pending(&source, &mut conn).await.unwrap();
+    let back = drain(&mut rx).await;
+    let recovered = Text::SourceRecovered { pending: 1 }.render();
+    assert_eq!(
+        back.iter().filter(|t| **t == recovered).count(),
+        1,
+        "{back:?}"
+    );
+    bot.announce_pending(&source, &mut conn).await.unwrap();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    bot.announce_pending(&source, &mut conn).await.unwrap();
+    assert!(drain(&mut rx).await.is_empty());
 }
