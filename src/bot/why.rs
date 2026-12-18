@@ -25,6 +25,21 @@ pub struct Handed {
     pub prompt: String,
     /// The ids of the entries handed over.
     pub ids: BTreeSet<ObservationId>,
+    /// The list (`answer`, `merge`, `hand_merge`) each handed id came from.
+    parts: BTreeMap<ObservationId, &'static str>,
+}
+
+impl Handed {
+    /// The handed ids still current in `view`: the same id in the same list, and no other entry
+    /// carrying that id, so an id now meaning another entry is not current.
+    pub fn current(&self, view: &View) -> BTreeSet<ObservationId> {
+        view.entries
+            .iter()
+            .filter(|e| self.parts.get(&e.id) == Some(&e.part))
+            .filter(|e| view.entries.iter().filter(|o| o.id == e.id).count() == 1)
+            .map(|e| e.id)
+            .collect()
+    }
 }
 
 /// The prompt for the entries of `view`, or `None` when there is nothing to hand over.
@@ -45,11 +60,12 @@ pub fn handed(view: &View) -> Option<Handed> {
     if entries.is_empty() {
         return None;
     }
-    let ids = items
+    let parts: BTreeMap<ObservationId, &'static str> = items
         .iter()
-        .map(|i| i.pending.id)
-        .filter(|id| count[id] == 1)
+        .filter(|i| count[&i.pending.id] == 1)
+        .map(|i| (i.pending.id, i.pending.part))
         .collect();
+    let ids = parts.keys().copied().collect();
     let schema = proposal::schema();
     let prompt = format!(
         "You help one person decide which pending decisions to look at first.\n\
@@ -62,7 +78,7 @@ pub fn handed(view: &View) -> Option<Handed> {
          Entries:\n{}\n",
         serde_json::Value::Array(entries)
     );
-    Some(Handed { prompt, ids })
+    Some(Handed { prompt, ids, parts })
 }
 
 fn entry(view: &View, item: &Item) -> serde_json::Value {

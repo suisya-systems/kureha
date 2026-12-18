@@ -157,7 +157,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let Some(handed) = why::handed(view) else {
             return BTreeMap::new();
         };
-        let ask = self.inner.model.ask(&self.inner.children, handed.prompt);
+        let ask = self
+            .inner
+            .model
+            .ask(&self.inner.children, handed.prompt.clone());
         let answer = match tokio::time::timeout(why::LIMIT, ask).await {
             Ok(Ok(answer)) => answer,
             Ok(Err(ModelError::Failed(reason))) => {
@@ -185,7 +188,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             .and_then(Result::ok)
             .and_then(Result::ok)
             .and_then(|text| screen::read(&text).ok())
-            .map(|v| v.entries.iter().map(|e| e.id).collect());
+            .map(|v| handed.current(&v));
         match current {
             Some(current) => why::shown(&answer, &handed.ids, &current),
             None => BTreeMap::new(),

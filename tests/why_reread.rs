@@ -56,6 +56,36 @@ impl Source for Stalls {
     }
 }
 
+/// The first read has answer #1; later ones have no answer and a merge that is also #1.
+struct Swaps(AtomicUsize);
+impl Source for Swaps {
+    fn read(&self) -> Result<String, Error> {
+        let entry = r#"{"id": 1, "task_id": "r1-11", "project": "a", "age_s": 60}"#;
+        Ok(if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            format!(r#"{{"interface": 2, "model": {{"answers": {{"entries": [{entry}]}}}}}}"#)
+        } else {
+            format!(r#"{{"interface": 2, "model": {{"merges": [{entry}]}}}}"#)
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_id_that_now_means_an_entry_of_another_list_is_not_current() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let config = Config {
+        person: 1,
+        defer_after: Duration::from_secs(3),
+        stop_limit: Duration::from_secs(5),
+    };
+    let bot = Bot::new(config, Arc::new(StandIn(tx)), Answers, Arc::new(Quiet));
+    let mut conn = store::open(std::path::Path::new(":memory:")).unwrap();
+    let source = Arc::new(Swaps(AtomicUsize::new(0)));
+    assert_eq!(bot.announce_pending(&source, &mut conn).await.unwrap(), 1);
+    let msg = rx.recv().await.expect("the DM goes");
+    assert!(msg.text.contains("r1-11"), "{}", msg.text);
+    assert!(!msg.text.contains("WHY"), "{}", msg.text);
+}
+
 #[tokio::test]
 async fn a_stalled_second_read_leaves_the_dm_without_a_why_and_it_still_goes() {
     let (tx, mut rx) = mpsc::unbounded_channel();
