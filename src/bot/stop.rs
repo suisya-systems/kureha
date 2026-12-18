@@ -4,6 +4,7 @@
 
 use super::text::{Text, stop_reply};
 use super::{Discord, Inner, InteractionRef, Model, Outgoing};
+use crate::store::kind;
 use std::sync::Arc;
 
 pub(super) enum Origin {
@@ -37,5 +38,15 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
     };
     if let Err(e) = sent {
         inner.log.line(&format!("stop reply failed: {e}"));
+    }
+
+    // Written last and off the async runtime, so a slow or contended log delays neither the
+    // stop nor its reply.
+    if let Some(events) = inner.events.clone() {
+        let how = match &origin {
+            Origin::Channel(_) => "stop word",
+            Origin::Interaction(_) => "stop button",
+        };
+        let _ = tokio::task::spawn_blocking(move || events.record(kind::STOP, "bot", how)).await;
     }
 }
