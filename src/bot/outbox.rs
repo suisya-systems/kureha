@@ -186,8 +186,17 @@ impl Outbox {
         self.len() == 0
     }
 
+    /// The next send, or `None` while the queue is empty or the gate is closed: the last point
+    /// where a send can be withheld. A closed gate leaves the queue as it is, under the queue's
+    /// lock, so a stop's cancel (which comes after the gate closes) finds every waiting send,
+    /// counts it and marks its notice dropped; at a shutdown its notice stays `queued` for the
+    /// next start.
     fn pop(&self) -> Option<Item> {
-        self.queue.lock().unwrap().pop_front()
+        let mut queue = self.queue.lock().unwrap();
+        if !self.gate.is_open() {
+            return None;
+        }
+        queue.pop_front()
     }
 
     /// Whether a note is still to be sent: not ended, not cancelled.
@@ -232,17 +241,11 @@ pub(super) fn spawn_sender<D: Discord>(
     tokio::spawn(async move {
         loop {
             let Some(item) = outbox.pop() else {
-                // `notify_one` keeps a permit, so an item queued since `pop` is not missed.
+                // `notify_one` keeps a permit, so an item queued since `pop` is not missed. With
+                // the gate closed nothing is queued again, so the sender waits for good.
                 outbox.ready.notified().await;
                 continue;
             };
-            // The last point where the send can be withheld.
-            if !outbox.gate.is_open() {
-                if let Some(token) = item.note {
-                    outbox.note_sent(token, item.channel, None);
-                }
-                continue;
-            }
             let Item {
                 channel,
                 msg,
@@ -296,4 +299,30 @@ pub(super) fn spawn_sender<D: Discord>(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// The gate closes at the start of a stop, which then waits for the model processes before
+    /// it empties the queue. A notice still waiting then must be left for that cancel to count
+    /// and mark dropped, not taken by the sender and thrown away unmarked.
+    #[tokio::test]
+    async fn a_closed_gate_leaves_a_waiting_notice_to_the_stops_cancel() {
+        let gate = Arc::new(Children::new());
+        let outbox = Outbox::new(gate.clone());
+        let notice = Notice {
+            id: Some(5),
+            reference: "pending-dm@x".into(),
+        };
+        assert!(outbox.enqueue_notice(1, Outgoing::fixed(Text::NoteDone), notice));
+        gate.stop_all(Duration::from_secs(1)).await;
+        assert!(outbox.pop().is_none());
+        assert_eq!(
+            outbox.cancel_all_notices(),
+            (1, vec![(5, "pending-dm@x".to_string())])
+        );
+    }
 }
