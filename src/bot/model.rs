@@ -24,6 +24,8 @@ pub enum ModelError {
     Stopped,
     /// The call's own deadline passed: its child, if any, was killed and reaped.
     TimedOut,
+    /// The day's cap of model calls (this many) is used up: no child was started.
+    CapReached(u32),
     /// The model failed (it could not start, exited with an error, or printed no UTF-8).
     Failed(String),
 }

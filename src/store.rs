@@ -78,6 +78,12 @@ const MIGRATIONS: &[&str] = &[
         sent_at    TEXT,
         CHECK ((state = 'sent') = (sent_at IS NOT NULL))
     );",
+    // Each model call, written down before it starts: what the day's cap counts. IF NOT EXISTS:
+    // a test puts a database back to an older version with this table still in it.
+    "CREATE TABLE IF NOT EXISTS model_start (
+        id INTEGER PRIMARY KEY,
+        at TEXT NOT NULL
+    );",
 ];
 
 /// The kinds of event kureha writes.
@@ -94,6 +100,10 @@ pub mod kind {
     pub const GONE: &str = "gone";
     pub const BACKUP_WRITTEN: &str = "backup_written";
     pub const BACKUP_FAILED: &str = "backup_failed";
+    /// One model call; its detail is `duration_ms=<n> outcome=<what>`, its ref what it was for.
+    pub const MODEL_CALL: &str = "model_call";
+    /// A model call refused because the day's cap was used up; no child was started.
+    pub const MODEL_CAP_REACHED: &str = "model_cap_reached";
 }
 
 /// One line of the event log.
@@ -173,6 +183,34 @@ impl EventLog {
         if let Err(e) = append(&conn, Timestamp::now(), kind, reference, detail) {
             eprintln!("kureha: could not write the {kind} event: {e}");
         }
+    }
+
+    /// Writes down, before a model call starts, that it is about to: this is what the day's cap
+    /// counts, so a call killed with the program is still counted after a restart. The caller
+    /// starts no call when this fails.
+    pub fn reserve_call(&self, at: Timestamp) -> Result<(), Error> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        conn.execute(
+            "INSERT INTO model_start (at) VALUES (?1)",
+            params![at.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// How many model calls were written down at or after `since`.
+    pub fn calls_since(&self, since: Timestamp) -> Result<u32, Error> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let times: Vec<String> = conn
+            .prepare("SELECT at FROM model_start")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut n: u32 = 0;
+        for t in &times {
+            if parse_time(t)? >= since {
+                n = n.saturating_add(1);
+            }
+        }
+        Ok(n)
     }
 
     /// Marks a queued notice `sent`, with its `notice_sent` event, in one transaction; called

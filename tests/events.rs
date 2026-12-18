@@ -86,20 +86,25 @@ fn setup(name: &str, fail_send: bool) -> (Bot<StandIn, NoModel>, rusqlite::Conne
     (bot, conn, path)
 }
 
+/// The events so far, leaving out the model calls (kureha#40): these tests are about the
+/// notice's own events.
+fn own_events(conn: &rusqlite::Connection) -> Vec<store::Event> {
+    store::events(conn, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind != "model_call")
+        .collect()
+}
+
 /// The kinds of the events so far, waiting up to 10 s for `want` of them.
 async fn kinds(conn: &rusqlite::Connection, want: usize) -> Vec<String> {
     for _ in 0..200 {
-        let got = store::events(conn, None).unwrap();
-        if got.len() >= want {
+        if own_events(conn).len() >= want {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    store::events(conn, None)
-        .unwrap()
-        .into_iter()
-        .map(|e| e.kind)
-        .collect()
+    own_events(conn).into_iter().map(|e| e.kind).collect()
 }
 
 #[tokio::test]
@@ -112,7 +117,7 @@ async fn one_new_entry_leaves_recorded_queued_sent_in_order() {
         vec!["observation_recorded", "notice_queued", "notice_sent"]
     );
 
-    let events = store::events(&conn, None).unwrap();
+    let events = own_events(&conn);
     assert_eq!(events[0].reference, "answer:7");
     // The queued and sent events name the same notice.
     assert_eq!(events[1].reference, events[2].reference);
@@ -124,7 +129,7 @@ async fn one_new_entry_leaves_recorded_queued_sent_in_order() {
 
     // Seen again: nothing new is recorded, so no event is written.
     assert_eq!(bot.announce_pending(&source, &mut conn).await.unwrap(), 0);
-    assert_eq!(store::events(&conn, None).unwrap().len(), 3);
+    assert_eq!(own_events(&conn).len(), 3);
 }
 
 #[tokio::test]
@@ -136,7 +141,7 @@ async fn a_failed_send_and_a_stop_leave_events() {
         kinds(&conn, 3).await,
         vec!["observation_recorded", "notice_queued", "send_failed"]
     );
-    let failed = &store::events(&conn, None).unwrap()[2];
+    let failed = &own_events(&conn)[2];
     assert!(
         failed.detail.contains("discord is down"),
         "{}",
