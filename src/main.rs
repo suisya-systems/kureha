@@ -3,6 +3,8 @@
 //! `kureha order`: the same, then print the pending list by arrival and ranked by what each
 //! entry unblocks (the recording line goes to stderr).
 //!
+//! `kureha events [--since <time>]`: print what kureha did, from the event log in its DB.
+//!
 //! `kureha bot`: run the Discord bot (the person's DM only, with stop).
 //!
 //! `kureha schema proposal`: print the JSON schema of a proposal from the AI.
@@ -28,9 +30,11 @@ fn main() -> ExitCode {
         [] => run(false),
         [a] if a == "order" => run(true),
         [a] if a == "bot" => run_bot(),
+        [a] if a == "events" => run_events(None),
+        [a, flag, t] if a == "events" && flag == "--since" => run_events(Some(t)),
         [a, b] if a == "schema" && b == "proposal" => print_proposal_schema(),
         _ => {
-            eprintln!("usage: kureha [order | bot | schema proposal]");
+            eprintln!("usage: kureha [order | bot | events [--since <time>] | schema proposal]");
             return ExitCode::from(2);
         }
     };
@@ -64,6 +68,27 @@ fn run(show_order: bool) -> Result<(), Error> {
     Ok(())
 }
 
+/// Prints the event log, one event per line: time, kind, reference, detail, tab-separated.
+/// Times are absolute (RFC 3339, UTC); `--since` takes one as well.
+fn run_events(since: Option<&String>) -> Result<(), Error> {
+    let since: Option<Timestamp> = since
+        .map(|t| {
+            t.parse()
+                .map_err(|e: jiff::Error| Error::Command(format!("--since {t:?}: {e}")))
+        })
+        .transpose()?;
+    let conn = store::open(&db_path()?)?;
+    let mut out = String::new();
+    for e in store::events(&conn, since)? {
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            e.at, e.kind, e.reference, e.detail
+        ));
+    }
+    std::io::Write::write_all(&mut std::io::stdout().lock(), out.as_bytes())?;
+    Ok(())
+}
+
 fn print_proposal_schema() -> Result<(), Error> {
     let text = serde_json::to_string_pretty(&kureha::proposal::schema())?;
     std::io::Write::write_all(
@@ -82,6 +107,8 @@ fn run_bot() -> Result<(), Error> {
         std::fs::create_dir_all(dir)?;
     }
     let conn = store::open(&db)?;
+    let events = Arc::new(store::EventLog::open(&db)?);
+    events.record(store::kind::START, "bot", "");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -92,7 +119,13 @@ fn run_bot() -> Result<(), Error> {
             stop_limit: Duration::from_secs(5),
         };
         let discord = Arc::new(bot::discord::SerenityDiscord::new(&token));
-        let bot = Bot::new(config, discord, ChildModel::new(argv), Arc::new(StderrLog));
+        let bot = Bot::with_events(
+            config,
+            discord,
+            ChildModel::new(argv),
+            Arc::new(StderrLog),
+            events,
+        );
         let announcer = bot.clone();
         let announce = tokio::spawn(async move {
             announcer

@@ -7,7 +7,8 @@ use rusqlite::{Connection, params};
 use std::path::Path;
 
 /// The migrations, in order; the database's `user_version` counts those applied.
-const MIGRATIONS: &[&str] = &["CREATE TABLE observation (
+const MIGRATIONS: &[&str] = &[
+    "CREATE TABLE observation (
         id                 INTEGER PRIMARY KEY,
         source_id          INTEGER NOT NULL,
         version            TEXT NOT NULL,
@@ -19,7 +20,112 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE observation (
         asked_at           TEXT,
         observed_at        TEXT NOT NULL,
         UNIQUE (source_id, version)
-    );"];
+    );",
+    // The event log: append-only, which the triggers hold even against a stray statement.
+    "CREATE TABLE event (
+        id     INTEGER PRIMARY KEY,
+        at     TEXT NOT NULL,
+        kind   TEXT NOT NULL,
+        \"ref\"  TEXT NOT NULL,
+        detail TEXT NOT NULL
+    );
+    CREATE TRIGGER event_is_append_only_u BEFORE UPDATE ON event
+        BEGIN SELECT RAISE(ABORT, 'event is append-only'); END;
+    CREATE TRIGGER event_is_append_only_d BEFORE DELETE ON event
+        BEGIN SELECT RAISE(ABORT, 'event is append-only'); END;",
+];
+
+/// The kinds of event kureha writes.
+pub mod kind {
+    pub const OBSERVATION_RECORDED: &str = "observation_recorded";
+    /// A recorded observation taken back because its notice could not be queued.
+    pub const OBSERVATION_WITHDRAWN: &str = "observation_withdrawn";
+    pub const NOTICE_QUEUED: &str = "notice_queued";
+    pub const NOTICE_SENT: &str = "notice_sent";
+    pub const SEND_FAILED: &str = "send_failed";
+    pub const STOP: &str = "stop";
+    pub const START: &str = "start";
+}
+
+/// One line of the event log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    pub id: i64,
+    pub at: Timestamp,
+    pub kind: String,
+    pub reference: String,
+    pub detail: String,
+}
+
+/// The reference of the notice announcing the observations recorded at `at`.
+pub fn notice_ref(at: Timestamp) -> String {
+    format!("pending-dm@{at}")
+}
+
+/// Appends one event. The only write of the `event` table.
+pub fn append(
+    conn: &Connection,
+    at: Timestamp,
+    kind: &str,
+    reference: &str,
+    detail: &str,
+) -> Result<(), Error> {
+    conn.execute(
+        "INSERT INTO event (at, kind, \"ref\", detail) VALUES (?1, ?2, ?3, ?4)",
+        params![at.to_string(), kind, reference, detail],
+    )?;
+    Ok(())
+}
+
+/// The events in the order they were written; with `since`, those at or after that time.
+pub fn events(conn: &Connection, since: Option<Timestamp>) -> Result<Vec<Event>, Error> {
+    let mut stmt = conn.prepare("SELECT id, at, kind, \"ref\", detail FROM event ORDER BY id")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, at, kind, reference, detail) = row?;
+        let at = parse_time(&at)?;
+        if since.is_none_or(|s| at >= s) {
+            out.push(Event {
+                id,
+                at,
+                kind,
+                reference,
+                detail,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// A second connection kept for the event writes of the bot's sender and stop, which have no
+/// connection of their own. A failed write goes to stderr: the event log never stops the work.
+pub struct EventLog {
+    conn: std::sync::Mutex<Connection>,
+}
+
+impl EventLog {
+    pub fn open(path: &Path) -> Result<Self, Error> {
+        Ok(EventLog {
+            conn: std::sync::Mutex::new(open(path)?),
+        })
+    }
+
+    pub fn record(&self, kind: &str, reference: &str, detail: &str) {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(e) = append(&conn, Timestamp::now(), kind, reference, detail) {
+            eprintln!("kureha: could not write the {kind} event: {e}");
+        }
+    }
+}
 
 /// The schema version a database has once opened.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -91,9 +197,10 @@ pub fn record(
                 .age_s
                 .and_then(|s| observed_at.checked_sub(SignedDuration::from_secs(s)).ok())
                 .map(|t| t.to_string());
-            added += insert.execute(params![
+            let version = e.version();
+            let new = insert.execute(params![
                 e.id,
-                e.version(),
+                version,
                 e.part,
                 e.task_id,
                 e.project,
@@ -102,6 +209,16 @@ pub fn record(
                 asked_at,
                 observed_at.to_string(),
             ])?;
+            if new > 0 {
+                append(
+                    &tx,
+                    observed_at,
+                    kind::OBSERVATION_RECORDED,
+                    &format!("{}:{}", e.part, e.id),
+                    &format!("version {version}"),
+                )?;
+            }
+            added += new;
         }
     }
     tx.commit()?;
@@ -111,10 +228,22 @@ pub fn record(
 /// Removes the observations recorded at exactly `observed_at`: takes back a [`record`] whose
 /// announcement could not be queued, so a later read sees those entries as new again.
 pub fn forget_at(conn: &Connection, observed_at: Timestamp) -> Result<usize, Error> {
-    Ok(conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    let n = tx.execute(
         "DELETE FROM observation WHERE observed_at = ?1",
         params![observed_at.to_string()],
-    )?)
+    )?;
+    if n > 0 {
+        append(
+            &tx,
+            Timestamp::now(),
+            kind::OBSERVATION_WITHDRAWN,
+            &notice_ref(observed_at),
+            &format!("{n} observation(s) taken back: the notice could not be queued"),
+        )?;
+    }
+    tx.commit()?;
+    Ok(n)
 }
 
 /// Every observation, in the order it was recorded.

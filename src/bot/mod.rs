@@ -21,6 +21,7 @@ pub use model::{ChildModel, Children, Model, ModelError, Stopped};
 pub use notify::{MakibaSource, Source, message as pending_message};
 pub use outbox::Outbox;
 
+use crate::store::EventLog;
 use text::{Text, is_stop_word};
 
 use std::future::Future;
@@ -126,14 +127,37 @@ struct Inner<D, M> {
     work: Mutex<Vec<AbortHandle>>,
     /// The person's DM channel, once opened.
     dm: Mutex<Option<u64>>,
+    /// Where the notice sends, failures and stops are written down, when kureha keeps a log.
+    events: Option<Arc<EventLog>>,
 }
 
 impl<D: Discord, M: Model> Bot<D, M> {
     /// Makes the bot and starts its outbox sender. Must be called inside a tokio runtime.
     pub fn new(config: Config, discord: Arc<D>, model: M, log: Arc<dyn Log>) -> Self {
+        Self::build(config, discord, model, log, None)
+    }
+
+    /// As [`Bot::new`], also writing the sends, their failures and each stop to the event log.
+    pub fn with_events(
+        config: Config,
+        discord: Arc<D>,
+        model: M,
+        log: Arc<dyn Log>,
+        events: Arc<EventLog>,
+    ) -> Self {
+        Self::build(config, discord, model, log, Some(events))
+    }
+
+    fn build(
+        config: Config,
+        discord: Arc<D>,
+        model: M,
+        log: Arc<dyn Log>,
+        events: Option<Arc<EventLog>>,
+    ) -> Self {
         let children = Arc::new(Children::new());
         let outbox = Arc::new(Outbox::new(children.clone()));
-        outbox::spawn_sender(outbox.clone(), discord.clone(), log.clone());
+        outbox::spawn_sender(outbox.clone(), discord.clone(), log.clone(), events.clone());
         Bot {
             inner: Arc::new(Inner {
                 config,
@@ -144,6 +168,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 outbox,
                 work: Mutex::new(Vec::new()),
                 dm: Mutex::new(None),
+                events,
             }),
         }
     }
