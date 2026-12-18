@@ -136,8 +136,9 @@ struct Inner<D, M> {
     events: Option<Arc<EventLog>>,
     /// The day's cap of model calls and how many were taken today.
     cap: Mutex<cap::DailyCap>,
-    /// Held by a stop and by a resume from start to end, so that one never writes the gate
-    /// between the other's writes.
+    /// Held by a stop and by a resume while they write the gate (a stop also while it kills,
+    /// cancels and takes its notes), never across a Discord call, so that one never writes the
+    /// gate between the other's writes.
     gate_op: tokio::sync::Mutex<()>,
     /// What the stops dropped since the gate closed, for a bot without an event log (one with
     /// a log keeps this in its gate row).
