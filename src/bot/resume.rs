@@ -1,0 +1,45 @@
+//! Resume: the person's resume word (`text::RESUME_WORDS`) opens a closed gate again, with no
+//! model call. The open gate is written down before it opens; when that cannot be written the
+//! gate stays closed. The reply says what the stops had dropped; nothing dropped is sent.
+
+use super::text::Text;
+use super::{Discord, Inner, Model, Outgoing};
+use crate::store::Dropped;
+use std::sync::Arc;
+
+pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64) {
+    let _op = inner.gate_op.lock().await;
+    let reply = if inner.children.is_open() {
+        Text::AlreadyOpen
+    } else {
+        let opened = match inner.events.clone() {
+            Some(events) => tokio::task::spawn_blocking(move || events.gate_opened())
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string())),
+            None => Ok(std::mem::take(&mut *inner.dropped.lock().unwrap())),
+        };
+        match opened {
+            Ok(Dropped {
+                sends,
+                notices,
+                calls,
+            }) => {
+                inner.children.set_open(true);
+                *inner.dropped.lock().unwrap() = Dropped::default();
+                Text::Resumed {
+                    sends,
+                    notices,
+                    calls,
+                }
+            }
+            Err(e) => {
+                inner.log.line(&format!(
+                    "could not write the gate open, so it stays closed: {e}"
+                ));
+                Text::ResumeFailed
+            }
+        }
+    };
+    super::send_direct(&inner, channel, Outgoing::fixed(reply)).await;
+}
