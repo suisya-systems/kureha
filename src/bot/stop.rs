@@ -20,9 +20,10 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
     {
         inner.log.line(&format!("defer failed: {e}"));
     }
-    // A resume cannot write the gate between this stop's writes. A resume holds it only for one
-    // write; a second stop waits for the first, which is doing the same work.
-    let _op = inner.gate_op.lock().await;
+    // A resume cannot write the gate between this stop's writes. It is held for the gate's
+    // writes and the kill only, never across a Discord call: a resume holds it for one write,
+    // and a second stop waits at most for the first one's kill.
+    let op = inner.gate_op.lock().await;
 
     // The closed gate is written down while the processes are stopped, off the async runtime,
     // so the write never delays the kill.
@@ -109,6 +110,7 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
             d.calls += dropped.calls;
         }
     }
+    drop(op);
 
     // The aborted work cannot edit its note: no note keeps a stop button for work that is gone.
     for (channel, id) in inner.outbox.end_all_notes(Text::NoteStopped) {

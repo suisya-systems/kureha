@@ -8,7 +8,7 @@ use crate::store::Dropped;
 use std::sync::Arc;
 
 pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64) {
-    let _op = inner.gate_op.lock().await;
+    let op = inner.gate_op.lock().await;
     let reply = if inner.children.is_open() {
         Text::AlreadyOpen
     } else {
@@ -41,5 +41,7 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: 
             }
         }
     };
+    // Released before the reply: a slow or hung send must not hold back a stop.
+    drop(op);
     super::send_direct(&inner, channel, Outgoing::fixed(reply)).await;
 }
