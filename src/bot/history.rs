@@ -154,6 +154,22 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_turn_ends_the_walk_back_and_older_short_turns_are_not_skipped_to() {
+        let conn = mem();
+        say(&conn, Who::Person, "old");
+        say(
+            &conn,
+            Who::Person,
+            "a much longer turn than the budget allows",
+        );
+        say(&conn, Who::Person, "new");
+        let next = say(&conn, Who::Person, "now");
+        let kept = store::utterances_before(&conn, next, 10, 10).unwrap();
+        let bodies: Vec<_> = kept.iter().map(|u| u.body.as_str()).collect();
+        assert_eq!(bodies, ["new"]);
+    }
+
+    #[test]
     fn a_stopped_answer_reads_as_stopped_in_the_prompt() {
         let conn = mem();
         let a = say(&conn, Who::Person, "question");
