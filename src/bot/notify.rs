@@ -221,20 +221,26 @@ impl<D: Discord, M: Model> Bot<D, M> {
             minutes: limit.as_secs().div_ceil(60),
             error: excerpt(&error.to_string()),
         };
-        // Marked told before it is queued and unmarked when the gate refuses it, so a closed gate
-        // leaves it for the next failed read; a stop that cancels it unsent unmarks it after this
-        // (`stop::forget_cancelled_health`), never before.
-        self.inner.health.lock().unwrap().set_told(source, true);
         let dm = HealthDm {
             source: source.to_string(),
             warning: true,
         };
-        if !self
-            .inner
-            .outbox
-            .enqueue_health(channel, Outgoing::composed(text.render()), dm)
-        {
-            self.inner.health.lock().unwrap().set_told(source, false);
+        self.queue_health(channel, Outgoing::composed(text.render()), dm);
+    }
+
+    /// Queues a health DM and marks its source, under the health lock held from the check to the
+    /// mark: a stop's undo of a cancelled health DM takes that lock too, so it always comes after
+    /// the mark of the DM it cancels, and never between a check and its mark. Nothing is queued
+    /// when the source is already where the DM would put it (another read got there first), and a
+    /// closed gate leaves the mark as it was, for a later read.
+    fn queue_health(&self, channel: u64, msg: Outgoing, dm: HealthDm) {
+        let mut health = self.inner.health.lock().unwrap();
+        if health.told(&dm.source) == Some(dm.warning) {
+            return;
+        }
+        let (source, told) = (dm.source.clone(), dm.warning);
+        if self.inner.outbox.enqueue_health(channel, msg, dm) {
+            health.set_told(&source, told);
         }
     }
 
@@ -254,20 +260,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
             return;
         };
         let text = Text::SourceRecovered { pending };
-        // As for the warning: unmarked before it is queued, marked again when the gate refuses
-        // it or a stop cancels it unsent, so the person is still told it is back.
-        self.inner.health.lock().unwrap().set_told(source, false);
         let dm = HealthDm {
             source: source.to_string(),
             warning: false,
         };
-        if !self
-            .inner
-            .outbox
-            .enqueue_health(channel, Outgoing::composed(text.render()), dm)
-        {
-            self.inner.health.lock().unwrap().set_told(source, true);
-        }
+        self.queue_health(channel, Outgoing::composed(text.render()), dm);
     }
 
     /// The person's DM channel, opened once; `None`, logged, when it cannot be opened.
