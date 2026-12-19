@@ -84,6 +84,16 @@ const MIGRATIONS: &[&str] = &[
         id INTEGER PRIMARY KEY,
         at TEXT NOT NULL
     );",
+    // The gate, one row: closed by a stop, opened by the person's resume word, read at start.
+    // While closed, the counters add up what the stops dropped, for the resume reply.
+    "CREATE TABLE IF NOT EXISTS gate (
+        id              INTEGER PRIMARY KEY CHECK (id = 1),
+        open            INTEGER NOT NULL CHECK (open IN (0, 1)),
+        dropped_sends   INTEGER NOT NULL DEFAULT 0,
+        dropped_notices INTEGER NOT NULL DEFAULT 0,
+        stopped_calls   INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT OR IGNORE INTO gate (id, open) VALUES (1, 1);",
 ];
 
 /// The kinds of event kureha writes.
@@ -109,6 +119,19 @@ pub mod kind {
     pub const MODEL_CALL: &str = "model_call";
     /// A model call refused because the day's cap was used up; no child was started.
     pub const MODEL_CAP_REACHED: &str = "model_cap_reached";
+    /// The person's resume word opened the gate; its detail is what the stops had dropped.
+    pub const RESUME: &str = "resume";
+}
+
+/// What the stops dropped while the gate was closed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Dropped {
+    /// Waiting sends cancelled, pending-list DMs among them included.
+    pub sends: u64,
+    /// Pending-list DMs among those sends, marked `dropped`.
+    pub notices: u64,
+    /// Model processes asked to stop.
+    pub calls: u64,
 }
 
 /// One line of the event log.
@@ -246,6 +269,71 @@ impl EventLog {
         } else if !readable && !down {
             self.record(kind::SOURCE_UNREADABLE, "makiba", "");
         }
+    }
+
+    /// Whether the gate row says open. Read at start.
+    pub fn gate_is_open(&self) -> Result<bool, Error> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let open: i64 = conn.query_row("SELECT open FROM gate WHERE id = 1", [], |r| r.get(0))?;
+        Ok(open == 1)
+    }
+
+    /// Writes the gate closed. A stop calls this; it changes no counter.
+    pub fn gate_closed(&self) -> Result<(), Error> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let n = conn.execute("UPDATE gate SET open = 0 WHERE id = 1", [])?;
+        if n != 1 {
+            return Err(Error::Command("no gate row".into()));
+        }
+        Ok(())
+    }
+
+    /// Adds what one stop dropped to the closed gate's counters.
+    pub fn gate_add_dropped(&self, d: Dropped) -> Result<(), Error> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        conn.execute(
+            "UPDATE gate SET dropped_sends = dropped_sends + ?1,
+                             dropped_notices = dropped_notices + ?2,
+                             stopped_calls = stopped_calls + ?3
+             WHERE id = 1 AND open = 0",
+            params![d.sends as i64, d.notices as i64, d.calls as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Writes the gate open, with its `resume` event, in one transaction; returns what the stops
+    /// had dropped and sets those counters back to 0.
+    pub fn gate_opened(&self) -> Result<Dropped, Error> {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn.transaction()?;
+        let d = tx.query_row(
+            "SELECT dropped_sends, dropped_notices, stopped_calls FROM gate WHERE id = 1",
+            [],
+            |r| {
+                Ok(Dropped {
+                    sends: r.get::<_, i64>(0)?.max(0) as u64,
+                    notices: r.get::<_, i64>(1)?.max(0) as u64,
+                    calls: r.get::<_, i64>(2)?.max(0) as u64,
+                })
+            },
+        )?;
+        tx.execute(
+            "UPDATE gate SET open = 1, dropped_sends = 0, dropped_notices = 0, stopped_calls = 0
+             WHERE id = 1",
+            [],
+        )?;
+        append(
+            &tx,
+            Timestamp::now(),
+            kind::RESUME,
+            "bot",
+            &format!(
+                "dropped_sends={} dropped_notices={} stopped_calls={}",
+                d.sends, d.notices, d.calls
+            ),
+        )?;
+        tx.commit()?;
+        Ok(d)
     }
 
     /// Marks a queued notice `sent`, with its `notice_sent` event, in one transaction; called

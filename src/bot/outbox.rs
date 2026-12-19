@@ -32,6 +32,16 @@ struct Item {
     note: Option<NoteToken>,
     /// A notice (see [`Outbox::enqueue_notice`]).
     notice: Option<Notice>,
+    /// A health DM (see [`Outbox::enqueue_health`]).
+    health: Option<HealthDm>,
+}
+
+/// A queued DM about whether a source can be read (kureha#42): which source, and whether it says
+/// the source is unreadable (`warning`) or readable again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct HealthDm {
+    pub(super) source: String,
+    pub(super) warning: bool,
 }
 
 /// A queued notice: its `notice` row when it has one, and its event reference.
@@ -52,6 +62,8 @@ pub struct Outbox {
     notes: Mutex<Notes>,
     ready: Notify,
     gate: Arc<Children>,
+    /// The health DMs the last cancels dropped unsent, until a stop takes them.
+    cancelled_health: Mutex<Vec<HealthDm>>,
 }
 
 impl Outbox {
@@ -61,21 +73,52 @@ impl Outbox {
             notes: Mutex::new(Notes::default()),
             ready: Notify::new(),
             gate,
+            cancelled_health: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Queues a health DM; returns false, dropping it, when the gate is closed. A cancel that
+    /// drops it unsent keeps it for [`Outbox::take_cancelled_health`].
+    pub(super) fn enqueue_health(&self, channel: u64, msg: Outgoing, dm: HealthDm) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        // Checked under the queue's lock, which stop's cancel takes too.
+        if !self.gate.is_open() {
+            return false;
+        }
+        queue.push_back(Item {
+            channel,
+            msg,
+            note: None,
+            notice: None,
+            health: Some(dm),
+        });
+        drop(queue);
+        self.ready.notify_one();
+        true
+    }
+
+    /// The health DMs cancels dropped unsent since the last call, oldest first.
+    pub(super) fn take_cancelled_health(&self) -> Vec<HealthDm> {
+        std::mem::take(&mut *self.cancelled_health.lock().unwrap())
     }
 
     /// Queues a message for a channel; returns false, dropping it, when the gate is closed.
     /// The work path sends through this; so may a test.
     pub fn enqueue(&self, channel: u64, msg: Outgoing) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        // Checked under the queue's lock, which stop's cancel takes too: a send is either queued
+        // before the cancel, which drops it, or refused. None is left behind for a resume to send.
         if !self.gate.is_open() {
             return false;
         }
-        self.queue.lock().unwrap().push_back(Item {
+        queue.push_back(Item {
             channel,
             msg,
             note: None,
             notice: None,
+            health: None,
         });
+        drop(queue);
         self.ready.notify_one();
         true
     }
@@ -94,6 +137,7 @@ impl Outbox {
             msg,
             note: None,
             notice: Some(notice),
+            health: None,
         });
         drop(queue);
         self.ready.notify_one();
@@ -103,6 +147,9 @@ impl Outbox {
     /// Queues a note whose buttons are to be removed when its work ends; `None`, dropping it,
     /// when the gate is closed.
     pub(super) fn enqueue_note(&self, channel: u64, msg: Outgoing) -> Option<NoteToken> {
+        // The queue's lock first, then the notes', as stop's cancel takes them; the gate is
+        // checked under both.
+        let mut queue = self.queue.lock().unwrap();
         if !self.gate.is_open() {
             return None;
         }
@@ -113,12 +160,14 @@ impl Outbox {
             notes.states.insert(token, NoteState::Pending);
             token
         };
-        self.queue.lock().unwrap().push_back(Item {
+        queue.push_back(Item {
             channel,
             msg,
             note: Some(token),
             notice: None,
+            health: None,
         });
+        drop(queue);
         self.ready.notify_one();
         Some(token)
     }
@@ -162,9 +211,13 @@ impl Outbox {
         let n = queue.len();
         let mut notes = self.notes.lock().unwrap();
         let mut notices = Vec::new();
+        let mut health = self.cancelled_health.lock().unwrap();
         for item in queue.drain(..) {
             if let Some(token) = item.note {
                 notes.states.remove(&token);
+            }
+            if let Some(dm) = item.health {
+                health.push(dm);
             }
             if let Some(Notice {
                 id: Some(id),
@@ -251,6 +304,7 @@ pub(super) fn spawn_sender<D: Discord>(
                 msg,
                 note,
                 notice,
+                health: _,
             } = item;
             let reference = notice
                 .as_ref()

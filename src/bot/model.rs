@@ -155,6 +155,13 @@ impl Children {
         self.state.lock().unwrap().open
     }
 
+    /// Sets the gate without touching any process: closed at a start whose stored gate is
+    /// closed, open on the person's resume word. Returns whether it was open before.
+    pub fn set_open(&self, open: bool) -> bool {
+        let mut state = self.state.lock().unwrap();
+        std::mem::replace(&mut state.open, open)
+    }
+
     /// How many model processes were started in all.
     pub fn spawned(&self) -> u64 {
         self.state.lock().unwrap().spawned

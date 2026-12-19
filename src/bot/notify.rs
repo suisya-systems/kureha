@@ -5,7 +5,7 @@
 //! `makiba answer` in the person's own shell. kureha only reads makiba's screen; nothing is
 //! answered or approved from here.
 
-use super::outbox::Notice;
+use super::outbox::{HealthDm, Notice};
 use super::text::{Text, pending_line, with_why};
 use super::{Bot, Discord, Model, ModelError, Outgoing, why};
 use crate::{Error, order, screen, store};
@@ -228,13 +228,26 @@ impl<D: Discord, M: Model> Bot<D, M> {
             minutes: limit.as_secs().div_ceil(60),
             error: excerpt(&error.to_string()),
         };
-        // Told only once the send is queued; a closed gate leaves it for the next failed read.
-        if self
-            .inner
-            .outbox
-            .enqueue(channel, Outgoing::composed(text.render()))
-        {
-            self.inner.health.lock().unwrap().set_told(source, true);
+        let dm = HealthDm {
+            source: source.to_string(),
+            warning: true,
+        };
+        self.queue_health(channel, Outgoing::composed(text.render()), dm);
+    }
+
+    /// Queues a health DM and marks its source, under the health lock held from the check to the
+    /// mark: a stop's undo of a cancelled health DM takes that lock too, so it always comes after
+    /// the mark of the DM it cancels, and never between a check and its mark. Nothing is queued
+    /// when the source is already where the DM would put it (another read got there first), and a
+    /// closed gate leaves the mark as it was, for a later read.
+    fn queue_health(&self, channel: u64, msg: Outgoing, dm: HealthDm) {
+        let mut health = self.inner.health.lock().unwrap();
+        if health.told(&dm.source) == Some(dm.warning) {
+            return;
+        }
+        let (source, told) = (dm.source.clone(), dm.warning);
+        if self.inner.outbox.enqueue_health(channel, msg, dm) {
+            health.set_told(&source, told);
         }
     }
 
@@ -254,13 +267,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
             return;
         };
         let text = Text::SourceRecovered { pending };
-        if self
-            .inner
-            .outbox
-            .enqueue(channel, Outgoing::composed(text.render()))
-        {
-            self.inner.health.lock().unwrap().set_told(source, false);
-        }
+        let dm = HealthDm {
+            source: source.to_string(),
+            warning: false,
+        };
+        self.queue_health(channel, Outgoing::composed(text.render()), dm);
     }
 
     /// The person's DM channel, opened once; `None`, logged, when it cannot be opened.
