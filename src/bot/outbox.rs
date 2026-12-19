@@ -13,6 +13,11 @@ use crate::store::{EventLog, kind};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
+use tokio::time::Instant;
+
+/// How long a failed send of a notice or health DM waits before its first retry; each further
+/// failure doubles the wait, up to 64 times the first.
+pub const DEFAULT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What a queued send is, for [`Outbox::end_note`].
 pub type NoteToken = u64;
@@ -34,6 +39,10 @@ struct Item {
     notice: Option<Notice>,
     /// A health DM (see [`Outbox::enqueue_health`]).
     health: Option<HealthDm>,
+    /// Failed sends of this item so far.
+    attempts: u32,
+    /// Not to be sent before this: a failed send waits here for its retry.
+    due: Option<Instant>,
 }
 
 /// A queued DM about whether a source can be read (kureha#42): which source, and whether it says
@@ -77,6 +86,27 @@ impl Outbox {
         }
     }
 
+    /// Puts a notice or health DM whose send failed back at the head of the queue, to be sent
+    /// again after a wait that doubles with each failure. It stays in the queue, so a stop's
+    /// cancel counts and drops it like any waiting send, and a closed gate holds it back.
+    fn retry(&self, mut item: Item) {
+        item.attempts = item.attempts.saturating_add(1);
+        item.due =
+            Some(Instant::now() + DEFAULT_RETRY_DELAY * (1u32 << (item.attempts - 1).min(6)));
+        self.queue.lock().unwrap().push_front(item);
+        self.ready.notify_one();
+    }
+
+    /// When the earliest waiting retry is due, if any.
+    fn next_due(&self) -> Option<Instant> {
+        self.queue
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i.due)
+            .min()
+    }
+
     /// Queues a health DM; returns false, dropping it, when the gate is closed. A cancel that
     /// drops it unsent keeps it for [`Outbox::take_cancelled_health`].
     pub(super) fn enqueue_health(&self, channel: u64, msg: Outgoing, dm: HealthDm) -> bool {
@@ -91,6 +121,8 @@ impl Outbox {
             note: None,
             notice: None,
             health: Some(dm),
+            attempts: 0,
+            due: None,
         });
         drop(queue);
         self.ready.notify_one();
@@ -117,6 +149,8 @@ impl Outbox {
             note: None,
             notice: None,
             health: None,
+            attempts: 0,
+            due: None,
         });
         drop(queue);
         self.ready.notify_one();
@@ -138,6 +172,8 @@ impl Outbox {
             note: None,
             notice: Some(notice),
             health: None,
+            attempts: 0,
+            due: None,
         });
         drop(queue);
         self.ready.notify_one();
@@ -166,6 +202,8 @@ impl Outbox {
             note: Some(token),
             notice: None,
             health: None,
+            attempts: 0,
+            due: None,
         });
         drop(queue);
         self.ready.notify_one();
@@ -249,7 +287,9 @@ impl Outbox {
         if !self.gate.is_open() {
             return None;
         }
-        queue.pop_front()
+        let now = Instant::now();
+        let at = queue.iter().position(|i| i.due.is_none_or(|d| d <= now))?;
+        queue.remove(at)
     }
 
     /// Whether a note is still to be sent: not ended, not cancelled.
@@ -295,8 +335,17 @@ pub(super) fn spawn_sender<D: Discord>(
         loop {
             let Some(item) = outbox.pop() else {
                 // `notify_one` keeps a permit, so an item queued since `pop` is not missed. With
-                // the gate closed nothing is queued again, so the sender waits for good.
-                outbox.ready.notified().await;
+                // the gate closed nothing is queued again, so the sender waits for good; with it
+                // open, a retry waiting for its time ends the wait too.
+                match outbox.next_due().filter(|_| outbox.gate.is_open()) {
+                    Some(at) => {
+                        tokio::select! {
+                            () = outbox.ready.notified() => {}
+                            () = tokio::time::sleep_until(at) => {}
+                        }
+                    }
+                    None => outbox.ready.notified().await,
+                }
                 continue;
             };
             let Item {
@@ -304,13 +353,24 @@ pub(super) fn spawn_sender<D: Discord>(
                 msg,
                 note,
                 notice,
-                health: _,
+                health,
+                attempts,
+                due,
             } = item;
             let reference = notice
                 .as_ref()
                 .map(|n| n.reference.clone())
                 .unwrap_or_else(|| "reply".to_string());
             let Some(token) = note else {
+                let again = Item {
+                    channel,
+                    msg: msg.clone(),
+                    note: None,
+                    notice: notice.clone(),
+                    health,
+                    attempts,
+                    due,
+                };
                 match discord.send(channel, msg).await {
                     // Discord accepted it: only now is the row marked `sent`. A kill before the
                     // mark leaves it `queued`, so the person may get this DM twice; accepted.
@@ -330,6 +390,11 @@ pub(super) fn spawn_sender<D: Discord>(
                     Err(e) => {
                         log.line(&format!("send failed: {e}"));
                         event(kind::SEND_FAILED, &reference, &e);
+                        // A notice or a health DM is not lost with its failed send: its row (or
+                        // its told mark) says it was sent, so it is sent again until it is.
+                        if again.notice.is_some() || again.health.is_some() {
+                            outbox.retry(again);
+                        }
                     }
                 }
                 continue;
