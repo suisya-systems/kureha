@@ -204,6 +204,9 @@ fn text_of(value: Option<&Value>) -> Option<String> {
 
 /// Runs `makiba screen model` and returns what it printed.
 pub fn read_from_makiba() -> Result<String, Error> {
+    // Known limit (kureha#63): this wait has no deadline, so a hung `makiba screen model` is
+    // not cancelled. Bounding it is a change of its own; until then it is the one listed call.
+    #[allow(clippy::disallowed_methods)]
     let out = Command::new("makiba").args(["screen", "model"]).output()?;
     if !out.status.success() {
         return Err(Error::Command(

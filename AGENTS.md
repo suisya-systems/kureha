@@ -42,3 +42,11 @@
   when the answer arrives. Counts, ages and refs on the line come from the program only.
 - A failed model, a closed gate, the limit, or an answer that does not read leaves the DM as it
   was before: no "why now", the DM still goes.
+
+## When makiba cannot be read
+
+- kureha keeps, per source, the time of its last good read (`src/bot/health.rs`; in memory, so a
+  restart starts the clock again). A read that fails (command, JSON or interface error) is a log
+  line; once the source has been unreadable for `KUREHA_UNREADABLE_MINUTES` (default 10) one DM
+  names the error text kureha got, and no DM follows per failed read. When it reads again, one DM
+  says how many entries are pending now.

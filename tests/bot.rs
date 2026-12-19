@@ -226,6 +226,8 @@ const PROBE_END: &str = "probe>>";
 /// are that process's own environment and this process's environment is never written.
 /// `tmp` is the probe's temp folder, which the model child's folder is made under.
 fn run_probe(mode: &str, tmp: &std::path::Path) -> String {
+    // A test fixture: it runs this test binary, not product code (kureha#63).
+    #[allow(clippy::disallowed_methods)]
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", "model_child_probe", "--nocapture"])
         .args(["--test-threads", "1"])
