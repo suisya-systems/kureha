@@ -19,6 +19,7 @@ pub mod isolate;
 pub mod kind;
 mod later;
 mod model;
+pub mod money;
 mod morning;
 mod notice;
 mod notify;

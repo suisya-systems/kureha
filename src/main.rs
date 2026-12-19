@@ -49,6 +49,7 @@ fn main() -> ExitCode {
         [a] if a == "events" => run_events(None),
         [a, flag, t] if a == "events" && flag == "--since" => run_events(Some(t)),
         [a, rest @ ..] if a == "week" => run_week(rest),
+        [a] if a == "spend" => db_path().and_then(|db| bot::money::print_spend(&db)),
         [a, flag, t] if a == "forget" && flag == "--before" => run_forget(t),
         [a, b] if a == "schema" && b == "proposal" => print_proposal_schema(),
         [a, b] if a == "service" && b == "install" => service_install(),
@@ -56,7 +57,7 @@ fn main() -> ExitCode {
         _ => {
             eprintln!(
                 "usage: kureha [order | bot | doctor | events [--since <time>] | \
-                 week [--json] [--until <time>] | forget --before <time> | schema proposal | service install | \
+                 week [--json] [--until <time>] | forget --before <time> | spend | schema proposal | service install | \
                  service uninstall]"
             );
             return ExitCode::from(2);
@@ -219,7 +220,10 @@ fn run_bot() -> Result<(), Error> {
         let bot = Bot::with_events(
             config,
             discord,
-            ChildModel::isolated(argv, bot::isolate::Isolation::for_bot()?),
+            bot::money::Priced::from_env(
+                ChildModel::isolated(argv, bot::isolate::Isolation::for_bot()?),
+                &db,
+            )?,
             Arc::new(StderrLog),
             events,
         );

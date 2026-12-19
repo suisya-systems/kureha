@@ -103,6 +103,22 @@
 - `kureha forget --before <RFC 3339 time>` deletes the rows said before that time and writes one
   `forget` event (`count=<n> before=<time>`) in the same transaction.
 
+## The money caps
+
+- `bot::money::Priced` (`src/bot/money.rs`) wraps the model. Before each call it works out the
+  call's cost and, in one transaction, adds it to the `spend` table if the day's and the month's
+  spend (local day and month, `KUREHA_TIME_ZONE`) plus it stay within the caps. A call whose cost
+  is unknown (no model name, no price for it, a price in another currency than the caps', a
+  setting missing) or that would pass a cap does not run: it fails like a failed model call and
+  writes a `money_call_refused` event. A cap refusal also queues one notice per cap and period
+  (`money_cap_told` event, ref `day@<date>` or `month@<YYYY-MM>`); the announcer sends it.
+- Settings, read at start: `KUREHA_MONEY_CURRENCY`, `KUREHA_MONEY_CAP_DAY`,
+  `KUREHA_MONEY_CAP_MONTH` (decimal amounts such as `5.00`, at most 6 decimals), `KUREHA_MODEL_NAME`
+  and `KUREHA_MODEL_PRICES` (JSON: model name to `{"currency": "USD", "per_call": "0.02"}`, a price
+  per call). None has a default: without them every model call is refused, so they must be set
+  before an upgrade. The caps are copied into the `money_cap` table.
+- `kureha spend` prints the spend of the day and the month, with the caps, from the record.
+
 ## The morning list and the day's cap
 
 - A new entry is told at once (the pending DM); every later reminder is batched. At each list time
