@@ -8,6 +8,9 @@
 //! `kureha week [--json] [--until <time>]`: the last seven days' numbers, from the event log
 //! only (no model call).
 //!
+//! `kureha forget --before <time>`: delete the recorded DM conversation said before that time
+//! and write one event with the count.
+//!
 //! `kureha bot`: run the Discord bot (the person's DM only, with stop).
 //!
 //! `kureha doctor`: check, in one run, everything the bot needs to start; one line per check.
@@ -46,13 +49,14 @@ fn main() -> ExitCode {
         [a] if a == "events" => run_events(None),
         [a, flag, t] if a == "events" && flag == "--since" => run_events(Some(t)),
         [a, rest @ ..] if a == "week" => run_week(rest),
+        [a, flag, t] if a == "forget" && flag == "--before" => run_forget(t),
         [a, b] if a == "schema" && b == "proposal" => print_proposal_schema(),
         [a, b] if a == "service" && b == "install" => service_install(),
         [a, b] if a == "service" && b == "uninstall" => service_uninstall(),
         _ => {
             eprintln!(
                 "usage: kureha [order | bot | doctor | events [--since <time>] | \
-                 week [--json] [--until <time>] | schema proposal | service install | \
+                 week [--json] [--until <time>] | forget --before <time> | schema proposal | service install | \
                  service uninstall]"
             );
             return ExitCode::from(2);
@@ -141,6 +145,18 @@ fn run_week(args: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Deletes the recorded utterances said before `<time>` (RFC 3339) and writes one `forget`
+/// event with the count.
+fn run_forget(before: &str) -> Result<(), Error> {
+    let before: Timestamp = before
+        .parse()
+        .map_err(|e: jiff::Error| Error::Command(format!("--before {before:?}: {e}")))?;
+    let mut conn = store::open(&db_path()?)?;
+    let count = store::forget_before(&mut conn, before, Timestamp::now())?;
+    println!("forgot {count} utterance(s) said before {before}");
+    Ok(())
+}
+
 fn print_proposal_schema() -> Result<(), Error> {
     let text = serde_json::to_string_pretty(&kureha::proposal::schema())?;
     std::io::Write::write_all(
@@ -179,6 +195,7 @@ fn run_bot() -> Result<(), Error> {
     let daily_cap = bot::config::daily_cap()?;
     let unreadable_limit = bot::config::unreadable_limit()?;
     let zone = bot::config::time_zone()?;
+    let (history_turns, history_chars) = bot::config::history_limits()?;
     let db = db_path()?;
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir)?;
@@ -207,6 +224,7 @@ fn run_bot() -> Result<(), Error> {
         bot.set_daily_cap(daily_cap);
         bot.set_unreadable_limit(unreadable_limit);
         bot.set_time_zone(zone);
+        bot.set_history(history_turns, history_chars);
         let promiser = bot.clone();
         let promises = tokio::spawn(async move { promiser.promise_loop().await });
         let announcer = bot.clone();

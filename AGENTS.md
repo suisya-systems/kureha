@@ -77,3 +77,18 @@
   (`buttons_off` marks it, so also across a restart; an edit Discord refused is tried at the next
   read). A press on a button of a DM not yet edited answers that the entry is no longer pending
   and writes nothing.
+
+## What was said in the DM
+
+- A bot with an event log writes each DM it answers to the `utterance` table (`id`, `at`, `who`
+  `person|kureha`, `body`, and `stopped`), both sides by the program (`src/bot/history.rs`); the
+  model child never sees the database. The prompt is built by the program: the last
+  `KUREHA_HISTORY_TURNS` turns (default 10) within `KUREHA_HISTORY_CHARS` characters of body
+  (default 4000), oldest first, then the new message; with no earlier turn it is the message
+  alone. A turn that does not fit ends the walk back, so the kept turns are never a gappy pick.
+- A message at a closed gate is answered "closed" and not recorded. An answer a stop ended (the
+  model call stopped, or the work task aborted) is a `kureha` row with `stopped` set and an empty
+  body; the prompt shows it as "stopped before it answered". A failed or capped call records no
+  kureha row.
+- `kureha forget --before <RFC 3339 time>` deletes the rows said before that time and writes one
+  `forget` event (`count=<n> before=<time>`) in the same transaction.

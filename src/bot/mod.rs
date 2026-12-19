@@ -13,6 +13,7 @@ pub mod discord;
 mod event;
 mod filter;
 mod health;
+mod history;
 mod later;
 mod model;
 mod notify;
@@ -155,6 +156,8 @@ struct Inner<D, M> {
     zone: Mutex<jiff::tz::TimeZone>,
     /// Wakes the promise loop: a press made a promise, or a resume opened the gate.
     promise_wake: tokio::sync::Notify,
+    /// How much of the earlier conversation a DM's prompt carries.
+    history: Mutex<history::Limits>,
 }
 
 impl<D, M> Inner<D, M> {
@@ -224,6 +227,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
     /// Sets the day's cap of model calls (default [`cap::DEFAULT_DAILY_CAP`]).
     pub fn set_daily_cap(&self, cap: u32) {
         self.inner.cap.lock().unwrap().set_limit(cap);
+    }
+
+    /// Sets how many earlier turns, and how many characters of them at most, a DM's prompt
+    /// carries (default [`history::DEFAULT_TURNS`] turns within [`history::DEFAULT_CHARS`]).
+    pub fn set_history(&self, turns: usize, chars: usize) {
+        *self.inner.history.lock().unwrap() = history::Limits { turns, chars };
     }
 
     /// Sets how long a source may stay unreadable before the person is told (default 10
@@ -303,6 +312,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 clock: Mutex::new(Arc::new(SystemClock)),
                 zone: Mutex::new(jiff::tz::TimeZone::system()),
                 promise_wake: tokio::sync::Notify::new(),
+                history: Mutex::new(history::Limits::default()),
             }),
         }
     }
@@ -375,11 +385,26 @@ impl<D: Discord, M: Model> Bot<D, M> {
 }
 
 async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, text: String) {
+    // A message at a closed gate is refused before any record: it is not part of a conversation
+    // kureha takes part in.
     if !inner.children.is_open() {
         send_direct(&inner, channel, Outgoing::fixed(Text::Closed)).await;
         return;
     }
-    let ask = inner.ask_model("dm", text, None);
+    // What the person said is recorded and the prompt built from the turns before it, by the
+    // program; a bot with no event log has no record and asks with the message alone. The answer
+    // is recorded as stopped when this task is dropped before it is given (a stop aborts it).
+    let (prompt, pending) = match &inner.events {
+        Some(events) => {
+            let limits = *inner.history.lock().unwrap();
+            (
+                history::record_person(events, limits, &text, inner.log.as_ref()),
+                history::Pending::new(Some(events.clone())),
+            )
+        }
+        None => (text, history::Pending::new(None)),
+    };
+    let ask = inner.ask_model("dm", prompt, None);
     tokio::pin!(ask);
     let mut note = None;
     let result = tokio::select! {
@@ -391,17 +416,24 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
     };
     let end = match result {
         Ok(answer) => {
+            pending.given(&answer, inner.log.as_ref());
             for part in answer_parts(&answer) {
                 inner.outbox.enqueue(channel, part);
             }
             Text::NoteDone
         }
         Err(ModelError::GateClosed) => {
+            pending.none();
             send_direct(&inner, channel, Outgoing::fixed(Text::Closed)).await;
             Text::NoteStopped
         }
-        Err(ModelError::Stopped) => Text::NoteStopped,
+        Err(ModelError::Stopped) => {
+            // Dropping `pending` records the answer as stopped.
+            drop(pending);
+            Text::NoteStopped
+        }
         Err(ModelError::CapReached(cap)) => {
+            pending.none();
             inner
                 .outbox
                 .enqueue(channel, Outgoing::fixed(Text::CapReached { cap }));
@@ -409,6 +441,7 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
         }
         Err(ModelError::TimedOut) => {
             // No deadline is set on this call; it is told the same as a failure.
+            pending.none();
             inner.log.line("model timed out");
             inner
                 .outbox
@@ -418,6 +451,7 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
         Err(ModelError::Failed(reason)) => {
             // The reason is English process detail: it goes to the log, the person reads the
             // fixed Japanese text.
+            pending.none();
             inner.log.line(&format!("model failed: {reason}"));
             inner
                 .outbox

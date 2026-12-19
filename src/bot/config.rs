@@ -135,6 +135,23 @@ pub fn time_zone() -> Result<jiff::tz::TimeZone, Error> {
     }
 }
 
+/// How many earlier turns a DM's prompt carries, and how many characters of them at most, from
+/// `KUREHA_HISTORY_TURNS` (default 10) and `KUREHA_HISTORY_CHARS` (default 4000); whole numbers.
+pub fn history_limits() -> Result<(usize, usize), Error> {
+    let number = |key: &str, default: usize| match var(key) {
+        None => Ok(default),
+        Some(raw) => raw
+            .to_string_lossy()
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| Error::Config(format!("{key} is not a whole number"))),
+    };
+    Ok((
+        number("KUREHA_HISTORY_TURNS", super::history::DEFAULT_TURNS)?,
+        number("KUREHA_HISTORY_CHARS", super::history::DEFAULT_CHARS)?,
+    ))
+}
+
 fn var(k: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(k).filter(|v| !v.is_empty())
 }
