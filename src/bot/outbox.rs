@@ -7,6 +7,7 @@
 //! outlives the work whatever the order of the send and the end: ended before it is sent, the
 //! note is never sent; ended while it is being sent, it is edited as soon as it is sent.
 
+use super::health::{Health, HealthDm};
 use super::text::Text;
 use super::{Children, Discord, Log, Outgoing};
 use crate::store::{EventLog, kind};
@@ -36,14 +37,6 @@ struct Item {
     health: Option<HealthDm>,
 }
 
-/// A queued DM about whether a source can be read (kureha#42): which source, and whether it says
-/// the source is unreadable (`warning`) or readable again.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct HealthDm {
-    pub(super) source: String,
-    pub(super) warning: bool,
-}
-
 /// A queued notice: its `notice` row when it has one, and its event reference.
 #[derive(Debug, Clone)]
 pub(super) struct Notice {
@@ -62,8 +55,6 @@ pub struct Outbox {
     notes: Mutex<Notes>,
     ready: Notify,
     gate: Arc<Children>,
-    /// The health DMs the last cancels dropped unsent, until a stop takes them.
-    cancelled_health: Mutex<Vec<HealthDm>>,
 }
 
 impl Outbox {
@@ -73,17 +64,20 @@ impl Outbox {
             notes: Mutex::new(Notes::default()),
             ready: Notify::new(),
             gate,
-            cancelled_health: Mutex::new(Vec::new()),
         }
     }
 
-    /// Queues a health DM; returns false, dropping it, when the gate is closed. A cancel that
-    /// drops it unsent keeps it for [`Outbox::take_cancelled_health`].
+    /// Queues a health DM; returns false, dropping it, when the gate is closed. One already
+    /// waiting for the same source and kind is not queued twice. Queueing marks nothing: the
+    /// sender asks [`Health`] at hand-over and marks it once Discord took it.
     pub(super) fn enqueue_health(&self, channel: u64, msg: Outgoing, dm: HealthDm) -> bool {
         let mut queue = self.queue.lock().unwrap();
         // Checked under the queue's lock, which stop's cancel takes too.
         if !self.gate.is_open() {
             return false;
+        }
+        if queue.iter().any(|i| i.health.as_ref() == Some(&dm)) {
+            return true;
         }
         queue.push_back(Item {
             channel,
@@ -95,11 +89,6 @@ impl Outbox {
         drop(queue);
         self.ready.notify_one();
         true
-    }
-
-    /// The health DMs cancels dropped unsent since the last call, oldest first.
-    pub(super) fn take_cancelled_health(&self) -> Vec<HealthDm> {
-        std::mem::take(&mut *self.cancelled_health.lock().unwrap())
     }
 
     /// Queues a message for a channel; returns false, dropping it, when the gate is closed.
@@ -211,13 +200,10 @@ impl Outbox {
         let n = queue.len();
         let mut notes = self.notes.lock().unwrap();
         let mut notices = Vec::new();
-        let mut health = self.cancelled_health.lock().unwrap();
+        // A health DM dropped here was never handed to Discord, so it marked nothing.
         for item in queue.drain(..) {
             if let Some(token) = item.note {
                 notes.states.remove(&token);
-            }
-            if let Some(dm) = item.health {
-                health.push(dm);
             }
             if let Some(Notice {
                 id: Some(id),
@@ -284,6 +270,7 @@ pub(super) fn spawn_sender<D: Discord>(
     discord: Arc<D>,
     log: Arc<dyn Log>,
     events: Option<Arc<EventLog>>,
+    health: Arc<Mutex<Health>>,
 ) {
     let log_for = events.clone();
     let event = move |kind: &str, reference: &str, detail: &str| {
@@ -304,28 +291,41 @@ pub(super) fn spawn_sender<D: Discord>(
                 msg,
                 note,
                 notice,
-                health: _,
+                health: dm,
             } = item;
+            // A health DM goes only while its source is still where it would put it: the owner
+            // of the mark decides here, the last point before Discord.
+            if let Some(dm) = &dm
+                && !health
+                    .lock()
+                    .unwrap()
+                    .hand_over(dm, tokio::time::Instant::now())
+            {
+                continue;
+            }
             let reference = notice
                 .as_ref()
                 .map(|n| n.reference.clone())
                 .unwrap_or_else(|| "reply".to_string());
             let Some(token) = note else {
                 match discord.send(channel, msg).await {
-                    // Discord accepted it: only now is the row marked `sent`. A kill before the
-                    // mark leaves it `queued`, so the person may get this DM twice; accepted.
-                    Ok(()) => match (&notice, &events) {
+                    // Discord accepted it: only now is the row marked `sent`, or the health DM's
+                    // source marked. A kill before the mark leaves the row `queued`, so the
+                    // person may get this DM twice; accepted.
+                    Ok(()) => match (&notice, &events, &dm) {
                         (
                             Some(Notice {
                                 id: Some(id),
                                 reference,
                             }),
                             Some(events),
+                            _,
                         ) => events.notice_sent(*id, reference, &format!("channel {channel}")),
-                        (Some(_), _) => {
+                        (Some(_), _, _) => {
                             event(kind::NOTICE_SENT, &reference, &format!("channel {channel}"))
                         }
-                        (None, _) => {}
+                        (None, _, Some(dm)) => health.lock().unwrap().delivered(dm),
+                        (None, _, None) => {}
                     },
                     Err(e) => {
                         log.line(&format!("send failed: {e}"));
