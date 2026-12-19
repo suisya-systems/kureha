@@ -14,6 +14,7 @@ mod event;
 mod filter;
 mod health;
 mod history;
+pub mod isolate;
 mod later;
 mod model;
 mod morning;

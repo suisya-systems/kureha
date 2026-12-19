@@ -1,0 +1,626 @@
+//! The model child runs under Landlock: the kernel refuses it the DB, the files named after the
+//! DB beside it (SQLite's `-wal`, `-shm` and `-journal`, the backups) and the token file, by
+//! whatever path it tries. The program hands it the prompt on stdin and reads its answer on
+//! stdout, as before; the child keeps the network (the model API).
+//!
+//! Landlock only grants, so the ruleset is the complement of the protected files: every entry
+//! of every folder above a protected file is granted, except the folders on the way down and the
+//! protected files themselves. A bind mount that shows a protected file a second time (from
+//! `/proc/self/mountinfo`) is walked the same way. Symbolic links are never granted: one may
+//! point at a folder above a protected file; its target is granted on its own path.
+//!
+//! Landlock ABI 3 or later is required: below it, truncating a file by path is not refused. At
+//! startup the ruleset is applied to a throwaway child that must fail to open each protected
+//! file, so a ruleset the kernel will not enforce stops the bot before any model child runs.
+//!
+//! What this does not cover: a host whose kernel has no Landlock (the bot then does not start);
+//! a hard link to a protected file someone made elsewhere before the child started; a place
+//! the mount table does not show as the same file system (a FUSE re-export, a copy). An entry
+//! made later in a folder above a protected file is refused to the child, and so is a new file
+//! written straight into such a folder (`$HOME` itself, by the default paths).
+
+use crate::{Error, store};
+
+use std::collections::BTreeSet;
+use std::ffi::{CString, OsString};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// The line startup prints when the isolation could not be applied, in the person's language
+/// (Japanese). `{reason}` is what failed.
+const CANNOT_ISOLATE: &str = "モデルの子プロセスを隔離（Landlock）できませんでした：{reason}。隔離なしではモデルを起動しないため、kureha bot を起動しません。";
+/// The reasons kureha itself names.
+const UNAVAILABLE: &str = "このカーネルでは Landlock を使えません（{error}）";
+const TOO_OLD: &str = "このカーネルの Landlock は ABI {abi} で、ファイルの切り詰めを止められません（ABI {min} 以上が必要です）";
+const NOT_APPLIED: &str = "カーネルが隔離の適用を拒みました";
+const NOT_ENFORCED: &str = "隔離した試しの子プロセスが、守るべきファイルを開けました";
+const NOT_IN_TIME: &str = "隔離を試す子プロセスが時間内に終わりませんでした";
+
+/// How long the startup proof's child may take.
+const PROOF_DEADLINE: Duration = Duration::from_secs(5);
+/// How long building and proving the ruleset at startup may take in all.
+const PREPARE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The first ABI that also refuses truncating a file by path.
+const MIN_ABI: i64 = 3;
+
+const CREATE_RULESET_VERSION: u32 = 1;
+const RULE_PATH_BENEATH: libc::c_int = 1;
+
+const EXECUTE: u64 = 1 << 0;
+const WRITE_FILE: u64 = 1 << 1;
+const READ_FILE: u64 = 1 << 2;
+const READ_DIR: u64 = 1 << 3;
+const REMOVE_DIR: u64 = 1 << 4;
+const REMOVE_FILE: u64 = 1 << 5;
+const MAKE_CHAR: u64 = 1 << 6;
+const MAKE_DIR: u64 = 1 << 7;
+const MAKE_REG: u64 = 1 << 8;
+const MAKE_SOCK: u64 = 1 << 9;
+const MAKE_FIFO: u64 = 1 << 10;
+const MAKE_BLOCK: u64 = 1 << 11;
+const MAKE_SYM: u64 = 1 << 12;
+const REFER: u64 = 1 << 13;
+const TRUNCATE: u64 = 1 << 14;
+const IOCTL_DEV: u64 = 1 << 15;
+
+#[repr(C)]
+struct RulesetAttr {
+    handled_access_fs: u64,
+}
+
+#[repr(C, packed)]
+struct PathBeneathAttr {
+    allowed_access: u64,
+    parent_fd: i32,
+}
+
+/// The rights the kernel's Landlock ABI knows: all of them on a folder, and those of a file.
+fn rights(abi: i64) -> (u64, u64) {
+    let mut all = EXECUTE
+        | WRITE_FILE
+        | READ_FILE
+        | READ_DIR
+        | REMOVE_DIR
+        | REMOVE_FILE
+        | MAKE_CHAR
+        | MAKE_DIR
+        | MAKE_REG
+        | MAKE_SOCK
+        | MAKE_FIFO
+        | MAKE_BLOCK
+        | MAKE_SYM;
+    if abi >= 2 {
+        all |= REFER;
+    }
+    if abi >= 3 {
+        all |= TRUNCATE;
+    }
+    if abi >= 5 {
+        all |= IOCTL_DEV;
+    }
+    let file = all & (EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE | IOCTL_DEV);
+    (all, file)
+}
+
+/// The startup error, in the person's language.
+fn cannot_isolate(reason: impl std::fmt::Display) -> Error {
+    Error::Io(io::Error::other(
+        CANNOT_ISOLATE.replace("{reason}", &reason.to_string()),
+    ))
+}
+
+/// The Landlock ruleset the model children are put under, built once at startup.
+#[derive(Debug, Clone)]
+pub struct Isolation {
+    abi: i64,
+    ruleset: Arc<OwnedFd>,
+}
+
+/// What is protected, from which the ruleset is built.
+struct Policy {
+    abi: i64,
+    /// Protected files, by canonical path (each place a mount shows them).
+    files: BTreeSet<PathBuf>,
+    /// (folder, name prefix): every entry of the folder whose name starts with the prefix.
+    prefixes: BTreeSet<(PathBuf, OsString)>,
+}
+
+impl Isolation {
+    /// Protects `db` with every file named after it beside it, both as configured (the backups
+    /// are named after that path) and as it resolves, and each of `others`. Each path must
+    /// exist. The ruleset is built here, once, and applied to a throwaway child that must then
+    /// fail to open each protected file, so a policy the kernel does not enforce fails now, at
+    /// startup. Building and proving run on a thread of their own under `PREPARE_DEADLINE`: a
+    /// stalled file system makes this fail, not hang.
+    pub fn for_paths(db: &Path, others: &[PathBuf]) -> Result<Isolation, Error> {
+        let abi =
+            abi().map_err(|e| cannot_isolate(UNAVAILABLE.replace("{error}", &e.to_string())))?;
+        if abi < MIN_ABI {
+            return Err(cannot_isolate(
+                TOO_OLD
+                    .replace("{abi}", &abi.to_string())
+                    .replace("{min}", &MIN_ABI.to_string()),
+            ));
+        }
+        let canonical = |p: &Path| {
+            let p = if p.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                p
+            };
+            p.canonicalize()
+                .map_err(|e| cannot_isolate(format!("{}: {e}", p.display())))
+        };
+        let real = canonical(db)?;
+        let configured = (
+            canonical(db.parent().unwrap_or(Path::new(".")))?,
+            db.file_name(),
+        );
+        let resolved = (real.parent().map(Path::to_path_buf), real.file_name());
+        let mounts = Mounts::read().map_err(cannot_isolate)?;
+        let mut prefixes = BTreeSet::new();
+        for (dir, name) in [(Some(configured.0), configured.1), resolved] {
+            let (Some(dir), Some(name)) = (dir, name) else {
+                return Err(cannot_isolate(db.display()));
+            };
+            for d in mounts.aliases(&dir) {
+                prefixes.insert((d, name.to_os_string()));
+            }
+        }
+        let mut files = BTreeSet::new();
+        let mut proof = vec![real];
+        for f in others {
+            let f = canonical(f)?;
+            files.extend(mounts.aliases(&f));
+            proof.push(f);
+        }
+        let policy = Policy {
+            abi,
+            files,
+            prefixes,
+        };
+        let ruleset = within(PREPARE_DEADLINE, move || {
+            let ruleset = policy.ruleset()?;
+            prove(&ruleset, &proof)?;
+            Ok(ruleset)
+        })
+        .map_err(cannot_isolate)?;
+        Ok(Isolation {
+            abi,
+            ruleset: Arc::new(ruleset),
+        })
+    }
+
+    /// The bot's own: the DB (`store::db_path`) and the token file (`config::token_path`).
+    pub fn for_bot() -> Result<Isolation, Error> {
+        Isolation::for_paths(&store::db_path()?, &[super::config::token_path()?])
+    }
+
+    /// Grants the child's fresh working folder (made just now, under the temp folder) and
+    /// gives the ruleset to apply. One open and one rule: no folder walk at spawn time. The
+    /// rule of a folder removed later holds nothing: a rule is bound to the folder itself.
+    pub(crate) fn for_child(&self, dir: &Path) -> io::Result<RawFd> {
+        let Some((folder, Kind::Dir)) = open_path(dir)? else {
+            return Err(io::Error::other(format!("{}: not a folder", dir.display())));
+        };
+        add_rule(&self.ruleset, &folder, rights(self.abi).0)
+            .map_err(|e| io::Error::other(format!("{}: {e}", dir.display())))?;
+        Ok(self.ruleset.as_raw_fd())
+    }
+}
+
+/// Runs `f` on a thread of its own and waits at most `deadline` for its answer. A thread still
+/// running then is left to end by itself; its answer is dropped.
+fn within<T: Send + 'static>(
+    deadline: Duration,
+    f: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(deadline)
+        .unwrap_or_else(|_| Err(io::Error::other(NOT_IN_TIME)))
+}
+
+/// Adds a path-beneath rule for `opened` with `rights` to `ruleset`.
+fn add_rule(ruleset: &OwnedFd, opened: &OwnedFd, rights: u64) -> io::Result<()> {
+    let rule = PathBeneathAttr {
+        allowed_access: rights,
+        parent_fd: opened.as_raw_fd(),
+    };
+    // SAFETY: the rule points at a live struct; both descriptors are open.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_add_rule,
+            ruleset.as_raw_fd(),
+            RULE_PATH_BENEATH,
+            &rule as *const PathBeneathAttr,
+            0u32,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Applies `ruleset` in a forked child that only tries to open each of `paths` and exits: 0
+/// when every open was refused, else what went wrong. A child that has not ended by
+/// `PROOF_DEADLINE` (a stalled file system) is killed, and the isolation is refused.
+fn prove(ruleset: &OwnedFd, paths: &[PathBuf]) -> io::Result<()> {
+    let paths = paths
+        .iter()
+        .map(|p| CString::new(p.as_os_str().as_bytes()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| io::Error::other("NUL"))?;
+    let fd = ruleset.as_raw_fd();
+    // SAFETY: the child makes only system calls on memory made before the fork, and ends with
+    // `_exit`; it allocates nothing and takes no lock.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        let code = match restrict_self(fd) {
+            Err(_) => 2,
+            Ok(()) => {
+                let refused = paths.iter().all(|p| {
+                    // SAFETY: a NUL-terminated path; a descriptor opened is closed.
+                    unsafe {
+                        let f = libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+                        if f >= 0 {
+                            libc::close(f);
+                            false
+                        } else {
+                            *libc::__errno_location() == libc::EACCES
+                        }
+                    }
+                });
+                if refused { 0 } else { 3 }
+            }
+        };
+        // SAFETY: ends the child without running the parent's exit handlers.
+        unsafe { libc::_exit(code) };
+    }
+    let Some(status) = wait_within(pid, PROOF_DEADLINE)? else {
+        return Err(io::Error::other(NOT_IN_TIME));
+    };
+    match (libc::WIFEXITED(status), libc::WEXITSTATUS(status)) {
+        (true, 0) => Ok(()),
+        (true, 2) => Err(io::Error::other(NOT_APPLIED)),
+        (true, 3) => Err(io::Error::other(NOT_ENFORCED)),
+        _ => Err(io::Error::other(format!("{NOT_APPLIED} ({status})"))),
+    }
+}
+
+impl Policy {
+    fn protected(&self, path: &Path) -> bool {
+        self.files.contains(path)
+            || path
+                .parent()
+                .zip(path.file_name())
+                .is_some_and(|(dir, name)| {
+                    self.prefixes
+                        .iter()
+                        .any(|(d, p)| d == dir && name.as_bytes().starts_with(p.as_bytes()))
+                })
+    }
+
+    /// Builds the ruleset: every entry of every folder above a protected file, except those
+    /// folders, the protected files and symbolic links.
+    fn ruleset(&self) -> io::Result<OwnedFd> {
+        let (all, file) = rights(self.abi);
+        let attr = RulesetAttr {
+            handled_access_fs: all,
+        };
+        // SAFETY: the attribute points at a live struct of the size given.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                &attr as *const RulesetAttr,
+                std::mem::size_of::<RulesetAttr>(),
+                0u32,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the kernel just returned this descriptor, owned by no one else.
+        let ruleset = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
+
+        let mut above: BTreeSet<PathBuf> = BTreeSet::new();
+        let targets = self
+            .files
+            .iter()
+            .map(|f| f.parent().map(Path::to_path_buf))
+            .chain(self.prefixes.iter().map(|(d, _)| Some(d.clone())));
+        for dir in targets.flatten() {
+            above.extend(dir.ancestors().map(Path::to_path_buf));
+        }
+        for dir in &above {
+            // A folder that cannot be listed grants nothing beneath it.
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries {
+                let Ok(entry) = entry else { continue };
+                let path = entry.path();
+                if above.contains(&path) || self.protected(&path) {
+                    continue;
+                }
+                let Some(opened) = open_path(&path)? else {
+                    continue;
+                };
+                let rights = match opened.1 {
+                    Kind::Dir => all,
+                    Kind::Other => file,
+                    Kind::Link => continue,
+                };
+                add_rule(&ruleset, &opened.0, rights)
+                    .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
+            }
+        }
+        Ok(ruleset)
+    }
+}
+
+enum Kind {
+    Dir,
+    Link,
+    Other,
+}
+
+/// Opens `path` itself (not a link's target) for a rule. `None` when it went away meanwhile.
+fn open_path(path: &Path) -> io::Result<Option<(OwnedFd, Kind)>> {
+    let c = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::other(format!("{}: NUL in path", path.display())))?;
+    // SAFETY: a NUL-terminated path; the flags open no file content.
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let e = io::Error::last_os_error();
+        return match e.kind() {
+            io::ErrorKind::NotFound => Ok(None),
+            _ => Err(io::Error::other(format!("{}: {e}", path.display()))),
+        };
+    }
+    // SAFETY: the descriptor was just opened here.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: fstat writes into the zeroed struct only.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let kind = match st.st_mode & libc::S_IFMT {
+        libc::S_IFDIR => Kind::Dir,
+        libc::S_IFLNK => Kind::Link,
+        _ => Kind::Other,
+    };
+    Ok(Some((fd, kind)))
+}
+
+/// Waits for the child `pid` until `deadline`: its wait status, or `None` when it had not
+/// ended by then. Then it is sent SIGKILL and reaped, waiting at most one more second for that.
+/// A child stuck where SIGKILL cannot end it (an uninterruptible file system wait) is left
+/// unreaped rather than waited for.
+fn wait_within(pid: libc::pid_t, deadline: Duration) -> io::Result<Option<libc::c_int>> {
+    let poll = |status: &mut libc::c_int| -> io::Result<bool> {
+        loop {
+            // SAFETY: polls the caller's own child, into a local.
+            let r = unsafe { libc::waitpid(pid, status, libc::WNOHANG) };
+            if r == pid {
+                return Ok(true);
+            }
+            if r == 0 {
+                return Ok(false);
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    };
+    let mut status = 0;
+    let end = Instant::now() + deadline;
+    while Instant::now() < end {
+        if poll(&mut status)? {
+            return Ok(Some(status));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if poll(&mut status)? {
+        return Ok(Some(status));
+    }
+    // SAFETY: the child is not reaped yet (the last poll said so), so `pid` is still its own.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let reap_end = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < reap_end && !poll(&mut status)? {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(None)
+}
+
+/// The kernel's Landlock ABI version; an error when Landlock is not available.
+fn abi() -> io::Result<i64> {
+    // SAFETY: the version query passes no memory.
+    let v = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<RulesetAttr>(),
+            0usize,
+            CREATE_RULESET_VERSION,
+        )
+    };
+    if v < 1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(v)
+}
+
+/// Run in the model child between fork and exec: no new privileges, then the ruleset. Both are
+/// plain system calls, safe after a fork.
+pub(crate) fn restrict_self(ruleset: RawFd) -> io::Result<()> {
+    // SAFETY: plain system calls with integer arguments.
+    unsafe {
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::syscall(libc::SYS_landlock_restrict_self, ruleset, 0u32) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// One mount, from `/proc/self/mountinfo`.
+struct Mount {
+    device: String,
+    root: PathBuf,
+    point: PathBuf,
+}
+
+struct Mounts(Vec<Mount>);
+
+impl Mounts {
+    fn read() -> io::Result<Mounts> {
+        let text = std::fs::read("/proc/self/mountinfo")?;
+        let mut mounts = Vec::new();
+        for line in text.split(|b| *b == b'\n') {
+            let fields: Vec<&[u8]> = line.split(|b| *b == b' ').collect();
+            if fields.len() < 5 {
+                continue;
+            }
+            mounts.push(Mount {
+                device: String::from_utf8_lossy(fields[2]).into_owned(),
+                root: unescape(fields[3]),
+                point: unescape(fields[4]),
+            });
+        }
+        if mounts.is_empty() {
+            return Err(io::Error::other("/proc/self/mountinfo lists no mount"));
+        }
+        Ok(Mounts(mounts))
+    }
+
+    /// `path` and every other place a mount of the same file system shows it.
+    fn aliases(&self, path: &Path) -> BTreeSet<PathBuf> {
+        let mut out = BTreeSet::from([path.to_path_buf()]);
+        // The mount that holds it: the longest mount point above it, the last such one listed.
+        let Some(home) = self
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| path.starts_with(&m.point))
+            .max_by_key(|(i, m)| (m.point.components().count(), *i))
+            .map(|(_, m)| m)
+        else {
+            return out;
+        };
+        let Ok(rest) = path.strip_prefix(&home.point) else {
+            return out;
+        };
+        let in_fs = home.root.join(rest);
+        for m in self.0.iter().filter(|m| m.device == home.device) {
+            if let Ok(tail) = in_fs.strip_prefix(&m.root) {
+                out.insert(clean(&m.point.join(tail)));
+            }
+        }
+        out
+    }
+}
+
+/// Drops a trailing empty part (`/a/` and `/a` are one path).
+fn clean(p: &Path) -> PathBuf {
+    p.components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect()
+}
+
+/// Decodes mountinfo's octal escapes (`\040` is a space).
+fn unescape(field: &[u8]) -> PathBuf {
+    let mut out = Vec::with_capacity(field.len());
+    let mut i = 0;
+    while i < field.len() {
+        if field[i] == b'\\'
+            && i + 3 < field.len()
+            && field[i + 1..i + 4]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
+        {
+            let v = field[i + 1..i + 4]
+                .iter()
+                .fold(0u32, |a, b| a * 8 + u32::from(b - b'0'));
+            out.push(v as u8);
+            i += 4;
+        } else {
+            out.push(field[i]);
+            i += 1;
+        }
+    }
+    PathBuf::from(OsString::from_vec(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Forks a child that runs `f` and exits with what it returns.
+    fn fork_child(f: fn() -> i32) -> libc::pid_t {
+        // SAFETY: the child makes only system calls and ends with `_exit`.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork: {}", io::Error::last_os_error());
+        if pid == 0 {
+            // SAFETY: ends the child without the parent's exit handlers.
+            unsafe { libc::_exit(f()) };
+        }
+        pid
+    }
+
+    #[test]
+    fn a_proof_child_that_does_not_end_is_killed_and_reaped() {
+        // SAFETY: `pause` waits for a signal; the SIGKILL ends it.
+        let pid = fork_child(|| unsafe { libc::pause() });
+        let started = Instant::now();
+        assert_eq!(wait_within(pid, Duration::from_millis(100)).unwrap(), None);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // Reaped: the pid is no longer this process's child.
+        let mut status = 0;
+        // SAFETY: a wait on a pid that is no longer ours answers ECHILD.
+        let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        assert_eq!(r, -1);
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[test]
+    fn a_preparation_that_stalls_fails_by_its_deadline() {
+        let started = Instant::now();
+        let err = within(Duration::from_millis(100), || {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(err.to_string(), NOT_IN_TIME);
+    }
+
+    #[test]
+    fn a_proof_child_that_ends_gives_its_status() {
+        let pid = fork_child(|| 3);
+        let status = wait_within(pid, Duration::from_secs(5)).unwrap().unwrap();
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 3);
+    }
+}
