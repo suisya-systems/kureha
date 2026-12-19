@@ -140,8 +140,8 @@ struct Inner<D, M> {
     /// cancels and takes its notes), never across a Discord call, so that one never writes the
     /// gate between the other's writes.
     gate_op: tokio::sync::Mutex<()>,
-    /// What the stops dropped since the gate closed, for a bot without an event log (one with
-    /// a log keeps this in its gate row).
+    /// What this run's stops dropped and could not count in the gate row (always, for a bot
+    /// without an event log); the next resume adds it to the row's counts.
     dropped: Mutex<store::Dropped>,
     /// Whether each source of pending entries can be read, and whether the person was told.
     health: Mutex<health::Health>,

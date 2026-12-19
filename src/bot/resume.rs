@@ -1,6 +1,7 @@
 //! Resume: the person's resume word (`text::RESUME_WORDS`) opens a closed gate again, with no
 //! model call. The open gate is written down before it opens; when that cannot be written the
-//! gate stays closed. The reply says what the stops had dropped; nothing dropped is sent.
+//! gate stays closed. The reply says what the stops had dropped; nothing dropped is sent, except
+//! notices whose drop the stop could not write down and said so.
 
 use super::text::Text;
 use super::{Discord, Inner, Model, Outgoing};
@@ -17,20 +18,19 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: 
                 .await
                 .map_err(|e| e.to_string())
                 .and_then(|r| r.map_err(|e| e.to_string())),
-            None => Ok(std::mem::take(&mut *inner.dropped.lock().unwrap())),
+            None => Ok(Dropped::default()),
         };
         match opened {
-            Ok(Dropped {
-                sends,
-                notices,
-                calls,
-            }) => {
+            Ok(stored) => {
+                // What this run's stops could not write to the gate row is added here.
+                let kept = std::mem::take(&mut *inner.dropped.lock().unwrap());
+                // A health warning the stop cancelled was never sent: forget that it was told.
+                inner.health.lock().unwrap().forget_told();
                 inner.children.set_open(true);
-                *inner.dropped.lock().unwrap() = Dropped::default();
                 Text::Resumed {
-                    sends,
-                    notices,
-                    calls,
+                    sends: stored.sends + kept.sends,
+                    notices: stored.notices + kept.notices,
+                    calls: stored.calls + kept.calls,
                 }
             }
             Err(e) => {

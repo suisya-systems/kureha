@@ -67,15 +67,19 @@ impl Outbox {
     /// Queues a message for a channel; returns false, dropping it, when the gate is closed.
     /// The work path sends through this; so may a test.
     pub fn enqueue(&self, channel: u64, msg: Outgoing) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        // Checked under the queue's lock, which stop's cancel takes too: a send is either queued
+        // before the cancel, which drops it, or refused. None is left behind for a resume to send.
         if !self.gate.is_open() {
             return false;
         }
-        self.queue.lock().unwrap().push_back(Item {
+        queue.push_back(Item {
             channel,
             msg,
             note: None,
             notice: None,
         });
+        drop(queue);
         self.ready.notify_one();
         true
     }
@@ -103,6 +107,9 @@ impl Outbox {
     /// Queues a note whose buttons are to be removed when its work ends; `None`, dropping it,
     /// when the gate is closed.
     pub(super) fn enqueue_note(&self, channel: u64, msg: Outgoing) -> Option<NoteToken> {
+        // The queue's lock first, then the notes', as stop's cancel takes them; the gate is
+        // checked under both.
+        let mut queue = self.queue.lock().unwrap();
         if !self.gate.is_open() {
             return None;
         }
@@ -113,12 +120,13 @@ impl Outbox {
             notes.states.insert(token, NoteState::Pending);
             token
         };
-        self.queue.lock().unwrap().push_back(Item {
+        queue.push_back(Item {
             channel,
             msg,
             note: Some(token),
             notice: None,
         });
+        drop(queue);
         self.ready.notify_one();
         Some(token)
     }

@@ -87,7 +87,9 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
         notices: (n_notices - unsaved) as u64,
         calls: stopped.asked as u64,
     };
-    match inner.events.clone() {
+    // Counts that cannot be written to the gate row are kept in memory, where a resume in this
+    // run adds them to the row's: the resume reply never leaves out what this run dropped.
+    let counted = match inner.events.clone() {
         Some(events) if !gate_unsaved => {
             let written =
                 tokio::task::spawn_blocking(move || events.gate_add_dropped(dropped)).await;
@@ -96,19 +98,20 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
                 Ok(Err(e)) => Some(e.to_string()),
                 Err(e) => Some(e.to_string()),
             };
-            if let Some(e) = failed {
+            if let Some(e) = &failed {
                 inner
                     .log
                     .line(&format!("could not count what the stop dropped: {e}"));
             }
+            failed.is_none()
         }
-        Some(_) => {}
-        None => {
-            let mut d = inner.dropped.lock().unwrap();
-            d.sends += dropped.sends;
-            d.notices += dropped.notices;
-            d.calls += dropped.calls;
-        }
+        _ => false,
+    };
+    if !counted {
+        let mut d = inner.dropped.lock().unwrap();
+        d.sends += dropped.sends;
+        d.notices += dropped.notices;
+        d.calls += dropped.calls;
     }
     // The aborted work cannot edit its note: no note keeps a stop button for work that is gone.
     // The notes are taken while the lock is held, so none belongs to work begun after a resume.
