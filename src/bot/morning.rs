@@ -1,0 +1,175 @@
+//! The morning list (kureha#45): a new entry is told at once, and everything after that is a
+//! reminder, so reminders go out batched. At each list time one DM lists what is pending and not
+//! put off, ranked as `kureha order` ranks it; nothing pending sends nothing.
+//!
+//! The day's cap of non-urgent notices is held here and in the store, never by the model: a
+//! morning list or a return of a put-off entry that would pass it is not queued and is a
+//! `capped` event. New-entry DMs and health DMs are not counted.
+//!
+//! A list time of a day is a slot (`<date> <HH:MM>` in the person's zone), written to the
+//! store when it is dealt with, so a restart does not send it twice.
+
+use super::notify::{Source, morning_message};
+use super::outbox::Notice;
+use super::{Bot, Discord, Model, later};
+use crate::store::{DayCap, Morning};
+use crate::{Error, screen};
+use jiff::Timestamp;
+use jiff::civil::Time;
+use jiff::tz::TimeZone;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The list times unless the setting says otherwise: 09:00.
+pub fn default_list_times() -> Vec<Time> {
+    vec![Time::constant(9, 0, 0, 0)]
+}
+
+/// The non-urgent notices allowed a day unless the setting says otherwise.
+pub const DEFAULT_NON_URGENT_CAP: u32 = 3;
+
+/// The longest the loop sleeps between two looks at the clock.
+const MAX_WAIT: Duration = Duration::from_secs(60);
+
+/// The local day `now` falls on in `zone`, with `limit` non-urgent notices allowed in it.
+pub(super) fn day_cap(now: Timestamp, zone: &TimeZone, limit: u32) -> Result<DayCap, jiff::Error> {
+    let date = zone.to_datetime(now).date();
+    Ok(DayCap {
+        from: zone.to_timestamp(date.at(0, 0, 0, 0))?,
+        to: zone.to_timestamp(date.tomorrow()?.at(0, 0, 0, 0))?,
+        limit,
+    })
+}
+
+impl<D: Discord, M: Model> Bot<D, M> {
+    /// Sets the times of day (in the person's zone) the morning list goes out at.
+    pub fn set_list_times(&self, times: Vec<Time>) {
+        *self.inner.list_times.lock().unwrap() = times;
+    }
+
+    /// Sets how many non-urgent notices (morning lists, returns of put-off entries) may be
+    /// queued a day.
+    pub fn set_non_urgent_cap(&self, cap: u32) {
+        *self.inner.non_urgent_cap.lock().unwrap() = cap;
+    }
+
+    /// Sends the morning list at each list time, until the task is dropped. Each wake, while
+    /// the gate is open, the latest list time of today that has passed is dealt with unless it
+    /// was already; then it sleeps until the next list time, at most [`MAX_WAIT`]. A bot with
+    /// no event log keeps no slots and sends none.
+    pub async fn morning_loop<S: Source>(&self, source: Arc<S>) {
+        let Some(events) = self.inner.events.clone() else {
+            return;
+        };
+        loop {
+            let now = self.inner.now();
+            let zone = self.inner.zone();
+            let times = self.inner.list_times.lock().unwrap().clone();
+            let local = zone.to_datetime(now);
+            let date = local.date();
+            if self.inner.children.is_open()
+                && let Some(t) = times.iter().filter(|t| **t <= local.time()).max()
+            {
+                let slot = format!("{date} {}", t.strftime("%H:%M"));
+                self.deal_with_slot(&source, &events, &slot, now, &zone)
+                    .await;
+            }
+            let mut wait = MAX_WAIT;
+            if let Some(next) = times.iter().filter(|t| **t > local.time()).min()
+                && let Ok(at) =
+                    zone.to_timestamp(date.at(next.hour(), next.minute(), next.second(), 0))
+            {
+                let left = now.duration_until(at);
+                if left.is_positive() {
+                    wait = wait.min(left.unsigned_abs());
+                }
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// Lists what is pending and not put off for `slot`, once. A read that fails, or a DM that
+    /// cannot be opened, leaves the slot unwritten, so the next wake tries again.
+    async fn deal_with_slot<S: Source>(
+        &self,
+        source: &Arc<S>,
+        events: &Arc<crate::store::EventLog>,
+        slot: &str,
+        now: Timestamp,
+        zone: &TimeZone,
+    ) {
+        let ev = events.clone();
+        let s = slot.to_string();
+        match tokio::task::spawn_blocking(move || ev.slot_done(&s)).await {
+            Ok(Ok(false)) => {}
+            Ok(Ok(true)) => return,
+            Ok(Err(e)) => return self.log_morning("read the list slot", &e.to_string()),
+            Err(e) => return self.log_morning("read the list slot", &e.to_string()),
+        }
+        let src = source.clone();
+        let read = tokio::task::spawn_blocking(move || src.read())
+            .await
+            .map_err(|e| Error::Command(e.to_string()))
+            .and_then(|r| r)
+            .and_then(|text| screen::read(&text));
+        let view = match read {
+            Ok(view) => view,
+            Err(e) => return self.log_morning("read makiba", &e.to_string()),
+        };
+        let ev = events.clone();
+        let put_off = match tokio::task::spawn_blocking(move || ev.put_off_ids()).await {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => return self.log_morning("read the put-off entries", &e.to_string()),
+            Err(e) => return self.log_morning("read the put-off entries", &e.to_string()),
+        };
+        let listed = morning_message(&view, &put_off);
+        // The DM is opened before anything is written: when it cannot be, the slot stays open.
+        let channel = if listed.is_some() {
+            let Some(channel) = self.dm_channel().await else {
+                return;
+            };
+            channel
+        } else {
+            0
+        };
+        let cap = match day_cap(now, zone, *self.inner.non_urgent_cap.lock().unwrap()) {
+            Ok(cap) => cap,
+            Err(e) => return self.log_morning("compute the day", &e.to_string()),
+        };
+        let (body, ids) = listed.unwrap_or_default();
+        let ev = events.clone();
+        let s = slot.to_string();
+        let queued_body = body.clone();
+        let queued =
+            tokio::task::spawn_blocking(move || ev.queue_morning(&s, now, cap, &ids, &queued_body))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+        match queued {
+            Ok(Morning::Queued { id, reference }) => {
+                // A gate closed since the check refuses it; the row stays `queued` and is sent at
+                // the next start.
+                self.inner.outbox.enqueue_notice(
+                    channel,
+                    later::with_buttons(body, id),
+                    Notice {
+                        id: Some(id),
+                        reference,
+                    },
+                );
+            }
+            Ok(Morning::Capped) => self
+                .inner
+                .log
+                .line("the morning list is over the day's cap"),
+            Ok(Morning::Empty | Morning::Done) => {}
+            Err(e) => self.log_morning("write the morning list", &e),
+        }
+    }
+
+    fn log_morning(&self, what: &str, why: &str) {
+        self.inner
+            .log
+            .line(&format!("morning list: could not {what}: {why}"));
+    }
+}

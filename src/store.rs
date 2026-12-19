@@ -133,6 +133,13 @@ const MIGRATIONS: &[&str] = &[
         body    TEXT NOT NULL,
         stopped INTEGER NOT NULL DEFAULT 0 CHECK (stopped IN (0, 1))
     );",
+    // kureha#45: each list time of each day, once: its slot (`<date> <HH:MM>` in the person's
+    // zone) is written when the list was queued, found empty or capped, so a restart does not
+    // send it again. `notice_id` is the morning list's notice; NULL when none was queued.
+    "CREATE TABLE IF NOT EXISTS list_slot (
+        slot      TEXT PRIMARY KEY,
+        notice_id INTEGER
+    );",
 ];
 
 /// The kinds of event kureha writes.
@@ -169,6 +176,9 @@ pub mod kind {
     pub const PROMISE_GONE: &str = "promise_gone";
     /// `kureha forget` deleted utterances; its detail is the count and the cut-off time.
     pub const FORGET: &str = "forget";
+    /// A non-urgent notice (a morning list, a return of a put-off entry) was not sent because
+    /// the day's cap of them was used up.
+    pub const CAPPED: &str = "capped";
 }
 
 /// Who said an utterance.
@@ -701,9 +711,14 @@ impl EventLog {
     /// `returned`, with its `promise_due` event and one queued return notice of its own (body
     /// from `body`, given the entry's present observation); one no longer present is `gone`,
     /// with its `promise_gone` event. Returns how many notices were queued.
+    ///
+    /// A return that would pass the day's cap of non-urgent notices (`cap`) queues no notice and
+    /// writes a `capped` event; its promise is `returned` all the same, and the entry is in the
+    /// next morning list.
     pub fn return_due(
         &self,
         now: Timestamp,
+        cap: Option<DayCap>,
         body: impl Fn(&Observation) -> String,
     ) -> Result<usize, Error> {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
@@ -758,6 +773,18 @@ impl EventLog {
                 &entry,
                 &format!("promise {id}"),
             )?;
+            if let Some(cap) = cap
+                && non_urgent_count(&tx, cap)? >= cap.limit
+            {
+                append(
+                    &tx,
+                    now,
+                    kind::CAPPED,
+                    &format!("promise-dm@{now}"),
+                    &format!("return of {entry} cap={}", cap.limit),
+                )?;
+                continue;
+            }
             let text = body(&observation_by_id(&tx, obs)?);
             tx.execute(
                 "INSERT INTO notice (state, body, created_at) VALUES ('queued', ?1, ?2)",
@@ -786,6 +813,99 @@ impl EventLog {
         Ok(queued)
     }
 
+    /// The ids of the entries with a `waiting` promise: the ones the person put off.
+    pub fn put_off_ids(&self) -> Result<std::collections::HashSet<i64>, Error> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let ids = conn
+            .prepare(
+                "SELECT DISTINCT o.source_id FROM promise pr
+                 JOIN observation o ON o.id = pr.observation_id WHERE pr.state = 'waiting'",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(ids)
+    }
+
+    /// Whether list slot `slot` was already dealt with.
+    pub fn slot_done(&self, slot: &str) -> Result<bool, Error> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM list_slot WHERE slot = ?1",
+            params![slot],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Deals with list slot `slot` once, in one transaction: with no `sources` (nothing pending
+    /// and not put off) nothing is sent; past the day's cap (`cap`) nothing is queued and a
+    /// `capped` event is written; else the morning list `body` is queued as a notice naming the
+    /// present observation of each of `sources`. The slot is written in each case, so it is not
+    /// dealt with again.
+    pub fn queue_morning(
+        &self,
+        slot: &str,
+        now: Timestamp,
+        cap: DayCap,
+        sources: &[i64],
+        body: &str,
+    ) -> Result<Morning, Error> {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn.transaction()?;
+        let done: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM list_slot WHERE slot = ?1",
+            params![slot],
+            |r| r.get(0),
+        )?;
+        if done > 0 {
+            return Ok(Morning::Done);
+        }
+        let reference = format!("morning-list@{slot}");
+        if sources.is_empty() {
+            tx.execute("INSERT INTO list_slot (slot) VALUES (?1)", params![slot])?;
+            tx.commit()?;
+            return Ok(Morning::Empty);
+        }
+        if non_urgent_count(&tx, cap)? >= cap.limit {
+            tx.execute("INSERT INTO list_slot (slot) VALUES (?1)", params![slot])?;
+            append(
+                &tx,
+                now,
+                kind::CAPPED,
+                &reference,
+                &format!("morning list cap={}", cap.limit),
+            )?;
+            tx.commit()?;
+            return Ok(Morning::Capped);
+        }
+        tx.execute(
+            "INSERT INTO notice (state, body, created_at) VALUES ('queued', ?1, ?2)",
+            params![body, now.to_string()],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO list_slot (slot, notice_id) VALUES (?1, ?2)",
+            params![slot, id],
+        )?;
+        for source in sources {
+            tx.execute(
+                "INSERT OR IGNORE INTO notice_entry (notice_id, observation_id)
+                 SELECT ?1, observation_id FROM present WHERE source_id = ?2",
+                params![id, source],
+            )?;
+        }
+        let reference = format!("{reference}#{id}");
+        append(
+            &tx,
+            now,
+            kind::NOTICE_QUEUED,
+            &reference,
+            &format!("morning list of {} entries", sources.len()),
+        )?;
+        tx.commit()?;
+        Ok(Morning::Queued { id, reference })
+    }
+
     /// The return notices still `queued`, oldest first.
     pub fn queued_returns(&self) -> Result<Vec<QueuedReturn>, Error> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
@@ -805,6 +925,49 @@ impl EventLog {
             .collect::<Result<_, _>>()?;
         Ok(rows)
     }
+}
+
+/// The day's cap of non-urgent notices: the day is `from` to `to` (the person's local day), and
+/// `limit` of them may be queued in it. New-entry DMs are not counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DayCap {
+    pub from: Timestamp,
+    pub to: Timestamp,
+    pub limit: u32,
+}
+
+/// What dealing with a list slot did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Morning {
+    /// The slot was dealt with before: nothing written.
+    Done,
+    /// Nothing was pending and not put off: nothing is sent.
+    Empty,
+    /// The day's cap was used up: nothing is sent, a `capped` event was written.
+    Capped,
+    /// The list was queued as notice `id`, event reference `reference`.
+    Queued { id: i64, reference: String },
+}
+
+/// How many non-urgent notices (morning lists and returns of put-off entries) were queued in the
+/// cap's day.
+fn non_urgent_count(conn: &Connection, cap: DayCap) -> Result<u32, Error> {
+    let times: Vec<String> = conn
+        .prepare(
+            "SELECT created_at FROM notice
+             WHERE id IN (SELECT notice_id FROM return_notice)
+                OR id IN (SELECT notice_id FROM list_slot WHERE notice_id IS NOT NULL)",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut n = 0;
+    for t in &times {
+        let t = parse_time(t)?;
+        if t >= cap.from && t < cap.to {
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 /// What a put-off press did.

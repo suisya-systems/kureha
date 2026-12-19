@@ -101,6 +101,14 @@ const TABLE: &[Entry] = &[
         "makiba に新しい保留が{new}件あります。現在の保留は全部で{total}件です。どの保留にも、決めると進められる作業の数がなかったため、順位は付けず、依頼の古い順に並べました：",
     ),
     e(
+        "morning_head",
+        "朝の保留一覧です。後回しにしたものを除いて、現在の保留は{total}件です。決めると進められる作業の多さの順に並べました：",
+    ),
+    e(
+        "morning_head_unordered",
+        "朝の保留一覧です。後回しにしたものを除いて、現在の保留は{total}件です。どの保留にも、決めると進められる作業の数がなかったため、順位は付けず、依頼の古い順に並べました：",
+    ),
+    e(
         "pending_more",
         "…ほか{n}件（`kureha order` で全て見られます）",
     ),
@@ -277,6 +285,14 @@ pub enum Text {
         new: usize,
         total: usize,
     },
+    /// The heading of the morning list: how many entries it holds (those not put off), ordered.
+    MorningHead {
+        total: usize,
+    },
+    /// The same when no entry carries a count to order by.
+    MorningHeadUnordered {
+        total: usize,
+    },
     PendingMore {
         n: usize,
     },
@@ -327,6 +343,8 @@ impl Text {
             Text::PendingHeadUnordered { .. } => "pending_head_unordered",
             Text::PendingHeadCounted { .. } => "pending_head_counted",
             Text::PendingHeadCountedUnordered { .. } => "pending_head_counted_unordered",
+            Text::MorningHead { .. } => "morning_head",
+            Text::MorningHeadUnordered { .. } => "morning_head_unordered",
             Text::PendingMore { .. } => "pending_more",
             Text::PendingFooter => "pending_footer",
             Text::LaterHourLabel => "later_hour_label",
@@ -383,6 +401,9 @@ impl Text {
             Text::PendingHeadCounted { new, total }
             | Text::PendingHeadCountedUnordered { new, total } => {
                 vec![("new", new.to_string()), ("total", total.to_string())]
+            }
+            Text::MorningHead { total } | Text::MorningHeadUnordered { total } => {
+                vec![("total", total.to_string())]
             }
             Text::PendingMore { n } | Text::StopDropUnsaved { n } => vec![("n", n.to_string())],
             Text::CapReached { cap } => vec![("cap", cap.to_string())],

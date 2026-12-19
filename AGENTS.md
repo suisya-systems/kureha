@@ -92,3 +92,20 @@
   kureha row.
 - `kureha forget --before <RFC 3339 time>` deletes the rows said before that time and writes one
   `forget` event (`count=<n> before=<time>`) in the same transaction.
+
+## The morning list and the day's cap
+
+- A new entry is told at once (the pending DM); every later reminder is batched. At each list time
+  (`KUREHA_LIST_TIMES`, `HH:MM` separated by commas, in `KUREHA_TIME_ZONE`; default `09:00`)
+  `Bot::morning_loop` (`src/bot/morning.rs`) reads makiba and sends one DM listing what is pending
+  and not put off (no `waiting` promise), ranked as `kureha order` ranks it, with the put-off
+  buttons. With nothing to list it sends nothing. Each list time of a day is a `list_slot` row,
+  written when the slot was dealt with (listed, empty or capped), so a restart does not send it
+  again; a read or a DM that fails leaves the slot open for the next wake. A list time that
+  passed while the bot was down is dealt with at the start, only the latest one of that day.
+- The day's cap of non-urgent notices is `KUREHA_NON_URGENT_CAP` (default 3 a local day). Morning
+  lists and the returns of put-off entries count; new-entry DMs and health DMs do not. A notice
+  that would pass the cap is not queued and is a `capped` event (`morning-list@<slot>` or
+  `promise-dm@<time>`); a capped return's promise is still `returned`, so the entry is in the
+  next morning list. The count is read in the same transaction that queues the notice
+  (`store.rs`: `queue_morning`, `return_due`).

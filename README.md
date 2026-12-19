@@ -41,7 +41,8 @@ service does not inherit your shell's `PATH`, and `kureha doctor` run in a shell
 the difference.
 
 Optional: `KUREHA_DAILY_CAP` (model calls a day, default 200), `KUREHA_UNREADABLE_MINUTES`
-(default 10), `KUREHA_DB`. The Discord bot token is not in this file: put it alone in
+(default 10), `KUREHA_LIST_TIMES` (morning list times, `HH:MM` separated by commas, default
+`09:00`), `KUREHA_NON_URGENT_CAP` (morning lists and returns a day, default 3), `KUREHA_DB`. The Discord bot token is not in this file: put it alone in
 `$XDG_CONFIG_HOME/kureha/discord-token`, readable by you only (`chmod 600`), or name another file
 with `KUREHA_DISCORD_TOKEN_FILE`.
 

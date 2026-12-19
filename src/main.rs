@@ -196,6 +196,8 @@ fn run_bot() -> Result<(), Error> {
     let unreadable_limit = bot::config::unreadable_limit()?;
     let zone = bot::config::time_zone()?;
     let (history_turns, history_chars) = bot::config::history_limits()?;
+    let list_times = bot::config::list_times()?;
+    let non_urgent_cap = bot::config::non_urgent_cap()?;
     let db = db_path()?;
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir)?;
@@ -225,8 +227,13 @@ fn run_bot() -> Result<(), Error> {
         bot.set_unreadable_limit(unreadable_limit);
         bot.set_time_zone(zone);
         bot.set_history(history_turns, history_chars);
+        bot.set_list_times(list_times);
+        bot.set_non_urgent_cap(non_urgent_cap);
         let promiser = bot.clone();
         let promises = tokio::spawn(async move { promiser.promise_loop().await });
+        let lister = bot.clone();
+        let morning =
+            tokio::spawn(async move { lister.morning_loop(Arc::new(bot::MakibaSource)).await });
         let announcer = bot.clone();
         let announce = tokio::spawn(async move {
             announcer
@@ -241,6 +248,7 @@ fn run_bot() -> Result<(), Error> {
         let result = bot::discord::run(token, bot).await;
         announce.abort();
         promises.abort();
+        morning.abort();
         backup.abort();
         result
     });
