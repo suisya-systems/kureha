@@ -9,6 +9,9 @@
 //!
 //! `kureha doctor`: check, in one run, everything the bot needs to start; one line per check.
 //!
+//! `kureha service install`: write a systemd user unit that runs this executable's `bot` and
+//! print the two `systemctl --user` lines to run; `kureha service uninstall` removes it.
+//!
 //! `kureha schema proposal`: print the JSON schema of a proposal from the AI.
 //!
 //! The database is `$KUREHA_DB` when set, else `$XDG_STATE_HOME/kureha/kureha.db`, else
@@ -39,9 +42,11 @@ fn main() -> ExitCode {
         [a] if a == "events" => run_events(None),
         [a, flag, t] if a == "events" && flag == "--since" => run_events(Some(t)),
         [a, b] if a == "schema" && b == "proposal" => print_proposal_schema(),
+        [a, b] if a == "service" && b == "install" => service_install(),
+        [a, b] if a == "service" && b == "uninstall" => service_uninstall(),
         _ => {
             eprintln!(
-                "usage: kureha [order | bot | doctor | events [--since <time>] | schema proposal]"
+                "usage: kureha [order | bot | doctor | events [--since <time>] | schema proposal | service install | service uninstall]"
             );
             return ExitCode::from(2);
         }
@@ -103,6 +108,28 @@ fn print_proposal_schema() -> Result<(), Error> {
         &mut std::io::stdout().lock(),
         format!("{text}\n").as_bytes(),
     )?;
+    Ok(())
+}
+
+fn service_install() -> Result<(), Error> {
+    let exe = std::env::current_exe()?;
+    let said = kureha::service::install(
+        std::path::Path::new("/run/systemd"),
+        &kureha::service::unit_file()?,
+        &exe,
+        &kureha::service::env_file()?,
+    )?;
+    print!("{said}");
+    Ok(())
+}
+
+fn service_uninstall() -> Result<(), Error> {
+    let unit = kureha::service::unit_file()?;
+    kureha::service::uninstall(&unit)?;
+    println!(
+        "removed {}\nrun: systemctl --user disable --now kureha.service; systemctl --user daemon-reload",
+        unit.display()
+    );
     Ok(())
 }
 
