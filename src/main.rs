@@ -49,6 +49,7 @@ fn main() -> ExitCode {
         [a] if a == "events" => run_events(None),
         [a, flag, t] if a == "events" && flag == "--since" => run_events(Some(t)),
         [a, rest @ ..] if a == "week" => run_week(rest),
+        [a] if a == "spend" => db_path().and_then(|db| bot::money::print_spend(&db)),
         [a] if a == "ready" => db_path().and_then(|p| bot::readiness::run(&p, Timestamp::now())),
         [a, flag, t] if a == "forget" && flag == "--before" => run_forget(t),
         [a, b] if a == "schema" && b == "proposal" => print_proposal_schema(),
@@ -57,7 +58,7 @@ fn main() -> ExitCode {
         _ => {
             eprintln!(
                 "usage: kureha [order | bot | doctor | events [--since <time>] | \
-                 week [--json] [--until <time>] | ready | forget --before <time> | schema proposal | service install | \
+                 week [--json] [--until <time>] | ready | forget --before <time> | spend | schema proposal | service install | \
                  service uninstall]"
             );
             return ExitCode::from(2);
@@ -220,7 +221,10 @@ fn run_bot() -> Result<(), Error> {
         let bot = Bot::with_events(
             config,
             discord,
-            ChildModel::isolated(argv, bot::isolate::Isolation::for_bot()?),
+            bot::money::Priced::from_env(
+                ChildModel::isolated(argv, bot::isolate::Isolation::for_bot()?),
+                &db,
+            )?,
             Arc::new(StderrLog),
             events,
         );
@@ -248,6 +252,9 @@ fn run_bot() -> Result<(), Error> {
                 .announce_loop(Arc::new(bot::MakibaSource), conn, Duration::from_secs(60))
                 .await
         });
+        let money_bot = bot.clone();
+        let money_db = db.clone();
+        let money = tokio::spawn(async move { money_bot.money_loop(money_db).await });
         let backup = tokio::spawn(kureha::backup::daily_loop(
             db,
             events_for_backup,
@@ -258,6 +265,7 @@ fn run_bot() -> Result<(), Error> {
         promises.abort();
         morning.abort();
         notices.abort();
+        money.abort();
         backup.abort();
         result
     });
