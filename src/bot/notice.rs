@@ -12,6 +12,10 @@
 //! entries) and from this module's own queued notices; the morning list's count does not see
 //! these notices yet (it would need a change in `store.rs`).
 //!
+//! A notice the closed gate refused, or one an earlier run left `queued`, is marked `dropped`
+//! (never replayed: the announcer's replay would send it without its buttons). A press whose edit
+//! Discord refused has its buttons taken off at a later wake of the loop.
+//!
 //! The loop and the press keep to the tables that exist: the `notice` row, the sender's
 //! `notice_message`, `list_slot` (one row per list time, with no notice, so no other loop sends
 //! the notice) and the event log.
@@ -477,33 +481,7 @@ async fn run_press<D: Discord, M: Model>(
             db,
         )) => {
             if message != 0 {
-                let edited = inner
-                    .discord
-                    .edit(
-                        channel,
-                        message,
-                        Outgoing {
-                            text: body,
-                            buttons: Vec::new(),
-                        },
-                    )
-                    .await;
-                match edited {
-                    Ok(()) => {
-                        let off = tokio::task::spawn_blocking(move || {
-                            store::open(&db)?.execute(
-                                "UPDATE notice_message SET buttons_off = 1 WHERE notice_id = ?1",
-                                params![id],
-                            )?;
-                            Ok::<_, Error>(())
-                        })
-                        .await;
-                        if !matches!(off, Ok(Ok(()))) {
-                            inner.log.line("could not mark the notice's buttons off");
-                        }
-                    }
-                    Err(e) => inner.log.line(&format!("edit failed: {e}")),
-                }
+                take_off(&inner, &db, id, channel, message, body).await;
             }
             Words::Recorded
         }
@@ -519,6 +497,119 @@ async fn run_press<D: Discord, M: Model>(
     if let Err(e) = inner.discord.followup(&interaction, reply.fixed()).await {
         inner.log.line(&format!("press reply failed: {e}"));
     }
+}
+
+/// Edits notice `id`'s message to its same text with no buttons and writes that down. An edit
+/// Discord refuses leaves `buttons_off` unset, so the loop tries again at its next wake.
+async fn take_off<D: Discord, M: Model>(
+    inner: &Inner<D, M>,
+    db: &Path,
+    id: i64,
+    channel: u64,
+    message: u64,
+    body: String,
+) {
+    let edited = inner
+        .discord
+        .edit(
+            channel,
+            message,
+            Outgoing {
+                text: body,
+                buttons: Vec::new(),
+            },
+        )
+        .await;
+    if let Err(e) = edited {
+        inner.log.line(&format!("edit failed: {e}"));
+        return;
+    }
+    let db = db.to_path_buf();
+    let off = tokio::task::spawn_blocking(move || {
+        store::open(&db)?.execute(
+            "UPDATE notice_message SET buttons_off = 1 WHERE notice_id = ?1",
+            params![id],
+        )?;
+        Ok::<_, Error>(())
+    })
+    .await;
+    if !matches!(off, Ok(Ok(()))) {
+        inner.log.line("could not mark the notice's buttons off");
+    }
+}
+
+/// A message of a pressed notice that still carries its buttons: (notice id, channel, message
+/// id, body).
+type Pending = (i64, u64, u64, String);
+
+/// The sent notices of this module that were pressed and whose buttons are not yet taken off.
+fn buttons_left(conn: &Connection) -> Result<Vec<Pending>, Error> {
+    let pressed: BTreeSet<String> = store::events(conn, None)?
+        .into_iter()
+        .filter(|e| e.kind == FEEDBACK)
+        .map(|e| e.reference)
+        .collect();
+    let rows = conn
+        .prepare(
+            "SELECT m.notice_id, m.channel, m.message_id, n.body
+             FROM notice_message m JOIN notice n ON n.id = m.notice_id
+             WHERE m.buttons_off = 0 AND n.state = 'sent' ORDER BY m.notice_id",
+        )?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, i64>(2)? as u64,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(id, ..)| pressed.contains(&format!("partner-notice#{id}")))
+        .collect())
+}
+
+/// Marks notice `id` `dropped`, with a `notice_dropped` event, when it is still `queued`: a
+/// notice that could not be handed to the sender is not left for a replay that would send it
+/// with no buttons. Returns whether it was marked.
+fn drop_queued(
+    conn: &mut Connection,
+    id: i64,
+    reference: &str,
+    why: &str,
+    now: Timestamp,
+) -> Result<bool, Error> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let n = tx.execute(
+        "UPDATE notice SET state = 'dropped' WHERE id = ?1 AND state = 'queued'",
+        params![id],
+    )?;
+    if n > 0 {
+        store::append(&tx, now, store::kind::NOTICE_DROPPED, reference, why)?;
+    }
+    tx.commit()?;
+    Ok(n > 0)
+}
+
+/// Drops the notices of this module an earlier run left `queued`: the replay of the announcer
+/// would send them with no buttons, and their slot is dealt with, so they are not raised again.
+fn drop_left_queued(conn: &mut Connection, now: Timestamp) -> Result<usize, Error> {
+    let raised: Vec<(i64, String)> = store::events(conn, None)?
+        .into_iter()
+        .filter(|e| e.kind == store::kind::NOTICE_QUEUED && e.reference.starts_with(REF))
+        .filter_map(|e| {
+            let id = e.reference.rsplit_once('#')?.1.parse().ok()?;
+            Some((id, e.reference))
+        })
+        .collect();
+    let mut n = 0;
+    for (id, reference) in raised {
+        if drop_queued(conn, id, &reference, "left queued by an earlier run", now)? {
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 impl<D: Discord, M: Model> Bot<D, M> {
@@ -541,7 +632,18 @@ impl<D: Discord, M: Model> Bot<D, M> {
             Ok(conn) => Arc::new(Mutex::new(conn)),
             Err(e) => return self.log_notice("open the database", &e.to_string()),
         };
+        {
+            let (c, now) = (conn.clone(), self.inner.now());
+            match tokio::task::spawn_blocking(move || drop_left_queued(&mut c.lock().unwrap(), now))
+                .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => self.log_notice("drop the notices left queued", &e.to_string()),
+                Err(e) => self.log_notice("drop the notices left queued", &e.to_string()),
+            }
+        }
         loop {
+            self.retry_buttons(&db, &conn).await;
             let now = self.inner.now();
             let zone = self.inner.zone();
             let times = self.inner.list_times.lock().unwrap().clone();
@@ -672,8 +774,39 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 text: body,
                 buttons: buttons(id),
             };
-            // A gate closed since the check refuses it; the row stays `queued`.
-            self.inner.outbox.enqueue_notice(channel, msg, notice);
+            // A gate closed since the check refuses it; the row is dropped, not left `queued`,
+            // for nothing would send it with its buttons later.
+            let reference = notice.reference.clone();
+            if !self.inner.outbox.enqueue_notice(channel, msg, notice) {
+                let c = conn.clone();
+                let dropped = tokio::task::spawn_blocking(move || {
+                    drop_queued(
+                        &mut c.lock().unwrap(),
+                        id,
+                        &reference,
+                        "the gate is closed",
+                        now,
+                    )
+                })
+                .await;
+                if !matches!(dropped, Ok(Ok(_))) {
+                    self.log_notice("drop a notice the gate refused", "write failed");
+                }
+            }
+        }
+    }
+
+    /// Takes the buttons off the messages of pressed notices whose earlier edit failed.
+    async fn retry_buttons(&self, db: &Path, conn: &Arc<Mutex<Connection>>) {
+        let c = conn.clone();
+        let left = tokio::task::spawn_blocking(move || buttons_left(&c.lock().unwrap())).await;
+        let left = match left {
+            Ok(Ok(left)) => left,
+            Ok(Err(e)) => return self.log_notice("read the pressed notices", &e.to_string()),
+            Err(e) => return self.log_notice("read the pressed notices", &e.to_string()),
+        };
+        for (id, channel, message, body) in left {
+            take_off(&self.inner, db, id, channel, message, body).await;
         }
     }
 
