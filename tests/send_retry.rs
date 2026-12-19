@@ -21,6 +21,8 @@ struct StandIn {
 impl Discord for StandIn {
     async fn send(&self, channel: u64, msg: Outgoing) -> Result<(), String> {
         self.attempts.fetch_add(1, Ordering::SeqCst);
+        // CI's toolchain renames `fetch_update` to `try_update` and marks the old name deprecated.
+        #[allow(deprecated)]
         let failing = self
             .fail_sends
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
