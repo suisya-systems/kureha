@@ -9,7 +9,8 @@
 ## What kureha reads from makiba
 
 - kureha reads makiba only through `makiba screen model`, never makiba's database or files.
-- The output is `{"interface": N, "model": {...}}`. kureha reads interface 2 and refuses any other,
+- The output is `{"interface": N, "model": {...}}`. kureha reads interface 2 and interface 3 (3 only adds
+  `blocked_by` to the `ready` rows, which kureha does not read yet) and refuses any other,
   and an output with no `"model"` part, saying which it got and which it reads (`src/error.rs`).
 - Where the fields kureha uses sit (`src/screen.rs`):
   - `interface`: at the top level, beside `model`.
