@@ -289,36 +289,62 @@ impl Policy {
                 .map_err(|e| io::Error::other(format!("{}: {e}", p.display())))
         };
         let real = canonical(db)?;
-        let configured = (
-            Some(canonical(db.parent().unwrap_or(Path::new(".")))?),
-            db.file_name(),
-        );
-        let resolved = (real.parent().map(Path::to_path_buf), real.file_name());
+        let configured_dir = canonical(db.parent().unwrap_or(Path::new(".")))?;
+        let configured_name = db
+            .file_name()
+            .ok_or_else(|| io::Error::other(format!("{}", db.display())))?;
+        let others = others
+            .iter()
+            .map(|f| canonical(f))
+            .collect::<io::Result<Vec<_>>>()?;
+        let policy = Policy::resolved(
+            abi,
+            (&configured_dir, configured_name),
+            &real,
+            &others,
+            mounts,
+        )?;
+        let mut proof = vec![real];
+        proof.extend(others);
+        Ok((policy, proof))
+    }
+
+    /// The policy from paths already resolved: the folder and name the DB is configured as,
+    /// the DB's canonical path, and the other files' canonical paths.
+    fn resolved(
+        abi: i64,
+        configured: (&Path, &OsStr),
+        real: &Path,
+        others: &[PathBuf],
+        mounts: &Mounts,
+    ) -> io::Result<Policy> {
         let mut prefixes = BTreeSet::new();
         let mut files = BTreeSet::new();
-        for (dir, name) in [configured, resolved] {
-            let (Some(dir), Some(name)) = (dir, name) else {
-                return Err(io::Error::other(format!("{}", db.display())));
-            };
-            for d in mounts.aliases(&dir) {
+        let (Some(real_dir), Some(real_name)) = (real.parent(), real.file_name()) else {
+            return Err(io::Error::other(format!("{}", real.display())));
+        };
+        for (dir, name) in [configured, (real_dir, real_name)] {
+            for d in mounts.aliases(dir) {
                 prefixes.insert((d, name.to_os_string()));
             }
-            files.extend(mounts.prefixed(&dir, name));
+            files.extend(mounts.prefixed(dir, name));
         }
-        let mut proof = vec![real];
+        // Each place the DB file itself shows: a DB that is a single-file mount shows its
+        // source too, and the files named after the DB there are protected as well.
+        for alias in mounts.aliases(real) {
+            if let (Some(dir), Some(name)) = (alias.parent(), alias.file_name()) {
+                prefixes.insert((dir.to_path_buf(), name.to_os_string()));
+            }
+            files.insert(alias);
+        }
         for f in others {
-            let f = canonical(f)?;
-            files.extend(mounts.aliases(&f));
-            proof.push(f);
+            files.extend(mounts.aliases(f));
         }
-        Ok((
-            Policy {
-                abi,
-                files,
-                prefixes,
-            },
-            proof,
-        ))
+        Ok(Policy {
+            abi,
+            files,
+            prefixes,
+        })
     }
 
     fn protected(&self, path: &Path) -> bool {
@@ -696,6 +722,35 @@ mod tests {
         assert!(policy.protected(Path::new("/srv/b")));
         assert!(!policy.protected(Path::new("/srv/o")));
         assert!(!policy.protected(Path::new("/srv/y")));
+    }
+
+    #[test]
+    fn a_db_configured_as_a_single_file_mount_protects_its_source_too() {
+        // /srv/x.db is a single-file bind of /home/u/data/kureha.db.
+        let mounts = Mounts::parse(
+            b"1 0 8:1 / / rw - ext4 /dev/sda rw\n\
+              2 1 8:1 /home/u/data/kureha.db /srv/x.db rw - ext4 /dev/sda rw\n",
+        )
+        .unwrap();
+        let policy = Policy::resolved(
+            MIN_ABI,
+            (Path::new("/srv"), OsStr::new("x.db")),
+            Path::new("/srv/x.db"),
+            &[],
+            &mounts,
+        )
+        .unwrap();
+        for p in [
+            "/srv/x.db",
+            "/srv/x.db-wal",
+            "/srv/x.db.daily.2026-12-20",
+            "/home/u/data/kureha.db",
+            "/home/u/data/kureha.db-wal",
+        ] {
+            assert!(policy.protected(Path::new(p)), "{p} is not protected");
+        }
+        assert!(!policy.protected(Path::new("/home/u/data/notes.txt")));
+        assert!(!policy.protected(Path::new("/srv/other")));
     }
 
     #[test]
