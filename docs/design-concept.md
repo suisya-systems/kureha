@@ -1,0 +1,186 @@
+# Design concept: the proactive partner (2026-12-10)
+
+This document is the target kureha is meant to reach. It is NOT a description of what is built:
+read the code and README.md for that. A proposal beyond what is built is checked against this
+document first.
+
+Phases: the concept itself names phases only in two places, and this document keeps to them.
+- The delegation ladder (below) is the staged path for every kind of send: every kind starts at
+  "show only" and moves up by track record.
+- The first week is meant to be useful without sending anything (see "Living with it for a year").
+
+The concept does not assign the other parts to phases. Which part comes in which phase is open.
+
+## Headline
+
+The program holds the record and the keys; the AI only hands out drafts through a narrow port.
+
+It is the same build as makiba, extended to work outside development. Watchers, clock, gate and
+record are ordinary program; the AI never touches the database or the keys. What is sent, its
+kind, and whether an approval is still valid are decided by the gate from the content, never from
+fields the AI wrote.
+
+## The five bands
+
+- **Outside world**: mail, calendar and documents; Discord; makiba (dev work, an outside system);
+  the people mail goes to.
+- **Program** (resident):
+  - watcher and connectors: no AI, read-only; each connector writes a "last read at" time.
+  - Discord bot: the person's DM only, approval buttons, "stop".
+  - clock: wakes "not yet" rows at their review time.
+  - gate: the only place keys live. See "The gate".
+- **Record** (one SQLite database): observations (source id and version), promises (review time),
+  conversation (also non-task talk), "about you" (the person can correct it), notices (daily cap),
+  drafts, approvals (bound to content), track record per kind, sends (numbered), event log. Every
+  row carries the account it belongs to.
+- **AI**: a front agent (talks, judges, voices notices) and executors (one per matter, no outside
+  network). It holds no key and no database. The program chooses the rows and the volume it
+  reads. The model is swappable.
+- **Person**: approves only through Discord buttons (revocable kinds) or the local screen
+  (irreversible acts).
+
+### What crosses between the bands
+
+- Outside world to program: connectors read; nothing is written outside by a connector.
+- Program to record: the program writes observations, events, sends, track record and the
+  "last read at" times.
+- Record to AI: only the rows the program chooses, over the narrow port. The front agent also gets
+  read-only full-text search over conversation and "about you".
+- AI to record: only what the narrow port allows (next section).
+- Record to outside world: only through the gate, as numbered sends.
+- Person to program: Discord buttons and the local screen. "Stop" needs no AI.
+
+## What the AI writes, and what only the person's act writes
+
+The AI may write only: drafts, matters, "not yet" rows, conversation replies, notices, and "about
+you" proposals.
+
+Only the person's own act writes an approval: a Discord button for a revocable kind, or the local
+screen for an irreversible act. An approval is bound to the content it was given for.
+
+## The gate
+
+The gate is the only place the keys live. Read keys (watcher) and send keys (gate) are separate.
+
+- The kind of a send is computed from the content to send, never taken from a field the AI wrote.
+- An approval is bound to the body, the recipients and the source version.
+- It refuses new recipients, attachments and links.
+- Every send gets a number, and there is an undo window (a cancel window of a few minutes) before
+  it goes out.
+- If the result of a send is unknown, it never resends; it shows the case on the screen.
+- It checks that the times in a draft fall in the free slots the program computed.
+
+## The system form
+
+One resident Rust program, one SQLite file, and isolated AI child processes. Inside the program:
+the watcher, the clock, the narrow port (MCP), the Discord bot, the localhost screen, the event
+log, and the gate with its key store. One executable to install.
+
+- The AI children talk only over MCP; their only network is the model API.
+- The resident program rebuilds from the record after a restart (the shape makibad has).
+- Only the resident program opens the SQLite file. Observation bodies are kept with an expiry;
+  "forget" deletes the source rows. A backup is taken daily and before schema changes.
+- The narrow port is MCP tools; the program chooses the rows.
+- The screen is a localhost web page: correct, undo, forget, and approve irreversible acts (from
+  the makiba screen idea).
+- The Discord bot talks to the person's DM only: approval buttons for revocable kinds, bound to
+  content; "stop" without AI (cancel all pending sends, close the gate, stop the children);
+  non-urgent notices batched at set times.
+
+## Program versus AI, per duty
+
+| Duty | Program | AI |
+| --- | --- | --- |
+| Reading mail, calendar, documents | watcher and connectors | none |
+| Choosing which rows and how many the AI reads | program | none |
+| Waking a "not yet" row | clock | writes the row |
+| Judging, talking, voicing notices | none | front agent |
+| Writing a draft | none | executor, one per matter |
+| Computing a send's kind | gate | none |
+| Checking and keeping an approval | gate | none |
+| Keys, sends, numbering, undo window | gate | none |
+| Free slots with time zones | program | none |
+| Track record, daily caps, money caps | program | none |
+| Eligibility of a method | program counts | writes the summary |
+| "Stop" | program | none |
+
+## The delegation ladder
+
+The ladder is set by spot-check track record, per kind.
+
+1. Show only: all kinds start here.
+2. Delayed send: for revocable kinds; the undo window is on the screen.
+3. Delegated: the person sees results only; every few sends one is pulled back to "show only".
+
+What moves a kind:
+- An edit by the person drops the kind one step.
+- A model change drops all delegated kinds one step.
+- A method change drops the kinds that use that method one step.
+- Absence rows make everything "show only".
+- Irreversible acts (payment, signature, deletion) are never on the ladder: approval every time,
+  on the screen.
+
+## How methods grow from the person's edits
+
+1. Raw learning: edit diffs and results, written by the program.
+2. Grouping by kind: the program counts, the AI writes the summary.
+3. Eligibility is scored by the program's counts.
+4. The person approves in batch on the screen.
+5. Methods are versioned rows, selected by kind by the program; the AI never searches for them.
+6. An audit removes methods that are unused or do not improve.
+
+Methods are only writing samples and step drafts. The protections live in the gate, not in prose.
+
+## Flow: one mail to a reply
+
+1. The watcher writes an observation.
+2. The front agent reads the new observations through the port and writes a "needs reply" matter.
+3. The program starts one executor with only that thread and the calendar's free slots.
+4. The executor writes a draft row.
+5. The gate computes the kind (mail reply, recipients only the original party, no attachment).
+   That kind's stage is "show only".
+6. The draft arrives by DM. The person approves it as is, or edits it on the screen and then
+   approves; the approval is bound to the edited body and recipients.
+7. The gate checks that the draft's times fall in the free slots, numbers the send, waits the
+   undo window, and sends.
+8. The result is recorded. The amount the person edited becomes that kind's track record.
+
+## What was added for living with it for a year
+
+Added after research:
+- Stop-all without AI.
+- The first week is useful without sending: a morning list of awaited replies and stalled items;
+  seed writing samples; seed "about you".
+- Connection lapses (Google OAuth testing tokens expire in 7 days): write a last-read time per
+  connection; send a DM with a reconnect button when it is stale.
+- Money caps per day and per month, held by the program.
+- Non-urgent notices batched at set times, with a track record for notices too.
+- An account column on every row.
+- "Forget" deletes the source observations and conversations, keeps a "deleted" row, and records
+  which provider got what.
+- Absence rows make everything "show only".
+- "About you" rows carry confirmation dates.
+- Free slots computed by the program with time zones; the gate checks the draft's times.
+- An AI-written disclosure line on "delegated" sends.
+- Weekly numbers only: approved, edit amount, missed, unused days.
+
+## Decided
+
+- 2026-12-06: Open source; an exit from vendor lock-in.
+- 2026-12-06: The goal is "only the work left to humans remains"; AI output is a likely draft, not
+  a correct answer.
+- 2026-12-06: The box-to-box routing design is inherited from makiba, rebuilt.
+- 2026-12-06: The connectors are fixed by AI, run through makiba's triage.
+- 2026-12-10: Conversation entry is Discord through a small own bot, the person's DM only;
+  revocable approvals by Discord buttons. Not Hermes, not the Claude Code Discord plugin.
+- 2026-12-10: "Delegated" sends carry an AI-drafted disclosure; human-edited approved ones do not.
+
+## Open
+
+- Merge "delayed send" and "delegated" into one step? (One proposal: delegated = send with an undo
+  window.)
+- The unit: "task" or "promise"?
+- The first use: a candidate is what is done now for makiba (watching, explaining state).
+- A separate path for urgent items: add it after "missed" shows up.
+- Where the executors run, how the screen authenticates, and the daily observation volume.
+- Which phase each part belongs to (see the top of this document).
