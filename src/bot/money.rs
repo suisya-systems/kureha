@@ -130,18 +130,25 @@ impl<M: Model> Priced<M> {
     /// the record shows what was held.
     pub fn new(inner: M, db: &Path, settings: Settings) -> Result<Self, Error> {
         let conn = store::open(db)?;
-        if let Some(currency) = &settings.currency {
-            for (period, cap) in [
-                (Period::Day, settings.day_cap_micros),
-                (Period::Month, settings.month_cap_micros),
-            ] {
-                if let Some(cap) = cap {
+        for (period, cap) in [
+            (Period::Day, settings.day_cap_micros),
+            (Period::Month, settings.month_cap_micros),
+        ] {
+            // A cap no longer set leaves no row, so the record shows what is held.
+            match (cap, &settings.currency) {
+                (Some(cap), Some(currency)) => {
                     conn.execute(
                         "INSERT INTO money_cap (account, period, cap_micros, currency)
                          VALUES (?1, ?2, ?3, ?4)
                          ON CONFLICT (account, period)
                          DO UPDATE SET cap_micros = ?3, currency = ?4",
                         params![ACCOUNT, period.name(), cap, currency],
+                    )?;
+                }
+                _ => {
+                    conn.execute(
+                        "DELETE FROM money_cap WHERE account = ?1 AND period = ?2",
+                        params![ACCOUNT, period.name()],
                     )?;
                 }
             }
@@ -303,8 +310,8 @@ const MAX_WAIT: Duration = Duration::from_secs(30);
 impl<D: super::Discord, M: Model> super::Bot<D, M> {
     /// Sends the cap notices [`Priced`] queued, as they come, until the task is dropped. The
     /// announcer's replay reads the queue only at start and leaves these to this loop, so each is
-    /// handed to the sender once; one that Discord refused stays `queued` and is not tried again
-    /// before the next start.
+    /// handed to the sender once; the sender's own retries deal with a refusal, and a notice
+    /// still `queued` at the next start is handed over again then.
     pub async fn money_loop(&self, db: std::path::PathBuf) {
         if self.inner.events.is_none() {
             return;

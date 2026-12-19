@@ -113,8 +113,8 @@
   writes a `money_call_refused` event. A cap refusal also queues one notice per cap and period
   (`money_cap_told` event, ref `day@<date>#<notice id>` or `month@<YYYY-MM>#<notice id>`);
   `Bot::money_loop` alone sends it, looking every 30 s, and the announcer's replay at start leaves
-  it out (`store::queued_notices`). A notice Discord refused stays `queued` until the next start's
-  loop.
+  it out (`store::queued_notices`). The loop hands a notice to the outbox once per run; one still
+  `queued` at the next start is handed over again then.
 - Settings, read at start: `KUREHA_MONEY_CURRENCY`, `KUREHA_MONEY_CAP_DAY`,
   `KUREHA_MONEY_CAP_MONTH` (decimal amounts such as `5.00`, at most 6 decimals), `KUREHA_MODEL_NAME`
   and `KUREHA_MODEL_PRICES` (JSON: model name to `{"currency": "USD", "per_call": "0.02"}`, a price
