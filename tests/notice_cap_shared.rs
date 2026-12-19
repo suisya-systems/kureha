@@ -70,6 +70,34 @@ fn a_partner_notice_of_another_day_does_not_count() {
 }
 
 #[test]
+fn the_announcers_replay_leaves_a_partner_notice_to_the_notice_loop() {
+    let path = fresh_db("replay");
+    let conn = store::open(&path).unwrap();
+    for _ in 0..2 {
+        conn.execute(
+            "INSERT INTO notice (state, body, created_at) VALUES ('queued', 'x', '2026-12-19T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    }
+    // Notice 1 is the partner's, notice 2 a plain pending-list DM.
+    store::append(
+        &conn,
+        at("2026-12-19T00:00:00Z"),
+        "notice_queued",
+        "partner-notice@notice 2026-12-19 09:00#1",
+        "partner notice resting on rows 7",
+    )
+    .unwrap();
+    let ids: Vec<i64> = store::queued_notices(&conn)
+        .unwrap()
+        .iter()
+        .map(|n| n.id)
+        .collect();
+    assert_eq!(ids, vec![2]);
+}
+
+#[test]
 fn the_count_includes_the_partners_notice() {
     let path = fresh_db("count");
     partner_notice(&path, "2026-12-19T03:00:00Z");
