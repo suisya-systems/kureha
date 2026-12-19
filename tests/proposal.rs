@@ -92,6 +92,8 @@ fn a_field_the_schema_does_not_name_is_refused() {
 
 #[test]
 fn kureha_schema_proposal_prints_the_three_fields_and_no_other() {
+    // A test fixture: it runs the built kureha binary, not product code (kureha#63).
+    #[allow(clippy::disallowed_methods)]
     let out = Command::new(env!("CARGO_BIN_EXE_kureha"))
         .args(["schema", "proposal"])
         .output()
