@@ -813,6 +813,20 @@ impl EventLog {
         Ok(queued)
     }
 
+    /// How many times each entry was put off: its promises in any state (a press that replaces a
+    /// waiting promise counts as another put-off), by the entry's makiba id.
+    pub fn put_off_counts(&self) -> Result<std::collections::HashMap<i64, u32>, Error> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let counts = conn
+            .prepare(
+                "SELECT o.source_id, COUNT(*) FROM promise pr
+                 JOIN observation o ON o.id = pr.observation_id GROUP BY o.source_id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        Ok(counts)
+    }
+
     /// The ids of the entries with a `waiting` promise: the ones the person put off.
     pub fn put_off_ids(&self) -> Result<std::collections::HashSet<i64>, Error> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());

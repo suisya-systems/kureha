@@ -71,7 +71,7 @@ pub fn message_with(view: &screen::View, new: usize, why: &BTreeMap<i64, String>
     } else {
         Text::PendingHeadCountedUnordered { new, total }
     };
-    Outgoing::composed(list_text(&ranked, head, why))
+    Outgoing::composed(list_text(&ranked, head, why, &BTreeMap::new()))
 }
 
 /// The morning list: the ranked entries of `view` that are not in `put_off` (the ids of the
@@ -80,6 +80,7 @@ pub fn message_with(view: &screen::View, new: usize, why: &BTreeMap<i64, String>
 pub(super) fn morning_message(
     view: &screen::View,
     put_off: &std::collections::HashSet<i64>,
+    marks: &BTreeMap<i64, String>,
 ) -> Option<(String, Vec<i64>)> {
     let items: Vec<_> = order::items(view)
         .into_iter()
@@ -99,12 +100,17 @@ pub(super) fn morning_message(
         Text::MorningHeadUnordered { total }
     };
     let ids = ranked.iter().map(|i| i.pending.id).collect();
-    Some((list_text(&ranked, head, &BTreeMap::new()), ids))
+    Some((list_text(&ranked, head, &BTreeMap::new(), marks), ids))
 }
 
-/// `head`, one line per ranked entry (with its "why now" when given) and the footer, cut with a
-/// "more" line before it passes [`LIMIT`] characters.
-fn list_text(ranked: &[order::Item], head: Text, why: &BTreeMap<i64, String>) -> String {
+/// `head`, one line per ranked entry (with its "why now" and its stalled mark when given) and
+/// the footer, cut with a "more" line before it passes [`LIMIT`] characters.
+fn list_text(
+    ranked: &[order::Item],
+    head: Text,
+    why: &BTreeMap<i64, String>,
+    marks: &BTreeMap<i64, String>,
+) -> String {
     let total = ranked.len();
     let head = format!("{}\n", head.render());
     let foot = format!("\n{}", Text::PendingFooter.render());
@@ -113,6 +119,10 @@ fn list_text(ranked: &[order::Item], head: Text, why: &BTreeMap<i64, String>) ->
         let mut line = pending_line(n + 1, item);
         if let Some(why) = why.get(&item.pending.id) {
             line = with_why(line, why);
+        }
+        if let Some(mark) = marks.get(&item.pending.id) {
+            line.push('\n');
+            line.push_str(mark);
         }
         line.push('\n');
         let more = format!("{}\n", Text::PendingMore { n: total - n }.render());
