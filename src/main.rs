@@ -22,7 +22,8 @@
 //!
 //! The bot reads `KUREHA_DAILY_CAP` (model calls a day, default 200),
 //! `KUREHA_UNREADABLE_MINUTES` (how long makiba may stay unreadable before the person is told,
-//! default 10), `KUREHA_PERSON_ID`,
+//! default 10), `KUREHA_TIME_ZONE` (the IANA zone a put-off to "tomorrow 9:00" is read in;
+//! unset, the system's), `KUREHA_PERSON_ID`,
 //! `KUREHA_MODEL` (a JSON array) and the token file
 //! (`KUREHA_DISCORD_TOKEN_FILE`, else `$XDG_CONFIG_HOME/kureha/discord-token`, which must be
 //! readable by its owner alone).
@@ -177,6 +178,7 @@ fn run_bot() -> Result<(), Error> {
     let token = bot::config::read_token(&bot::config::token_path()?)?;
     let daily_cap = bot::config::daily_cap()?;
     let unreadable_limit = bot::config::unreadable_limit()?;
+    let zone = bot::config::time_zone()?;
     let db = db_path()?;
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir)?;
@@ -204,6 +206,9 @@ fn run_bot() -> Result<(), Error> {
         );
         bot.set_daily_cap(daily_cap);
         bot.set_unreadable_limit(unreadable_limit);
+        bot.set_time_zone(zone);
+        let promiser = bot.clone();
+        let promises = tokio::spawn(async move { promiser.promise_loop().await });
         let announcer = bot.clone();
         let announce = tokio::spawn(async move {
             announcer
@@ -217,6 +222,7 @@ fn run_bot() -> Result<(), Error> {
         ));
         let result = bot::discord::run(token, bot).await;
         announce.abort();
+        promises.abort();
         backup.abort();
         result
     });

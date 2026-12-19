@@ -57,3 +57,20 @@
 - `makiba screen model` runs under a 30 s deadline (`screen::READ_DEADLINE`). At the deadline the
   child's process group is killed and reaped, and the read fails like any other failed read, so
   a hung makiba is counted as unreadable; a late answer is never used.
+
+## Putting an entry off
+
+- A pending DM of a bot with an event log carries two buttons, "1時間後" and "明日9:00"
+  (`src/bot/later.rs`). A press puts off the entries that DM announced as new and still pending:
+  one `promise` row each (`observation_id`, absolute `review_at`, `state`, `made_by`), with a
+  `promise_made` event. The same interaction twice is one row; a later press on the same entry
+  replaces its waiting promise. The press is deferred at once and answered by a followup, also
+  while the gate is closed.
+- "明日9:00" is 9:00 on the next day in `KUREHA_TIME_ZONE` (an IANA name; unset, the system's).
+- `Bot::promise_loop` reads the earliest waiting `review_at` from the table at every wake (at most
+  60 s apart, and woken by a press or a resume), so a restart rebuilds it. At the time, an entry
+  still in `present` comes back as a DM of its own (a `notice` row with a `return_notice` row, ref
+  `promise-dm@...`) with the same two buttons; a gone one is marked `gone`. Nothing fires while
+  the gate is closed. Return notices are sent by this loop alone, never by `resend_queued`.
+- The buttons stay on a DM whose entries are gone (kureha#75); a press there answers that the
+  entry is no longer pending and writes nothing.

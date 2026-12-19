@@ -1,14 +1,15 @@
 //! The first job (kureha#13): when makiba has a new pending entry, DM the person the ordered
 //! pending list, once per new observation.
 //!
-//! The message goes to the person's DM only, carries no button, and says that answers stay
-//! `makiba answer` in the person's own shell. kureha only reads makiba's screen; nothing is
-//! answered or approved from here.
+//! The message goes to the person's DM only and says that answers stay `makiba answer` in the
+//! person's own shell. kureha only reads makiba's screen; nothing is answered or approved from
+//! here. Its only buttons put the entries it announces off (kureha#44, `later.rs`), and only a
+//! bot with an event log, which can keep that promise, shows them.
 
 use super::health::HealthDm;
 use super::outbox::Notice;
 use super::text::{Text, pending_line, with_why};
-use super::{Bot, Discord, Model, ModelError, Outgoing, why};
+use super::{Bot, Discord, Model, ModelError, Outgoing, later, why};
 use crate::{Error, order, screen, store};
 use jiff::Timestamp;
 use rusqlite::Connection;
@@ -156,11 +157,16 @@ impl<D: Discord, M: Model> Bot<D, M> {
             |new| message_with(&view, new, &why).text,
         )?;
         if let Some(q) = queued {
+            // A notice with a row names its new observations: it carries the put-off buttons.
+            let msg = match q.id {
+                Some(id) => later::with_buttons(q.body, id),
+                None => Outgoing::composed(q.body),
+            };
             // A gate closed since the check refuses it; its row stays `queued` and is sent at the
             // next start.
             self.inner.outbox.enqueue_notice(
                 channel,
-                Outgoing::composed(q.body),
+                msg,
                 Notice {
                     id: q.id,
                     reference: q.reference,
@@ -197,11 +203,13 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 id: Some(q.id),
                 reference: store::notice_ref(q.created_at),
             };
-            if !self
-                .inner
-                .outbox
-                .enqueue_notice(channel, Outgoing::composed(q.body), notice)
-            {
+            // Its put-off buttons come back with it.
+            let msg = if store::notice_has_entries(conn, q.id)? {
+                later::with_buttons(q.body, q.id)
+            } else {
+                Outgoing::composed(q.body)
+            };
+            if !self.inner.outbox.enqueue_notice(channel, msg, notice) {
                 break;
             }
             n += 1;
@@ -265,7 +273,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
     }
 
     /// The person's DM channel, opened once; `None`, logged, when it cannot be opened.
-    async fn dm_channel(&self) -> Option<u64> {
+    pub(super) async fn dm_channel(&self) -> Option<u64> {
         let known = *self.inner.dm.lock().unwrap();
         if known.is_some() {
             return known;

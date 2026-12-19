@@ -94,6 +94,28 @@ const MIGRATIONS: &[&str] = &[
         stopped_calls   INTEGER NOT NULL DEFAULT 0
     );
     INSERT OR IGNORE INTO gate (id, open) VALUES (1, 1);",
+    // kureha#44: an entry the person put off, as a row with the time it comes back (decision D4);
+    // the observations each notice names, which its put-off buttons act on; and which notices
+    // return a put-off entry, with their event reference. IF NOT EXISTS: a test puts a database
+    // back to an older version with these tables still in it.
+    "CREATE TABLE IF NOT EXISTS promise (
+        id             INTEGER PRIMARY KEY,
+        observation_id INTEGER NOT NULL,
+        review_at      TEXT NOT NULL,
+        state          TEXT NOT NULL CHECK (state IN ('waiting', 'returned', 'gone', 'replaced')),
+        made_by        TEXT NOT NULL,
+        interaction    INTEGER,
+        UNIQUE (interaction, observation_id)
+    );
+    CREATE TABLE IF NOT EXISTS notice_entry (
+        notice_id      INTEGER NOT NULL,
+        observation_id INTEGER NOT NULL,
+        PRIMARY KEY (notice_id, observation_id)
+    );
+    CREATE TABLE IF NOT EXISTS return_notice (
+        notice_id INTEGER PRIMARY KEY,
+        \"ref\"     TEXT NOT NULL
+    );",
 ];
 
 /// The kinds of event kureha writes.
@@ -121,6 +143,13 @@ pub mod kind {
     pub const MODEL_CAP_REACHED: &str = "model_cap_reached";
     /// The person's resume word opened the gate; its detail is what the stops had dropped.
     pub const RESUME: &str = "resume";
+    /// The person put an entry off; its detail is when it comes back, who made it and the
+    /// interaction.
+    pub const PROMISE_MADE: &str = "promise_made";
+    /// A put-off entry came back at its time and a notice returning it was queued.
+    pub const PROMISE_DUE: &str = "promise_due";
+    /// A put-off entry's time came and the entry was gone: nothing is returned.
+    pub const PROMISE_GONE: &str = "promise_gone";
 }
 
 /// What the stops dropped while the gate was closed.
@@ -380,6 +409,224 @@ impl EventLog {
         tx.commit()?;
         Ok(())
     }
+
+    /// Puts off the entries notice `notice` names that are still present, to `review_at`, for
+    /// the press `interaction`, in one transaction: each entry's `waiting` promise is
+    /// `replaced`, then one `waiting` row and its `promise_made` event are written per entry.
+    /// The same interaction again writes nothing and answers what it made the first time.
+    pub fn put_off(
+        &self,
+        notice: i64,
+        interaction: u64,
+        review_at: Timestamp,
+        made_by: &str,
+        now: Timestamp,
+    ) -> Result<PutOff, Error> {
+        let interaction = interaction as i64;
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn.transaction()?;
+        let made: Vec<String> = tx
+            .prepare("SELECT review_at FROM promise WHERE interaction = ?1")?
+            .query_map(params![interaction], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        if let Some(first) = made.first() {
+            return Ok(PutOff::Made {
+                n: made.len(),
+                review_at: parse_time(first)?,
+            });
+        }
+        // The notice's observations whose entry is still present.
+        let entries: Vec<(i64, i64, String)> = tx
+            .prepare(
+                "SELECT o.id, o.source_id, o.part FROM notice_entry ne
+                 JOIN observation o ON o.id = ne.observation_id
+                 JOIN present p ON p.source_id = o.source_id
+                 WHERE ne.notice_id = ?1 ORDER BY o.id",
+            )?
+            .query_map(params![notice], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        if entries.is_empty() {
+            return Ok(PutOff::Gone);
+        }
+        for (obs, source_id, part) in &entries {
+            tx.execute(
+                "UPDATE promise SET state = 'replaced' WHERE state = 'waiting'
+                 AND observation_id IN (SELECT id FROM observation WHERE source_id = ?1)",
+                params![source_id],
+            )?;
+            tx.execute(
+                "INSERT INTO promise (observation_id, review_at, state, made_by, interaction)
+                 VALUES (?1, ?2, 'waiting', ?3, ?4)",
+                params![obs, review_at.to_string(), made_by, interaction],
+            )?;
+            append(
+                &tx,
+                now,
+                kind::PROMISE_MADE,
+                &format!("{part}:{source_id}"),
+                &format!("review_at={review_at} by={made_by} interaction={interaction}"),
+            )?;
+        }
+        tx.commit()?;
+        Ok(PutOff::Made {
+            n: entries.len(),
+            review_at,
+        })
+    }
+
+    /// The earliest `review_at` of a `waiting` promise.
+    pub fn next_review(&self) -> Result<Option<Timestamp>, Error> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let times: Vec<String> = conn
+            .prepare("SELECT review_at FROM promise WHERE state = 'waiting'")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut next: Option<Timestamp> = None;
+        for t in &times {
+            let t = parse_time(t)?;
+            if next.is_none_or(|n| t < n) {
+                next = Some(t);
+            }
+        }
+        Ok(next)
+    }
+
+    /// Fires every `waiting` promise due at `now`, in one transaction. An entry still present is
+    /// `returned`, with its `promise_due` event and one queued return notice of its own (body
+    /// from `body`, given the entry's present observation); one no longer present is `gone`,
+    /// with its `promise_gone` event. Returns how many notices were queued.
+    pub fn return_due(
+        &self,
+        now: Timestamp,
+        body: impl Fn(&Observation) -> String,
+    ) -> Result<usize, Error> {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn.transaction()?;
+        let waiting: Vec<(i64, String, i64, String)> = tx
+            .prepare(
+                "SELECT pr.id, pr.review_at, o.source_id, o.part FROM promise pr
+                 JOIN observation o ON o.id = pr.observation_id
+                 WHERE pr.state = 'waiting' ORDER BY pr.id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut queued = 0;
+        for (id, review_at, source_id, part) in waiting {
+            if parse_time(&review_at)? > now {
+                continue;
+            }
+            let entry = format!("{part}:{source_id}");
+            let present: Option<i64> = tx
+                .query_row(
+                    "SELECT observation_id FROM present WHERE source_id = ?1",
+                    params![source_id],
+                    |r| r.get(0),
+                )
+                .map(Some)
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    e => Err(e),
+                })?;
+            let Some(obs) = present else {
+                tx.execute(
+                    "UPDATE promise SET state = 'gone' WHERE id = ?1",
+                    params![id],
+                )?;
+                append(
+                    &tx,
+                    now,
+                    kind::PROMISE_GONE,
+                    &entry,
+                    &format!("promise {id}"),
+                )?;
+                continue;
+            };
+            tx.execute(
+                "UPDATE promise SET state = 'returned' WHERE id = ?1",
+                params![id],
+            )?;
+            append(
+                &tx,
+                now,
+                kind::PROMISE_DUE,
+                &entry,
+                &format!("promise {id}"),
+            )?;
+            let text = body(&observation_by_id(&tx, obs)?);
+            tx.execute(
+                "INSERT INTO notice (state, body, created_at) VALUES ('queued', ?1, ?2)",
+                params![text, now.to_string()],
+            )?;
+            let notice = tx.last_insert_rowid();
+            let reference = format!("promise-dm@{now}#{notice}");
+            tx.execute(
+                "INSERT INTO return_notice (notice_id, \"ref\") VALUES (?1, ?2)",
+                params![notice, reference],
+            )?;
+            tx.execute(
+                "INSERT INTO notice_entry (notice_id, observation_id) VALUES (?1, ?2)",
+                params![notice, obs],
+            )?;
+            append(
+                &tx,
+                now,
+                kind::NOTICE_QUEUED,
+                &reference,
+                &format!("return of {entry}"),
+            )?;
+            queued += 1;
+        }
+        tx.commit()?;
+        Ok(queued)
+    }
+
+    /// The return notices still `queued`, oldest first.
+    pub fn queued_returns(&self) -> Result<Vec<QueuedReturn>, Error> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let rows = conn
+            .prepare(
+                "SELECT n.id, n.body, r.\"ref\" FROM notice n
+                 JOIN return_notice r ON r.notice_id = n.id
+                 WHERE n.state = 'queued' ORDER BY n.id",
+            )?
+            .query_map([], |r| {
+                Ok(QueuedReturn {
+                    id: r.get(0)?,
+                    body: r.get(1)?,
+                    reference: r.get(2)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+}
+
+/// What a put-off press did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PutOff {
+    /// `n` entries come back at `review_at` (also when the same interaction made them before).
+    Made { n: usize, review_at: Timestamp },
+    /// No entry the notice names is still present: nothing was written.
+    Gone,
+}
+
+/// A return notice still to be sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedReturn {
+    pub id: i64,
+    pub body: String,
+    /// Its event reference, `promise-dm@<time>#<id>`.
+    pub reference: String,
+}
+
+/// Whether notice `id` names any observation, that is, whether it carries the put-off buttons.
+pub fn notice_has_entries(conn: &Connection, id: i64) -> Result<bool, Error> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM notice_entry WHERE notice_id = ?1",
+        params![id],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
 }
 
 /// A notice still to be sent.
@@ -390,10 +637,13 @@ pub struct QueuedNotice {
     pub created_at: Timestamp,
 }
 
-/// The `queued` notices, oldest first.
+/// The `queued` pending-list notices, oldest first. Return notices are left out: the bot's
+/// promise loop alone sends those ([`EventLog::queued_returns`]).
 pub fn queued_notices(conn: &Connection) -> Result<Vec<QueuedNotice>, Error> {
-    let mut stmt =
-        conn.prepare("SELECT id, body, created_at FROM notice WHERE state = 'queued' ORDER BY id")?;
+    let mut stmt = conn.prepare(
+        "SELECT id, body, created_at FROM notice WHERE state = 'queued'
+         AND id NOT IN (SELECT notice_id FROM return_notice) ORDER BY id",
+    )?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, i64>(0)?,
@@ -506,7 +756,7 @@ pub fn record(
     observed_at: Timestamp,
 ) -> Result<usize, Error> {
     let tx = conn.transaction()?;
-    let added = record_in(&tx, entries, observed_at)?;
+    let added = record_in(&tx, entries, observed_at)?.len();
     tx.commit()?;
     Ok(added)
 }
@@ -519,7 +769,7 @@ pub fn would_record(
     observed_at: Timestamp,
 ) -> Result<usize, Error> {
     let tx = conn.transaction()?;
-    let added = record_in(&tx, entries, observed_at)?;
+    let added = record_in(&tx, entries, observed_at)?.len();
     tx.rollback()?;
     Ok(added)
 }
@@ -536,8 +786,9 @@ pub struct Queued {
 
 /// Records the entries as [`record`] does and, when any observation is new, queues the notice
 /// announcing them in the same transaction: its `notice_queued` event and, when `durable`, its
-/// `notice` row in state `queued`. `body` is given the number of new observations. Returns that
-/// number and the queued notice, if any.
+/// `notice` row in state `queued` with a `notice_entry` row per new observation (what its
+/// put-off buttons act on). `body` is given the number of new observations. Returns that number
+/// and the queued notice, if any.
 ///
 /// Only a caller that can later mark the row `sent` or `dropped` asks for `durable`.
 pub fn record_and_queue(
@@ -549,7 +800,8 @@ pub fn record_and_queue(
     body: impl FnOnce(usize) -> String,
 ) -> Result<(usize, Option<Queued>), Error> {
     let tx = conn.transaction()?;
-    let added = record_in(&tx, entries, observed_at)?;
+    let new = record_in(&tx, entries, observed_at)?;
+    let added = new.len();
     let queued = if added > 0 {
         let body = body(added);
         let reference = notice_ref(observed_at);
@@ -558,7 +810,14 @@ pub fn record_and_queue(
                 "INSERT INTO notice (state, body, created_at) VALUES ('queued', ?1, ?2)",
                 params![body, observed_at.to_string()],
             )?;
-            Some(tx.last_insert_rowid())
+            let id = tx.last_insert_rowid();
+            for obs in &new {
+                tx.execute(
+                    "INSERT INTO notice_entry (notice_id, observation_id) VALUES (?1, ?2)",
+                    params![id, obs],
+                )?;
+            }
+            Some(id)
         } else {
             None
         };
@@ -581,10 +840,15 @@ pub fn record_and_queue(
     Ok((added, queued))
 }
 
-/// The observations of one read, inside the caller's transaction. `prev_present` is still
-/// written for each new observation; since #36 nothing takes a record back, so nothing reads it.
-fn record_in(tx: &Connection, entries: &[Pending], observed_at: Timestamp) -> Result<usize, Error> {
-    let mut added = 0;
+/// The observations of one read, inside the caller's transaction; returns the ids of the new
+/// ones. `prev_present` is still written for each new observation; since #36 nothing takes a
+/// record back, so nothing reads it.
+fn record_in(
+    tx: &Connection,
+    entries: &[Pending],
+    observed_at: Timestamp,
+) -> Result<Vec<i64>, Error> {
+    let mut added = Vec::new();
     {
         let mut insert = tx.prepare(
             "INSERT INTO observation
@@ -658,7 +922,7 @@ fn record_in(tx: &Connection, entries: &[Pending], observed_at: Timestamp) -> Re
                     None => format!("version {version}"),
                 },
             )?;
-            added += 1;
+            added.push(obs);
         }
         // An entry the last read showed and this one does not is gone, once: it leaves `present`.
         let gone: Vec<(i64, String, String)> = {
@@ -715,6 +979,36 @@ pub fn observations(conn: &Connection) -> Result<Vec<Observation>, Error> {
         out.push(o);
     }
     Ok(out)
+}
+
+/// The observation with row id `id`.
+fn observation_by_id(conn: &Connection, id: i64) -> Result<Observation, Error> {
+    let (mut o, asked_at, observed_at) = conn.query_row(
+        "SELECT source_id, version, part, task_id, project, recommended_answer, stop_kind,
+                asked_at, observed_at
+         FROM observation WHERE id = ?1",
+        params![id],
+        |r| {
+            Ok((
+                Observation {
+                    source_id: r.get(0)?,
+                    version: r.get(1)?,
+                    part: r.get(2)?,
+                    task_id: r.get(3)?,
+                    project: r.get(4)?,
+                    recommended_answer: r.get(5)?,
+                    stop_kind: r.get(6)?,
+                    asked_at: None,
+                    observed_at: Timestamp::UNIX_EPOCH,
+                },
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        },
+    )?;
+    o.asked_at = asked_at.as_deref().map(parse_time).transpose()?;
+    o.observed_at = parse_time(&observed_at)?;
+    Ok(o)
 }
 
 fn parse_time(s: &str) -> Result<Timestamp, Error> {

@@ -7,6 +7,7 @@
 
 use super::Stopped;
 use crate::order::Item;
+use crate::store::Observation;
 
 /// One entry of the table: the name it is found by and its Japanese template.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +119,22 @@ const TABLE: &[Entry] = &[
         "{line}   決めること: {heading}   推奨回答: {recommended}",
     ),
     e("pending_why", "   なぜ今: {why}"),
+    e("later_hour_label", "1時間後"),
+    e("later_morning_label", "明日9:00"),
+    e("later_made", "{n}件を{at}にもう一度お知らせします。"),
+    e(
+        "later_gone",
+        "この保留はもう残っていないため、後回しにしませんでした。",
+    ),
+    e(
+        "later_failed",
+        "後回しを記録できませんでした。詳細は kureha のログにあります。",
+    ),
+    e("returned_head", "後回しにした保留の時間になりました："),
+    e(
+        "returned_line",
+        "{part} #{id}   プロジェクト: {project}   タスク: {task}",
+    ),
     e("part_answer", "回答"),
     e("part_merge", "マージ"),
     e("part_hand_merge", "手動マージ"),
@@ -264,6 +281,22 @@ pub enum Text {
         n: usize,
     },
     PendingFooter,
+    /// The label of the button that puts a DM's new entries off for an hour.
+    LaterHourLabel,
+    /// The label of the button that puts them off to 9:00 the next day.
+    LaterMorningLabel,
+    /// The answer to a put-off press: how many entries, and when they come back (in the
+    /// person's time zone).
+    LaterMade {
+        n: usize,
+        at: String,
+    },
+    /// The answer to a press on a DM none of whose entries is still pending.
+    LaterGone,
+    /// The answer when the put-off could not be written down; the reason goes to the log.
+    LaterFailed,
+    /// The first line of the DM that returns a put-off entry.
+    ReturnedHead,
 }
 
 impl Text {
@@ -296,6 +329,12 @@ impl Text {
             Text::PendingHeadCountedUnordered { .. } => "pending_head_counted_unordered",
             Text::PendingMore { .. } => "pending_more",
             Text::PendingFooter => "pending_footer",
+            Text::LaterHourLabel => "later_hour_label",
+            Text::LaterMorningLabel => "later_morning_label",
+            Text::LaterMade { .. } => "later_made",
+            Text::LaterGone => "later_gone",
+            Text::LaterFailed => "later_failed",
+            Text::ReturnedHead => "returned_head",
         }
     }
 
@@ -352,6 +391,7 @@ impl Text {
             }
             Text::SourceRecovered { pending } => vec![("pending", pending.to_string())],
             Text::Working => vec![("stop_words", stop_words_quoted())],
+            Text::LaterMade { n, at } => vec![("n", n.to_string()), ("at", at.clone())],
             _ => Vec::new(),
         }
     }
@@ -426,12 +466,7 @@ pub fn stop_reply_naming(stopped: &Stopped, cancelled: usize, unconfirmed: &[i32
 /// One line of the pending-list DM: the entry's place in the list, then its fields.
 pub fn pending_line(n: usize, item: &Item) -> String {
     let p = &item.pending;
-    let part = match p.part {
-        "answer" => template("part_answer").to_string(),
-        "merge" => template("part_merge").to_string(),
-        "hand_merge" => template("part_hand_merge").to_string(),
-        other => other.to_string(),
-    };
+    let part = part_label(p.part);
     let line = fill(
         "pending_line",
         &[
@@ -486,6 +521,47 @@ pub fn pending_line(n: usize, item: &Item) -> String {
             ),
         ],
     )
+}
+
+/// The person's word for a part of makiba's screen.
+fn part_label(part: &str) -> String {
+    match part {
+        "answer" => template("part_answer").to_string(),
+        "merge" => template("part_merge").to_string(),
+        "hand_merge" => template("part_hand_merge").to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Discord refuses message content over this many characters.
+const MESSAGE_LIMIT: usize = 2000;
+
+/// The DM that returns a put-off entry: its heading, the entry's line and the footer saying
+/// where answers are given, within [`MESSAGE_LIMIT`] characters (a long line is cut, with an
+/// ellipsis).
+pub fn returned_text(o: &Observation) -> String {
+    let absent = || template("absent").to_string();
+    let line = fill(
+        "returned_line",
+        &[
+            ("part", part_label(&o.part)),
+            ("id", o.source_id.to_string()),
+            ("project", o.project.clone().unwrap_or_else(absent)),
+            ("task", o.task_id.clone().unwrap_or_else(absent)),
+        ],
+    );
+    let head = Text::ReturnedHead.render();
+    let foot = Text::PendingFooter.render();
+    // Two line breaks join the three parts.
+    let room = MESSAGE_LIMIT - head.chars().count() - foot.chars().count() - 2;
+    let line = if line.chars().count() > room {
+        let mut cut: String = line.chars().take(room - 1).collect();
+        cut.push('…');
+        cut
+    } else {
+        line
+    };
+    format!("{head}\n{line}\n{foot}")
 }
 
 /// `line` with the model's checked "why now" under it, cut to one line; an empty one adds
