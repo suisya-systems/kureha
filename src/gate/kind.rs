@@ -107,12 +107,31 @@ fn norm(address: &str) -> String {
     address.trim().to_lowercase()
 }
 
-/// Whether the text holds a link.
+/// Whether the text holds a link: plain text, Markdown or HTML. When in doubt it says yes, since
+/// a link makes the kind stricter, never looser.
 fn has_link(body: &str) -> bool {
     let lower = body.to_lowercase();
-    ["http://", "https://", "www.", "ftp://", "mailto:"]
-        .iter()
-        .any(|m| lower.contains(m))
+    let marks = [
+        "://",
+        "www.",
+        "mailto:",
+        "tel:",
+        "data:",
+        "javascript:",
+        "](",
+        "href=",
+        "src=",
+    ];
+    if marks.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    // A scheme-relative destination: `//host/path` at the start of a word or after an opener.
+    let chars: Vec<char> = lower.chars().collect();
+    chars.windows(3).any(|w| {
+        w[1] == '/'
+            && w[2] == '/'
+            && (w[0].is_whitespace() || matches!(w[0], '(' | '<' | '"' | '\'' | '=' | '['))
+    }) || lower.starts_with("//")
 }
 
 /// Compute the kind of a send from its content.
@@ -130,5 +149,30 @@ pub fn kind_of(content: &SendContent<'_>) -> Kind {
         },
         has_attachment: content.attachments > 0,
         has_link: has_link(content.body),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_link;
+
+    #[test]
+    fn links_in_every_common_syntax_are_found() {
+        for body in [
+            "https://example.com/x",
+            "HTTP://EXAMPLE.COM",
+            "see www.example.com",
+            "[open](//example.com/path)",
+            "[open](/relative)",
+            "<a href=\"x\">y</a>",
+            "<img src=x>",
+            "go to //example.com",
+            "mailto:a@example.com",
+        ] {
+            assert!(has_link(body), "{body}");
+        }
+        for body in ["thanks", "5/3 or a/b", "Ok, see you at 3."] {
+            assert!(!has_link(body), "{body}");
+        }
     }
 }
