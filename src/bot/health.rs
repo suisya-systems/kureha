@@ -1,6 +1,11 @@
 //! Whether each source of pending entries can be read (kureha#42): the time of its last good
 //! read, and whether the person has been told it is unreadable. A failed read is a log line; the
 //! person is told once when it has lasted past the limit, and once more when it reads again.
+//!
+//! This is the one owner of the told mark (kureha#71). The read path only says when a DM is due;
+//! the outbox's sender asks [`Health::hand_over`] just before it hands a health DM to Discord and
+//! calls [`Health::delivered`] once Discord took it. Nothing else writes the mark: a DM that is
+//! cancelled, refused at a closed gate or refused by Discord leaves it as it was.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -10,10 +15,20 @@ use tokio::time::Instant;
 /// otherwise.
 pub const DEFAULT_LIMIT: Duration = Duration::from_secs(600);
 
+/// A DM about whether a source can be read: which source, and whether it says the source is
+/// unreadable (`warning`) or readable again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct HealthDm {
+    pub(super) source: String,
+    pub(super) warning: bool,
+}
+
 struct Entry {
     /// The last good read; for a source never read yet, when it was first tried.
     last_good: Instant,
-    /// The person was told it is unreadable, and has not yet been told it is back.
+    /// Whether the last read was good.
+    readable: bool,
+    /// Discord took a warning for it, and no recovery since.
     told: bool,
 }
 
@@ -38,36 +53,48 @@ impl Health {
         self.limit
     }
 
-    /// A read of `source` failed; true when the person is to be told now.
+    fn entry(&mut self, source: &str, now: Instant) -> &mut Entry {
+        self.sources.entry(source.to_string()).or_insert(Entry {
+            last_good: now,
+            readable: true,
+            told: false,
+        })
+    }
+
+    /// A read of `source` failed; true when a warning is due now.
     pub(super) fn failed(&mut self, source: &str, now: Instant) -> bool {
         let limit = self.limit;
-        let e = self.sources.entry(source.to_string()).or_insert(Entry {
-            last_good: now,
-            told: false,
-        });
+        let e = self.entry(source, now);
+        e.readable = false;
         !e.told && now.duration_since(e.last_good) >= limit
     }
 
-    /// A read of `source` was good; true when the person was told it is unreadable and is to be
-    /// told it is back.
+    /// A read of `source` was good; true when a recovery is due now.
     pub(super) fn good(&mut self, source: &str, now: Instant) -> bool {
-        let e = self.sources.entry(source.to_string()).or_insert(Entry {
-            last_good: now,
-            told: false,
-        });
+        let e = self.entry(source, now);
         e.last_good = now;
+        e.readable = true;
         e.told
     }
 
-    /// Whether the person has been told `source` is unreadable; `None` for a source never read.
-    pub(super) fn told(&self, source: &str) -> Option<bool> {
-        self.sources.get(source).map(|e| e.told)
+    /// Whether `dm` is still to go out now, just before it is handed to Discord: a warning while
+    /// it is still due, a recovery while the person was told and the source reads well. A DM the
+    /// source's state moved past while it waited is dropped.
+    pub(super) fn hand_over(&self, dm: &HealthDm, now: Instant) -> bool {
+        let Some(e) = self.sources.get(&dm.source) else {
+            return false;
+        };
+        if dm.warning {
+            !e.told && !e.readable && now.duration_since(e.last_good) >= self.limit
+        } else {
+            e.told && e.readable
+        }
     }
 
-    /// Records whether the person has been told `source` is unreadable.
-    pub(super) fn set_told(&mut self, source: &str, told: bool) {
-        if let Some(e) = self.sources.get_mut(source) {
-            e.told = told;
+    /// Discord took `dm`: the one write of the told mark.
+    pub(super) fn delivered(&mut self, dm: &HealthDm) {
+        if let Some(e) = self.sources.get_mut(&dm.source) {
+            e.told = dm.warning;
         }
     }
 }

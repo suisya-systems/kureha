@@ -38,18 +38,6 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
         Vec::new()
     };
     let (cancelled, notices) = inner.outbox.cancel_all_notices();
-    // A health DM (kureha#42) cancelled unsent was never read: its source goes back to what the
-    // person last read, so that, after a resume, the warning or the recovery is told again.
-    // Done under the lock, before a resume can reopen the gate.
-    {
-        let dms = inner.outbox.take_cancelled_health();
-        let mut health = inner.health.lock().unwrap();
-        // Newest first: each undo puts the source back to before that DM, so a source ends where
-        // it was before the oldest one cancelled.
-        for dm in dms.into_iter().rev() {
-            health.set_told(&dm.source, !dm.warning);
-        }
-    }
     for work in inner.work.lock().unwrap().drain(..) {
         work.abort();
     }
