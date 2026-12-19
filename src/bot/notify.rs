@@ -173,7 +173,59 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 },
             );
         }
+        // A read that recorded `gone` may have left a sent DM with nothing for its buttons.
+        self.take_off_gone_buttons().await;
         Ok(new)
+    }
+
+    /// Edits each sent DM whose entries are all gone to the same text with no buttons, and
+    /// writes that down so that it is done once, also across a restart. An edit Discord refused
+    /// stays unwritten, so the next read tries again. A bot without an event log keeps no
+    /// message ids and has none to edit.
+    async fn take_off_gone_buttons(&self) {
+        let Some(events) = self.inner.events.clone() else {
+            return;
+        };
+        let ev = events.clone();
+        let due = match tokio::task::spawn_blocking(move || ev.gone_buttons()).await {
+            Ok(Ok(due)) => due,
+            Ok(Err(e)) => {
+                self.inner
+                    .log
+                    .line(&format!("could not read the buttons to take off: {e}"));
+                return;
+            }
+            Err(e) => {
+                self.inner
+                    .log
+                    .line(&format!("could not read the buttons to take off: {e}"));
+                return;
+            }
+        };
+        for d in due {
+            if let Err(e) = self
+                .inner
+                .discord
+                .edit(d.channel, d.message_id, Outgoing::composed(d.body))
+                .await
+            {
+                self.inner
+                    .log
+                    .line(&format!("could not take the buttons off: {e}"));
+                continue;
+            }
+            let ev = events.clone();
+            let id = d.notice_id;
+            let written = tokio::task::spawn_blocking(move || ev.buttons_taken_off(id))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            if let Err(e) = written {
+                self.inner
+                    .log
+                    .line(&format!("could not write the buttons taken off: {e}"));
+            }
+        }
     }
 
     /// Hands the notices left `queued` by an earlier run to the sender, oldest first. `None`

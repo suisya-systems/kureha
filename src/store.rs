@@ -116,6 +116,14 @@ const MIGRATIONS: &[&str] = &[
         notice_id INTEGER PRIMARY KEY,
         \"ref\"     TEXT NOT NULL
     );",
+    // kureha#75: the message a sent notice with put-off buttons became, so that its buttons can
+    // be taken off once none of its entries waits; `buttons_off` is set once that edit is done.
+    "CREATE TABLE IF NOT EXISTS notice_message (
+        notice_id   INTEGER PRIMARY KEY,
+        channel     INTEGER NOT NULL,
+        message_id  INTEGER NOT NULL,
+        buttons_off INTEGER NOT NULL DEFAULT 0 CHECK (buttons_off IN (0, 1))
+    );",
 ];
 
 /// The kinds of event kureha writes.
@@ -369,7 +377,10 @@ impl EventLog {
     /// once Discord has accepted the send. When the write fails the row stays `queued` and the
     /// notice is sent again at the next start: a second DM to the person is accepted (the rule
     /// that a send is never repeated is for sends to others).
-    pub fn notice_sent(&self, id: i64, reference: &str, detail: &str) {
+    ///
+    /// `message` is the (channel, message id) the send became, for a notice that carries the
+    /// put-off buttons: kept so that they can be taken off later ([`EventLog::gone_buttons`]).
+    pub fn notice_sent(&self, id: i64, reference: &str, detail: &str, message: Option<(u64, u64)>) {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let mut write = || -> Result<(), Error> {
             let tx = conn.transaction()?;
@@ -378,6 +389,14 @@ impl EventLog {
                 "UPDATE notice SET state = 'sent', sent_at = ?2 WHERE id = ?1 AND state = 'queued'",
                 params![id, now.to_string()],
             )?;
+            if let Some((channel, message_id)) = message {
+                // A notice sent twice (a kill before the mark) is the newer message.
+                tx.execute(
+                    "INSERT OR REPLACE INTO notice_message (notice_id, channel, message_id)
+                     VALUES (?1, ?2, ?3)",
+                    params![id, channel as i64, message_id as i64],
+                )?;
+            }
             append(&tx, now, kind::NOTICE_SENT, reference, detail)?;
             tx.commit()?;
             Ok(())
@@ -385,6 +404,43 @@ impl EventLog {
         if let Err(e) = write() {
             eprintln!("kureha: could not mark notice {id} sent: {e}");
         }
+    }
+
+    /// The sent messages that still carry put-off buttons although none of the entries their
+    /// notice names is present any more, oldest first.
+    pub fn gone_buttons(&self) -> Result<Vec<GoneButtons>, Error> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT m.notice_id, m.channel, m.message_id, n.body
+             FROM notice_message m JOIN notice n ON n.id = m.notice_id
+             WHERE m.buttons_off = 0 AND n.state = 'sent'
+               AND EXISTS (SELECT 1 FROM notice_entry WHERE notice_id = m.notice_id)
+               AND NOT EXISTS (
+                   SELECT 1 FROM notice_entry ne
+                   JOIN observation o ON o.id = ne.observation_id
+                   JOIN present p ON p.source_id = o.source_id
+                   WHERE ne.notice_id = m.notice_id)
+             ORDER BY m.notice_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(GoneButtons {
+                notice_id: r.get(0)?,
+                channel: r.get::<_, i64>(1)? as u64,
+                message_id: r.get::<_, i64>(2)? as u64,
+                body: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Writes down that notice `id`'s message was edited to carry no buttons.
+    pub fn buttons_taken_off(&self, id: i64) -> Result<(), Error> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        conn.execute(
+            "UPDATE notice_message SET buttons_off = 1 WHERE notice_id = ?1",
+            params![id],
+        )?;
+        Ok(())
     }
 
     /// Marks the queued notices a stop cancelled `dropped`, each with a `notice_dropped` event,
@@ -608,6 +664,16 @@ pub enum PutOff {
     Made { n: usize, review_at: Timestamp },
     /// No entry the notice names is still present: nothing was written.
     Gone,
+}
+
+/// A sent message whose put-off buttons no longer offer anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoneButtons {
+    pub notice_id: i64,
+    pub channel: u64,
+    pub message_id: u64,
+    /// The text it was sent with, which it keeps.
+    pub body: String,
 }
 
 /// A return notice still to be sent.

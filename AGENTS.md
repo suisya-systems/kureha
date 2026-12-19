@@ -72,5 +72,8 @@
   still in `present` comes back as a DM of its own (a `notice` row with a `return_notice` row, ref
   `promise-dm@...`) with the same two buttons; a gone one is marked `gone`. Nothing fires while
   the gate is closed. Return notices are sent by this loop alone, never by `resend_queued`.
-- The buttons stay on a DM whose entries are gone (kureha#75); a press there answers that the
-  entry is no longer pending and writes nothing.
+- A sent DM with the buttons keeps its message id (`notice_message`). After each read, a sent DM
+  none of whose entries is still present is edited to its same text with no buttons, once
+  (`buttons_off` marks it, so also across a restart; an edit Discord refused is tried at the next
+  read). A press on a button of a DM not yet edited answers that the entry is no longer pending
+  and writes nothing.
