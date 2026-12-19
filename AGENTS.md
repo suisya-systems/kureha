@@ -50,3 +50,6 @@
   line; once the source has been unreadable for `KUREHA_UNREADABLE_MINUTES` (default 10) one DM
   names the error text kureha got, and no DM follows per failed read. When it reads again, one DM
   says how many entries are pending now.
+- `makiba screen model` runs under a 30 s deadline (`screen::READ_DEADLINE`). At the deadline the
+  child's process group is killed and reaped, and the read fails like any other failed read, so
+  a hung makiba is counted as unreadable; a late answer is never used.

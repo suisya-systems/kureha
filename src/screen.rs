@@ -11,7 +11,11 @@
 use crate::Error;
 use serde::Deserialize;
 use serde_json::Value;
-use std::process::Command;
+use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 /// The interface version of `makiba screen` output this reader was written for.
 pub const INTERFACE: i64 = 2;
@@ -202,16 +206,101 @@ fn text_of(value: Option<&Value>) -> Option<String> {
     value.and_then(Value::as_str).map(str::to_string)
 }
 
-/// Runs `makiba screen model` and returns what it printed.
+/// How long one `makiba screen model` run may take before it is killed.
+pub const READ_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Runs `makiba screen model` and returns what it printed, under [`READ_DEADLINE`].
 pub fn read_from_makiba() -> Result<String, Error> {
-    // Known limit (kureha#63): this wait has no deadline, so a hung `makiba screen model` is
-    // not cancelled. Bounding it is a change of its own; until then it is the one listed call.
-    #[allow(clippy::disallowed_methods)]
-    let out = Command::new("makiba").args(["screen", "model"]).output()?;
-    if !out.status.success() {
+    read_command("makiba", READ_DEADLINE)
+}
+
+/// Runs `<program> screen model` in a process group of its own. When `deadline` passes, the
+/// whole group is killed and the child reaped, and the read fails: whatever came late is never
+/// used. The output is collected under the same deadline, so a descendant that kept the pipe
+/// open cannot hold the caller either.
+pub fn read_command(program: &str, deadline: Duration) -> Result<String, Error> {
+    let mut child = Command::new(program)
+        .args(["screen", "model"])
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let end = Instant::now() + deadline;
+    let (tx, rx) = mpsc::channel();
+    // Not joined: a reader that a leftover descendant keeps blocked must not hold us.
+    fn collect<R: Read + Send + 'static>(
+        which: Pipe,
+        pipe: Option<R>,
+        tx: mpsc::Sender<(Pipe, Vec<u8>)>,
+    ) {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            let _ = tx.send((which, bytes));
+        });
+    }
+    collect(Pipe::Out, child.stdout.take(), tx.clone());
+    collect(Pipe::Err, child.stderr.take(), tx);
+
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None if Instant::now() >= end => {
+                kill_group(&child);
+                let _ = child.wait();
+                return Err(timed_out(deadline));
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    // The leader is reaped, so its group id is not signalled again (it could be reused). A
+    // descendant may still hold the pipes: take the output only until the deadline.
+    let (mut out, mut err) = (None, None);
+    while out.is_none() || err.is_none() {
+        let left = end.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok((Pipe::Out, bytes)) => out = Some(bytes),
+            Ok((Pipe::Err, bytes)) => err = Some(bytes),
+            Err(_) => return Err(timed_out(deadline)),
+        }
+    }
+    let (out, err) = (out.unwrap_or_default(), err.unwrap_or_default());
+    if !status.success() {
         return Err(Error::Command(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            String::from_utf8_lossy(&err).trim().to_string(),
         ));
     }
-    String::from_utf8(out.stdout).map_err(|e| Error::Command(e.to_string()))
+    String::from_utf8(out).map_err(|e| Error::Command(e.to_string()))
+}
+
+#[derive(Clone, Copy)]
+enum Pipe {
+    Out,
+    Err,
+}
+
+fn timed_out(deadline: Duration) -> Error {
+    Error::Command(format!(
+        "makiba screen model did not finish before its deadline of {} s and was killed",
+        deadline.as_secs_f64()
+    ))
+}
+
+/// SIGKILLs the process group of an unreaped leader. A pid below 2 names the caller's own group
+/// or init, so it is refused.
+fn kill_group(child: &std::process::Child) {
+    let Ok(pgid) = i32::try_from(child.id()) else {
+        return;
+    };
+    if pgid < 2 {
+        return;
+    }
+    // SAFETY: killpg has no memory effects. The group exists as long as a member lives, so a
+    // reused id can only be reached after the whole group is gone.
+    unsafe {
+        libc::killpg(pgid, libc::SIGKILL);
+    }
 }
