@@ -202,14 +202,24 @@ impl<D: Discord, M: Model> Bot<D, M> {
             if self.inner.children.is_open() {
                 let ev = events.clone();
                 let limit = *self.inner.non_urgent_cap.lock().unwrap();
-                let cap = super::morning::day_cap(now, &self.inner.zone(), limit).ok();
-                let fired =
-                    tokio::task::spawn_blocking(move || ev.return_due(now, cap, returned_text))
+                // Without the day's bounds the cap cannot be held: nothing is returned now, and
+                // the due promises stay `waiting`.
+                match super::morning::day_cap(now, &self.inner.zone(), limit) {
+                    Ok(cap) => {
+                        let fired = tokio::task::spawn_blocking(move || {
+                            ev.return_due(now, Some(cap), returned_text)
+                        })
                         .await;
-                if let Some(e) = blocking_error(fired) {
-                    self.inner
+                        if let Some(e) = blocking_error(fired) {
+                            self.inner
+                                .log
+                                .line(&format!("could not return the due entries: {e}"));
+                        }
+                    }
+                    Err(e) => self
+                        .inner
                         .log
-                        .line(&format!("could not return the due entries: {e}"));
+                        .line(&format!("could not compute the day's bounds: {e}")),
                 }
                 unhanded = self.hand_returns(&events, &mut handed).await;
             }
