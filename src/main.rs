@@ -50,6 +50,7 @@ fn main() -> ExitCode {
         [a, flag, t] if a == "events" && flag == "--since" => run_events(Some(t)),
         [a, rest @ ..] if a == "week" => run_week(rest),
         [a] if a == "spend" => db_path().and_then(|db| bot::money::print_spend(&db)),
+        [a] if a == "ready" => db_path().and_then(|p| bot::readiness::run(&p, Timestamp::now())),
         [a, flag, t] if a == "forget" && flag == "--before" => run_forget(t),
         [a, b] if a == "schema" && b == "proposal" => print_proposal_schema(),
         [a, b] if a == "service" && b == "install" => service_install(),
@@ -57,7 +58,7 @@ fn main() -> ExitCode {
         _ => {
             eprintln!(
                 "usage: kureha [order | bot | doctor | events [--since <time>] | \
-                 week [--json] [--until <time>] | forget --before <time> | spend | schema proposal | service install | \
+                 week [--json] [--until <time>] | ready | forget --before <time> | spend | schema proposal | service install | \
                  service uninstall]"
             );
             return ExitCode::from(2);

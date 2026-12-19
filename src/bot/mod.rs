@@ -9,6 +9,7 @@
 
 mod cap;
 pub mod config;
+pub mod connector;
 pub mod discord;
 mod event;
 mod filter;
@@ -24,6 +25,7 @@ mod morning;
 mod notice;
 mod notify;
 mod outbox;
+pub mod readiness;
 mod resume;
 mod stalled;
 mod stop;
