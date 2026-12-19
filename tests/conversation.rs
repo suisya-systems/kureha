@@ -251,3 +251,212 @@ fn forget_before_deletes_the_older_rows_and_writes_one_event_with_the_count() {
     assert_eq!(details.len(), 1, "{details:?}");
     assert!(details[0].contains("count=2"), "{details:?}");
 }
+
+// kureha#79: kureha's row is written once Discord accepted the answer, not when the model
+// returned it.
+
+/// A Discord whose first send of an answer (a text starting `answer to`) waits for `release`,
+/// and which refuses every send of an answer when `refuse` is set.
+struct Gated {
+    sent: Mutex<Vec<String>>,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    hold: std::sync::atomic::AtomicBool,
+    refuse: bool,
+}
+
+impl Gated {
+    fn new(hold: bool, refuse: bool) -> Arc<Self> {
+        Arc::new(Gated {
+            sent: Mutex::new(Vec::new()),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            hold: std::sync::atomic::AtomicBool::new(hold),
+            refuse,
+        })
+    }
+}
+
+impl Discord for Gated {
+    async fn send(&self, _: u64, msg: Outgoing) -> Result<(), String> {
+        if msg.text.starts_with("answer to") {
+            if self.refuse {
+                return Err("refused".to_string());
+            }
+            if self.hold.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+        }
+        self.sent.lock().unwrap().push(msg.text);
+        Ok(())
+    }
+    async fn open_dm(&self, user: u64) -> Result<u64, String> {
+        Ok(1000 + user)
+    }
+    async fn respond(&self, _: &InteractionRef, _: Outgoing) -> Result<(), String> {
+        Ok(())
+    }
+    async fn defer(&self, _: &InteractionRef) -> Result<(), String> {
+        Ok(())
+    }
+    async fn followup(&self, _: &InteractionRef, _: Outgoing) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Runs one bot on `path` with `discord` until `body` is done, then kills its runtime.
+fn run_gated<F, Fut>(path: &Path, discord: &Arc<Gated>, body: F)
+where
+    F: FnOnce(Bot<Gated, Recorder>) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let rt = runtime();
+    let model = Recorder {
+        prompts: Arc::new(Mutex::new(Vec::new())),
+        hang: false,
+    };
+    let path = path.to_path_buf();
+    let d = discord.clone();
+    rt.block_on(async move {
+        let events = Arc::new(EventLog::open(&path).unwrap());
+        let config = Config {
+            person: PERSON,
+            defer_after: Duration::from_secs(30),
+            stop_limit: Duration::from_secs(5),
+        };
+        let bot = Bot::with_events(config, d, model, Arc::new(Quiet), events);
+        body(bot).await;
+    });
+    rt.shutdown_background();
+}
+
+/// A message whose answer goes out as two parts (Discord's limit is 2000 characters).
+fn long_message() -> String {
+    "x".repeat(2500)
+}
+
+#[test]
+fn cancelled_answer_is_recorded_as_stopped() {
+    let path = fresh_db("cancelled");
+    let discord = Gated::new(true, false);
+    let d = discord.clone();
+    let p = path.clone();
+    run_gated(&path, &discord, |bot| async move {
+        let work = bot.handle(message(&long_message()));
+        d.entered.notified().await;
+        work.await.unwrap();
+        // The first part is with Discord and the second waits in the queue: nothing of kureha
+        // is recorded yet.
+        assert_eq!(utterances(&p).len(), 1, "{:?}", utterances(&p));
+        bot.handle(message("stop")).await.unwrap();
+        d.release.notify_one();
+        until("the stopped row", || utterances(&p).len() == 2).await;
+    });
+    assert_eq!(
+        utterances(&path),
+        [
+            ("person".to_string(), long_message(), false),
+            ("kureha".to_string(), String::new(), true),
+        ]
+    );
+}
+
+#[test]
+fn an_answer_is_recorded_once_discord_accepted_every_part() {
+    let path = fresh_db("accepted");
+    let discord = Gated::new(true, false);
+    let d = discord.clone();
+    let p = path.clone();
+    run_gated(&path, &discord, |bot| async move {
+        bot.handle(message(&long_message())).await.unwrap();
+        d.entered.notified().await;
+        assert_eq!(utterances(&p).len(), 1, "{:?}", utterances(&p));
+        d.release.notify_one();
+        until("the answer's row", || utterances(&p).len() == 2).await;
+    });
+    assert_eq!(
+        utterances(&path)[1],
+        (
+            "kureha".to_string(),
+            format!("answer to {}", long_message()),
+            false
+        )
+    );
+    assert_eq!(discord.sent.lock().unwrap().len(), 2, "two parts were sent");
+}
+
+#[test]
+fn an_answer_discord_refused_leaves_no_kureha_row() {
+    let path = fresh_db("refused");
+    let discord = Gated::new(false, true);
+    let p = path.clone();
+    run_gated(&path, &discord, |bot| async move {
+        bot.handle(message("a question")).await.unwrap();
+        until("the failed send to be logged", || {
+            let conn = rusqlite::Connection::open(&p).unwrap();
+            conn.query_row(
+                "SELECT count(*) FROM event WHERE kind = 'send_failed'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+                > 0
+        })
+        .await;
+    });
+    assert_eq!(
+        utterances(&path),
+        [("person".to_string(), "a question".to_string(), false)]
+    );
+}
+
+fn at(text: &str) -> jiff::Timestamp {
+    text.parse().unwrap()
+}
+
+#[test]
+fn forget_deletes_the_rows_before_the_cutoff_and_keeps_those_at_and_after_it() {
+    use kureha::store::{self, Who};
+    let path = fresh_db("forget-cutoff");
+    let mut conn = store::open(&path).unwrap();
+    let cut = at("2026-12-01T12:00:00Z");
+    for (time, body) in [
+        ("2026-12-01T11:59:59Z", "before"),
+        ("2026-12-01T12:00:00Z", "exactly at"),
+        ("2026-12-01T12:00:01Z", "after"),
+    ] {
+        store::utterance_add(&conn, at(time), Who::Person, body, false).unwrap();
+    }
+    let count = store::forget_before(&mut conn, cut, at("2026-12-02T00:00:00Z")).unwrap();
+    assert_eq!(count, 1);
+    let kept: Vec<String> = utterances(&path).into_iter().map(|u| u.1).collect();
+    assert_eq!(kept, ["exactly at", "after"]);
+}
+
+#[test]
+fn forget_whose_event_cannot_be_written_gives_the_deleted_rows_back() {
+    use kureha::store::{self, Who};
+    let path = fresh_db("forget-rollback");
+    let mut conn = store::open(&path).unwrap();
+    for (time, body) in [
+        ("2026-12-01T11:00:00Z", "one"),
+        ("2026-12-01T11:30:00Z", "two"),
+    ] {
+        store::utterance_add(&conn, at(time), Who::Person, body, false).unwrap();
+    }
+    // The event insert fails after the rows were deleted.
+    conn.execute_batch(
+        "CREATE TRIGGER no_forget_event BEFORE INSERT ON event WHEN NEW.kind = 'forget' \
+         BEGIN SELECT RAISE(ABORT, 'no event'); END;",
+    )
+    .unwrap();
+    let result = store::forget_before(
+        &mut conn,
+        at("2026-12-01T12:00:00Z"),
+        at("2026-12-02T00:00:00Z"),
+    );
+    assert!(result.is_err());
+    let kept: Vec<String> = utterances(&path).into_iter().map(|u| u.1).collect();
+    assert_eq!(kept, ["one", "two"]);
+}

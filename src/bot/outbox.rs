@@ -8,6 +8,7 @@
 //! note is never sent; ended while it is being sent, it is edited as soon as it is sent.
 
 use super::health::{Health, HealthDm};
+use super::history::Delivery;
 use super::text::Text;
 use super::{Children, Discord, Log, Outgoing};
 use crate::store::{EventLog, kind};
@@ -41,6 +42,8 @@ struct Item {
     notice: Option<Notice>,
     /// A health DM (see [`Outbox::enqueue_health`]).
     health: Option<HealthDm>,
+    /// A part of a model's answer (see [`Outbox::enqueue_answer`]).
+    answer: Option<Arc<Delivery>>,
     /// Failed sends of this item so far.
     attempts: u32,
     /// Not to be sent before this: a failed send waits here for its retry.
@@ -143,6 +146,7 @@ impl Outbox {
             note: None,
             notice: None,
             health: Some(dm),
+            answer: None,
             attempts: 0,
             due: None,
         });
@@ -166,6 +170,35 @@ impl Outbox {
             note: None,
             notice: None,
             health: None,
+            answer: None,
+            attempts: 0,
+            due: None,
+        });
+        drop(queue);
+        self.ready.notify_one();
+        true
+    }
+
+    /// Queues one part of a model's answer; false, dropping it, when the gate is closed. The
+    /// answer's row is written by the sender once every part was accepted (see [`Delivery`]); a
+    /// part dropped from the queue by a stop's cancel records it as stopped.
+    pub(super) fn enqueue_answer(
+        &self,
+        channel: u64,
+        msg: Outgoing,
+        answer: Arc<Delivery>,
+    ) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        if !self.gate.is_open() {
+            return false;
+        }
+        queue.push_back(Item {
+            channel,
+            msg,
+            note: None,
+            notice: None,
+            health: None,
+            answer: Some(answer),
             attempts: 0,
             due: None,
         });
@@ -189,6 +222,7 @@ impl Outbox {
             note: None,
             notice: Some(notice),
             health: None,
+            answer: None,
             attempts: 0,
             due: None,
         });
@@ -219,6 +253,7 @@ impl Outbox {
             note: Some(token),
             notice: None,
             health: None,
+            answer: None,
             attempts: 0,
             due: None,
         });
@@ -386,6 +421,7 @@ pub(super) fn spawn_sender<D: Discord>(
                 note,
                 notice,
                 health: dm,
+                answer,
                 attempts,
                 due,
             } = item;
@@ -410,6 +446,7 @@ pub(super) fn spawn_sender<D: Discord>(
                     note: None,
                     notice: notice.clone(),
                     health: dm.clone(),
+                    answer: None,
                     attempts,
                     due,
                 };
@@ -425,8 +462,9 @@ pub(super) fn spawn_sender<D: Discord>(
                 };
                 match sent {
                     // Discord accepted it: only now is the row marked `sent`, or the health DM's
-                    // source marked. A kill before the mark leaves the row `queued`, so the
-                    // person may get this DM twice; accepted.
+                    // source marked, or the answer recorded (when this was its last part). A
+                    // kill before the mark leaves the row `queued`, so the person may get this
+                    // DM twice; accepted.
                     Ok(message) => match (&notice, &events, &dm) {
                         (
                             Some(Notice {
@@ -445,11 +483,18 @@ pub(super) fn spawn_sender<D: Discord>(
                             event(kind::NOTICE_SENT, &reference, &format!("channel {channel}"))
                         }
                         (None, _, Some(dm)) => health.lock().unwrap().delivered(dm),
-                        (None, _, None) => {}
+                        (None, _, None) => {
+                            if let Some(answer) = &answer {
+                                answer.part_sent(log.as_ref());
+                            }
+                        }
                     },
                     Err(e) => {
                         log.line(&format!("send failed: {e}"));
                         event(kind::SEND_FAILED, &reference, &e);
+                        if let Some(answer) = &answer {
+                            answer.part_failed();
+                        }
                         // A notice or a health DM is not lost with its failed send: it is sent
                         // again until Discord takes it (a health DM only while its source is
                         // still where it would put it).

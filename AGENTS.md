@@ -97,6 +97,9 @@
   model call stopped, or the work task aborted) is a `kureha` row with `stopped` set and an empty
   body; the prompt shows it as "stopped before it answered". A failed or capped call records no
   kureha row.
+- The `kureha` row of an answer is written by the outbox's sender once Discord accepted every part
+  of it (`history::Delivery`). An answer cancelled in the queue (a stop, a closed gate) is recorded
+  as stopped; one Discord refused leaves no row, also when some parts had gone out.
 - `kureha forget --before <RFC 3339 time>` deletes the rows said before that time and writes one
   `forget` event (`count=<n> before=<time>`) in the same transaction.
 
