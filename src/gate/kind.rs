@@ -119,11 +119,21 @@ fn has_link(body: &str) -> bool {
         "data:",
         "javascript:",
         "](",
-        "href=",
-        "src=",
+        "][",
+        "]:",
     ];
     if marks.iter().any(|m| lower.contains(m)) {
         return true;
+    }
+    // An HTML attribute that takes a destination, with or without spaces around `=`.
+    for attr in ["href", "src", "action", "xlink:href"] {
+        let mut rest = lower.as_str();
+        while let Some(at) = rest.find(attr) {
+            rest = &rest[at + attr.len()..];
+            if rest.trim_start().starts_with('=') {
+                return true;
+            }
+        }
     }
     // A scheme-relative destination: `//host/path` at the start of a word or after an opener.
     let chars: Vec<char> = lower.chars().collect();
@@ -166,6 +176,11 @@ mod tests {
             "[open](/relative)",
             "<a href=\"x\">y</a>",
             "<img src=x>",
+            "<a href = \"/path\">open</a>",
+            "<img src\n=\n\"/image\">",
+            "[open][target]\n\n[target]: /path",
+            "[open][]\n\n[open]: /path",
+            "[open]\n\n[open]: /path",
             "go to //example.com",
             "mailto:a@example.com",
         ] {
