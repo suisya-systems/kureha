@@ -62,6 +62,8 @@ fn fixed_log(name: &str) -> PathBuf {
 
 const UNTIL: &str = "2026-01-08T00:00:00Z";
 
+// `kureha week` only reads the DB and exits at once, so waiting for it with `output` is bounded.
+#[allow(clippy::disallowed_methods)]
 #[test]
 fn numbers_from_a_fixed_event_log_match() {
     let path = fixed_log("week_fixed");
