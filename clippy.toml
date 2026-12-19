@@ -1,0 +1,12 @@
+# A child process must run under a deadline that kills and reaps it (kureha#63; see
+# `Children::run` in src/bot/model.rs). These calls wait with none, so clippy refuses them.
+# A call that is bounded some other way carries its own `#[allow(clippy::disallowed_methods)]`
+# with the reason beside it.
+disallowed-methods = [
+    { path = "std::process::Command::output", reason = "waits for the child with no deadline; use the bounded helper in src/bot/model.rs" },
+    { path = "std::process::Command::status", reason = "waits for the child with no deadline; use the bounded helper in src/bot/model.rs" },
+    { path = "std::process::Child::wait_with_output", reason = "waits for the child with no deadline; use the bounded helper in src/bot/model.rs" },
+    { path = "tokio::process::Command::output", reason = "waits for the child with no deadline; use the bounded helper in src/bot/model.rs" },
+    { path = "tokio::process::Command::status", reason = "waits for the child with no deadline; use the bounded helper in src/bot/model.rs" },
+    { path = "tokio::process::Child::wait_with_output", reason = "waits for the child with no deadline; use the bounded helper in src/bot/model.rs" },
+]
