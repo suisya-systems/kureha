@@ -152,6 +152,38 @@ pub fn history_limits() -> Result<(usize, usize), Error> {
     ))
 }
 
+/// The times of day the morning list goes out at, from `KUREHA_LIST_TIMES` (`HH:MM`, several
+/// separated by commas; default `09:00`), read in the person's time zone.
+pub fn list_times() -> Result<Vec<jiff::civil::Time>, Error> {
+    let Some(raw) = var("KUREHA_LIST_TIMES") else {
+        return Ok(super::morning::default_list_times());
+    };
+    let raw = raw.to_string_lossy();
+    let times: Result<Vec<_>, _> = raw
+        .split(',')
+        .map(|t| jiff::civil::Time::strptime("%H:%M", t.trim()))
+        .collect();
+    match times {
+        Ok(times) if !times.is_empty() => Ok(times),
+        _ => Err(Error::Config(
+            "KUREHA_LIST_TIMES is not a comma-separated list of HH:MM times".into(),
+        )),
+    }
+}
+
+/// The non-urgent notices (morning lists, returns of put-off entries) allowed a day, from
+/// `KUREHA_NON_URGENT_CAP` (a whole number; default 3).
+pub fn non_urgent_cap() -> Result<u32, Error> {
+    match var("KUREHA_NON_URGENT_CAP") {
+        None => Ok(super::morning::DEFAULT_NON_URGENT_CAP),
+        Some(raw) => raw
+            .to_string_lossy()
+            .trim()
+            .parse()
+            .map_err(|_| Error::Config("KUREHA_NON_URGENT_CAP is not a whole number".into())),
+    }
+}
+
 fn var(k: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(k).filter(|v| !v.is_empty())
 }

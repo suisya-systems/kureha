@@ -16,6 +16,7 @@ mod health;
 mod history;
 mod later;
 mod model;
+mod morning;
 mod notify;
 mod outbox;
 mod resume;
@@ -158,6 +159,10 @@ struct Inner<D, M> {
     promise_wake: tokio::sync::Notify,
     /// How much of the earlier conversation a DM's prompt carries.
     history: Mutex<history::Limits>,
+    /// The times of day the morning list goes out at, in the person's zone.
+    list_times: Mutex<Vec<jiff::civil::Time>>,
+    /// How many non-urgent notices may be queued a day.
+    non_urgent_cap: Mutex<u32>,
 }
 
 impl<D, M> Inner<D, M> {
@@ -313,6 +318,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 zone: Mutex::new(jiff::tz::TimeZone::system()),
                 promise_wake: tokio::sync::Notify::new(),
                 history: Mutex::new(history::Limits::default()),
+                list_times: Mutex::new(morning::default_list_times()),
+                non_urgent_cap: Mutex::new(morning::DEFAULT_NON_URGENT_CAP),
             }),
         }
     }

@@ -71,6 +71,41 @@ pub fn message_with(view: &screen::View, new: usize, why: &BTreeMap<i64, String>
     } else {
         Text::PendingHeadCountedUnordered { new, total }
     };
+    Outgoing::composed(list_text(&ranked, head, why))
+}
+
+/// The morning list: the ranked entries of `view` that are not in `put_off` (the ids of the
+/// entries the person put off), with its own heading, cut to fit one Discord message. `None`
+/// when nothing is left to list. Also returns the ids listed in the text's order.
+pub(super) fn morning_message(
+    view: &screen::View,
+    put_off: &std::collections::HashSet<i64>,
+) -> Option<(String, Vec<i64>)> {
+    let items: Vec<_> = order::items(view)
+        .into_iter()
+        .filter(|i| !put_off.contains(&i.pending.id))
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    let ranked = order::ranked(&items);
+    let ordered = ranked
+        .iter()
+        .any(|i| i.affects.is_some() || i.alone.is_some());
+    let total = ranked.len();
+    let head = if ordered {
+        Text::MorningHead { total }
+    } else {
+        Text::MorningHeadUnordered { total }
+    };
+    let ids = ranked.iter().map(|i| i.pending.id).collect();
+    Some((list_text(&ranked, head, &BTreeMap::new()), ids))
+}
+
+/// `head`, one line per ranked entry (with its "why now" when given) and the footer, cut with a
+/// "more" line before it passes [`LIMIT`] characters.
+fn list_text(ranked: &[order::Item], head: Text, why: &BTreeMap<i64, String>) -> String {
+    let total = ranked.len();
     let head = format!("{}\n", head.render());
     let foot = format!("\n{}", Text::PendingFooter.render());
     let mut text = head;
@@ -89,7 +124,7 @@ pub fn message_with(view: &screen::View, new: usize, why: &BTreeMap<i64, String>
         text.push_str(&line);
     }
     text.push_str(&foot);
-    Outgoing::composed(text)
+    text
 }
 
 impl<D: Discord, M: Model> Bot<D, M> {
