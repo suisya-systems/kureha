@@ -174,15 +174,20 @@ pub fn count(events: &[Event], until: Timestamp) -> Numbers {
     }
     // An entry told at some point is not lost; one whose latest observation is open and untold
     // is waiting, and lost once it has waited too long (see `Numbers::lost_by`).
-    let lost = gone_untold.iter().filter(|r| !told.contains(*r)).count();
-    let waiting_ages_s: Vec<i64> = latest
+    let open: Vec<(&str, i64)> = latest
         .iter()
         .filter(|(r, i)| {
             let o = &obs[**i];
             !o.gone && !told.contains(*r) && !sent.contains_key(store::notice_ref(o.at).as_str())
         })
-        .map(|(_, i)| until.duration_since(obs[*i].asked).as_secs())
+        .map(|(r, i)| (*r, until.duration_since(obs[*i].asked).as_secs()))
         .collect();
+    // An entry that went untold and came back open is counted once, as waiting.
+    let lost = gone_untold
+        .iter()
+        .filter(|r| !told.contains(*r) && !open.iter().any(|(o, _)| o == *r))
+        .count();
+    let waiting_ages_s: Vec<i64> = open.iter().map(|(_, a)| *a).collect();
     Numbers {
         told: told.len(),
         lost,
