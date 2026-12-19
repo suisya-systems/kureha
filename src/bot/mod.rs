@@ -15,6 +15,8 @@ mod filter;
 mod health;
 mod history;
 pub mod isolate;
+#[path = "../gate/kind.rs"]
+pub mod kind;
 mod later;
 mod model;
 mod morning;
