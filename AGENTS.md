@@ -24,6 +24,15 @@
   capture replaces by `<text>`) keeps the real shape and says so in its capture line.
 - No name, path or host of anyone's machine goes into a fixture.
 
+## The week's numbers
+
+- `kureha week [--json] [--until <time>]` prints the seven days up to now from the `event` table
+  alone (`src/week.rs`); it calls no model. Asked time is the `asked_at=` of an
+  `observation_recorded` event; told is the first `notice_sent` of the notice queued at the same
+  time; gone is the first `gone` after the entry's latest observation. The time the source was
+  unreadable is from `source_unreadable` to the next `source_readable`, which the bot writes only
+  when the state changes.
+
 ## The "why now" under a DM entry
 
 - The pending-list DM makes one model call (`KUREHA_MODEL`, 20 s limit, `src/bot/why.rs`). The

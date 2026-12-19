@@ -108,6 +108,13 @@ impl<D: Discord, M: Model> Bot<D, M> {
             .map_err(|e| Error::Command(e.to_string()))
             .and_then(|r| r)
             .and_then(|text| screen::read(&text));
+        // What `kureha week` counts as the time the source was unreadable: a durable event on
+        // each change, beside (not instead of) the in-memory health marks below, which decide
+        // when the person is told.
+        if let Some(events) = self.inner.events.clone() {
+            let readable = read.is_ok();
+            let _ = tokio::task::spawn_blocking(move || events.source_read(readable)).await;
+        }
         let view = match read {
             Ok(view) => view,
             Err(e) => {

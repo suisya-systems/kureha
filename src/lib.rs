@@ -14,5 +14,6 @@ pub mod proposal;
 pub mod screen;
 pub mod service;
 pub mod store;
+pub mod week;
 
 pub use error::Error;

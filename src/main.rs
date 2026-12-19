@@ -5,6 +5,9 @@
 //!
 //! `kureha events [--since <time>]`: print what kureha did, from the event log in its DB.
 //!
+//! `kureha week [--json] [--until <time>]`: the last seven days' numbers, from the event log
+//! only (no model call).
+//!
 //! `kureha bot`: run the Discord bot (the person's DM only, with stop).
 //!
 //! `kureha doctor`: check, in one run, everything the bot needs to start; one line per check.
@@ -41,12 +44,15 @@ fn main() -> ExitCode {
         [a] if a == "doctor" => return run_doctor(),
         [a] if a == "events" => run_events(None),
         [a, flag, t] if a == "events" && flag == "--since" => run_events(Some(t)),
+        [a, rest @ ..] if a == "week" => run_week(rest),
         [a, b] if a == "schema" && b == "proposal" => print_proposal_schema(),
         [a, b] if a == "service" && b == "install" => service_install(),
         [a, b] if a == "service" && b == "uninstall" => service_uninstall(),
         _ => {
             eprintln!(
-                "usage: kureha [order | bot | doctor | events [--since <time>] | schema proposal | service install | service uninstall]"
+                "usage: kureha [order | bot | doctor | events [--since <time>] | \
+                 week [--json] [--until <time>] | schema proposal | service install | \
+                 service uninstall]"
             );
             return ExitCode::from(2);
         }
@@ -99,6 +105,38 @@ fn run_events(since: Option<&String>) -> Result<(), Error> {
         ));
     }
     std::io::Write::write_all(&mut std::io::stdout().lock(), out.as_bytes())?;
+    Ok(())
+}
+
+/// Prints the seven days up to now (or `--until`), from the event log only; no model is called.
+fn run_week(args: &[String]) -> Result<(), Error> {
+    let (mut json, mut until) = (false, Timestamp::now());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--json" => json = true,
+            "--until" => {
+                let t = it
+                    .next()
+                    .ok_or_else(|| Error::Command("--until needs a time".into()))?;
+                until = t
+                    .parse()
+                    .map_err(|e: jiff::Error| Error::Command(format!("--until {t:?}: {e}")))?;
+            }
+            other => return Err(Error::Command(format!("week: unknown argument {other:?}"))),
+        }
+    }
+    let conn = store::open(&db_path()?)?;
+    let week = kureha::week::compute(&store::events(&conn, None)?, until);
+    let text = if json {
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&kureha::week::to_json(&week))?
+        )
+    } else {
+        kureha::week::render(&week)
+    };
+    std::io::Write::write_all(&mut std::io::stdout().lock(), text.as_bytes())?;
     Ok(())
 }
 
