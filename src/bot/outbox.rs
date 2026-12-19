@@ -413,11 +413,21 @@ pub(super) fn spawn_sender<D: Discord>(
                     attempts,
                     due,
                 };
-                match discord.send(channel, msg).await {
+                // A notice with a row that carries buttons keeps the id of its message, so that
+                // the buttons can be taken off when nothing is left for them to act on.
+                let keeps_id = !msg.buttons.is_empty()
+                    && notice.as_ref().is_some_and(|n| n.id.is_some())
+                    && events.is_some();
+                let sent = if keeps_id {
+                    discord.send_note(channel, msg).await
+                } else {
+                    discord.send(channel, msg).await.map(|()| None)
+                };
+                match sent {
                     // Discord accepted it: only now is the row marked `sent`, or the health DM's
                     // source marked. A kill before the mark leaves the row `queued`, so the
                     // person may get this DM twice; accepted.
-                    Ok(()) => match (&notice, &events, &dm) {
+                    Ok(message) => match (&notice, &events, &dm) {
                         (
                             Some(Notice {
                                 id: Some(id),
@@ -425,7 +435,12 @@ pub(super) fn spawn_sender<D: Discord>(
                             }),
                             Some(events),
                             _,
-                        ) => events.notice_sent(*id, reference, &format!("channel {channel}")),
+                        ) => events.notice_sent(
+                            *id,
+                            reference,
+                            &format!("channel {channel}"),
+                            message.map(|m| (channel, m)),
+                        ),
                         (Some(_), _, _) => {
                             event(kind::NOTICE_SENT, &reference, &format!("channel {channel}"))
                         }
