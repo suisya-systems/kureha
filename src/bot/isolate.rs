@@ -22,7 +22,7 @@
 use crate::{Error, store};
 
 use std::collections::BTreeSet;
-use std::ffi::{CString, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -135,8 +135,9 @@ impl Isolation {
     /// are named after that path) and as it resolves, and each of `others`. Each path must
     /// exist. The ruleset is built here, once, and applied to a throwaway child that must then
     /// fail to open each protected file, so a policy the kernel does not enforce fails now, at
-    /// startup. Building and proving run on a thread of their own under `PREPARE_DEADLINE`: a
-    /// stalled file system makes this fail, not hang.
+    /// startup. Every file system step (resolving the paths, reading the mount table, building
+    /// and proving) runs on a thread of its own under `PREPARE_DEADLINE`: a stalled file
+    /// system makes this fail, not hang.
     pub fn for_paths(db: &Path, others: &[PathBuf]) -> Result<Isolation, Error> {
         let abi =
             abi().map_err(|e| cannot_isolate(UNAVAILABLE.replace("{error}", &e.to_string())))?;
@@ -147,44 +148,10 @@ impl Isolation {
                     .replace("{min}", &MIN_ABI.to_string()),
             ));
         }
-        let canonical = |p: &Path| {
-            let p = if p.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                p
-            };
-            p.canonicalize()
-                .map_err(|e| cannot_isolate(format!("{}: {e}", p.display())))
-        };
-        let real = canonical(db)?;
-        let configured = (
-            canonical(db.parent().unwrap_or(Path::new(".")))?,
-            db.file_name(),
-        );
-        let resolved = (real.parent().map(Path::to_path_buf), real.file_name());
-        let mounts = Mounts::read().map_err(cannot_isolate)?;
-        let mut prefixes = BTreeSet::new();
-        for (dir, name) in [(Some(configured.0), configured.1), resolved] {
-            let (Some(dir), Some(name)) = (dir, name) else {
-                return Err(cannot_isolate(db.display()));
-            };
-            for d in mounts.aliases(&dir) {
-                prefixes.insert((d, name.to_os_string()));
-            }
-        }
-        let mut files = BTreeSet::new();
-        let mut proof = vec![real];
-        for f in others {
-            let f = canonical(f)?;
-            files.extend(mounts.aliases(&f));
-            proof.push(f);
-        }
-        let policy = Policy {
-            abi,
-            files,
-            prefixes,
-        };
+        let (db, others) = (db.to_path_buf(), others.to_vec());
         let ruleset = within(PREPARE_DEADLINE, move || {
+            let mounts = Mounts::read()?;
+            let (policy, proof) = Policy::new(abi, &db, &others, &mounts)?;
             let ruleset = policy.ruleset()?;
             prove(&ruleset, &proof)?;
             Ok(ruleset)
@@ -221,9 +188,11 @@ fn within<T: Send + 'static>(
     f: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(f());
-    });
+    std::thread::Builder::new()
+        .name("kureha-isolate".into())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })?;
     rx.recv_timeout(deadline)
         .unwrap_or_else(|_| Err(io::Error::other(NOT_IN_TIME)))
 }
@@ -300,6 +269,58 @@ fn prove(ruleset: &OwnedFd, paths: &[PathBuf]) -> io::Result<()> {
 }
 
 impl Policy {
+    /// The policy for `db` (with every file named after it, beside the configured path and
+    /// beside the path it resolves to) and `others`, and the canonical paths the startup proof
+    /// opens. A mount that shows a protected file elsewhere, whole folder or single file, is
+    /// protected too.
+    fn new(
+        abi: i64,
+        db: &Path,
+        others: &[PathBuf],
+        mounts: &Mounts,
+    ) -> io::Result<(Policy, Vec<PathBuf>)> {
+        let canonical = |p: &Path| {
+            let p = if p.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                p
+            };
+            p.canonicalize()
+                .map_err(|e| io::Error::other(format!("{}: {e}", p.display())))
+        };
+        let real = canonical(db)?;
+        let configured = (
+            Some(canonical(db.parent().unwrap_or(Path::new(".")))?),
+            db.file_name(),
+        );
+        let resolved = (real.parent().map(Path::to_path_buf), real.file_name());
+        let mut prefixes = BTreeSet::new();
+        let mut files = BTreeSet::new();
+        for (dir, name) in [configured, resolved] {
+            let (Some(dir), Some(name)) = (dir, name) else {
+                return Err(io::Error::other(format!("{}", db.display())));
+            };
+            for d in mounts.aliases(&dir) {
+                prefixes.insert((d, name.to_os_string()));
+            }
+            files.extend(mounts.prefixed(&dir, name));
+        }
+        let mut proof = vec![real];
+        for f in others {
+            let f = canonical(f)?;
+            files.extend(mounts.aliases(&f));
+            proof.push(f);
+        }
+        Ok((
+            Policy {
+                abi,
+                files,
+                prefixes,
+            },
+            proof,
+        ))
+    }
+
     fn protected(&self, path: &Path) -> bool {
         self.files.contains(path)
             || path
@@ -493,7 +514,10 @@ struct Mounts(Vec<Mount>);
 
 impl Mounts {
     fn read() -> io::Result<Mounts> {
-        let text = std::fs::read("/proc/self/mountinfo")?;
+        Mounts::parse(&std::fs::read("/proc/self/mountinfo")?)
+    }
+
+    fn parse(text: &[u8]) -> io::Result<Mounts> {
         let mut mounts = Vec::new();
         for line in text.split(|b| *b == b'\n') {
             let fields: Vec<&[u8]> = line.split(|b| *b == b' ').collect();
@@ -512,24 +536,48 @@ impl Mounts {
         Ok(Mounts(mounts))
     }
 
-    /// `path` and every other place a mount of the same file system shows it.
-    fn aliases(&self, path: &Path) -> BTreeSet<PathBuf> {
-        let mut out = BTreeSet::from([path.to_path_buf()]);
-        // The mount that holds it: the longest mount point above it, the last such one listed.
-        let Some(home) = self
+    /// The mount that holds `path` (the longest mount point above it, the last such one
+    /// listed) and `path` as a path within that mount's file system.
+    fn home_of(&self, path: &Path) -> Option<(&Mount, PathBuf)> {
+        let home = self
             .0
             .iter()
             .enumerate()
             .filter(|(_, m)| path.starts_with(&m.point))
             .max_by_key(|(i, m)| (m.point.components().count(), *i))
-            .map(|(_, m)| m)
-        else {
+            .map(|(_, m)| m)?;
+        let rest = path.strip_prefix(&home.point).ok()?;
+        Some((home, home.root.join(rest)))
+    }
+
+    /// The mount points of mounts that show, on their own, an entry of `dir` whose name starts
+    /// with `prefix` (or something beneath one): a single file bind-mounted elsewhere.
+    fn prefixed(&self, dir: &Path, prefix: &OsStr) -> BTreeSet<PathBuf> {
+        let mut out = BTreeSet::new();
+        let Some((home, dir_in_fs)) = self.home_of(dir) else {
             return out;
         };
-        let Ok(rest) = path.strip_prefix(&home.point) else {
+        for m in self.0.iter().filter(|m| m.device == home.device) {
+            let first = m
+                .root
+                .strip_prefix(&dir_in_fs)
+                .ok()
+                .and_then(|rest| rest.components().next());
+            if let Some(Component::Normal(name)) = first
+                && name.as_bytes().starts_with(prefix.as_bytes())
+            {
+                out.insert(m.point.clone());
+            }
+        }
+        out
+    }
+
+    /// `path` and every other place a mount of the same file system shows it.
+    fn aliases(&self, path: &Path) -> BTreeSet<PathBuf> {
+        let mut out = BTreeSet::from([path.to_path_buf()]);
+        let Some((home, in_fs)) = self.home_of(path) else {
             return out;
         };
-        let in_fs = home.root.join(rest);
         for m in self.0.iter().filter(|m| m.device == home.device) {
             if let Ok(tail) = in_fs.strip_prefix(&m.root) {
                 out.insert(clean(&m.point.join(tail)));
@@ -602,6 +650,52 @@ mod tests {
             io::Error::last_os_error().raw_os_error(),
             Some(libc::ECHILD)
         );
+    }
+
+    /// A mount table with the DB's folder on device 8:1, a single-file bind of the DB and of a
+    /// backup, a bind of an unprotected file, a bind of `/home`, and a file of the same path on
+    /// another device.
+    const MOUNTINFO: &str = "\
+1 0 8:1 / / rw - ext4 /dev/sda rw
+2 1 8:1 /home/u/.local/state/kureha/kureha.db /srv/x.db rw - ext4 /dev/sda rw
+3 1 8:1 /home/u/.local/state/kureha/kureha.db.daily.2026-12-20 /srv/b rw - ext4 /dev/sda rw
+4 1 8:1 /home/u/.local/state/kureha/other /srv/o rw - ext4 /dev/sda rw
+5 1 8:1 /home /mnt/h rw - ext4 /dev/sda rw
+6 1 8:2 /home/u/.local/state/kureha/kureha.db /srv/y rw - ext4 /dev/sdb rw
+";
+
+    #[test]
+    fn a_protected_file_bind_mounted_on_its_own_is_found() {
+        let mounts = Mounts::parse(MOUNTINFO.as_bytes()).unwrap();
+        let dir = Path::new("/home/u/.local/state/kureha");
+        assert_eq!(
+            mounts.prefixed(dir, OsStr::new("kureha.db")),
+            BTreeSet::from([PathBuf::from("/srv/b"), PathBuf::from("/srv/x.db")])
+        );
+        assert_eq!(
+            mounts.aliases(dir),
+            BTreeSet::from([
+                PathBuf::from("/home/u/.local/state/kureha"),
+                PathBuf::from("/mnt/h/u/.local/state/kureha"),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_policy_protects_a_bind_mounted_db_and_its_folder_path() {
+        let mounts = Mounts::parse(MOUNTINFO.as_bytes()).unwrap();
+        let policy = Policy {
+            abi: MIN_ABI,
+            files: mounts.prefixed(
+                Path::new("/home/u/.local/state/kureha"),
+                OsStr::new("kureha.db"),
+            ),
+            prefixes: BTreeSet::new(),
+        };
+        assert!(policy.protected(Path::new("/srv/x.db")));
+        assert!(policy.protected(Path::new("/srv/b")));
+        assert!(!policy.protected(Path::new("/srv/o")));
+        assert!(!policy.protected(Path::new("/srv/y")));
     }
 
     #[test]
