@@ -33,7 +33,12 @@ host without systemd it says so and exits non-zero. `kureha service uninstall` r
 ```
 KUREHA_PERSON_ID=<your Discord user id>
 KUREHA_MODEL=["your-model-command","arg"]
+PATH=/home/you/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 ```
+
+Set `PATH` to absolute directories that hold `makiba` and your model command: a systemd user
+service does not inherit your shell's `PATH`, and `kureha doctor` run in a shell would not show
+the difference.
 
 Optional: `KUREHA_DAILY_CAP` (model calls a day, default 200), `KUREHA_UNREADABLE_MINUTES`
 (default 10), `KUREHA_DB`. The Discord bot token is not in this file: put it alone in
