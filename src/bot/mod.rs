@@ -1,7 +1,8 @@
 //! The Discord bot: it answers the person's DM only, replies within 3 seconds (a "working" note
 //! when the model is slower), and stops everything at once on a stop word (`text::STOP_WORDS`) or the stop button,
 //! without asking the model. The closed gate outlives a restart; a resume word
-//! (`text::RESUME_WORDS`) opens it again, also without the model.
+//! (`text::RESUME_WORDS`) opens it again, also without the model. The pending DM's two put-off
+//! buttons and the loop that brings put-off entries back are in `later.rs`.
 //!
 //! This module is the transport-free core, driven by [`Incoming`] values and talking to Discord
 //! through the [`Discord`] trait; [`discord`] adapts it to serenity.
@@ -12,6 +13,7 @@ pub mod discord;
 mod event;
 mod filter;
 mod health;
+mod later;
 mod model;
 mod notify;
 mod outbox;
@@ -22,6 +24,7 @@ pub mod why;
 
 pub use event::{Button, Incoming, InteractionRef, Outgoing};
 pub use filter::{Ignored, filter};
+pub use later::{Clock, SystemClock};
 pub use model::{ChildModel, Children, Model, ModelError, Stopped};
 pub use notify::{MakibaSource, Source, message as pending_message};
 pub use outbox::Outbox;
@@ -145,6 +148,22 @@ struct Inner<D, M> {
     dropped: Mutex<store::Dropped>,
     /// Whether each source of pending entries can be read, and whether the person was told.
     health: Mutex<health::Health>,
+    /// Where "now" is read for put-offs and their returns.
+    clock: Mutex<Arc<dyn Clock>>,
+    /// The person's time zone, in which "tomorrow 9:00" is read.
+    zone: Mutex<jiff::tz::TimeZone>,
+    /// Wakes the promise loop: a press made a promise, or a resume opened the gate.
+    promise_wake: tokio::sync::Notify,
+}
+
+impl<D, M> Inner<D, M> {
+    fn now(&self) -> jiff::Timestamp {
+        self.clock.lock().unwrap().now()
+    }
+
+    fn zone(&self) -> jiff::tz::TimeZone {
+        self.zone.lock().unwrap().clone()
+    }
 }
 
 impl<D: Discord, M: Model> Inner<D, M> {
@@ -273,6 +292,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 gate_op: tokio::sync::Mutex::new(()),
                 dropped: Mutex::new(store::Dropped::default()),
                 health: Mutex::new(health::Health::new()),
+                clock: Mutex::new(Arc::new(SystemClock)),
+                zone: Mutex::new(jiff::tz::TimeZone::system()),
+                promise_wake: tokio::sync::Notify::new(),
             }),
         }
     }
@@ -307,6 +329,14 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 ..
             } if custom_id == STOP_ID => {
                 tokio::spawn(stop::run(inner, stop::Origin::Interaction(interaction)))
+            }
+            Incoming::Button {
+                interaction,
+                custom_id,
+                ..
+            } if later::parse(&custom_id).is_some() => {
+                let (when, notice) = later::parse(&custom_id).expect("checked by the guard");
+                tokio::spawn(later::run(inner, interaction, when, notice))
             }
             Incoming::Button { interaction, .. } => tokio::spawn(async move {
                 if let Err(e) = inner

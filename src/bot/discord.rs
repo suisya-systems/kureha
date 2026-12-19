@@ -66,9 +66,15 @@ fn rows(msg: &Outgoing) -> Vec<CreateActionRow> {
         .buttons
         .iter()
         .map(|b| {
+            // Stop is drawn as the one that ends things; the put-off buttons plainly.
+            let style = if b.custom_id == super::STOP_ID {
+                ButtonStyle::Danger
+            } else {
+                ButtonStyle::Secondary
+            };
             CreateButton::new(b.custom_id.clone())
                 .label(b.label.clone())
-                .style(ButtonStyle::Danger)
+                .style(style)
         })
         .collect();
     vec![CreateActionRow::Buttons(buttons)]

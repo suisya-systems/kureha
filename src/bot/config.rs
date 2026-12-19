@@ -121,6 +121,20 @@ pub fn unreadable_limit() -> Result<std::time::Duration, Error> {
     }
 }
 
+/// The person's time zone, in which a put-off to "tomorrow 9:00" is read, from
+/// `KUREHA_TIME_ZONE` (an IANA name such as `Asia/Tokyo`); unset, the system's.
+pub fn time_zone() -> Result<jiff::tz::TimeZone, Error> {
+    match var("KUREHA_TIME_ZONE") {
+        None => Ok(jiff::tz::TimeZone::system()),
+        Some(raw) => {
+            let name = raw.to_string_lossy();
+            jiff::tz::TimeZone::get(name.trim()).map_err(|e| {
+                Error::Config(format!("KUREHA_TIME_ZONE is not a known time zone: {e}"))
+            })
+        }
+    }
+}
+
 fn var(k: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(k).filter(|v| !v.is_empty())
 }

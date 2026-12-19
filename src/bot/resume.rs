@@ -25,6 +25,8 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: 
                 // What this run's stops could not write to the gate row is added here.
                 let kept = std::mem::take(&mut *inner.dropped.lock().unwrap());
                 inner.children.set_open(true);
+                // Promises that came due while the gate was closed return now.
+                inner.promise_wake.notify_one();
                 Text::Resumed {
                     sends: stored.sends + kept.sends,
                     notices: stored.notices + kept.notices,
