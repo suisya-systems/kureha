@@ -327,15 +327,21 @@ impl Policy {
             for d in mounts.aliases(dir) {
                 prefixes.insert((d, name.to_os_string()));
             }
-            files.extend(mounts.prefixed(dir, name));
         }
         // Each place the DB file itself shows: a DB that is a single-file mount shows its
         // source too, and the files named after the DB there are protected as well.
         for alias in mounts.aliases(real) {
             if let (Some(dir), Some(name)) = (alias.parent(), alias.file_name()) {
-                prefixes.insert((dir.to_path_buf(), name.to_os_string()));
+                for d in mounts.aliases(dir) {
+                    prefixes.insert((d, name.to_os_string()));
+                }
             }
             files.insert(alias);
+        }
+        // Every mount that shows, on its own, an entry a prefix rule protects (a WAL or backup
+        // bound elsewhere under any name), from whichever folder the rule names.
+        for (dir, name) in &prefixes {
+            files.extend(mounts.prefixed(dir, name));
         }
         for f in others {
             files.extend(mounts.aliases(f));
@@ -751,6 +757,40 @@ mod tests {
         }
         assert!(!policy.protected(Path::new("/home/u/data/notes.txt")));
         assert!(!policy.protected(Path::new("/srv/other")));
+    }
+
+    #[test]
+    fn a_source_side_backup_bound_under_another_name_is_protected() {
+        // /srv/x.db is bound from /home/u/data/kureha.db; that source's backup and WAL are
+        // bound on their own under unrelated names, and the source folder is also seen at
+        // /mnt/d with its own backup bound from there.
+        let mounts = Mounts::parse(
+            b"1 0 8:1 / / rw - ext4 /dev/sda rw\n\
+              2 1 8:1 /home/u/data/kureha.db /srv/x.db rw - ext4 /dev/sda rw\n\
+              3 1 8:1 /home/u/data/kureha.db.daily.2026-12-20 /srv/b rw - ext4 /dev/sda rw\n\
+              4 1 8:1 /home/u/data/kureha.db-wal /opt/w rw - ext4 /dev/sda rw\n\
+              5 1 8:1 /home/u/data /mnt/d rw - ext4 /dev/sda rw\n\
+              6 1 8:1 /home/u/data/notes.txt /srv/n rw - ext4 /dev/sda rw\n",
+        )
+        .unwrap();
+        let policy = Policy::resolved(
+            MIN_ABI,
+            (Path::new("/srv"), OsStr::new("x.db")),
+            Path::new("/srv/x.db"),
+            &[],
+            &mounts,
+        )
+        .unwrap();
+        for p in [
+            "/srv/b",
+            "/opt/w",
+            "/mnt/d/kureha.db",
+            "/mnt/d/kureha.db.daily.2026-12-20",
+        ] {
+            assert!(policy.protected(Path::new(p)), "{p} is not protected");
+        }
+        assert!(!policy.protected(Path::new("/srv/n")));
+        assert!(!policy.protected(Path::new("/mnt/d/notes.txt")));
     }
 
     #[test]
