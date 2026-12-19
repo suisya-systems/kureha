@@ -338,3 +338,61 @@ fn a_put_off_entry_is_not_in_the_morning_list() {
     });
     rt.shutdown_background();
 }
+
+#[test]
+fn twice_put_off_entry_is_marked_stalled() {
+    let path = fresh_db("stalled");
+    let discord = StandIn::new();
+    let rt = runtime();
+    rt.block_on(async {
+        let clock = TestClock::new(at(EIGHT));
+        // Entry 7 is young (60 s): only its two put-offs can make it stalled. Entry 8 is not
+        // put off at all.
+        let screen = Screen::new(&[(7, "a", "r1-7")]);
+        let bot = start_bot(&path, &discord, &clock, &screen, vec![hour(10)], 3);
+        let looper = bot.clone();
+        tokio::spawn(async move { looper.promise_loop().await });
+        let dm = announce(&bot, &discord, &path, &screen).await;
+        let id = dm
+            .buttons
+            .iter()
+            .find(|b| b.label == Text::LaterHourLabel.render())
+            .unwrap()
+            .custom_id
+            .clone();
+        for interaction in [900, 901] {
+            bot.handle(Incoming::Button {
+                author: PERSON,
+                guild: None,
+                channel: DM,
+                interaction: InteractionRef {
+                    id: interaction,
+                    token: "t".into(),
+                },
+                custom_id: id.clone(),
+            })
+            .await
+            .unwrap();
+        }
+        screen.set(&[(7, "a", "r1-7"), (8, "a", "r1-8")]);
+        announce(&bot, &discord, &path, &screen).await;
+
+        sleep_until(&clock, at("2026-12-19T01:00:30Z")).await;
+        until("the list is sent", || !discord.lists().is_empty()).await;
+        let lists = discord.lists();
+        assert_eq!(lists.len(), 1, "{lists:?}");
+        let text = &lists[0].text;
+        let entry = |n: &str, next: &str| {
+            let start = text.find(n).unwrap_or_else(|| panic!("no {n} in {text}"));
+            let rest = &text[start..];
+            let end = rest.find(next).unwrap_or(rest.len());
+            rest[..end].to_string()
+        };
+        // The list is in arrival order: #7, then #8.
+        let seven = entry("#7 ", "#8 ");
+        assert!(seven.contains("滞留"), "{text}");
+        assert!(seven.contains("2回先送り"), "{text}");
+        assert!(!entry("#8 ", "\u{0}").contains("滞留"), "{text}");
+    });
+    rt.shutdown_background();
+}

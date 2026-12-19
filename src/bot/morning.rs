@@ -125,10 +125,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         let ev = events.clone();
         let known = tokio::task::spawn_blocking(move || {
-            Ok::<_, Error>((ev.put_off_ids()?, ev.present_ids()?))
+            Ok::<_, Error>((ev.put_off_ids()?, ev.present_ids()?, ev.put_off_counts()?))
         })
         .await;
-        let (mut left_out, present) = match known {
+        let (mut left_out, present, counts) = match known {
             Ok(Ok(k)) => k,
             Ok(Err(e)) => return self.log_morning("read the put-off entries", &e.to_string()),
             Err(e) => return self.log_morning("read the put-off entries", &e.to_string()),
@@ -141,7 +141,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 .map(|e| e.id)
                 .filter(|id| !present.contains(id)),
         );
-        let listed = morning_message(&view, &left_out);
+        let marks = super::stalled::marks(&view, &counts);
+        let listed = morning_message(&view, &left_out, &marks);
         // The DM is opened before anything is written: when it cannot be, the slot stays open.
         if listed.is_some() && self.dm_channel().await.is_none() {
             return;

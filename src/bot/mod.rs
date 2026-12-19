@@ -23,6 +23,7 @@ mod morning;
 mod notify;
 mod outbox;
 mod resume;
+mod stalled;
 mod stop;
 pub mod text;
 pub mod why;
