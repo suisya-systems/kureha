@@ -1199,9 +1199,13 @@ pub enum Morning {
     Queued { id: i64, reference: String },
 }
 
-/// How many non-urgent notices (morning lists and returns of put-off entries) were queued in the
-/// cap's day.
-fn non_urgent_count(conn: &Connection, cap: DayCap) -> Result<u32, Error> {
+/// The start of the event reference of a notice the partner raised by itself (`bot/notice.rs`):
+/// its `notice_queued` event counts towards the day's cap.
+pub const PARTNER_NOTICE_REF: &str = "partner-notice@";
+
+/// How many non-urgent notices (morning lists, returns of put-off entries and the partner's own
+/// notices) were queued in the cap's day.
+pub fn non_urgent_count(conn: &Connection, cap: DayCap) -> Result<u32, Error> {
     let times: Vec<String> = conn
         .prepare(
             "SELECT created_at FROM notice
@@ -1217,6 +1221,11 @@ fn non_urgent_count(conn: &Connection, cap: DayCap) -> Result<u32, Error> {
             n += 1;
         }
     }
+    n += events(conn, Some(cap.from))?
+        .iter()
+        .filter(|e| e.kind == kind::NOTICE_QUEUED && e.reference.starts_with(PARTNER_NOTICE_REF))
+        .filter(|e| e.at < cap.to)
+        .count() as u32;
     Ok(n)
 }
 

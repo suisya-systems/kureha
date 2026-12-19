@@ -8,9 +8,8 @@
 //! within the day's cap of non-urgent notices, and sent with a "useful" and a "not needed"
 //! button. A press is written down once (`partner_notice_feedback`) and takes the buttons off.
 //!
-//! The cap is counted here from the rows that count towards it (morning lists, returns of put-off
-//! entries) and from this module's own queued notices; the morning list's count does not see
-//! these notices yet (it would need a change in `store.rs`).
+//! The cap is counted by `store::non_urgent_count`, which the morning list and the returns use
+//! too, and which counts this module's queued notices (their `notice_queued` events).
 //!
 //! A notice the closed gate refused, or one an earlier run left `queued`, is marked `dropped`
 //! (never replayed: the announcer's replay would send it without its buttons). A press whose edit
@@ -55,7 +54,7 @@ const DROPPED: &str = "partner_notice_dropped";
 const FEEDBACK: &str = "partner_notice_feedback";
 
 /// The start of the event reference of a notice raised here.
-const REF: &str = "partner-notice@";
+const REF: &str = store::PARTNER_NOTICE_REF;
 
 /// The prefix of a button's custom id: `kureha:notice:<useful|unneeded>:<notice id>`.
 const PREFIX: &str = "kureha:notice:";
@@ -246,29 +245,7 @@ fn parse(custom_id: &str) -> Option<(bool, i64)> {
 /// The non-urgent notices queued in the cap's day: the morning lists and the returns of put-off
 /// entries, as the store counts them, and the notices raised here.
 fn used(conn: &Connection, cap: &DayCap) -> Result<u32, Error> {
-    let times: Vec<String> = conn
-        .prepare(
-            "SELECT created_at FROM notice
-             WHERE id IN (SELECT notice_id FROM return_notice)
-                OR id IN (SELECT notice_id FROM list_slot WHERE notice_id IS NOT NULL)",
-        )?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    let mut n = 0;
-    for t in times {
-        let t: Timestamp = t
-            .parse()
-            .map_err(|e: jiff::Error| Error::Command(format!("stored time {t:?}: {e}")))?;
-        if t >= cap.from && t < cap.to {
-            n += 1;
-        }
-    }
-    n += store::events(conn, Some(cap.from))?
-        .iter()
-        .filter(|e| e.kind == store::kind::NOTICE_QUEUED && e.reference.starts_with(REF))
-        .filter(|e| e.at < cap.to)
-        .count() as u32;
-    Ok(n)
+    store::non_urgent_count(conn, *cap)
 }
 
 fn slot_done(conn: &Connection, slot: &str) -> Result<bool, Error> {
