@@ -102,6 +102,47 @@ impl Pending {
     }
 }
 
+/// The answer while it waits in the outbox, shared by all its parts. The kureha row is written
+/// by the outbox's sender once Discord accepted every part ([`Delivery::part_sent`]). Dropped
+/// before that (a stop cancelled a queued part, the gate was closed) the answer is recorded as
+/// stopped; a part Discord refused ([`Delivery::part_failed`]) leaves no kureha row, as a failed
+/// model call does: the person got no answer.
+pub struct Delivery {
+    pending: std::sync::Mutex<Option<Pending>>,
+    body: String,
+    left: std::sync::atomic::AtomicUsize,
+}
+
+impl Delivery {
+    pub fn new(pending: Pending, body: &str, parts: usize) -> Self {
+        Delivery {
+            pending: std::sync::Mutex::new(Some(pending)),
+            body: body.to_string(),
+            left: std::sync::atomic::AtomicUsize::new(parts),
+        }
+    }
+
+    /// Discord accepted one part; the last one accepted records the answer, unless a part was
+    /// refused (which already settled it).
+    pub fn part_sent(&self, log: &dyn super::Log) {
+        if self.left.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            let pending = self.pending.lock().unwrap().take();
+            if let Some(pending) = pending {
+                pending.given(&self.body, log);
+            }
+        }
+    }
+
+    /// Discord refused one part: the answer leaves no row at once, whatever becomes of the other
+    /// parts (a later cancel of them must not record it as stopped).
+    pub fn part_failed(&self) {
+        let pending = self.pending.lock().unwrap().take();
+        if let Some(pending) = pending {
+            pending.none();
+        }
+    }
+}
+
 impl Drop for Pending {
     fn drop(&mut self) {
         if self.open

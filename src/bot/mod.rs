@@ -427,9 +427,12 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
     };
     let end = match result {
         Ok(answer) => {
-            pending.given(&answer, inner.log.as_ref());
-            for part in answer_parts(&answer) {
-                inner.outbox.enqueue(channel, part);
+            // The answer is recorded by the outbox's sender once Discord took every part; a
+            // stop that cancels a queued part, or a closed gate, records it as stopped.
+            let parts = answer_parts(&answer);
+            let delivery = Arc::new(history::Delivery::new(pending, &answer, parts.len()));
+            for part in parts {
+                inner.outbox.enqueue_answer(channel, part, delivery.clone());
             }
             Text::NoteDone
         }

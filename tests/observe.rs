@@ -97,7 +97,7 @@ fn the_database_is_versioned_and_reopens_without_loss() {
 fn an_output_of_another_interface_version_is_refused() {
     let path = fresh_db("other_interface");
     let mut conn = store::open(&path).unwrap();
-    let other = V1.replacen("\"interface\": 2", "\"interface\": 3", 1);
+    let other = V1.replacen("\"interface\": 2", "\"interface\": 4", 1);
     assert!(store::import(&mut conn, &other, at("2026-12-17T09:00:00Z")).is_err());
     assert!(store::observations(&conn).unwrap().is_empty());
 }
@@ -150,7 +150,7 @@ fn entry_absent_from_a_good_read_is_gone_once() {
 
     // A read that failed or returned another interface writes nothing, and concludes nothing.
     let before = store::events(&conn, None).unwrap().len();
-    let other = V1.replacen("\"interface\": 2", "\"interface\": 3", 1);
+    let other = V1.replacen("\"interface\": 2", "\"interface\": 4", 1);
     assert!(store::import(&mut conn, "not json", at("2026-12-17T09:12:00Z")).is_err());
     assert!(store::import(&mut conn, &other, at("2026-12-17T09:13:00Z")).is_err());
     assert_eq!(store::events(&conn, None).unwrap().len(), before);

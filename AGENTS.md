@@ -9,7 +9,8 @@
 ## What kureha reads from makiba
 
 - kureha reads makiba only through `makiba screen model`, never makiba's database or files.
-- The output is `{"interface": N, "model": {...}}`. kureha reads interface 2 and refuses any other,
+- The output is `{"interface": N, "model": {...}}`. kureha reads interface 2 and interface 3 (3 only adds
+  `blocked_by` to the `ready` rows, which kureha does not read yet) and refuses any other,
   and an output with no `"model"` part, saying which it got and which it reads (`src/error.rs`).
 - Where the fields kureha uses sit (`src/screen.rs`):
   - `interface`: at the top level, beside `model`.
@@ -96,6 +97,9 @@
   model call stopped, or the work task aborted) is a `kureha` row with `stopped` set and an empty
   body; the prompt shows it as "stopped before it answered". A failed or capped call records no
   kureha row.
+- The `kureha` row of an answer is written by the outbox's sender once Discord accepted every part
+  of it (`history::Delivery`). An answer cancelled in the queue (a stop, a closed gate) is recorded
+  as stopped; one Discord refused leaves no row, also when some parts had gone out.
 - `kureha forget --before <RFC 3339 time>` deletes the rows said before that time and writes one
   `forget` event (`count=<n> before=<time>`) in the same transaction.
 
@@ -115,3 +119,15 @@
   `promise-dm@<time>`); a capped return's promise is still `returned`, so the entry is in the
   next morning list. The count is read in the same transaction that queues the notice
   (`store.rs`: `queue_morning`, `return_due`).
+
+## Every row carries its account
+
+- Every table of the database has an `account` column (`tests/schema.rs` holds it). The tables
+  made before kureha#86 got it as `NOT NULL DEFAULT 1`, so their writers, which name no account,
+  write account 1, the one account there is (the `account` table). The tables kureha#86 added
+  (`ACCOUNTS_SQL` in `src/store.rs`: matter, draft, approval, send, kind_stage, track_record,
+  absence, method, about_you, connector_read, handover, money_cap, spend, deleted) have no
+  default: a writer names the account. Nothing reads or writes them yet; a later Issue that needs
+  a table looks there before it adds a migration.
+- Keys such as `gate`'s single row, `present`'s `source_id` and `list_slot`'s `slot` are not yet
+  per account; a second account widens them.

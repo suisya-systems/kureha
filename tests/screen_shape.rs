@@ -55,12 +55,12 @@ fn an_output_without_a_model_part_is_refused_not_read_as_empty() {
 
 #[test]
 fn an_output_of_another_interface_says_which_one_it_got_and_which_it_reads() {
-    let other = r#"{"interface": 3, "model": {}}"#;
+    let other = r#"{"interface": 4, "model": {}}"#;
     let err = screen::read(other).expect_err("refused");
-    assert!(matches!(err, Error::Interface(Some(3))));
+    assert!(matches!(err, Error::Interface(Some(4))));
     let said = err.to_string();
-    assert!(said.contains("interface 3"), "{said}");
-    assert!(said.contains("reads interface 2"), "{said}");
+    assert!(said.contains("interface 4"), "{said}");
+    assert!(said.contains("reads interfaces 2 and 3"), "{said}");
 }
 
 #[test]

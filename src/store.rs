@@ -140,7 +140,210 @@ const MIGRATIONS: &[&str] = &[
         slot      TEXT PRIMARY KEY,
         notice_id INTEGER
     );",
+    // kureha#86: the tables the later phases need, all in one migration so that no later Issue
+    // appends one, and an account on every row. Nothing reads or writes these tables yet. After
+    // this SQL, `migrate` gives every table that has none an `account` column, default 1, so the
+    // rows already there belong to the one account there is (`add_account_columns`). The new
+    // tables name the account with no default: a writer must give it. IF NOT EXISTS: a test puts
+    // a database back to an older version with these tables still in it.
+    ACCOUNTS_SQL,
 ];
+
+/// The version whose migration adds the account column to every table.
+const ACCOUNTS_VERSION: i64 = 11;
+
+/// The tables of kureha#86 (see `docs/design-concept.md`); times are RFC 3339 text.
+const ACCOUNTS_SQL: &str = "
+    -- The accounts; the one there is, account 1, is what every older row belongs to.
+    CREATE TABLE IF NOT EXISTS account (
+        account INTEGER PRIMARY KEY NOT NULL,
+        label   TEXT
+    );
+    INSERT OR IGNORE INTO account (account, label) VALUES (1, NULL);
+    -- A matter the front agent opened (such as a mail that needs a reply); one executor each.
+    CREATE TABLE IF NOT EXISTS matter (
+        id             INTEGER PRIMARY KEY,
+        account        INTEGER NOT NULL,
+        kind           TEXT NOT NULL,
+        summary        TEXT NOT NULL,
+        observation_id INTEGER,
+        state          TEXT NOT NULL CHECK (state IN ('open', 'done', 'dropped')),
+        written_by     TEXT NOT NULL CHECK (written_by IN ('ai', 'person')),
+        created_at     TEXT NOT NULL,
+        closed_at      TEXT
+    );
+    -- A draft an executor wrote for a matter; `recipients` is a JSON array.
+    CREATE TABLE IF NOT EXISTS draft (
+        id             INTEGER PRIMARY KEY,
+        account        INTEGER NOT NULL,
+        matter_id      INTEGER NOT NULL,
+        body           TEXT NOT NULL,
+        recipients     TEXT NOT NULL CHECK (json_valid(recipients)),
+        source_version TEXT,
+        method_id      INTEGER,
+        written_at     TEXT NOT NULL
+    );
+    -- The person's approval, bound to the content it was given for: its own copy of the body,
+    -- the recipients and the source version, which the gate compares a send against.
+    CREATE TABLE IF NOT EXISTS approval (
+        id             INTEGER PRIMARY KEY,
+        account        INTEGER NOT NULL,
+        draft_id       INTEGER NOT NULL,
+        body           TEXT NOT NULL,
+        recipients     TEXT NOT NULL CHECK (json_valid(recipients)),
+        source_version TEXT,
+        by             TEXT NOT NULL CHECK (by IN ('discord_button', 'screen')),
+        interaction    INTEGER UNIQUE,
+        at             TEXT NOT NULL,
+        revoked_at     TEXT
+    );
+    -- Each send, numbered (AUTOINCREMENT: a number is never used twice). `send_after` ends the
+    -- undo window; `unknown` is a send whose result is unknown, never sent again.
+    CREATE TABLE IF NOT EXISTS send (
+        number      INTEGER PRIMARY KEY AUTOINCREMENT,
+        account     INTEGER NOT NULL,
+        approval_id INTEGER NOT NULL,
+        kind        TEXT NOT NULL,
+        connector   TEXT NOT NULL,
+        operation   TEXT NOT NULL,
+        state       TEXT NOT NULL
+                    CHECK (state IN ('waiting', 'cancelled', 'sent', 'failed', 'unknown')),
+        queued_at   TEXT NOT NULL,
+        send_after  TEXT NOT NULL,
+        done_at     TEXT,
+        result      TEXT
+    );
+    -- Each kind's step on the delegation ladder: 'show_only', 'delayed' or 'delegated'. No
+    -- CHECK: whether two of the steps merge is still open in the design concept.
+    CREATE TABLE IF NOT EXISTS kind_stage (
+        account INTEGER NOT NULL,
+        kind    TEXT NOT NULL,
+        stage   TEXT NOT NULL,
+        since   TEXT NOT NULL,
+        PRIMARY KEY (account, kind)
+    );
+    -- The track record per kind: one row per sample shown to the person, written only from the
+    -- person's own operation.
+    CREATE TABLE IF NOT EXISTS track_record (
+        id          INTEGER PRIMARY KEY,
+        account     INTEGER NOT NULL,
+        kind        TEXT NOT NULL,
+        draft_id    INTEGER,
+        send_number INTEGER,
+        stage       TEXT NOT NULL,
+        edited      INTEGER NOT NULL CHECK (edited IN (0, 1)),
+        edit_amount INTEGER NOT NULL,
+        by          TEXT NOT NULL CHECK (by IN ('discord_button', 'screen')),
+        at          TEXT NOT NULL
+    );
+    -- The person's absences, which put every kind back to 'show_only' while they last.
+    CREATE TABLE IF NOT EXISTS absence (
+        id         INTEGER PRIMARY KEY,
+        account    INTEGER NOT NULL,
+        starts_at  TEXT NOT NULL,
+        ends_at    TEXT,
+        written_by TEXT NOT NULL CHECK (written_by IN ('person', 'program')),
+        note       TEXT
+    );
+    -- Methods (writing samples and step drafts), versioned, chosen by kind by the program.
+    CREATE TABLE IF NOT EXISTS method (
+        id          INTEGER PRIMARY KEY,
+        account     INTEGER NOT NULL,
+        name        TEXT NOT NULL,
+        version     INTEGER NOT NULL,
+        kind        TEXT NOT NULL,
+        form        TEXT NOT NULL CHECK (form IN ('sample', 'steps')),
+        body        TEXT NOT NULL,
+        summary     TEXT,
+        state       TEXT NOT NULL CHECK (state IN ('proposed', 'approved', 'retired')),
+        proposed_at TEXT NOT NULL,
+        approved_at TEXT,
+        retired_at  TEXT,
+        UNIQUE (account, name, version)
+    );
+    -- \"About you\": proposed (by the AI or the person), real only once the person confirmed it,
+    -- with the date; a correction is a new row that `replaces` the old one.
+    CREATE TABLE IF NOT EXISTS about_you (
+        id           INTEGER PRIMARY KEY,
+        account      INTEGER NOT NULL,
+        body         TEXT NOT NULL,
+        state        TEXT NOT NULL
+                     CHECK (state IN ('proposed', 'confirmed', 'rejected', 'replaced')),
+        proposed_by  TEXT NOT NULL CHECK (proposed_by IN ('ai', 'person')),
+        proposed_at  TEXT NOT NULL,
+        confirmed_at TEXT,
+        replaces     INTEGER,
+        CHECK ((state IN ('confirmed', 'replaced')) = (confirmed_at IS NOT NULL))
+    );
+    -- Where each connector last read up to, and when.
+    CREATE TABLE IF NOT EXISTS connector_read (
+        account      INTEGER NOT NULL,
+        connector    TEXT NOT NULL,
+        position     TEXT,
+        last_read_at TEXT,
+        PRIMARY KEY (account, connector)
+    );
+    -- Each record row handed to a model provider: what forget says which provider got.
+    CREATE TABLE IF NOT EXISTS handover (
+        id           INTEGER PRIMARY KEY,
+        account      INTEGER NOT NULL,
+        at           TEXT NOT NULL,
+        provider     TEXT NOT NULL,
+        model        TEXT,
+        source_table TEXT NOT NULL,
+        source_id    INTEGER NOT NULL
+    );
+    -- Money caps per day and per month, and what was spent; amounts in millionths of a unit.
+    CREATE TABLE IF NOT EXISTS money_cap (
+        account    INTEGER NOT NULL,
+        period     TEXT NOT NULL CHECK (period IN ('day', 'month')),
+        cap_micros INTEGER NOT NULL,
+        currency   TEXT NOT NULL,
+        PRIMARY KEY (account, period)
+    );
+    CREATE TABLE IF NOT EXISTS spend (
+        id            INTEGER PRIMARY KEY,
+        account       INTEGER NOT NULL,
+        at            TEXT NOT NULL,
+        provider      TEXT NOT NULL,
+        model         TEXT,
+        amount_micros INTEGER NOT NULL,
+        currency      TEXT NOT NULL
+    );
+    -- The row forget keeps for each source row it deleted.
+    CREATE TABLE IF NOT EXISTS deleted (
+        id           INTEGER PRIMARY KEY,
+        account      INTEGER NOT NULL,
+        at           TEXT NOT NULL,
+        source_table TEXT NOT NULL,
+        source_id    INTEGER NOT NULL,
+        forget_ref   TEXT
+    );";
+
+/// Gives every table without an `account` column one, `NOT NULL DEFAULT 1`: the rows already
+/// there belong to account 1, and the writers that name no account keep writing account 1.
+/// SQLite's own tables (`sqlite_%`) are left alone. A table that has the column already (a
+/// database put back to an older version) is left as it is.
+fn add_account_columns(tx: &rusqlite::Transaction) -> Result<(), Error> {
+    let missing: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT m.name FROM sqlite_master m
+             WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
+               AND NOT EXISTS
+                   (SELECT 1 FROM pragma_table_info(m.name) c WHERE c.name = 'account')
+             ORDER BY m.name",
+        )?;
+        stmt.query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?
+    };
+    for table in missing {
+        let quoted = table.replace('"', "\"\"");
+        tx.execute_batch(&format!(
+            "ALTER TABLE \"{quoted}\" ADD COLUMN account INTEGER NOT NULL DEFAULT 1;"
+        ))?;
+    }
+    Ok(())
+}
 
 /// The kinds of event kureha writes.
 pub mod kind {
@@ -1165,6 +1368,9 @@ fn migrate(conn: &mut Connection) -> Result<(), Error> {
         }
         let tx = conn.transaction()?;
         tx.execute_batch(sql)?;
+        if version == ACCOUNTS_VERSION {
+            add_account_columns(&tx)?;
+        }
         tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;
     }
