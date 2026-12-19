@@ -43,10 +43,13 @@ fields the AI wrote.
 
 - Outside world to program: connectors read; nothing is written outside by a connector.
 - Program to record: the program writes observations, events, sends, track record and the
-  "last read at" times.
+  "last read at" times. Approvals and the track record are written only from the person's
+  operation; the AI can write neither.
 - Record to AI: only the rows the program chooses, over the narrow port. The front agent also gets
   read-only full-text search over conversation and "about you".
-- AI to record: only what the narrow port allows (next section).
+- AI to record: only what the narrow port allows (next section). The AI cannot write approvals or
+  the track record, and an "about you" row it proposes becomes real only on the person's
+  confirmation on the screen.
 - Record to outside world: only through the gate, as numbered sends.
 - Person to program: Discord buttons and the local screen. "Stop" needs no AI.
 
@@ -58,17 +61,27 @@ you" proposals.
 Only the person's own act writes an approval: a Discord button for a revocable kind, or the local
 screen for an irreversible act. An approval is bound to the content it was given for.
 
+Approvals and the track record are written only from the person's operation (a Discord button or
+the screen). The AI can write neither. An "about you" row becomes real only when the person has
+confirmed it on the screen; the AI writes proposals only.
+
 ## The gate
 
 The gate is the only place the keys live. Read keys (watcher) and send keys (gate) are separate.
 
 - The kind of a send is computed from the content to send, never taken from a field the AI wrote.
+  It is computed from: which connector and which operation, whether the recipients are only the
+  original thread's party, whether there are attachments or links, and the account.
 - An approval is bound to the body, the recipients and the source version.
 - It refuses new recipients, attachments and links.
 - Every send gets a number, and there is an undo window (a cancel window of a few minutes) before
   it goes out.
 - If the result of a send is unknown, it never resends; it shows the case on the screen.
 - It checks that the times in a draft fall in the free slots the program computed.
+
+A limit of the gate: choosing the rows for the executor, running it without outside network, and
+refusing new recipients, attachments and links close the channels data could be carried out
+through. They do not stop text in a mail from steering what the AI writes.
 
 ## The system form
 
@@ -100,7 +113,8 @@ log, and the gate with its key store. One executable to install.
 | Checking and keeping an approval | gate | none |
 | Keys, sends, numbering, undo window | gate | none |
 | Free slots with time zones | program | none |
-| Track record, daily caps, money caps | program | none |
+| Track record, daily caps, money caps | program, from the person's operation for the track record | none (cannot write approvals or the track record) |
+| Confirming an "about you" row | the person, on the screen | writes proposals only |
 | Eligibility of a method | program counts | writes the summary |
 | "Stop" | program | none |
 
@@ -113,7 +127,11 @@ The ladder is set by spot-check track record, per kind.
 3. Delegated: the person sees results only; every few sends one is pulled back to "show only".
 
 What moves a kind:
-- An edit by the person drops the kind one step.
+- The only condition for a kind to rise is that the samples shown to the person came back with no
+  edit.
+- Under "show only", the person's edits are normal. They are the evaluation record (the amount
+  edited is that kind's track record) and do not demote the kind.
+- Under "delegated", an edit on a sample pulled back to "show only" drops the kind one step.
 - A model change drops all delegated kinds one step.
 - A method change drops the kinds that use that method one step.
 - Absence rows make everything "show only".
