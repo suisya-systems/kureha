@@ -121,8 +121,10 @@ impl Outbox {
             return false;
         }
         if let Some(waiting) = queue.iter_mut().find(|i| i.health.as_ref() == Some(&dm)) {
-            // A fresh read still says it is due: one that waits for its retry goes now.
+            // A fresh read still says it is due: one that waits for its retry goes now, with the
+            // fresh text (the count or the error may have changed since).
             waiting.due = None;
+            waiting.msg = msg;
             drop(queue);
             self.ready.notify_one();
             return true;
@@ -501,6 +503,22 @@ mod tests {
         assert!(first.health.unwrap().warning);
         let (second, _) = outbox.pop().unwrap();
         assert!(!second.health.unwrap().warning);
+    }
+
+    /// A health DM waiting for its retry that is queued again goes now, with the new text.
+    #[tokio::test(start_paused = true)]
+    async fn a_requeued_health_dm_replaces_the_waiting_one_and_is_due_now() {
+        let outbox = Outbox::new(Arc::new(Children::new()));
+        let old = Outgoing::composed("1 pending".to_string());
+        let new = Outgoing::composed("5 pending".to_string());
+        assert!(outbox.enqueue_health(1, old, health_item("s", false)));
+        let (item, generation) = outbox.pop().unwrap();
+        outbox.retry(item, generation);
+        assert!(outbox.pop().is_none());
+        assert!(outbox.enqueue_health(1, new, health_item("s", false)));
+        assert_eq!(outbox.len(), 1);
+        let (item, _) = outbox.pop().unwrap();
+        assert_eq!(item.msg.text, "5 pending");
     }
 
     /// The gate closes at the start of a stop, which then waits for the model processes before
