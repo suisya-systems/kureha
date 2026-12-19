@@ -17,8 +17,9 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// The interface version of `makiba screen` output this reader was written for.
-pub const INTERFACE: i64 = 2;
+/// The interface versions of `makiba screen` output this reader accepts. Interface 3 only adds
+/// `blocked_by` to the `ready` rows; nothing kureha reads changed, so both are read the same.
+pub const INTERFACES: [i64; 2] = [2, 3];
 
 /// One pending entry as the screen showed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,7 +153,7 @@ pub fn parse(text: &str) -> Result<Vec<Pending>, Error> {
 /// `ready.not_ready` list.
 pub fn read(text: &str) -> Result<View, Error> {
     let output: Output = serde_json::from_str(text)?;
-    if output.interface != Some(INTERFACE) {
+    if !output.interface.is_some_and(|n| INTERFACES.contains(&n)) {
         return Err(Error::Interface(output.interface));
     }
     let model: Model = serde_json::from_value(output.model.ok_or(Error::NoModel)?)?;
