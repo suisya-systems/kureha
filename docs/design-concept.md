@@ -80,8 +80,8 @@ The gate is the only place the keys live. Read keys (watcher) and send keys (gat
 - It checks that the times in a draft fall in the free slots the program computed.
 
 A limit of the gate: choosing the rows for the executor, running it without outside network, and
-refusing new recipients, attachments and links stop data being carried out. They do not stop text
-in a mail from steering what the AI writes.
+refusing new recipients, attachments and links close the channels data could be carried out
+through. They do not stop text in a mail from steering what the AI writes.
 
 ## The system form
 
