@@ -11,6 +11,7 @@ use super::text::Text;
 use super::{Children, Discord, Log, Outgoing};
 use crate::store::{EventLog, kind};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -73,6 +74,8 @@ pub struct Outbox {
     gate: Arc<Children>,
     /// The health DMs the last cancels dropped unsent, until a stop takes them.
     cancelled_health: Mutex<Vec<HealthDm>>,
+    /// Counts the cancels; changed under the queue's lock.
+    generation: AtomicU64,
 }
 
 impl Outbox {
@@ -83,17 +86,25 @@ impl Outbox {
             ready: Notify::new(),
             gate,
             cancelled_health: Mutex::new(Vec::new()),
+            generation: AtomicU64::new(0),
         }
     }
 
     /// Puts a notice or health DM whose send failed back at the head of the queue, to be sent
     /// again after a wait that doubles with each failure. It stays in the queue, so a stop's
-    /// cancel counts and drops it like any waiting send, and a closed gate holds it back.
-    fn retry(&self, mut item: Item) {
+    /// cancel counts and drops it like any waiting send, and a closed gate holds it back. A send
+    /// that was in flight when a stop cancelled (`generation` is no longer current) is not put
+    /// back: the stop withheld it, and its notice row stays `queued` for the next start.
+    fn retry(&self, mut item: Item, generation: u64) {
         item.attempts = item.attempts.saturating_add(1);
         item.due =
             Some(Instant::now() + DEFAULT_RETRY_DELAY * (1u32 << (item.attempts - 1).min(6)));
-        self.queue.lock().unwrap().push_front(item);
+        let mut queue = self.queue.lock().unwrap();
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        queue.push_front(item);
+        drop(queue);
         self.ready.notify_one();
     }
 
@@ -250,6 +261,9 @@ impl Outbox {
         let mut notes = self.notes.lock().unwrap();
         let mut notices = Vec::new();
         let mut health = self.cancelled_health.lock().unwrap();
+        // A send in flight now is of the generation before this one: if it fails, it is not
+        // sent again (see `retry`).
+        self.generation.fetch_add(1, Ordering::SeqCst);
         for item in queue.drain(..) {
             if let Some(token) = item.note {
                 notes.states.remove(&token);
@@ -282,14 +296,28 @@ impl Outbox {
     /// lock, so a stop's cancel (which comes after the gate closes) finds every waiting send,
     /// counts it and marks its notice dropped; at a shutdown its notice stays `queued` for the
     /// next start.
-    fn pop(&self) -> Option<Item> {
+    ///
+    /// Returns the item with the cancel generation it was taken in. A health DM never overtakes
+    /// an earlier one of the same source that waits for its retry: the person must not get a
+    /// recovery before the warning it follows.
+    fn pop(&self) -> Option<(Item, u64)> {
         let mut queue = self.queue.lock().unwrap();
         if !self.gate.is_open() {
             return None;
         }
         let now = Instant::now();
-        let at = queue.iter().position(|i| i.due.is_none_or(|d| d <= now))?;
-        queue.remove(at)
+        let at = (0..queue.len()).find(|&n| {
+            let i = &queue[n];
+            i.due.is_none_or(|d| d <= now)
+                && !i.health.as_ref().is_some_and(|h| {
+                    queue
+                        .iter()
+                        .take(n)
+                        .any(|e| e.health.as_ref().is_some_and(|eh| eh.source == h.source))
+                })
+        })?;
+        let item = queue.remove(at)?;
+        Some((item, self.generation.load(Ordering::SeqCst)))
     }
 
     /// Whether a note is still to be sent: not ended, not cancelled.
@@ -333,7 +361,7 @@ pub(super) fn spawn_sender<D: Discord>(
     };
     tokio::spawn(async move {
         loop {
-            let Some(item) = outbox.pop() else {
+            let Some((item, generation)) = outbox.pop() else {
                 // `notify_one` keeps a permit, so an item queued since `pop` is not missed. With
                 // the gate closed nothing is queued again, so the sender waits for good; with it
                 // open, a retry waiting for its time ends the wait too.
@@ -393,7 +421,7 @@ pub(super) fn spawn_sender<D: Discord>(
                         // A notice or a health DM is not lost with its failed send: its row (or
                         // its told mark) says it was sent, so it is sent again until it is.
                         if again.notice.is_some() || again.health.is_some() {
-                            outbox.retry(again);
+                            outbox.retry(again, generation);
                         }
                     }
                 }
@@ -424,6 +452,48 @@ pub(super) fn spawn_sender<D: Discord>(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    fn health_item(source: &str, warning: bool) -> HealthDm {
+        HealthDm {
+            source: source.into(),
+            warning,
+        }
+    }
+
+    /// A send in flight when a stop cancels, and then fails, is not put back: the stop withheld
+    /// it, and a resume must not send what came before the stop.
+    #[tokio::test(start_paused = true)]
+    async fn a_send_that_fails_after_a_stop_cancelled_is_not_retried() {
+        let outbox = Outbox::new(Arc::new(Children::new()));
+        let notice = Notice {
+            id: Some(5),
+            reference: "pending-dm@x".into(),
+        };
+        assert!(outbox.enqueue_notice(1, Outgoing::fixed(Text::NoteDone), notice));
+        let (item, generation) = outbox.pop().unwrap();
+        outbox.cancel_all_notices();
+        outbox.retry(item, generation);
+        assert_eq!(outbox.len(), 0);
+    }
+
+    /// A recovery DM never goes out before the warning it follows, which waits for its retry.
+    #[tokio::test(start_paused = true)]
+    async fn a_recovery_waits_for_the_warning_that_failed_before_it() {
+        let outbox = Outbox::new(Arc::new(Children::new()));
+        let warn = Outgoing::fixed(Text::NoteDone);
+        let back = Outgoing::fixed(Text::NoteDone);
+        assert!(outbox.enqueue_health(1, warn, health_item("s", true)));
+        let (item, generation) = outbox.pop().unwrap();
+        assert!(outbox.enqueue_health(1, back, health_item("s", false)));
+        outbox.retry(item, generation);
+        // The recovery is queued behind the waiting warning and is not taken before it.
+        assert!(outbox.pop().is_none());
+        tokio::time::advance(DEFAULT_RETRY_DELAY).await;
+        let (first, _) = outbox.pop().unwrap();
+        assert!(first.health.unwrap().warning);
+        let (second, _) = outbox.pop().unwrap();
+        assert!(!second.health.unwrap().warning);
+    }
 
     /// The gate closes at the start of a stop, which then waits for the model processes before
     /// it empties the queue. A notice still waiting then must be left for that cancel to count
