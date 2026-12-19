@@ -17,6 +17,7 @@ use crate::{Error, screen};
 use jiff::Timestamp;
 use jiff::civil::Time;
 use jiff::tz::TimeZone;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -61,6 +62,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let Some(events) = self.inner.events.clone() else {
             return;
         };
+        // The morning lists handed to the outbox in this run: never handed twice. A new run
+        // starts with none, and takes over those an earlier run left `queued`.
+        let mut handed: HashSet<i64> = HashSet::new();
         loop {
             let now = self.inner.now();
             let zone = self.inner.zone();
@@ -73,6 +77,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 let slot = format!("{date} {}", t.strftime("%H:%M"));
                 self.deal_with_slot(&source, &events, &slot, now, &zone)
                     .await;
+            }
+            if self.inner.children.is_open() {
+                self.hand_lists(&events, &mut handed).await;
             }
             let mut wait = MAX_WAIT;
             if let Some(next) = times.iter().filter(|t| **t > local.time()).min()
@@ -136,14 +143,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
         );
         let listed = morning_message(&view, &left_out);
         // The DM is opened before anything is written: when it cannot be, the slot stays open.
-        let channel = if listed.is_some() {
-            let Some(channel) = self.dm_channel().await else {
-                return;
-            };
-            channel
-        } else {
-            0
-        };
+        if listed.is_some() && self.dm_channel().await.is_none() {
+            return;
+        }
         let cap = match day_cap(now, zone, *self.inner.non_urgent_cap.lock().unwrap()) {
             Ok(cap) => cap,
             Err(e) => return self.log_morning("compute the day", &e.to_string()),
@@ -151,31 +153,56 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let (body, ids) = listed.unwrap_or_default();
         let ev = events.clone();
         let s = slot.to_string();
-        let queued_body = body.clone();
         let queued =
-            tokio::task::spawn_blocking(move || ev.queue_morning(&s, now, cap, &ids, &queued_body))
+            tokio::task::spawn_blocking(move || ev.queue_morning(&s, now, cap, &ids, &body))
                 .await
                 .map_err(|e| e.to_string())
                 .and_then(|r| r.map_err(|e| e.to_string()));
         match queued {
-            Ok(Morning::Queued { id, reference }) => {
-                // A gate closed since the check refuses it; the row stays `queued` and is sent at
-                // the next start.
-                self.inner.outbox.enqueue_notice(
-                    channel,
-                    later::with_buttons(body, id),
-                    Notice {
-                        id: Some(id),
-                        reference,
-                    },
-                );
-            }
+            // The row is `queued`; `hand_lists` hands it to the sender.
+            Ok(Morning::Queued { .. }) => {}
             Ok(Morning::Capped) => self
                 .inner
                 .log
                 .line("the morning list is over the day's cap"),
             Ok(Morning::Empty | Morning::Done) => {}
             Err(e) => self.log_morning("write the morning list", &e),
+        }
+    }
+
+    /// Hands the queued morning lists not yet handed in this run to the outbox. Morning lists
+    /// are sent by this loop alone, never by `resend_queued`, so none is sent twice.
+    async fn hand_lists(&self, events: &Arc<crate::store::EventLog>, handed: &mut HashSet<i64>) {
+        let ev = events.clone();
+        let rows = match tokio::task::spawn_blocking(move || ev.queued_morning()).await {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(e)) => return self.log_morning("read the queued lists", &e.to_string()),
+            Err(e) => return self.log_morning("read the queued lists", &e.to_string()),
+        };
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter(|r| !handed.contains(&r.id))
+            .collect();
+        if rows.is_empty() {
+            return;
+        }
+        let Some(channel) = self.dm_channel().await else {
+            return;
+        };
+        for row in rows {
+            let notice = Notice {
+                id: Some(row.id),
+                reference: row.reference,
+            };
+            // A gate closed since the check refuses it; the row stays `queued`.
+            if !self.inner.outbox.enqueue_notice(
+                channel,
+                later::with_buttons(row.body, row.id),
+                notice,
+            ) {
+                return;
+            }
+            handed.insert(row.id);
         }
     }
 

@@ -916,6 +916,29 @@ impl EventLog {
         Ok(Morning::Queued { id, reference })
     }
 
+    /// The morning-list notices still `queued`, oldest first. The morning loop alone sends
+    /// these, never [`queued_notices`], so a list is not handed to the sender twice.
+    pub fn queued_morning(&self) -> Result<Vec<QueuedReturn>, Error> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let rows = conn
+            .prepare(
+                "SELECT n.id, n.body, s.slot FROM notice n
+                 JOIN list_slot s ON s.notice_id = n.id
+                 WHERE n.state = 'queued' ORDER BY n.id",
+            )?
+            .query_map([], |r| {
+                let id: i64 = r.get(0)?;
+                let slot: String = r.get(2)?;
+                Ok(QueuedReturn {
+                    id,
+                    body: r.get(1)?,
+                    reference: format!("morning-list@{slot}#{id}"),
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
     /// The return notices still `queued`, oldest first.
     pub fn queued_returns(&self) -> Result<Vec<QueuedReturn>, Error> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
@@ -1027,11 +1050,14 @@ pub struct QueuedNotice {
 }
 
 /// The `queued` pending-list notices, oldest first. Return notices are left out: the bot's
-/// promise loop alone sends those ([`EventLog::queued_returns`]).
+/// promise loop alone sends those ([`EventLog::queued_returns`]); so are morning lists, which the
+/// morning loop alone sends ([`EventLog::queued_morning`]).
 pub fn queued_notices(conn: &Connection) -> Result<Vec<QueuedNotice>, Error> {
     let mut stmt = conn.prepare(
         "SELECT id, body, created_at FROM notice WHERE state = 'queued'
-         AND id NOT IN (SELECT notice_id FROM return_notice) ORDER BY id",
+         AND id NOT IN (SELECT notice_id FROM return_notice)
+         AND id NOT IN (SELECT notice_id FROM list_slot WHERE notice_id IS NOT NULL)
+         ORDER BY id",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
