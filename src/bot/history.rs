@@ -1,0 +1,166 @@
+//! The DM conversation as the program records and hands it on: what the person and kureha say
+//! is written to the `utterance` table by the program, and the prompt of a DM is built here from
+//! the last turns, then the new message. The model child never sees the database.
+
+use crate::store::{EventLog, Utterance, Who};
+use std::sync::Arc;
+
+/// How many turns a prompt may carry, and how many characters of them.
+pub const DEFAULT_TURNS: usize = 10;
+pub const DEFAULT_CHARS: usize = 4000;
+
+/// The settings of a prompt's history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub turns: usize,
+    pub chars: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            turns: DEFAULT_TURNS,
+            chars: DEFAULT_CHARS,
+        }
+    }
+}
+
+/// The prompt: the earlier turns (oldest first), then the new message. With no earlier turn the
+/// prompt is the message itself.
+pub fn prompt(earlier: &[Utterance], message: &str) -> String {
+    if earlier.is_empty() {
+        return message.to_string();
+    }
+    let mut out = String::from("The conversation so far, oldest turn first:\n");
+    for u in earlier {
+        let who = match u.who {
+            Who::Person => "person",
+            Who::Kureha => "kureha",
+        };
+        if u.stopped {
+            out.push_str(&format!("{who}: (stopped before it answered)\n"));
+        } else {
+            out.push_str(&format!("{who}: {}\n", u.body));
+        }
+    }
+    out.push_str("\nThe person's new message:\n");
+    out.push_str(message);
+    out
+}
+
+/// Records the person's message and returns the prompt for it, with the latest turns before it
+/// within `limits`. A record that cannot be written or read is a log line, and the prompt is the
+/// message alone: the record never stops an answer.
+pub fn record_person(
+    events: &EventLog,
+    limits: Limits,
+    message: &str,
+    log: &dyn super::Log,
+) -> String {
+    let id = match events.say(Who::Person, message, false) {
+        Ok(id) => id,
+        Err(e) => {
+            log.line(&format!("could not record the person's message: {e}"));
+            return message.to_string();
+        }
+    };
+    match events.said_before(id, limits.turns, limits.chars) {
+        Ok(earlier) => prompt(&earlier, message),
+        Err(e) => {
+            log.line(&format!("could not read the earlier turns: {e}"));
+            message.to_string()
+        }
+    }
+}
+
+/// The answer to one DM, until it is given or given up. Dropped without either (a stop aborted
+/// the work, or the model call ended `Stopped`) it records the answer as stopped.
+pub struct Pending {
+    events: Option<Arc<EventLog>>,
+    open: bool,
+}
+
+impl Pending {
+    pub fn new(events: Option<Arc<EventLog>>) -> Self {
+        Pending { events, open: true }
+    }
+
+    /// Kureha answered with `body`.
+    pub fn given(mut self, body: &str, log: &dyn super::Log) {
+        self.open = false;
+        if let Some(events) = &self.events
+            && let Err(e) = events.say(Who::Kureha, body, false)
+        {
+            log.line(&format!("could not record the answer: {e}"));
+        }
+    }
+
+    /// No answer was given and none was stopped (a failure, the cap, a closed gate): nothing is
+    /// recorded for kureha.
+    pub fn none(mut self) {
+        self.open = false;
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if self.open
+            && let Some(events) = &self.events
+            && let Err(e) = events.say(Who::Kureha, "", true)
+        {
+            eprintln!("kureha: could not record the stopped answer: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store;
+    use jiff::Timestamp;
+
+    fn mem() -> rusqlite::Connection {
+        let dir = std::env::temp_dir().join(format!("kureha-hist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path =
+            dir.join(format!("{:?}.db", std::thread::current().id()).replace(['(', ')'], ""));
+        let _ = std::fs::remove_file(&path);
+        store::open(&path).unwrap()
+    }
+
+    fn say(conn: &rusqlite::Connection, who: Who, body: &str) -> i64 {
+        store::utterance_add(conn, Timestamp::now(), who, body, false).unwrap()
+    }
+
+    #[test]
+    fn no_earlier_turn_leaves_the_message_alone() {
+        assert_eq!(prompt(&[], "hello"), "hello");
+    }
+
+    #[test]
+    fn the_turns_kept_are_the_latest_within_the_count_and_the_characters() {
+        let conn = mem();
+        for i in 0..6 {
+            say(&conn, Who::Person, &format!("turn{i}"));
+        }
+        let new = say(&conn, Who::Person, "new");
+        let by_count = store::utterances_before(&conn, new, 3, 1000).unwrap();
+        let bodies: Vec<_> = by_count.iter().map(|u| u.body.as_str()).collect();
+        assert_eq!(bodies, ["turn3", "turn4", "turn5"]);
+        // Each body is 5 characters: 12 fit two turns, never a gap in the middle.
+        let by_chars = store::utterances_before(&conn, new, 10, 12).unwrap();
+        let bodies: Vec<_> = by_chars.iter().map(|u| u.body.as_str()).collect();
+        assert_eq!(bodies, ["turn4", "turn5"]);
+    }
+
+    #[test]
+    fn a_stopped_answer_reads_as_stopped_in_the_prompt() {
+        let conn = mem();
+        let a = say(&conn, Who::Person, "question");
+        store::utterance_add(&conn, Timestamp::now(), Who::Kureha, "", true).unwrap();
+        let earlier = store::utterances_before(&conn, a + 2, 10, 100).unwrap();
+        let p = prompt(&earlier, "again");
+        assert!(p.contains("kureha: (stopped before it answered)"), "{p}");
+        assert!(p.ends_with("again"), "{p}");
+    }
+}

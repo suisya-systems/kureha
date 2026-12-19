@@ -124,6 +124,15 @@ const MIGRATIONS: &[&str] = &[
         message_id  INTEGER NOT NULL,
         buttons_off INTEGER NOT NULL DEFAULT 0 CHECK (buttons_off IN (0, 1))
     );",
+    // kureha#47: what the person and kureha said in the DM, written by the program alone;
+    // `stopped` marks an answer a stop ended before it was given (its body is empty).
+    "CREATE TABLE IF NOT EXISTS utterance (
+        id      INTEGER PRIMARY KEY,
+        at      TEXT NOT NULL,
+        who     TEXT NOT NULL CHECK (who IN ('person', 'kureha')),
+        body    TEXT NOT NULL,
+        stopped INTEGER NOT NULL DEFAULT 0 CHECK (stopped IN (0, 1))
+    );",
 ];
 
 /// The kinds of event kureha writes.
@@ -158,6 +167,130 @@ pub mod kind {
     pub const PROMISE_DUE: &str = "promise_due";
     /// A put-off entry's time came and the entry was gone: nothing is returned.
     pub const PROMISE_GONE: &str = "promise_gone";
+    /// `kureha forget` deleted utterances; its detail is the count and the cut-off time.
+    pub const FORGET: &str = "forget";
+}
+
+/// Who said an utterance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Who {
+    Person,
+    Kureha,
+}
+
+impl Who {
+    fn as_str(self) -> &'static str {
+        match self {
+            Who::Person => "person",
+            Who::Kureha => "kureha",
+        }
+    }
+}
+
+/// One turn of the DM conversation, as recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Utterance {
+    pub id: i64,
+    pub at: Timestamp,
+    pub who: Who,
+    pub body: String,
+    /// Kureha's answer that a stop ended before it was given; `body` is empty.
+    pub stopped: bool,
+}
+
+/// Records one utterance and returns its id.
+pub fn utterance_add(
+    conn: &Connection,
+    at: Timestamp,
+    who: Who,
+    body: &str,
+    stopped: bool,
+) -> Result<i64, Error> {
+    conn.execute(
+        "INSERT INTO utterance (at, who, body, stopped) VALUES (?1, ?2, ?3, ?4)",
+        params![at.to_string(), who.as_str(), body, stopped],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// The turns before `before_id` that a prompt may carry: the newest ones, at most `turns` of
+/// them and at most `chars` characters of body in all, oldest first. A turn that does not fit
+/// ends the walk back, so the turns kept are always the unbroken latest ones.
+pub fn utterances_before(
+    conn: &Connection,
+    before_id: i64,
+    turns: usize,
+    chars: usize,
+) -> Result<Vec<Utterance>, Error> {
+    let mut stmt = conn.prepare(
+        "SELECT id, at, who, body, stopped FROM utterance WHERE id < ?1 ORDER BY id DESC LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![before_id, turns as i64], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, bool>(4)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for row in rows {
+        let (id, at, who, body, stopped) = row?;
+        used += body.chars().count();
+        if used > chars {
+            break;
+        }
+        out.push(Utterance {
+            id,
+            at: parse_time(&at)?,
+            who: if who == "person" {
+                Who::Person
+            } else {
+                Who::Kureha
+            },
+            body,
+            stopped,
+        });
+    }
+    out.reverse();
+    Ok(out)
+}
+
+/// Deletes the utterances said before `before` and writes one `forget` event with the count, in
+/// one transaction; returns the count.
+pub fn forget_before(
+    conn: &mut Connection,
+    before: Timestamp,
+    now: Timestamp,
+) -> Result<usize, Error> {
+    let tx = conn.transaction()?;
+    // Times are RFC 3339 in UTC with the same shape, so text order is time order only when
+    // compared as instants: read them back and compare.
+    let mut ids = Vec::new();
+    {
+        let mut stmt = tx.prepare("SELECT id, at FROM utterance")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (id, at) = row?;
+            if parse_time(&at)? < before {
+                ids.push(id);
+            }
+        }
+    }
+    for id in &ids {
+        tx.execute("DELETE FROM utterance WHERE id = ?1", params![id])?;
+    }
+    append(
+        &tx,
+        now,
+        kind::FORGET,
+        "utterance",
+        &format!("count={} before={before}", ids.len()),
+    )?;
+    tx.commit()?;
+    Ok(ids.len())
 }
 
 /// What the stops dropped while the gate was closed.
@@ -248,6 +381,23 @@ impl EventLog {
         if let Err(e) = append(&conn, Timestamp::now(), kind, reference, detail) {
             eprintln!("kureha: could not write the {kind} event: {e}");
         }
+    }
+
+    /// Records one utterance of the DM conversation (see [`utterance_add`]).
+    pub fn say(&self, who: Who, body: &str, stopped: bool) -> Result<i64, Error> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        utterance_add(&conn, Timestamp::now(), who, body, stopped)
+    }
+
+    /// The turns before `before_id` for a prompt (see [`utterances_before`]).
+    pub fn said_before(
+        &self,
+        before_id: i64,
+        turns: usize,
+        chars: usize,
+    ) -> Result<Vec<Utterance>, Error> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        utterances_before(&conn, before_id, turns, chars)
     }
 
     /// Writes down, before a model call starts, that it is about to: this is what the day's cap
