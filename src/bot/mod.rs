@@ -9,6 +9,7 @@
 
 mod cap;
 pub mod config;
+pub mod connector;
 pub mod discord;
 mod event;
 mod filter;
