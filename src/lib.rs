@@ -12,6 +12,7 @@ pub mod error;
 pub mod order;
 pub mod proposal;
 pub mod screen;
+pub mod service;
 pub mod store;
 
 pub use error::Error;
