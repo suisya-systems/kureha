@@ -26,22 +26,43 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "closed",
-        "ゲートが閉じています：kureha は停止しました。再び開くには kureha を再起動してください。",
+        "ゲートが閉じています：kureha は停止しました。再び開くには{resume_words}と送ってください。",
     ),
     e("unknown_button", "不明なボタンです"),
     e("stop_label", "停止"),
     e("already_stopped", "すでに停止しています。"),
     e(
+        "already_stopped_left",
+        "すでに停止しています。ただし、モデルのプロセス{left}件（pid: {pids}）の終了をまだ確認できていません。",
+    ),
+    e(
         "stopped",
-        "停止しました。ゲートを閉じました。待機中の送信を{cancelled}件取り消し、モデルのプロセス{asked}件に停止を依頼しました。再び開くには kureha を再起動してください。",
+        "停止しました。ゲートを閉じました。待機中の送信を{cancelled}件取り消し、モデルのプロセス{asked}件に停止を依頼しました。再び開くには{resume_words}と送ってください。",
     ),
     e(
         "stopped_left",
-        "停止しました。ゲートを閉じました。待機中の送信を{cancelled}件取り消し、モデルのプロセス{asked}件に停止を依頼しました。{left}件は時間内に確認できませんでした。再び開くには kureha を再起動してください。",
+        "停止しました。ゲートを閉じました。待機中の送信を{cancelled}件取り消し、モデルのプロセス{asked}件に停止を依頼しました。{left}件は時間内に確認できませんでした。再び開くには{resume_words}と送ってください。",
     ),
     e(
         "stop_drop_unsaved",
-        "取り消した送信のうち{n}件は記録できませんでした。kureha を再起動すると、それらが送られることがあります。",
+        "取り消した送信のうち{n}件は記録できませんでした。kureha を再起動してゲートを開くと、それらが送られることがあります。",
+    ),
+    e(
+        "stop_gate_unsaved",
+        "ゲートを閉じたことを記録できませんでした。kureha を再起動すると、ゲートが開いた状態で始まることがあります。",
+    ),
+    e(
+        "stop_count_unsaved",
+        "停止で取り消したものの数を記録できませんでした。kureha を再起動してから再開すると、その返信の数は少なく出ることがあります。",
+    ),
+    e("already_open", "ゲートはすでに開いています。"),
+    e(
+        "resumed",
+        "ゲートを開きました。停止で取り消した送信は{sends}件（うち保留一覧のDM {notices}件）、停止を依頼したモデルのプロセスは{calls}件でした。取り消した送信は、停止のときに記録できなかったとお伝えしたものを除き、送りません。",
+    ),
+    e(
+        "resume_failed",
+        "ゲートを開いたことを記録できなかったため、ゲートは閉じたままです。詳細は kureha のログにあります。",
     ),
     e("note_done", "完了しました。"),
     e("note_failed", "失敗しました。"),
@@ -136,6 +157,26 @@ fn stop_words_quoted() -> String {
     STOP_WORDS.iter().map(|w| format!("「{w}」")).collect()
 }
 
+/// The words that open a closed gate again, each matched as a whole message after trimming
+/// (ASCII case is ignored), as the stop words are. No model is asked. English `resume`, then
+/// Japanese saikai.
+pub const RESUME_WORDS: &[&str] = &["resume", "再開"];
+
+/// Whether a message is, as a whole after trimming, one of the resume words.
+pub fn is_resume_word(text: &str) -> bool {
+    let text = text.trim();
+    RESUME_WORDS.iter().any(|w| text.eq_ignore_ascii_case(w))
+}
+
+/// The resume words as the stop replies name them: 「resume」か「再開」.
+fn resume_words_quoted() -> String {
+    RESUME_WORDS
+        .iter()
+        .map(|w| format!("「{w}」"))
+        .collect::<Vec<_>>()
+        .join("か")
+}
+
 /// A fixed text, named. [`Text::render`] gives what the person reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Text {
@@ -147,6 +188,12 @@ pub enum Text {
     /// The label of the stop button.
     StopLabel,
     AlreadyStopped,
+    /// A stop at a closed gate while model processes of an earlier stop are still unconfirmed:
+    /// how many, and their pids.
+    AlreadyStoppedLeft {
+        left: usize,
+        pids: Vec<i32>,
+    },
     Stopped {
         cancelled: usize,
         asked: usize,
@@ -160,6 +207,21 @@ pub enum Text {
     StopDropUnsaved {
         n: usize,
     },
+    /// Sent after the stop reply when the closed gate could not be written down.
+    StopGateUnsaved,
+    /// Sent after the stop reply when the closed gate was written down but the counts of what
+    /// the stop dropped were not.
+    StopCountUnsaved,
+    /// The reply to a resume word at an open gate.
+    AlreadyOpen,
+    /// The reply when a resume word opened the gate: what the stops had dropped.
+    Resumed {
+        sends: u64,
+        notices: u64,
+        calls: u64,
+    },
+    /// The reply when the open gate could not be written down: it stays closed.
+    ResumeFailed,
     /// What a working note is edited to when its work ends.
     NoteDone,
     NoteFailed,
@@ -212,9 +274,15 @@ impl Text {
             Text::UnknownButton => "unknown_button",
             Text::StopLabel => "stop_label",
             Text::AlreadyStopped => "already_stopped",
+            Text::AlreadyStoppedLeft { .. } => "already_stopped_left",
             Text::Stopped { .. } => "stopped",
             Text::StoppedLeft { .. } => "stopped_left",
             Text::StopDropUnsaved { .. } => "stop_drop_unsaved",
+            Text::StopGateUnsaved => "stop_gate_unsaved",
+            Text::StopCountUnsaved => "stop_count_unsaved",
+            Text::AlreadyOpen => "already_open",
+            Text::Resumed { .. } => "resumed",
+            Text::ResumeFailed => "resume_failed",
             Text::NoteDone => "note_done",
             Text::NoteFailed => "note_failed",
             Text::NoteStopped => "note_stopped",
@@ -233,10 +301,12 @@ impl Text {
 
     fn holes(&self) -> Vec<(&'static str, String)> {
         match self {
+            Text::Closed => vec![("resume_words", resume_words_quoted())],
             Text::Stopped { cancelled, asked } => {
                 vec![
                     ("cancelled", cancelled.to_string()),
                     ("asked", asked.to_string()),
+                    ("resume_words", resume_words_quoted()),
                 ]
             }
             Text::StoppedLeft {
@@ -247,6 +317,26 @@ impl Text {
                 ("cancelled", cancelled.to_string()),
                 ("asked", asked.to_string()),
                 ("left", left.to_string()),
+                ("resume_words", resume_words_quoted()),
+            ],
+            Text::AlreadyStoppedLeft { left, pids } => vec![
+                ("left", left.to_string()),
+                (
+                    "pids",
+                    pids.iter()
+                        .map(i32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
+            ],
+            Text::Resumed {
+                sends,
+                notices,
+                calls,
+            } => vec![
+                ("sends", sends.to_string()),
+                ("notices", notices.to_string()),
+                ("calls", calls.to_string()),
             ],
             Text::PendingHead { new } | Text::PendingHeadUnordered { new } => {
                 vec![("new", new.to_string())]
@@ -301,9 +391,24 @@ fn fill(name: &str, holes: &[(&str, String)]) -> String {
 }
 
 /// Which text a stop reply is: from what the stop found and how many waiting sends it dropped.
+/// The same as [`stop_reply_naming`] with no pid known.
 pub fn stop_reply(stopped: &Stopped, cancelled: usize) -> Text {
+    stop_reply_naming(stopped, cancelled, &[])
+}
+
+/// Which text a stop reply is. `unconfirmed` holds the pids of the model processes not yet
+/// reaped when the stop ended. "Already stopped" is said only when nothing is left unconfirmed;
+/// a stop at a closed gate that still waits on processes names them.
+pub fn stop_reply_naming(stopped: &Stopped, cancelled: usize, unconfirmed: &[i32]) -> Text {
     if !stopped.was_open && stopped.asked == 0 && cancelled == 0 {
-        Text::AlreadyStopped
+        if stopped.left == 0 {
+            Text::AlreadyStopped
+        } else {
+            Text::AlreadyStoppedLeft {
+                left: stopped.left,
+                pids: unconfirmed.to_vec(),
+            }
+        }
     } else if stopped.left > 0 {
         Text::StoppedLeft {
             cancelled,

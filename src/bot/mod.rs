@@ -1,6 +1,7 @@
 //! The Discord bot: it answers the person's DM only, replies within 3 seconds (a "working" note
 //! when the model is slower), and stops everything at once on a stop word (`text::STOP_WORDS`) or the stop button,
-//! without asking the model.
+//! without asking the model. The closed gate outlives a restart; a resume word
+//! (`text::RESUME_WORDS`) opens it again, also without the model.
 //!
 //! This module is the transport-free core, driven by [`Incoming`] values and talking to Discord
 //! through the [`Discord`] trait; [`discord`] adapts it to serenity.
@@ -14,6 +15,7 @@ mod health;
 mod model;
 mod notify;
 mod outbox;
+mod resume;
 mod stop;
 pub mod text;
 pub mod why;
@@ -25,7 +27,7 @@ pub use notify::{MakibaSource, Source, message as pending_message};
 pub use outbox::Outbox;
 
 use crate::store::{self, EventLog};
-use text::{Text, is_stop_word};
+use text::{Text, is_resume_word, is_stop_word};
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -134,6 +136,13 @@ struct Inner<D, M> {
     events: Option<Arc<EventLog>>,
     /// The day's cap of model calls and how many were taken today.
     cap: Mutex<cap::DailyCap>,
+    /// Held by a stop and by a resume while they write the gate (a stop also while it kills,
+    /// cancels and takes its notes), never across a Discord call, so that one never writes the
+    /// gate between the other's writes.
+    gate_op: tokio::sync::Mutex<()>,
+    /// What this run's stops dropped and could not count in the gate row (always, for a bot
+    /// without an event log); the next resume adds it to the row's counts.
+    dropped: Mutex<store::Dropped>,
     /// Whether each source of pending entries can be read, and whether the person was told.
     health: Mutex<health::Health>,
 }
@@ -231,6 +240,22 @@ impl<D: Discord, M: Model> Bot<D, M> {
             daily.seed(cap::today(), cap::calls_today(events));
         }
         let children = Arc::new(Children::new());
+        // The gate a stop closed stays closed across a restart, until the person's resume word.
+        // A gate row that cannot be read is taken as closed.
+        if let Some(events) = &events {
+            match events.gate_is_open() {
+                Ok(true) => {}
+                Ok(false) => {
+                    children.set_open(false);
+                }
+                Err(e) => {
+                    log.line(&format!(
+                        "the gate could not be read, so it starts closed: {e}"
+                    ));
+                    children.set_open(false);
+                }
+            }
+        }
         let outbox = Arc::new(Outbox::new(children.clone()));
         outbox::spawn_sender(outbox.clone(), discord.clone(), log.clone(), events.clone());
         Bot {
@@ -245,6 +270,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 dm: Mutex::new(None),
                 events,
                 cap: Mutex::new(daily),
+                gate_op: tokio::sync::Mutex::new(()),
+                dropped: Mutex::new(store::Dropped::default()),
                 health: Mutex::new(health::Health::new()),
             }),
         }
@@ -270,6 +297,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
         match ev {
             Incoming::Message { channel, text, .. } if is_stop_word(&text) => {
                 tokio::spawn(stop::run(inner, stop::Origin::Channel(channel)))
+            }
+            Incoming::Message { channel, text, .. } if is_resume_word(&text) => {
+                tokio::spawn(resume::run(inner, channel))
             }
             Incoming::Button {
                 interaction,

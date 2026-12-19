@@ -59,6 +59,11 @@ impl Health {
         e.told
     }
 
+    /// Whether the person has been told `source` is unreadable; `None` for a source never read.
+    pub(super) fn told(&self, source: &str) -> Option<bool> {
+        self.sources.get(source).map(|e| e.told)
+    }
+
     /// Records whether the person has been told `source` is unreadable.
     pub(super) fn set_told(&mut self, source: &str, told: bool) {
         if let Some(e) = self.sources.get_mut(source) {

@@ -194,6 +194,38 @@ fn start_and_run(
     ids: &[i64],
     settled: impl Fn(&Path) -> bool + Send + 'static,
 ) -> Vec<(u64, String)> {
+    run_bot(path, ids, false, settled)
+}
+
+/// As [`start_and_run`], after a stop (kureha#41): the restarted bot's gate is still closed,
+/// and the person's `resume` opens it first. Its reply, which counts the one cancelled send and
+/// `notices` notices marked dropped, is not among the sends returned.
+fn start_resume_and_run(
+    path: &Path,
+    ids: &[i64],
+    notices: u64,
+    settled: impl Fn(&Path) -> bool + Send + 'static,
+) -> Vec<(u64, String)> {
+    let mut sent = run_bot(path, ids, true, settled);
+    assert_eq!(
+        sent.remove(0).1,
+        Text::Resumed {
+            sends: 1,
+            notices,
+            calls: 0
+        }
+        .render(),
+        "the resume reply comes first"
+    );
+    sent
+}
+
+fn run_bot(
+    path: &Path,
+    ids: &[i64],
+    resume: bool,
+    settled: impl Fn(&Path) -> bool + Send + 'static,
+) -> Vec<(u64, String)> {
     let rt = runtime();
     let discord = StandIn::new(Mode::Accept);
     let source = Screen::new(ids);
@@ -202,6 +234,21 @@ fn start_and_run(
     rt.block_on(async move {
         let events = Arc::new(EventLog::open(&path).unwrap());
         let bot = Bot::with_events(config(), d, NoModel, Arc::new(Quiet), events);
+        if resume {
+            assert!(
+                !bot.children().is_open(),
+                "the stop's closed gate outlives the restart"
+            );
+            bot.handle(Incoming::Message {
+                channel: DM,
+                guild: None,
+                author: PERSON,
+                text: "resume".into(),
+            })
+            .await
+            .unwrap();
+            assert!(bot.children().is_open());
+        }
         let conn = store::open(&path).unwrap();
         let src = source.clone();
         let task = tokio::spawn(async move {
@@ -308,7 +355,7 @@ fn a_notice_cancelled_by_stop_is_not_sent_after_restart() {
 
     // The first notice's result is unknown (its send hung), so it may go once; the cancelled
     // one never does.
-    let sent = start_and_run(&path, &[7, 8], |p| count(p, "notice_sent") >= 1);
+    let sent = start_resume_and_run(&path, &[7, 8], 1, |p| count(p, "notice_sent") >= 1);
     assert!(sent.iter().all(|(_, text)| *text != second), "{sent:?}");
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(notices(&path)[1].1, "dropped");
@@ -335,7 +382,7 @@ fn a_cancelled_notice_whose_drop_cannot_be_written_is_said_in_the_stop_reply() {
     assert_eq!(count(&path, "notice_dropped"), 0);
 
     // As the person was told: after a restart the cancelled notice is sent, once.
-    let sent = start_and_run(&path, &[7, 8], |p| count(p, "notice_sent") >= 2);
+    let sent = start_resume_and_run(&path, &[7, 8], 0, |p| count(p, "notice_sent") >= 2);
     assert_eq!(
         sent.iter().filter(|(_, text)| *text == second).count(),
         1,

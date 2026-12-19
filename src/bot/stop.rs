@@ -1,10 +1,11 @@
 //! Stop: no model call, and no lock held while a model runs. It closes the gate, kills every
 //! model process group, cancels every waiting send and aborts the work in flight, then replies
-//! directly, past the closed gate.
+//! directly, past the closed gate. The closed gate is written down, so that a restart keeps it
+//! closed until the person's resume word (`resume.rs`).
 
-use super::text::{Text, stop_reply};
+use super::text::{Text, stop_reply_naming};
 use super::{Discord, Inner, InteractionRef, Model, Outgoing};
-use crate::store::kind;
+use crate::store::{Dropped, kind};
 use std::sync::Arc;
 
 pub(super) enum Origin {
@@ -19,17 +20,61 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
     {
         inner.log.line(&format!("defer failed: {e}"));
     }
+    // A resume cannot write the gate between this stop's writes. It is held for the gate's
+    // writes and the kill only, never across a Discord call: a resume holds it for one write,
+    // and a second stop waits at most for the first one's kill.
+    let op = inner.gate_op.lock().await;
 
+    // The closed gate is written down while the processes are stopped, off the async runtime,
+    // so the write never delays the kill.
+    let closing = inner
+        .events
+        .clone()
+        .map(|events| tokio::task::spawn_blocking(move || events.gate_closed()));
     let stopped = inner.children.stop_all(inner.config.stop_limit).await;
+    let unconfirmed = if stopped.left > 0 {
+        inner.children.pids()
+    } else {
+        Vec::new()
+    };
     let (cancelled, notices) = inner.outbox.cancel_all_notices();
+    // A health DM (kureha#42) cancelled unsent was never read: its source goes back to what the
+    // person last read, so that, after a resume, the warning or the recovery is told again.
+    // Done under the lock, before a resume can reopen the gate.
+    {
+        let dms = inner.outbox.take_cancelled_health();
+        let mut health = inner.health.lock().unwrap();
+        // Newest first: each undo puts the source back to before that DM, so a source ends where
+        // it was before the oldest one cancelled.
+        for dm in dms.into_iter().rev() {
+            health.set_told(&dm.source, !dm.warning);
+        }
+    }
     for work in inner.work.lock().unwrap().drain(..) {
         work.abort();
     }
+    let gate_unsaved = match closing {
+        None => false,
+        Some(task) => {
+            let failed = match task.await {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(e) => Some(e.to_string()),
+            };
+            if let Some(e) = &failed {
+                inner
+                    .log
+                    .line(&format!("could not write the gate closed: {e}"));
+            }
+            failed.is_some()
+        }
+    };
 
     // The cancelled notices are marked `dropped` before the reply says they were cancelled, so
-    // that a restart does not send them. When that cannot be written they stay `queued`, and
-    // the person is told after the reply that they may be sent after a restart.
+    // that neither a restart nor a resume sends them. When that cannot be written they stay
+    // `queued`, and the person is told after the reply that they may be sent later.
     let mut unsaved = 0;
+    let n_notices = notices.len();
     if !notices.is_empty()
         && let Some(events) = inner.events.clone()
     {
@@ -48,21 +93,62 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
         }
     }
 
+    // What this stop dropped, for the resume reply.
+    let dropped = Dropped {
+        sends: cancelled as u64,
+        notices: (n_notices - unsaved) as u64,
+        calls: stopped.asked as u64,
+    };
+    // Counts that cannot be written to the gate row are kept in memory, where a resume in this
+    // run adds them to the row's: the resume reply never leaves out what this run dropped.
+    let counted = match inner.events.clone() {
+        Some(events) if !gate_unsaved => {
+            let written =
+                tokio::task::spawn_blocking(move || events.gate_add_dropped(dropped)).await;
+            let failed = match written {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(e) => Some(e.to_string()),
+            };
+            if let Some(e) = &failed {
+                inner
+                    .log
+                    .line(&format!("could not count what the stop dropped: {e}"));
+            }
+            failed.is_none()
+        }
+        _ => false,
+    };
+    // The person is told when the gate row was written but its counts were not: a restart would
+    // lose them, and the resume reply would then count too few.
+    let count_unsaved = inner.events.is_some() && !gate_unsaved && !counted;
+    if !counted {
+        let mut d = inner.dropped.lock().unwrap();
+        d.sends += dropped.sends;
+        d.notices += dropped.notices;
+        d.calls += dropped.calls;
+    }
     // The aborted work cannot edit its note: no note keeps a stop button for work that is gone.
-    for (channel, id) in inner.outbox.end_all_notes(Text::NoteStopped) {
+    // The notes are taken while the lock is held, so none belongs to work begun after a resume.
+    let ended = inner.outbox.end_all_notes(Text::NoteStopped);
+    drop(op);
+
+    for (channel, id) in ended {
         super::edit_ended(&inner, channel, id, Text::NoteStopped).await;
     }
 
-    let msg = Outgoing::fixed(stop_reply(&stopped, cancelled));
-    let sent = match &origin {
-        Origin::Channel(channel) => inner.discord.send(*channel, msg).await,
-        Origin::Interaction(i) => inner.discord.followup(i, msg).await,
-    };
-    if let Err(e) = sent {
-        inner.log.line(&format!("stop reply failed: {e}"));
-    }
+    let mut replies = vec![stop_reply_naming(&stopped, cancelled, &unconfirmed)];
     if unsaved > 0 {
-        let msg = Outgoing::fixed(Text::StopDropUnsaved { n: unsaved });
+        replies.push(Text::StopDropUnsaved { n: unsaved });
+    }
+    if gate_unsaved {
+        replies.push(Text::StopGateUnsaved);
+    }
+    if count_unsaved {
+        replies.push(Text::StopCountUnsaved);
+    }
+    for text in replies {
+        let msg = Outgoing::fixed(text);
         let sent = match &origin {
             Origin::Channel(channel) => inner.discord.send(*channel, msg).await,
             Origin::Interaction(i) => inner.discord.followup(i, msg).await,
