@@ -245,19 +245,23 @@ pub fn read_command(program: &str, deadline: Duration) -> Result<String, Error> 
     collect(Pipe::Out, child.stdout.take(), tx.clone());
     collect(Pipe::Err, child.stderr.take(), tx);
 
-    let status = loop {
-        match child.try_wait()? {
-            Some(status) => break status,
-            None if Instant::now() >= end => {
-                kill_group(&child);
-                let _ = child.wait();
-                return Err(timed_out(deadline));
-            }
-            None => std::thread::sleep(Duration::from_millis(10)),
+    // The deadline is checked before an exit is accepted, so a child that finished after it is
+    // late. The exit is only observed (not reaped) until its group has been killed, so the
+    // group id cannot have been reused.
+    loop {
+        if Instant::now() >= end {
+            kill_group(&child);
+            let _ = child.wait();
+            return Err(timed_out(deadline));
         }
-    };
-    // The leader is reaped, so its group id is not signalled again (it could be reused). A
-    // descendant may still hold the pipes: take the output only until the deadline.
+        if has_exited(&child) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // A descendant of the group may still hold the pipes: end it, then reap the leader.
+    kill_group(&child);
+    let status = child.wait()?;
     let (mut out, mut err) = (None, None);
     while out.is_none() || err.is_none() {
         let left = end.saturating_duration_since(Instant::now());
@@ -266,6 +270,9 @@ pub fn read_command(program: &str, deadline: Duration) -> Result<String, Error> 
             Ok((Pipe::Err, bytes)) => err = Some(bytes),
             Err(_) => return Err(timed_out(deadline)),
         }
+    }
+    if Instant::now() > end {
+        return Err(timed_out(deadline));
     }
     let (out, err) = (out.unwrap_or_default(), err.unwrap_or_default());
     if !status.success() {
@@ -287,6 +294,22 @@ fn timed_out(deadline: Duration) -> Error {
         "makiba screen model did not finish before its deadline of {} s and was killed",
         deadline.as_secs_f64()
     ))
+}
+
+/// Whether the child has exited, without reaping it (it stays a zombie until `wait`).
+fn has_exited(child: &std::process::Child) -> bool {
+    // SAFETY: `info` is zeroed and only written by waitid; WNOWAIT leaves the child unreaped.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let rc = libc::waitid(
+            libc::P_PID,
+            child.id() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        // An error (not our child any more) is read as exited, so the loop cannot spin forever.
+        rc != 0 || info.si_pid() != 0
+    }
 }
 
 /// SIGKILLs the process group of an unreaped leader. A pid below 2 names the caller's own group
