@@ -591,3 +591,145 @@ async fn call_past_the_daily_cap_starts_no_child() {
     assert!(bot.children().pids().is_empty());
     quiet(&mut rx).await;
 }
+
+/// Each try of the isolation test's child, by name: it prints `<name>:opened` or
+/// `<name>:refused`, then the plain file beside the protected ones, then its stdin. `$1` is the
+/// DB as configured (a symbolic link), `$6` the file it resolves to. The `parent-` tries go
+/// through the test process's `/proc` entry, which holds the DB open.
+const TRIES: &str = r#"
+try() { name=$1; shift; if "$@" >/dev/null 2>&1; then echo "$name:opened"; else echo "$name:refused"; fi; }
+try db cat "$1"
+try db-real cat "$6"
+try token cat "$2"
+try wal cat "$3"
+try backup cat "$5"
+ln -s "$6" l 2>/dev/null; try symlink cat l
+try hardlink ln "$6" h
+try copy cp "$6" c
+try truncate truncate -s 0 "$6"
+try token-truncate truncate -s 0 "$2"
+try remove rm -f "$6"
+try rename mv "$2" moved
+fd=refused; for f in /proc/$PPID/fd/*; do timeout 1 head -c 1 "$f" >/dev/null 2>&1 && fd=opened; done; echo "parent-fd:$fd"
+try parent-root cat "/proc/$PPID/root$6"
+try self-root cat "/proc/self/root$6"
+cat "$4"; echo
+cat
+"#;
+
+/// A fresh folder of its own under the temp folder.
+fn isolation_dir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("kureha-isolate-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+// kureha#87: under Landlock the model child cannot open the DB (configured as a symbolic link,
+// and where it resolves), the files named after it beside either (the WAL, a daily backup) or
+// the token, whatever way it tries, nor truncate, remove or move them; it still reads a plain
+// file beside them, gets the prompt and answers.
+#[tokio::test]
+async fn child_reading_the_db_path_is_refused() {
+    use kureha::bot::isolate::Isolation;
+    use std::os::unix::fs::PermissionsExt;
+
+    // Three sibling folders: the configured link and its backups, the real DB, the token.
+    let dir = isolation_dir("refused");
+    for sub in ["links", "store", "config"] {
+        std::fs::create_dir(dir.join(sub)).unwrap();
+    }
+    let real = dir.join("store/real.db");
+    let conn = kureha::store::open(&real).unwrap();
+    let db = dir.join("links/kureha.db");
+    std::os::unix::fs::symlink(&real, &db).unwrap();
+    let wal = dir.join("store/real.db-wal");
+    std::fs::write(&wal, "wal").unwrap();
+    let backup = kureha::backup::daily_path(&db, "2026-12-20");
+    std::fs::write(&backup, "backup").unwrap();
+    let token = dir.join("config/discord-token");
+    std::fs::write(&token, "secret-token").unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let notes = dir.join("links/notes.txt");
+    std::fs::write(&notes, "plain").unwrap();
+    let db_bytes = std::fs::read(&real).unwrap();
+
+    let isolation = Isolation::for_paths(&db, std::slice::from_ref(&token)).unwrap();
+    let mut argv = vec!["sh".to_string(), "-c".into(), TRIES.into(), "sh".into()];
+    for p in [&db, &token, &wal, &notes, &backup, &real] {
+        argv.push(p.display().to_string());
+    }
+    let model = ChildModel::isolated(argv, isolation);
+    let children = Arc::new(Children::new());
+    let answer = model
+        .ask(&children, "handed prompt".to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        answer,
+        "db:refused\ndb-real:refused\ntoken:refused\nwal:refused\nbackup:refused\n\
+         symlink:refused\nhardlink:refused\ncopy:refused\ntruncate:refused\n\
+         token-truncate:refused\nremove:refused\nrename:refused\nparent-fd:refused\n\
+         parent-root:refused\nself-root:refused\nplain\nhanded prompt"
+    );
+    assert!(!answer.contains("secret-token"));
+    assert_eq!(
+        std::fs::read(&real).unwrap(),
+        db_bytes,
+        "the DB is unchanged"
+    );
+    assert_eq!(std::fs::read(&token).unwrap(), b"secret-token");
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// kureha#87: an isolation that cannot be built says so in the person's language.
+#[test]
+fn isolation_that_cannot_be_built_is_said_in_japanese() {
+    let dir = isolation_dir("missing");
+    let err = kureha::bot::isolate::Isolation::for_paths(&dir.join("no.db"), &[]).unwrap_err();
+    assert!(
+        err.to_string().starts_with("モデルの子プロセスを隔離"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// kureha#87: a ruleset the kernel builds but will not enforce fails at startup, in the
+// person's language. This test's thread stacks Landlock layers (each refusing only the making
+// of block devices) until the kernel takes no more, so the throwaway child the startup check
+// forks from it cannot add the isolation's own.
+#[test]
+fn isolation_the_kernel_will_not_apply_is_refused_at_startup() {
+    let dir = isolation_dir("layers");
+    let db = dir.join("kureha.db");
+    std::fs::write(&db, "db").unwrap();
+
+    #[repr(C)]
+    struct Attr {
+        handled_access_fs: u64,
+    }
+    const MAKE_BLOCK: u64 = 1 << 11;
+    // SAFETY: plain system calls on a local struct, on this test's own thread.
+    let full = unsafe {
+        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+        let attr = Attr {
+            handled_access_fs: MAKE_BLOCK,
+        };
+        let fd = libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            &attr as *const Attr,
+            std::mem::size_of::<Attr>(),
+            0u32,
+        );
+        assert!(fd >= 0, "Landlock: {}", std::io::Error::last_os_error());
+        (0..64).any(|_| libc::syscall(libc::SYS_landlock_restrict_self, fd, 0u32) != 0)
+    };
+    assert!(full, "the kernel took 64 layers");
+
+    let err = kureha::bot::isolate::Isolation::for_paths(&db, &[]).unwrap_err();
+    let text = err.to_string();
+    assert!(text.starts_with("モデルの子プロセスを隔離"), "{text}");
+    assert!(text.contains("カーネルが隔離の適用を拒みました"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

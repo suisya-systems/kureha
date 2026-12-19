@@ -219,7 +219,7 @@ fn run_bot() -> Result<(), Error> {
         let bot = Bot::with_events(
             config,
             discord,
-            ChildModel::new(argv),
+            ChildModel::isolated(argv, bot::isolate::Isolation::for_bot()?),
             Arc::new(StderrLog),
             events,
         );

@@ -5,6 +5,7 @@
 //! process group: its pid, which is the group id, cannot be reused before the reap. Stop never
 //! signals a group itself; it asks each runner to.
 
+use super::isolate::Isolation;
 use std::collections::HashMap;
 use std::future::Future;
 use std::process::Stdio;
@@ -60,17 +61,31 @@ pub trait Model: Send + Sync + 'static {
 #[derive(Debug, Clone)]
 pub struct ChildModel {
     argv: Vec<String>,
+    isolation: Option<Arc<Isolation>>,
 }
 
 impl ChildModel {
+    /// A model child with no Landlock isolation (the tests' stand-ins). The bot builds its
+    /// model with [`ChildModel::isolated`] and [`Isolation::for_bot`].
     pub fn new(argv: Vec<String>) -> Self {
-        ChildModel { argv }
+        ChildModel {
+            argv,
+            isolation: None,
+        }
+    }
+
+    /// A model child that runs under `isolation`.
+    pub fn isolated(argv: Vec<String>, isolation: Isolation) -> Self {
+        ChildModel {
+            argv,
+            isolation: Some(Arc::new(isolation)),
+        }
     }
 }
 
 impl Model for ChildModel {
     async fn ask(&self, children: &Arc<Children>, prompt: String) -> Result<String, ModelError> {
-        let rx = children.run(&self.argv, prompt, None)?;
+        let rx = children.spawn(&self.argv, prompt, None, self.isolation.as_deref())?;
         match rx.await {
             Ok(result) => result,
             Err(_) => Err(ModelError::Stopped),
@@ -83,7 +98,12 @@ impl Model for ChildModel {
         prompt: String,
         deadline: Duration,
     ) -> Result<String, ModelError> {
-        let rx = children.run(&self.argv, prompt, Some(deadline))?;
+        let rx = children.spawn(
+            &self.argv,
+            prompt,
+            Some(deadline),
+            self.isolation.as_deref(),
+        )?;
         match rx.await {
             Ok(result) => result,
             Err(_) => Err(ModelError::Stopped),
@@ -186,19 +206,42 @@ impl Children {
         prompt: String,
         deadline: Option<Duration>,
     ) -> Result<oneshot::Receiver<Result<String, ModelError>>, ModelError> {
+        self.spawn(argv, prompt, deadline, None)
+    }
+
+    /// `run`, with the child put under `isolation` between fork and exec when one is given.
+    /// When the ruleset cannot be built or applied, no model program runs.
+    fn spawn(
+        self: &Arc<Self>,
+        argv: &[String],
+        prompt: String,
+        deadline: Option<Duration>,
+        isolation: Option<&Isolation>,
+    ) -> Result<oneshot::Receiver<Result<String, ModelError>>, ModelError> {
         let (program, args) = argv
             .split_first()
             .ok_or_else(|| ModelError::Failed("no model command".into()))?;
+        // The environment is cleared and the working folder is fresh and empty. With an
+        // isolation, Landlock refuses the child the DB and the token file (`isolate.rs`); the
+        // ruleset was built at startup, and only this folder is added to it here.
+        let dir = TempDir::new()
+            .map_err(|e| ModelError::Failed(format!("no working folder for {program}: {e}")))?;
+        let ruleset = isolation
+            .map(|i| i.for_child(&dir.0))
+            .transpose()
+            .map_err(|e| ModelError::Failed(format!("no isolation for {program}: {e}")))?;
         let mut state = self.state.lock().unwrap();
         if !state.open {
             return Err(ModelError::GateClosed);
         }
-        // ponytail: this closes the environment and the working folder only. A child of the
-        // same user can still open the DB or the token file by path. Decision D3 (Landlock,
-        // before phase 3) is the upgrade path that closes the file-system side.
-        let dir = TempDir::new()
-            .map_err(|e| ModelError::Failed(format!("no working folder for {program}: {e}")))?;
         let mut command = Command::new(program);
+        if let Some(fd) = ruleset {
+            // SAFETY: the hook makes two plain system calls and touches no memory of the
+            // parent; the ruleset is held open by `isolation` until `spawn` below returns.
+            unsafe {
+                command.pre_exec(move || super::isolate::restrict_self(fd));
+            }
+        }
         command.env_clear();
         for name in &self.env_allow {
             if let Some(value) = std::env::var_os(name) {
