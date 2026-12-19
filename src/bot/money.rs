@@ -271,11 +271,11 @@ fn tell_once(
     cap: i64,
     currency: &str,
 ) -> Result<(), Error> {
-    let reference = format!("{}@{key}", period.name());
+    let prefix = format!("{}@{key}#", period.name());
     let told: Option<i64> = conn
         .query_row(
-            "SELECT id FROM event WHERE kind = ?1 AND \"ref\" = ?2",
-            params![TOLD, reference],
+            "SELECT id FROM event WHERE kind = ?1 AND substr(\"ref\", 1, ?2) = ?3",
+            params![TOLD, prefix.len() as i64, prefix],
             |r| r.get(0),
         )
         .optional()?;
@@ -291,7 +291,95 @@ fn tell_once(
         "INSERT INTO notice (state, body, created_at) VALUES ('queued', ?1, ?2)",
         params![words.render(), now.to_string()],
     )?;
+    // The reference ends in the notice's id, as the partner's notices do: the announcer's replay
+    // at start leaves such a notice to the loop below (`store::queued_notices`).
+    let reference = format!("{prefix}{}", conn.last_insert_rowid());
     store::append(conn, now, TOLD, &reference, "")
+}
+
+/// How long the loop sleeps between two looks for a notice to send.
+const MAX_WAIT: Duration = Duration::from_secs(30);
+
+impl<D: super::Discord, M: Model> super::Bot<D, M> {
+    /// Sends the cap notices [`Priced`] queued, as they come, until the task is dropped. The
+    /// announcer's replay reads the queue only at start and leaves these to this loop, so each is
+    /// handed to the sender once; one that Discord refused stays `queued` and is not tried again
+    /// before the next start.
+    pub async fn money_loop(&self, db: std::path::PathBuf) {
+        if self.inner.events.is_none() {
+            return;
+        }
+        let conn = match store::open(&db) {
+            Ok(conn) => conn,
+            Err(e) => {
+                self.inner
+                    .log
+                    .line(&format!("money notices: could not open the record: {e}"));
+                return;
+            }
+        };
+        let mut handed = std::collections::HashSet::new();
+        loop {
+            if self.inner.children.is_open() {
+                match queued_cap_notices(&conn) {
+                    Ok(queued) => {
+                        let fresh: Vec<_> = queued
+                            .into_iter()
+                            .filter(|q| !handed.contains(&q.id))
+                            .collect();
+                        if !fresh.is_empty()
+                            && let Some(channel) = self.dm_channel().await
+                        {
+                            for q in fresh {
+                                let notice = super::outbox::Notice {
+                                    id: Some(q.id),
+                                    reference: store::notice_ref(q.created_at),
+                                };
+                                if !self.inner.outbox.enqueue_notice(
+                                    channel,
+                                    super::Outgoing::composed(q.body),
+                                    notice,
+                                ) {
+                                    break;
+                                }
+                                handed.insert(q.id);
+                            }
+                        }
+                    }
+                    Err(e) => self
+                        .inner
+                        .log
+                        .line(&format!("money notices could not be read: {e}")),
+                }
+            }
+            tokio::time::sleep(MAX_WAIT).await;
+        }
+    }
+}
+
+/// The cap notices still `queued`, oldest first.
+fn queued_cap_notices(conn: &Connection) -> Result<Vec<store::QueuedNotice>, Error> {
+    let mut stmt = conn.prepare(
+        "SELECT id, body, created_at FROM notice WHERE state = 'queued'
+         AND id IN (SELECT CAST(substr(\"ref\", instr(\"ref\", '#') + 1) AS INTEGER) FROM event
+                    WHERE kind = ?1)
+         ORDER BY id",
+    )?;
+    let rows: Vec<(i64, String, String)> = stmt
+        .query_map(params![TOLD], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::new();
+    for (id, body, created_at) in rows {
+        let created_at = created_at
+            .parse()
+            .map_err(|e: jiff::Error| Error::Command(format!("stored time {created_at:?}: {e}")))?;
+        out.push(store::QueuedNotice {
+            id,
+            body,
+            created_at,
+        });
+    }
+    Ok(out)
 }
 
 /// The start of the local day `now` is in, and its date as the reference's key.

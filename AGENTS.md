@@ -111,7 +111,10 @@
   is unknown (no model name, no price for it, a price in another currency than the caps', a
   setting missing) or that would pass a cap does not run: it fails like a failed model call and
   writes a `money_call_refused` event. A cap refusal also queues one notice per cap and period
-  (`money_cap_told` event, ref `day@<date>` or `month@<YYYY-MM>`); the announcer sends it.
+  (`money_cap_told` event, ref `day@<date>#<notice id>` or `month@<YYYY-MM>#<notice id>`);
+  `Bot::money_loop` alone sends it, looking every 30 s, and the announcer's replay at start leaves
+  it out (`store::queued_notices`). A notice Discord refused stays `queued` until the next start's
+  loop.
 - Settings, read at start: `KUREHA_MONEY_CURRENCY`, `KUREHA_MONEY_CAP_DAY`,
   `KUREHA_MONEY_CAP_MONTH` (decimal amounts such as `5.00`, at most 6 decimals), `KUREHA_MODEL_NAME`
   and `KUREHA_MODEL_PRICES` (JSON: model name to `{"currency": "USD", "per_call": "0.02"}`, a price

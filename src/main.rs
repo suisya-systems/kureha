@@ -251,6 +251,9 @@ fn run_bot() -> Result<(), Error> {
                 .announce_loop(Arc::new(bot::MakibaSource), conn, Duration::from_secs(60))
                 .await
         });
+        let money_bot = bot.clone();
+        let money_db = db.clone();
+        let money = tokio::spawn(async move { money_bot.money_loop(money_db).await });
         let backup = tokio::spawn(kureha::backup::daily_loop(
             db,
             events_for_backup,
@@ -261,6 +264,7 @@ fn run_bot() -> Result<(), Error> {
         promises.abort();
         morning.abort();
         notices.abort();
+        money.abort();
         backup.abort();
         result
     });
