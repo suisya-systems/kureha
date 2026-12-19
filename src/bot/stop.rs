@@ -44,7 +44,9 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
     {
         let dms = inner.outbox.take_cancelled_health();
         let mut health = inner.health.lock().unwrap();
-        for dm in dms {
+        // Newest first: each undo puts the source back to before that DM, so a source ends where
+        // it was before the oldest one cancelled.
+        for dm in dms.into_iter().rev() {
             health.set_told(&dm.source, !dm.warning);
         }
     }
