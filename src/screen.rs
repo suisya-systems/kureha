@@ -219,14 +219,24 @@ pub fn read_from_makiba() -> Result<String, Error> {
 /// used. The output is collected under the same deadline, so a descendant that kept the pipe
 /// open cannot hold the caller either.
 pub fn read_command(program: &str, deadline: Duration) -> Result<String, Error> {
-    let mut child = Command::new(program)
-        .args(["screen", "model"])
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
     let end = Instant::now() + deadline;
+    // A binary that is being written or replaced (an upgrade, a test's stand-in) answers
+    // "text file busy" for a moment: try again until the deadline instead of failing the read.
+    let mut child = loop {
+        let spawned = Command::new(program)
+            .args(["screen", "model"])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        match spawned {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => break other?,
+        }
+    };
     let (tx, rx) = mpsc::channel();
     // Not joined: a reader that a leftover descendant keeps blocked must not hold us.
     fn collect<R: Read + Send + 'static>(
