@@ -95,13 +95,14 @@ fn an_open_token_file_a_wrong_interface_and_a_missing_model_program_all_fail() {
             ("KUREHA_MODEL", r#"["no-such-program-kureha"]"#),
         ],
         0o644,
-        r#"{"interface": 3}"#,
+        r#"{"interface": 4}"#,
     );
     let all = text(&out);
     assert!(!out.status.success(), "{all}");
     let fails: Vec<&str> = all.lines().filter(|l| l.starts_with("FAIL")).collect();
     assert_eq!(fails.len(), 3, "{all}");
     assert!(all.contains("no-such-program-kureha"), "{all}");
-    assert!(all.contains("interface 3"), "{all}");
+    assert!(all.contains("interface 4"), "{all}");
+    assert!(all.contains("interfaces 2 and 3"), "{all}");
     assert!(!all.contains(TOKEN), "{all}");
 }
