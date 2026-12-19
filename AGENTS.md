@@ -116,3 +116,15 @@
   `promise-dm@<time>`); a capped return's promise is still `returned`, so the entry is in the
   next morning list. The count is read in the same transaction that queues the notice
   (`store.rs`: `queue_morning`, `return_due`).
+
+## Every row carries its account
+
+- Every table of the database has an `account` column (`tests/schema.rs` holds it). The tables
+  made before kureha#86 got it as `NOT NULL DEFAULT 1`, so their writers, which name no account,
+  write account 1, the one account there is (the `account` table). The tables kureha#86 added
+  (`ACCOUNTS_SQL` in `src/store.rs`: matter, draft, approval, send, kind_stage, track_record,
+  absence, method, about_you, connector_read, handover, money_cap, spend, deleted) have no
+  default: a writer names the account. Nothing reads or writes them yet; a later Issue that needs
+  a table looks there before it adds a migration.
+- Keys such as `gate`'s single row, `present`'s `source_id` and `list_slot`'s `slot` are not yet
+  per account; a second account widens them.
