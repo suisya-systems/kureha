@@ -826,6 +826,16 @@ impl EventLog {
         Ok(ids)
     }
 
+    /// The ids of the entries the last good read of the announcer showed (`present`).
+    pub fn present_ids(&self) -> Result<std::collections::HashSet<i64>, Error> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let ids = conn
+            .prepare("SELECT source_id FROM present")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(ids)
+    }
+
     /// Whether list slot `slot` was already dealt with.
     pub fn slot_done(&self, slot: &str) -> Result<bool, Error> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());

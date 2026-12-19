@@ -117,12 +117,24 @@ impl<D: Discord, M: Model> Bot<D, M> {
             Err(e) => return self.log_morning("read makiba", &e.to_string()),
         };
         let ev = events.clone();
-        let put_off = match tokio::task::spawn_blocking(move || ev.put_off_ids()).await {
-            Ok(Ok(p)) => p,
+        let known = tokio::task::spawn_blocking(move || {
+            Ok::<_, Error>((ev.put_off_ids()?, ev.present_ids()?))
+        })
+        .await;
+        let (mut left_out, present) = match known {
+            Ok(Ok(k)) => k,
             Ok(Err(e)) => return self.log_morning("read the put-off entries", &e.to_string()),
             Err(e) => return self.log_morning("read the put-off entries", &e.to_string()),
         };
-        let listed = morning_message(&view, &put_off);
+        // An entry the announcer has not recorded yet is told at once as new, and is listed from
+        // the next time on: the list's put-off buttons act on recorded observations only.
+        left_out.extend(
+            view.entries
+                .iter()
+                .map(|e| e.id)
+                .filter(|id| !present.contains(id)),
+        );
+        let listed = morning_message(&view, &left_out);
         // The DM is opened before anything is written: when it cannot be, the slot stays open.
         let channel = if listed.is_some() {
             let Some(channel) = self.dm_channel().await else {
