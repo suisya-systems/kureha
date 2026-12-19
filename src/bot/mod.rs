@@ -146,8 +146,9 @@ struct Inner<D, M> {
     /// What this run's stops dropped and could not count in the gate row (always, for a bot
     /// without an event log); the next resume adds it to the row's counts.
     dropped: Mutex<store::Dropped>,
-    /// Whether each source of pending entries can be read, and whether the person was told.
-    health: Mutex<health::Health>,
+    /// Whether each source of pending entries can be read, and whether the person was told. The
+    /// outbox's sender shares it: it alone writes the told mark (`health.rs`).
+    health: Arc<Mutex<health::Health>>,
     /// Where "now" is read for put-offs and their returns.
     clock: Mutex<Arc<dyn Clock>>,
     /// The person's time zone, in which "tomorrow 9:00" is read.
@@ -276,7 +277,14 @@ impl<D: Discord, M: Model> Bot<D, M> {
             }
         }
         let outbox = Arc::new(Outbox::new(children.clone()));
-        outbox::spawn_sender(outbox.clone(), discord.clone(), log.clone(), events.clone());
+        let health = Arc::new(Mutex::new(health::Health::new()));
+        outbox::spawn_sender(
+            outbox.clone(),
+            discord.clone(),
+            log.clone(),
+            events.clone(),
+            health.clone(),
+        );
         Bot {
             inner: Arc::new(Inner {
                 config,
@@ -291,7 +299,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 cap: Mutex::new(daily),
                 gate_op: tokio::sync::Mutex::new(()),
                 dropped: Mutex::new(store::Dropped::default()),
-                health: Mutex::new(health::Health::new()),
+                health,
                 clock: Mutex::new(Arc::new(SystemClock)),
                 zone: Mutex::new(jiff::tz::TimeZone::system()),
                 promise_wake: tokio::sync::Notify::new(),

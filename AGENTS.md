@@ -50,6 +50,10 @@
   line; once the source has been unreadable for `KUREHA_UNREADABLE_MINUTES` (default 10) one DM
   names the error text kureha got, and no DM follows per failed read. When it reads again, one DM
   says how many entries are pending now.
+- Whether the person was told is written in one place: the outbox's sender, once Discord accepted
+  the warning or the recovery. Just before the send it checks the DM is still due, and drops one
+  the source's state has moved past. A DM a stop cancelled, a closed gate refused or Discord
+  refused marks nothing, so it is told again by a later read; stop and resume do not touch it.
 - `makiba screen model` runs under a 30 s deadline (`screen::READ_DEADLINE`). At the deadline the
   child's process group is killed and reaped, and the read fails like any other failed read, so
   a hung makiba is counted as unreadable; a late answer is never used.

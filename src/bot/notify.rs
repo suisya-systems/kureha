@@ -6,7 +6,8 @@
 //! here. Its only buttons put the entries it announces off (kureha#44, `later.rs`), and only a
 //! bot with an event log, which can keep that promise, shows them.
 
-use super::outbox::{HealthDm, Notice};
+use super::health::HealthDm;
+use super::outbox::Notice;
 use super::text::{Text, pending_line, with_why};
 use super::{Bot, Discord, Model, ModelError, Outgoing, later, why};
 use crate::{Error, order, screen, store};
@@ -240,23 +241,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
             source: source.to_string(),
             warning: true,
         };
-        self.queue_health(channel, Outgoing::composed(text.render()), dm);
-    }
-
-    /// Queues a health DM and marks its source, under the health lock held from the check to the
-    /// mark: a stop's undo of a cancelled health DM takes that lock too, so it always comes after
-    /// the mark of the DM it cancels, and never between a check and its mark. Nothing is queued
-    /// when the source is already where the DM would put it (another read got there first), and a
-    /// closed gate leaves the mark as it was, for a later read.
-    fn queue_health(&self, channel: u64, msg: Outgoing, dm: HealthDm) {
-        let mut health = self.inner.health.lock().unwrap();
-        if health.told(&dm.source) == Some(dm.warning) {
-            return;
-        }
-        let (source, told) = (dm.source.clone(), dm.warning);
-        if self.inner.outbox.enqueue_health(channel, msg, dm) {
-            health.set_told(&source, told);
-        }
+        // Queued only: the sender marks the source once Discord takes it (`health.rs`).
+        self.inner
+            .outbox
+            .enqueue_health(channel, Outgoing::composed(text.render()), dm);
     }
 
     /// `source` was read: when the person was told it is unreadable, one DM says how many entries
@@ -279,7 +267,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
             source: source.to_string(),
             warning: false,
         };
-        self.queue_health(channel, Outgoing::composed(text.render()), dm);
+        self.inner
+            .outbox
+            .enqueue_health(channel, Outgoing::composed(text.render()), dm);
     }
 
     /// The person's DM channel, opened once; `None`, logged, when it cannot be opened.
