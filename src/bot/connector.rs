@@ -10,7 +10,6 @@
 //! The writer of the mark is [`told`], called once Discord took the DM.
 
 use crate::Error;
-use crate::store;
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::time::Duration;
@@ -119,8 +118,8 @@ pub fn stale(
             continue;
         }
         let was_told: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM event WHERE kind = ?1 AND \"ref\" = ?2 AND detail = ?3)",
-            params![TOLD, reference(account, &connector), at],
+            "SELECT EXISTS (SELECT 1 FROM event WHERE kind = ?1 AND \"ref\" = ?2 AND detail = ?3 AND account = ?4)",
+            params![TOLD, reference(account, &connector), at, account],
             |r| r.get(0),
         )?;
         if !was_told {
@@ -135,11 +134,15 @@ pub fn stale(
 
 /// The person was told that `stale` is stale: the one write of the told mark.
 pub fn told(conn: &Connection, account: i64, stale: &Stale, now: Timestamp) -> Result<(), Error> {
-    store::append(
-        conn,
-        now,
-        TOLD,
-        &reference(account, &stale.connector),
-        &stale.last_read_at.to_string(),
-    )
+    conn.execute(
+        "INSERT INTO event (at, kind, \"ref\", detail, account) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            now.to_string(),
+            TOLD,
+            reference(account, &stale.connector),
+            stale.last_read_at.to_string(),
+            account
+        ],
+    )?;
+    Ok(())
 }
