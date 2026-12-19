@@ -95,6 +95,14 @@ impl Outbox {
         if self.generation.load(Ordering::SeqCst) != generation {
             return;
         }
+        // The same health DM queued meanwhile has the fresher text: it replaces this one.
+        if item.health.is_some()
+            && queue
+                .iter()
+                .any(|i| i.health.is_some() && i.health == item.health)
+        {
+            return;
+        }
         queue.push_front(item);
         drop(queue);
         self.ready.notify_one();
@@ -516,6 +524,22 @@ mod tests {
         outbox.retry(item, generation);
         assert!(outbox.pop().is_none());
         assert!(outbox.enqueue_health(1, new, health_item("s", false)));
+        assert_eq!(outbox.len(), 1);
+        let (item, _) = outbox.pop().unwrap();
+        assert_eq!(item.msg.text, "5 pending");
+    }
+
+    /// A health DM queued again while the older one is in flight keeps the fresh text when the
+    /// older send fails.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_health_dm_gives_way_to_the_fresher_one_queued_meanwhile() {
+        let outbox = Outbox::new(Arc::new(Children::new()));
+        let old = Outgoing::composed("1 pending".to_string());
+        let new = Outgoing::composed("5 pending".to_string());
+        assert!(outbox.enqueue_health(1, old, health_item("s", false)));
+        let (item, generation) = outbox.pop().unwrap();
+        assert!(outbox.enqueue_health(1, new, health_item("s", false)));
+        outbox.retry(item, generation);
         assert_eq!(outbox.len(), 1);
         let (item, _) = outbox.pop().unwrap();
         assert_eq!(item.msg.text, "5 pending");
