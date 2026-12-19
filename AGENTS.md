@@ -114,7 +114,8 @@
   again; a read or a DM that fails leaves the slot open for the next wake. A list time that
   passed while the bot was down is dealt with at the start, only the latest one of that day.
 - The day's cap of non-urgent notices is `KUREHA_NON_URGENT_CAP` (default 3 a local day). Morning
-  lists and the returns of put-off entries count; new-entry DMs and health DMs do not. A notice
+  lists, the returns of put-off entries and the partner's own notices (`src/bot/notice.rs`, counted
+  from their `notice_queued` events) count; new-entry DMs and health DMs do not. A notice
   that would pass the cap is not queued and is a `capped` event (`morning-list@<slot>` or
   `promise-dm@<time>`); a capped return's promise is still `returned`, so the entry is in the
   next morning list. The count is read in the same transaction that queues the notice

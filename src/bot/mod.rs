@@ -20,6 +20,7 @@ pub mod kind;
 mod later;
 mod model;
 mod morning;
+mod notice;
 mod notify;
 mod outbox;
 mod resume;
@@ -345,6 +346,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
             return tokio::spawn(async {});
         }
         let inner = self.inner.clone();
+        if let Some(task) = notice::press(&inner, &ev) {
+            return task;
+        }
         match ev {
             Incoming::Message { channel, text, .. } if is_stop_word(&text) => {
                 tokio::spawn(stop::run(inner, stop::Origin::Channel(channel)))
