@@ -51,6 +51,10 @@ const TABLE: &[Entry] = &[
         "stop_gate_unsaved",
         "ゲートを閉じたことを記録できませんでした。kureha を再起動すると、ゲートが開いた状態で始まることがあります。",
     ),
+    e(
+        "stop_count_unsaved",
+        "停止で取り消したものの数を記録できませんでした。kureha を再起動してから再開すると、その返信の数は少なく出ることがあります。",
+    ),
     e("already_open", "ゲートはすでに開いています。"),
     e(
         "resumed",
@@ -205,6 +209,9 @@ pub enum Text {
     },
     /// Sent after the stop reply when the closed gate could not be written down.
     StopGateUnsaved,
+    /// Sent after the stop reply when the closed gate was written down but the counts of what
+    /// the stop dropped were not.
+    StopCountUnsaved,
     /// The reply to a resume word at an open gate.
     AlreadyOpen,
     /// The reply when a resume word opened the gate: what the stops had dropped.
@@ -272,6 +279,7 @@ impl Text {
             Text::StoppedLeft { .. } => "stopped_left",
             Text::StopDropUnsaved { .. } => "stop_drop_unsaved",
             Text::StopGateUnsaved => "stop_gate_unsaved",
+            Text::StopCountUnsaved => "stop_count_unsaved",
             Text::AlreadyOpen => "already_open",
             Text::Resumed { .. } => "resumed",
             Text::ResumeFailed => "resume_failed",

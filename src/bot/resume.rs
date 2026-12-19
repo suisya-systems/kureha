@@ -24,8 +24,6 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: 
             Ok(stored) => {
                 // What this run's stops could not write to the gate row is added here.
                 let kept = std::mem::take(&mut *inner.dropped.lock().unwrap());
-                // A health warning the stop cancelled was never sent: forget that it was told.
-                inner.health.lock().unwrap().forget_told();
                 inner.children.set_open(true);
                 Text::Resumed {
                     sends: stored.sends + kept.sends,

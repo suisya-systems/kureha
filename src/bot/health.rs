@@ -59,15 +59,6 @@ impl Health {
         e.told
     }
 
-    /// Forgets, for every source, that the person was told it is unreadable: a resume calls it,
-    /// since the stop before it may have cancelled that DM before it was sent. A source still
-    /// unreadable is told again; a recovery is told only after a new warning.
-    pub(super) fn forget_told(&mut self) {
-        for e in self.sources.values_mut() {
-            e.told = false;
-        }
-    }
-
     /// Records whether the person has been told `source` is unreadable.
     pub(super) fn set_told(&mut self, source: &str, told: bool) {
         if let Some(e) = self.sources.get_mut(source) {

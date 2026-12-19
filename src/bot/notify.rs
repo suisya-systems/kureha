@@ -5,7 +5,7 @@
 //! `makiba answer` in the person's own shell. kureha only reads makiba's screen; nothing is
 //! answered or approved from here.
 
-use super::outbox::Notice;
+use super::outbox::{HealthDm, Notice};
 use super::text::{Text, pending_line, with_why};
 use super::{Bot, Discord, Model, ModelError, Outgoing, why};
 use crate::{Error, order, screen, store};
@@ -221,13 +221,20 @@ impl<D: Discord, M: Model> Bot<D, M> {
             minutes: limit.as_secs().div_ceil(60),
             error: excerpt(&error.to_string()),
         };
-        // Told only once the send is queued; a closed gate leaves it for the next failed read.
-        if self
+        // Marked told before it is queued and unmarked when the gate refuses it, so a closed gate
+        // leaves it for the next failed read; a stop that cancels it unsent unmarks it after this
+        // (`stop::forget_cancelled_health`), never before.
+        self.inner.health.lock().unwrap().set_told(source, true);
+        let dm = HealthDm {
+            source: source.to_string(),
+            warning: true,
+        };
+        if !self
             .inner
             .outbox
-            .enqueue(channel, Outgoing::composed(text.render()))
+            .enqueue_health(channel, Outgoing::composed(text.render()), dm)
         {
-            self.inner.health.lock().unwrap().set_told(source, true);
+            self.inner.health.lock().unwrap().set_told(source, false);
         }
     }
 
@@ -247,12 +254,19 @@ impl<D: Discord, M: Model> Bot<D, M> {
             return;
         };
         let text = Text::SourceRecovered { pending };
-        if self
+        // As for the warning: unmarked before it is queued, marked again when the gate refuses
+        // it or a stop cancels it unsent, so the person is still told it is back.
+        self.inner.health.lock().unwrap().set_told(source, false);
+        let dm = HealthDm {
+            source: source.to_string(),
+            warning: false,
+        };
+        if !self
             .inner
             .outbox
-            .enqueue(channel, Outgoing::composed(text.render()))
+            .enqueue_health(channel, Outgoing::composed(text.render()), dm)
         {
-            self.inner.health.lock().unwrap().set_told(source, false);
+            self.inner.health.lock().unwrap().set_told(source, true);
         }
     }
 

@@ -38,6 +38,16 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
         Vec::new()
     };
     let (cancelled, notices) = inner.outbox.cancel_all_notices();
+    // A health DM (kureha#42) cancelled unsent was never read: its source goes back to what the
+    // person last read, so that, after a resume, the warning or the recovery is told again.
+    // Done under the lock, before a resume can reopen the gate.
+    {
+        let dms = inner.outbox.take_cancelled_health();
+        let mut health = inner.health.lock().unwrap();
+        for dm in dms {
+            health.set_told(&dm.source, !dm.warning);
+        }
+    }
     for work in inner.work.lock().unwrap().drain(..) {
         work.abort();
     }
@@ -107,6 +117,9 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
         }
         _ => false,
     };
+    // The person is told when the gate row was written but its counts were not: a restart would
+    // lose them, and the resume reply would then count too few.
+    let count_unsaved = inner.events.is_some() && !gate_unsaved && !counted;
     if !counted {
         let mut d = inner.dropped.lock().unwrap();
         d.sends += dropped.sends;
@@ -128,6 +141,9 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
     }
     if gate_unsaved {
         replies.push(Text::StopGateUnsaved);
+    }
+    if count_unsaved {
+        replies.push(Text::StopCountUnsaved);
     }
     for text in replies {
         let msg = Outgoing::fixed(text);
