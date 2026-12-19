@@ -1,0 +1,59 @@
+# kureha
+
+kureha is a resident program that reads [makiba](https://github.com/suisya-systems)'s pending
+decisions through `makiba screen model` and talks to one person about them in a Discord DM.
+
+## What it does today
+
+- Records each pending entry it sees in its own SQLite file (`kureha`, `kureha order`,
+  `kureha events`).
+- `kureha bot` answers the person's DM only: it sends the pending list (with a one-line "why now"
+  from a model you configure), tells the person once when makiba cannot be read for 10 minutes
+  and once when it can be read again, and refuses model calls beyond a daily cap.
+- Stops everything at once, without asking the model, on a stop word or the stop button.
+
+## Install
+
+```sh
+cargo install --path .
+kureha service install
+systemctl --user daemon-reload
+systemctl --user enable --now kureha.service
+```
+
+`kureha service install` writes `$XDG_CONFIG_HOME/systemd/user/kureha.service` (default
+`~/.config/systemd/user/`). It runs this executable's `bot` with `Restart=on-failure` and reads
+the settings file below. It prints the two `systemctl --user` lines and does not run them. On a
+host without systemd it says so and exits non-zero. `kureha service uninstall` removes the unit.
+
+## The settings file
+
+`$XDG_CONFIG_HOME/kureha/env` (default `~/.config/kureha/env`), one `NAME=value` per line:
+
+```
+KUREHA_PERSON_ID=<your Discord user id>
+KUREHA_MODEL=["your-model-command","arg"]
+PATH=/home/you/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+```
+
+Set `PATH` to absolute directories that hold `makiba` and your model command: a systemd user
+service does not inherit your shell's `PATH`, and `kureha doctor` run in a shell would not show
+the difference.
+
+Optional: `KUREHA_DAILY_CAP` (model calls a day, default 200), `KUREHA_UNREADABLE_MINUTES`
+(default 10), `KUREHA_DB`. The Discord bot token is not in this file: put it alone in
+`$XDG_CONFIG_HOME/kureha/discord-token`, readable by you only (`chmod 600`), or name another file
+with `KUREHA_DISCORD_TOKEN_FILE`.
+
+## doctor
+
+`kureha doctor` checks, in one run, everything the bot needs to start (person id, model command,
+token file, makiba on `PATH`, database), one line per check, and exits non-zero if any failed. It
+never prints the token and never calls Discord.
+
+## Stop and resume
+
+Send the DM `stop`, `停止`, `止めて` or `ストップ` (the whole message), or press the stop button.
+kureha kills every running model call and answers no more model work. To open it again, send the
+whole message `resume` (any case) or `再開`. A restart does not resume it: a stopped kureha stays
+stopped across `systemctl --user restart kureha.service`.
