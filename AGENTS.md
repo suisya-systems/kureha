@@ -1,5 +1,11 @@
 # kureha
 
+## The design concept
+
+- Read `docs/design-concept.md` before a design, or a review, of anything beyond the current phase.
+  It is the target kureha is meant to reach, not a description of what is built. Check a proposal
+  against it first: it may already hold what the proposal adds.
+
 ## What kureha reads from makiba
 
 - kureha reads makiba only through `makiba screen model`, never makiba's database or files.
