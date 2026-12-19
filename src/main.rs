@@ -234,6 +234,13 @@ fn run_bot() -> Result<(), Error> {
         let lister = bot.clone();
         let morning =
             tokio::spawn(async move { lister.morning_loop(Arc::new(bot::MakibaSource)).await });
+        let noticer = bot.clone();
+        let notice_db = db.clone();
+        let notices = tokio::spawn(async move {
+            noticer
+                .notice_loop(Arc::new(bot::MakibaSource), notice_db)
+                .await
+        });
         let announcer = bot.clone();
         let announce = tokio::spawn(async move {
             announcer
@@ -249,6 +256,7 @@ fn run_bot() -> Result<(), Error> {
         announce.abort();
         promises.abort();
         morning.abort();
+        notices.abort();
         backup.abort();
         result
     });
