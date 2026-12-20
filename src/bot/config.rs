@@ -220,6 +220,52 @@ pub fn non_urgent_cap() -> Result<u32, Error> {
 /// `KUREHA_MODEL_API_HOSTS` is not set.
 pub const DEFAULT_API_HOSTS: &str = "api.anthropic.com";
 
+/// The lines a name of `KUREHA_MODEL_ENV` gets when it does not read as a variable name, or is
+/// one kureha sets for the child itself, in the person's language (Japanese).
+const BAD_MODEL_ENV: &str = "KUREHA_MODEL_ENV の「{name}」は環境変数の名前として読めません（英数字と _ だけの名前を、カンマで区切って書いてください）";
+const OWN_MODEL_ENV: &str = "KUREHA_MODEL_ENV の「{name}」は、kureha がモデルの子プロセスのために決める変数なので渡せません";
+
+/// The variables kureha sets for a model child itself (kureha#155, kureha#160).
+pub const MODEL_OWN_ENV: [&str; 6] = [
+    "HOME",
+    "TMPDIR",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+];
+
+/// The variables the bot passes from its own environment to each model child besides `PATH`,
+/// `HOME` and `LANG` (kureha#160: the child's `HOME` is fresh, so a CLI's credential comes this
+/// way, e.g. `CLAUDE_CODE_OAUTH_TOKEN`), from `KUREHA_MODEL_ENV`; unset, none.
+pub fn model_env() -> Result<Vec<String>, Error> {
+    match var("KUREHA_MODEL_ENV") {
+        None => Ok(Vec::new()),
+        Some(raw) => parse_model_env(&raw.to_string_lossy()),
+    }
+}
+
+/// Reads a comma-separated list of variable names (letters, digits and `_`, not starting with
+/// a digit); empty parts are skipped. A name that does not read, or one of
+/// [`MODEL_OWN_ENV`], refuses the whole list, naming it.
+pub fn parse_model_env(raw: &str) -> Result<Vec<String>, Error> {
+    let mut names = Vec::new();
+    for name in raw.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        let reads = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !name.starts_with(|c: char| c.is_ascii_digit());
+        if !reads {
+            return Err(Error::Config(BAD_MODEL_ENV.replace("{name}", name)));
+        }
+        if MODEL_OWN_ENV.contains(&name) {
+            return Err(Error::Config(OWN_MODEL_ENV.replace("{name}", name)));
+        }
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    Ok(names)
+}
+
 /// The line a host name of `KUREHA_MODEL_API_HOSTS` that does not read gets, in the person's
 /// language (Japanese). `{host}` is the name as given.
 const BAD_API_HOST: &str = "KUREHA_MODEL_API_HOSTS の「{host}」はホスト名として読めません（英数字、ハイフン、ドットだけのホスト名を、カンマで区切って書いてください）";

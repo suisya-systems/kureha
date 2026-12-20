@@ -40,6 +40,18 @@ Set `PATH` to absolute directories that hold `makiba` and your model command: a 
 service does not inherit your shell's `PATH`, and `kureha doctor` run in a shell would not show
 the difference.
 
+The model child runs with a fresh, empty `HOME` of its own (the only place it may write), so it
+does not see your own sign-in of the model CLI. Pass its credential by name: for `claude -p`, run
+`claude setup-token` once in your own shell and add
+
+```
+CLAUDE_CODE_OAUTH_TOKEN=<the token it printed>
+KUREHA_MODEL_ENV=CLAUDE_CODE_OAUTH_TOKEN
+```
+
+(or `ANTHROPIC_API_KEY=...` and `KUREHA_MODEL_ENV=ANTHROPIC_API_KEY`). `KUREHA_MODEL_ENV` names,
+separated by commas, the variables passed to the model child besides `PATH` and `LANG`.
+
 Optional: `KUREHA_DAILY_CAP` (model calls a day, default 200), `KUREHA_UNREADABLE_MINUTES`
 (default 10), `KUREHA_LIST_TIMES` (morning list times, `HH:MM` separated by commas, default
 `09:00`), `KUREHA_NON_URGENT_CAP` (morning lists and returns a day, default 3), `KUREHA_DB`. The Discord bot token is not in this file: put it alone in

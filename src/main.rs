@@ -34,7 +34,9 @@
 //! `KUREHA_MODEL` (a JSON array; the bot does not start unless it turns the CLI's tools off),
 //! `KUREHA_MODEL_NO_TOOLS` (program names, separated by commas, that the person declares as models without
 //! tools of their own; never for `claude`), `KUREHA_MODEL_API_HOSTS` (the hosts the model child may
-//! reach, through the bot's relay only, separated by commas; default `api.anthropic.com`) and the token file
+//! reach, through the bot's relay only, separated by commas; default `api.anthropic.com`),
+//! `KUREHA_MODEL_ENV` (variables passed to the model child, separated by commas, such as its
+//! CLI's credential: the child's `HOME` is a fresh folder of its own) and the token file
 //! (`KUREHA_DISCORD_TOKEN_FILE`, else `$XDG_CONFIG_HOME/kureha/discord-token`, which must be
 //! readable by its owner alone). The executor that writes a draft for a matter (`bot::draft`) is not called by the bot yet.
 //! After each timer read of the mail the bot asks the model which new threads need a reply and
@@ -213,6 +215,7 @@ fn run_bot() -> Result<(), Error> {
     }
     let person = bot::config::person_id()?;
     let api_hosts = bot::config::model_api_hosts()?;
+    let model_env = bot::config::model_env()?;
     let token = bot::config::read_token(&bot::config::token_path()?)?;
     let daily_cap = bot::config::daily_cap()?;
     let unreadable_limit = bot::config::unreadable_limit()?;
@@ -246,7 +249,8 @@ fn run_bot() -> Result<(), Error> {
             discord,
             bot::money::Priced::from_env(
                 ChildModel::isolated(argv, bot::isolate::Isolation::for_bot()?)
-                    .with_bound(bot::netns::Bound::for_bot(api_hosts.clone())?),
+                    .with_bound(bot::netns::Bound::for_bot(api_hosts.clone())?)
+                    .with_env(model_env),
                 &db,
             )?,
             Arc::new(StderrLog),

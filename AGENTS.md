@@ -182,8 +182,37 @@
   a Japanese line naming the step. `tests/egress.rs` runs the bound for real, so CI lifts
   Ubuntu's AppArmor hold on user namespaces; those tests fail where namespaces are missing.
 - Not bounded: inside the TLS tunnel the child can make any request to the API host (another
-  account's key, the provider's server-side web tools), and Landlock lets it write files other
-  programs may run later. Both need a child with its own tools on.
+  account's key, the provider's server-side web tools). That needs a child with its own tools
+  on. Writing files other programs may run later is closed by kureha#160 (below).
+
+## What the model child may write (kureha#160)
+
+- A model child writes, makes, removes or renames only beneath its own fresh working folder,
+  and writes `/dev/null`; it reads everything but the protected files, as before
+  (`src/bot/isolate.rs`). Two Landlock layers, which the kernel intersects: the base layer, built
+  once at start (reading on the complement of the protected files, every right beneath the
+  isolation's work root `<temp>/kureha-isolated-<pid>-<k>`, writing `/dev/null`), and a layer
+  built at each spawn (the writing rights beneath the child's own folder `<root>/<n>` and on
+  `/dev/null` alone). A child cannot write another running child's folder.
+- The working folder is also the child's `HOME` and `TMPDIR`, so a model CLI's own state
+  (`~/.claude/`, `~/.claude.json`, caches, its temp root) lands there and is removed with the
+  folder when the child ends. Nothing a child writes is read by a later process.
+- With a fresh `HOME` the CLI has no sign-in: `KUREHA_MODEL_ENV` (names separated by commas)
+  passes variables from the bot's environment, such as `CLAUDE_CODE_OAUTH_TOKEN` from
+  `claude setup-token`. A name that is not a variable name, or one kureha sets for the child
+  (`HOME`, `TMPDIR`, the proxy variables; `config::MODEL_OWN_ENV`), stops the bot with a
+  Japanese line.
+- At start a throwaway child under both layers must fail to open each protected file, fail to
+  make an entry in a sibling folder of the root and outside the root, and make one in its own
+  folder; otherwise the bot does not start, with a Japanese line naming what failed.
+- Measured on Claude Code 2.1.353 (2026-12-21, on the person's host, outside any sandbox, with
+  `HOME` and `TMPDIR` a fresh folder and `CLAUDE_CODE_OAUTH_TOKEN` passed): `claude -p --tools ""
+  --strict-mcp-config` answered and wrote `.claude.json`, `.claude/...` and its temp entries
+  (`cc-socks`, `claude-<uid>`) inside that folder. One write outside it could not be
+  attributed to that run (`~/.claude/plugins/store/cc-plugin-diff_builtin-*.json`; the
+  person's own running Claude Code may have made it). Under the layers such a write is refused
+  and the model call fails; it never widens the bound. Not measured under the layers
+  themselves in CI (no credential there).
 - The hosts a `claude -p` signed in by subscription needs to renew its sign-in were not
   measured; the DM above names one at its first refusal.
 - If `KUREHA_MODEL` leaves the child's own tools on (for `claude -p`: web fetch, web search, a
