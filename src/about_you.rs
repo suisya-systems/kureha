@@ -38,6 +38,10 @@ const ACCOUNT: i64 = 1;
 /// The longest body a proposal may have, in characters.
 const BODY_MAX: usize = 500;
 
+/// The longest request head, and the longest form body, the page reads.
+const HEAD_BYTES_MAX: usize = 8192;
+const BODY_BYTES_MAX: usize = 8192;
+
 // The page's fixed texts.
 const TITLE: &str = "あなたについて";
 const NONE: &str = "確認待ちの項目はありません。";
@@ -229,6 +233,12 @@ impl Tokens {
         n
     }
 
+    /// Drops every nonce drawn. A deleted row's id may be given to a later row, so no form drawn
+    /// before a deletion may act afterwards; the receipt draws fresh ones.
+    fn forget_nonces(&self) {
+        self.nonces.lock().unwrap().clear();
+    }
+
     /// Spends a nonce; true only when it was drawn for this `action` on `id`. A wrong pair
     /// spends nothing.
     fn spend(&self, nonce: &str, action: &str, id: i64) -> bool {
@@ -392,6 +402,9 @@ pub fn respond(
                 "correct" => CORRECTED_TEXT,
                 _ => DELETED_TEXT,
             };
+            if action == "delete" && matches!(done, Ok(true)) {
+                tokens.forget_nonces();
+            }
             match done {
                 // The receipt carries the rest of the list with fresh nonces, so the next row
                 // can be dealt with without a second link.
@@ -489,7 +502,10 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
 ) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
-    // Read the head, then as much body as it announces (at most 4 KiB).
+    // Read the head, then the whole body it announces. A body over `BODY_BYTES_MAX` (a corrected
+    // row of `BODY_MAX` Japanese characters is 4500 bytes once form-encoded) or a request that
+    // ends before its announced length is refused whole, so nothing is ever acted on cut short.
+    let mut complete = false;
     loop {
         if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
@@ -497,19 +513,27 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
                 .lines()
                 .find_map(|l| l.strip_prefix("content-length:"))
                 .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(0)
-                .min(4096);
+                .unwrap_or(0);
+            if want > BODY_BYTES_MAX {
+                break;
+            }
             if buf.len() >= end + 4 + want {
+                complete = true;
                 break;
             }
         }
-        if buf.len() >= 8192 {
+        if buf.len() >= HEAD_BYTES_MAX + BODY_BYTES_MAX {
             break;
         }
         match stream.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
+    }
+    if !complete {
+        let _ = stream.write_all(&to_bytes(&text(400, BAD_REQUEST))).await;
+        let _ = stream.shutdown().await;
+        return;
     }
     let request = String::from_utf8_lossy(&buf);
     let response = respond(db, tokens, loopback, &request, Timestamp::now(), zone);
