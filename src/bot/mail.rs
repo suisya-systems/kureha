@@ -14,8 +14,10 @@
 //! worked out without the body, which expires: `thread` (the first id of `References`, else the
 //! `In-Reply-To` id, else the message's own `Message-ID`; no angle brackets, lower case), `from`
 //! (the first `From` address, lower case), `date` (the `Date` header as RFC 3339 UTC) and
-//! `message_id`. A key the message does not give is left out. A row stored before this, with
-//! `detail` `{}`, is filled when its message is read again; nothing else of the row changes.
+//! `message_id`, and (kureha#134) `subject` (encoded words decoded, at most 200 characters; left
+//! out when the message gives none or its charset is not UTF-8, US-ASCII or ISO-8859-1). A key the
+//! message does not give is left out. A row stored before this, with `detail` `{}` or without
+//! `subject`, is filled when its message is read again; nothing else of the row changes.
 
 use crate::Error;
 use crate::bot::connector;
@@ -85,6 +87,115 @@ fn first_address(value: &str) -> Option<String> {
     (address.contains('@') && !address.contains(char::is_whitespace)).then_some(address)
 }
 
+/// The longest subject kept, in characters.
+const SUBJECT_LIMIT: usize = 200;
+
+fn base64_value(c: u8) -> Option<u8> {
+    match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in text.bytes().filter(|c| *c != b'=') {
+        acc = (acc << 6) | u32::from(base64_value(c)?);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+fn q_decode(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'_' => out.push(b' '),
+            b'=' => {
+                let hex = text.get(i + 1..i + 3)?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 2;
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// One encoded word (`=?charset?B|Q?text?=`) as text; `None` when it is not one, or its charset
+/// is not UTF-8, US-ASCII or ISO-8859-1.
+fn decode_word(word: &str) -> Option<String> {
+    let inner = word.strip_prefix("=?")?.strip_suffix("?=")?;
+    let mut parts = inner.split('?');
+    let (charset, encoding, text) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let charset = charset.split('*').next()?.to_lowercase();
+    let bytes = match encoding {
+        "B" | "b" => base64_decode(text)?,
+        "Q" | "q" => q_decode(text)?,
+        _ => return None,
+    };
+    match charset.as_str() {
+        "utf-8" | "us-ascii" => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        "iso-8859-1" | "latin1" => Some(bytes.iter().map(|b| char::from(*b)).collect()),
+        _ => None,
+    }
+}
+
+/// A `Subject` value as text: encoded words decoded (blanks between two of them dropped), control
+/// characters made blanks, cut to [`SUBJECT_LIMIT`] characters. `None` when empty or when an
+/// encoded word cannot be decoded (the raw word is not shown).
+fn decode_subject(value: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut after_word = false;
+    let mut rest = value;
+    while !rest.is_empty() {
+        let blank = rest.len() - rest.trim_start().len();
+        let (space, tail) = rest.split_at(blank);
+        let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        let (word, next) = tail.split_at(end);
+        rest = next;
+        if word.is_empty() {
+            out.push_str(space);
+            continue;
+        }
+        if word.starts_with("=?") && word.ends_with("?=") && word.len() >= 6 {
+            let decoded = decode_word(word)?;
+            if !after_word {
+                out.push_str(space);
+            }
+            out.push_str(&decoded);
+            after_word = true;
+        } else {
+            out.push_str(space);
+            out.push_str(word);
+            after_word = false;
+        }
+    }
+    let text: String = out
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(SUBJECT_LIMIT)
+        .collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
 /// What the header block of a message says, as the `detail` of its row (see the module text).
 pub fn detail_of(bytes: &[u8]) -> serde_json::Value {
     let text = String::from_utf8_lossy(bytes);
@@ -119,8 +230,10 @@ pub fn detail_of(bytes: &[u8]) -> serde_json::Value {
     let date = get("date")
         .and_then(|d| jiff::fmt::rfc2822::parse(d).ok())
         .map(|z| z.timestamp().to_string());
+    let subject = get("subject").and_then(decode_subject);
     let mut out = serde_json::Map::new();
     for (key, value) in [
+        ("subject", subject),
         ("thread", thread),
         ("from", from),
         ("date", date),
@@ -131,6 +244,14 @@ pub fn detail_of(bytes: &[u8]) -> serde_json::Value {
         }
     }
     serde_json::Value::Object(out)
+}
+
+fn detail_subject(detail: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(detail)
+        .ok()?
+        .get("subject")?
+        .as_str()
+        .map(str::to_string)
 }
 
 /// The folder from [`SETTING`]; `None` when the person set none.
@@ -249,6 +370,15 @@ pub fn read(conn: &Connection, account: i64, dir: &Path, now: Timestamp) -> Resu
                        AND detail = '{}'",
                     params![account, SOURCE, source_ref, version, detail],
                 )?;
+                // A row stored before `subject` was written gets that key alone.
+                if let Some(subject) = detail_subject(&detail) {
+                    report.filled += tx.execute(
+                        "UPDATE source_observation SET detail = json_set(detail, '$.subject', ?5)
+                         WHERE account = ?1 AND source = ?2 AND source_ref = ?3 AND version = ?4
+                           AND json_extract(detail, '$.subject') IS NULL",
+                        params![account, SOURCE, source_ref, version, subject],
+                    )?;
+                }
             }
         }
     }
