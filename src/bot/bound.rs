@@ -17,12 +17,30 @@ pub fn bounded(text: String) -> String {
     }
     // Room for the mark, and for a closing code fence when the cut lands inside one.
     let mut cut: String = text.chars().take(MESSAGE_LIMIT - 5).collect();
-    if cut.matches("```").count() % 2 == 1 {
+    if open_fence(&cut) {
         cut.push_str("…\n```");
     } else {
         cut.push('…');
     }
     cut
+}
+
+/// Whether `text` ends inside a code fence: counts the fence delimiters (three backticks) that
+/// are not escaped by a backslash, left to right.
+fn open_fence(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let (mut i, mut open) = (0, false);
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            '`' if chars[i..].starts_with(&['`', '`', '`']) => {
+                open = !open;
+                i += 3;
+            }
+            _ => i += 1,
+        }
+    }
+    open
 }
 
 fn fit(msg: Outgoing) -> Outgoing {
@@ -90,6 +108,17 @@ mod tests {
         assert!(cut.chars().count() <= MESSAGE_LIMIT);
         assert!(cut.ends_with("…\n```"));
         assert_eq!(cut.matches("```").count() % 2, 0);
+    }
+
+    #[test]
+    fn an_escaped_fence_delimiter_opens_nothing() {
+        assert!(!open_fence("a \\``` b"));
+        assert!(open_fence("a \\``` b ```\ncode"));
+        assert!(!open_fence("```\ncode\n``` done"));
+        let text = format!("\\``` ```\n{}", "x".repeat(3000));
+        let cut = bounded(text);
+        assert!(cut.chars().count() <= MESSAGE_LIMIT);
+        assert!(cut.ends_with("…\n```"));
     }
 
     #[test]
