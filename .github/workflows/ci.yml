@@ -59,6 +59,15 @@ jobs:
         if: hashFiles('Cargo.toml') != ''
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      # The model child's network bound (kureha#155) needs unprivileged user namespaces, which
+      # Ubuntu's AppArmor holds back by default; tests/egress.rs runs the bound for real.
+      - name: Allow unprivileged user namespaces
+        if: hashFiles('Cargo.toml') != ''
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
       - name: Test
         if: hashFiles('Cargo.toml') != ''
         run: cargo test --locked
