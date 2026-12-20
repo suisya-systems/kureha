@@ -187,12 +187,30 @@ fn parts(detail: &str) -> Option<(String, String, Timestamp)> {
     Some((text("thread")?, text("from")?, date))
 }
 
-/// The threads that have an open `needs_reply` matter, by the thread of the row it names, with
-/// the matter's id and that row's id.
-fn open_by_thread(conn: &Connection, account: i64) -> Result<HashMap<String, (i64, i64)>, Error> {
+/// An open `needs_reply` matter, read through the one rule: the message the matter names is taken
+/// at its latest version, and a matter whose message has no thread, sender or valid date there
+/// takes no part.
+struct OpenRow {
+    matter: i64,
+    /// The id of the latest version of the message the matter names.
+    row: i64,
+    /// That version's `detail`.
+    detail: serde_json::Value,
+    thread: String,
+    from: String,
+    date: Timestamp,
+}
+
+/// The open `needs_reply` matters of `account`, each with the latest version of its message.
+fn open_rows(conn: &Connection, account: i64) -> Result<Vec<OpenRow>, Error> {
     let mut stmt = conn.prepare(
-        "SELECT m.id, s.id, json_extract(s.detail, '$.thread')
-         FROM matter m JOIN source_observation s ON s.id = m.source_observation_id
+        "SELECT m.id, l.id, l.detail
+         FROM matter m
+         JOIN source_observation s ON s.id = m.source_observation_id
+         JOIN source_observation l
+           ON l.id = (SELECT max(o.id) FROM source_observation o
+                      WHERE o.account = s.account AND o.source = s.source
+                        AND o.source_ref = s.source_ref)
          WHERE m.account = ?1 AND m.kind = ?2 AND m.state = 'open'",
     )?;
     let rows = stmt
@@ -200,13 +218,31 @@ fn open_by_thread(conn: &Connection, account: i64) -> Result<HashMap<String, (i6
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, i64>(1)?,
-                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(2)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows
         .into_iter()
-        .filter_map(|(m, row, thread)| thread.map(|t| (t, (m, row))))
+        .filter_map(|(matter, row, detail)| {
+            let (thread, from, date) = parts(&detail)?;
+            Some(OpenRow {
+                matter,
+                row,
+                detail: serde_json::from_str(&detail).ok()?,
+                thread,
+                from,
+                date,
+            })
+        })
+        .collect())
+}
+
+/// The threads that have an open `needs_reply` matter, with the matter's id.
+fn open_by_thread(conn: &Connection, account: i64) -> Result<HashMap<String, i64>, Error> {
+    Ok(open_rows(conn, account)?
+        .into_iter()
+        .map(|o| (o.thread, o.matter))
         .collect())
 }
 
@@ -224,25 +260,15 @@ pub fn close_answered(
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let threads = threads(&tx, account, self_addrs)?;
     let mut closed = 0;
-    let mut stmt = tx.prepare(
-        "SELECT m.id, s.detail, s.id
-         FROM matter m JOIN source_observation s ON s.id = m.source_observation_id
-         WHERE m.account = ?1 AND m.kind = ?2 AND m.state = 'open'",
-    )?;
-    let open = stmt
-        .query_map(params![account, KIND], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
-    for (matter, detail, row) in open {
-        let Some((thread, from, date)) = parts(&detail) else {
-            continue;
-        };
+    for open in open_rows(&tx, account)? {
+        let OpenRow {
+            matter,
+            row,
+            thread,
+            from,
+            date,
+            ..
+        } = open;
         let named = (date, u8::from(!self_addrs.contains(&from)), row);
         let answered = threads
             .get(&thread)
@@ -539,30 +565,21 @@ pub struct Open {
     pub date: Option<Timestamp>,
 }
 
-/// The open `needs_reply` matters of `account`, newest first.
+/// The open `needs_reply` matters of `account`, newest first, each from the latest version of the
+/// message it names; one whose latest version has no thread, sender or valid date is left out.
 pub fn open_matters(conn: &Connection, account: i64) -> Result<Vec<Open>, Error> {
-    let mut stmt = conn.prepare(
-        "SELECT m.id, s.detail
-         FROM matter m JOIN source_observation s ON s.id = m.source_observation_id
-         WHERE m.account = ?1 AND m.kind = ?2 AND m.state = 'open'",
-    )?;
-    let rows = stmt
-        .query_map(params![account, KIND], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut out: Vec<Open> = rows
+    let mut out: Vec<Open> = open_rows(conn, account)?
         .into_iter()
-        .map(|(matter, detail)| {
-            let d: serde_json::Value = serde_json::from_str(&detail).unwrap_or_default();
-            let text = |k: &str| d.get(k).and_then(|v| v.as_str()).map(str::to_string);
-            Open {
-                matter,
-                thread: text("thread").unwrap_or_default(),
-                subject: text("subject").as_deref().and_then(plain_subject),
-                from: text("from"),
-                date: text("date").and_then(|t| t.parse().ok()),
-            }
+        .map(|o| Open {
+            matter: o.matter,
+            subject: o
+                .detail
+                .get("subject")
+                .and_then(|v| v.as_str())
+                .and_then(plain_subject),
+            thread: o.thread,
+            from: Some(o.from),
+            date: Some(o.date),
         })
         .collect();
     out.sort_by(|a, b| b.date.cmp(&a.date).then(b.matter.cmp(&a.matter)));
@@ -652,5 +669,107 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 .log
                 .line(&format!("could not judge the new mail: {e}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(name: &str) -> Connection {
+        let path = std::env::temp_dir().join(format!("kureha-needs-reply-{name}.db"));
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        store::open(&path).unwrap()
+    }
+
+    fn put(
+        c: &Connection,
+        source_ref: &str,
+        version: &str,
+        detail: serde_json::Value,
+        body: &str,
+    ) -> i64 {
+        c.execute(
+            "INSERT INTO source_observation
+                 (account, source, source_ref, version, body, detail, observed_at)
+             VALUES (1, 'mail', ?1, ?2, ?3, ?4, '2026-12-19T09:00:00Z')",
+            params![source_ref, version, body, detail.to_string()],
+        )
+        .unwrap();
+        c.last_insert_rowid()
+    }
+
+    fn open_matter(c: &Connection, row: i64) {
+        c.execute(
+            "INSERT INTO matter (account, kind, summary, source_observation_id, state, written_by,
+                                 created_at)
+             VALUES (1, 'needs_reply', 's', ?1, 'open', 'ai', '2026-12-19T10:00:00Z')",
+            [row],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_list_reads_the_latest_version_of_the_named_message() {
+        let c = record("latest");
+        let first = put(
+            &c,
+            "m1",
+            "v1",
+            serde_json::json!({"thread": "t", "from": "bob@example.com",
+                               "date": "2026-12-19T09:00:00Z", "subject": "Old subject"}),
+            "x",
+        );
+        open_matter(&c, first);
+        put(
+            &c,
+            "m1",
+            "v2",
+            serde_json::json!({"thread": "t", "from": "bob@example.com",
+                               "date": "2026-12-19T09:00:00Z", "subject": "New subject"}),
+            "y",
+        );
+        let open = open_matters(&c, 1).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].subject.as_deref(), Some("New subject"));
+        // A latest version without a sender takes no part, so the list leaves it out.
+        put(
+            &c,
+            "m1",
+            "v3",
+            serde_json::json!({"thread": "t", "date": "2026-12-19T09:00:00Z"}),
+            "z",
+        );
+        assert!(open_matters(&c, 1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_fixed_bounds_hold() {
+        let long = format!("From: a@example.com\n\n{}", "あ".repeat(TEXT_CHARS + 10));
+        assert_eq!(text_of(&long).chars().count(), TEXT_CHARS);
+        let c = record("bounds");
+        for n in 1..=7 {
+            put(
+                &c,
+                &format!("m{n}"),
+                "v",
+                serde_json::json!({"thread": "t", "from": "bob@example.com",
+                                   "date": format!("2026-12-19T0{n}:00:00Z")}),
+                &format!("H: x\n\nTEXT-{n}"),
+            );
+        }
+        let settings = Settings {
+            self_addrs: vec!["me@example.com".to_string()],
+            model: None,
+        };
+        let now: Timestamp = "2026-12-20T00:00:00Z".parse().unwrap();
+        let picked = candidates(&c, 1, &settings.self_addrs, now).unwrap();
+        let handed = hand_over(&c, 1, &settings, &picked[0], now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(handed.rows.len(), MESSAGES);
+        assert!(!handed.prompt.contains("TEXT-2") && handed.prompt.contains("TEXT-3"));
     }
 }
