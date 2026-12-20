@@ -51,6 +51,12 @@ pub enum Refused {
     Store(Error),
 }
 
+impl From<Error> for Refused {
+    fn from(e: Error) -> Self {
+        Refused::Store(e)
+    }
+}
+
 impl From<rusqlite::Error> for Refused {
     fn from(e: rusqlite::Error) -> Self {
         Refused::Store(e.into())
@@ -106,11 +112,23 @@ pub fn forget(
     // What was derived from the rows, the last-made kind first.
     let matters =
         format!("SELECT id FROM matter WHERE account = ?1 AND source_observation_id IN ({ids})");
-    let drafts = format!("SELECT id FROM draft WHERE account = ?1 AND matter_id IN ({matters})");
+    let draft_ids: Vec<i64> = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT id FROM draft WHERE account = ?1 AND matter_id IN ({matters})"
+        ))?;
+        stmt.query_map(params![account], |r| r.get(0))?
+            .collect::<Result<_, _>>()?
+    };
     let mut derived = 0;
+    for id in &draft_ids {
+        derived += tx.execute(
+            "DELETE FROM track_record WHERE account = ?1 AND draft_id = ?2",
+            params![account, id],
+        )?;
+    }
+    // Approvals are written by the approval module alone.
+    derived += super::approval::delete_for_drafts(&tx, account, &draft_ids)?;
     for sql in [
-        format!("DELETE FROM track_record WHERE account = ?1 AND draft_id IN ({drafts})"),
-        format!("DELETE FROM approval WHERE account = ?1 AND draft_id IN ({drafts})"),
         format!("DELETE FROM draft WHERE account = ?1 AND matter_id IN ({matters})"),
         format!("DELETE FROM matter WHERE account = ?1 AND source_observation_id IN ({ids})"),
     ] {
