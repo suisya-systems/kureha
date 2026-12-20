@@ -26,6 +26,8 @@ mod morning;
 mod notice;
 mod notify;
 mod outbox;
+#[path = "../page.rs"]
+pub mod page;
 pub mod readiness;
 mod resume;
 pub mod sender;
