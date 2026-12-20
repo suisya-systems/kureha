@@ -30,6 +30,7 @@ mod outbox;
 pub mod page;
 pub mod readiness;
 mod resume;
+pub mod sender;
 pub mod slots;
 mod stalled;
 mod stop;
