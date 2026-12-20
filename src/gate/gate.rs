@@ -770,6 +770,7 @@ fn enqueue_notice<D: Discord, M: Model>(
         channel,
         msg,
         super::outbox::Notice {
+            kind: super::NoticeKind::Gate,
             id: Some(notice),
             reference: reference.clone(),
         },

@@ -10,7 +10,7 @@
 //! store when it is dealt with, so a restart does not send it twice.
 
 use super::notify::{AwaitedPart, Source, morning_message};
-use super::outbox::Notice;
+use super::outbox::{Notice, NoticeKind};
 use super::{Bot, Discord, Model, awaited, later, needs_reply};
 use crate::store::{DayCap, MailLines, Morning};
 use crate::{Error, screen};
@@ -274,6 +274,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         for row in rows {
             let notice = Notice {
+                kind: NoticeKind::MorningList,
                 id: Some(row.id),
                 reference: row.reference,
             };
@@ -287,8 +288,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
             } else {
                 super::Outgoing::composed(row.body)
             };
-            // A gate closed since the check refuses it; the row stays `queued`.
-            if !self.inner.outbox.enqueue_notice(channel, msg, notice) {
+            // A gate closed since the check refuses it; the row is dropped.
+            if !self.enqueue_or_drop(channel, msg, notice).await {
                 return;
             }
             handed.insert(row.id);

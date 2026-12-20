@@ -962,6 +962,37 @@ impl EventLog {
         Ok(())
     }
 
+    /// Marks every notice still `queued`, of any kind, `dropped` with a `notice_dropped` event
+    /// each, in one transaction, and returns how many; the rows in `sending` are left (a send in
+    /// flight, whose result is not known). A stop calls it once it has cancelled what the
+    /// outbox holds: a row the outbox never held (no DM channel yet, a loop that had not handed
+    /// it over) is cancelled too, so no restart and no resume sends it (kureha#166).
+    pub fn queued_notices_dropped(&self, sending: &[i64]) -> Result<usize, Error> {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn.transaction()?;
+        let now = Timestamp::now();
+        let mut ids: Vec<i64> = tx
+            .prepare("SELECT id FROM notice WHERE state = 'queued' ORDER BY id")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        ids.retain(|id| !sending.contains(id));
+        for id in &ids {
+            tx.execute(
+                "UPDATE notice SET state = 'dropped' WHERE id = ?1 AND state = 'queued'",
+                params![id],
+            )?;
+            append(
+                &tx,
+                now,
+                kind::NOTICE_DROPPED,
+                &format!("notice@{id}"),
+                "cancelled by stop",
+            )?;
+        }
+        tx.commit()?;
+        Ok(ids.len())
+    }
+
     /// Puts off the entries notice `notice` names that are still present, to `review_at`, for
     /// the press `interaction`, in one transaction: each entry's `waiting` promise is
     /// `replaced`, then one `waiting` row and its `promise_made` event are written per entry.

@@ -58,7 +58,7 @@ pub use filter::{Ignored, filter};
 pub use later::{Clock, SystemClock};
 pub use model::{ChildModel, Children, Model, ModelError, Stopped};
 pub use notify::{MakibaSource, Source, message as pending_message};
-pub use outbox::Outbox;
+pub use outbox::{AtStart, NoticeKind, Outbox};
 
 use crate::store::{self, EventLog};
 use text::{Text, is_resume_word, is_stop_word};
@@ -394,6 +394,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     channel,
                     Outgoing::composed(egress::refused_words(target.as_deref(), &hosts)),
                     outbox::Notice {
+                        kind: NoticeKind::RefusedHost,
                         id: None,
                         reference,
                     },

@@ -6,7 +6,7 @@
 //! so a restart rebuilds it; at the time, an entry still pending comes back as a DM of its own,
 //! with the same two buttons.
 
-use super::outbox::Notice;
+use super::outbox::{Notice, NoticeKind};
 use super::text::{Text, returned_text};
 use super::{Bot, Button, Discord, Inner, InteractionRef, Model, Outgoing};
 use crate::Error;
@@ -294,13 +294,13 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         for row in rows {
             let notice = Notice {
+                kind: NoticeKind::Return,
                 id: Some(row.id),
                 reference: row.reference,
             };
             if !self
-                .inner
-                .outbox
-                .enqueue_notice(channel, with_buttons(row.body, row.id), notice)
+                .enqueue_or_drop(channel, with_buttons(row.body, row.id), notice)
+                .await
             {
                 return true;
             }

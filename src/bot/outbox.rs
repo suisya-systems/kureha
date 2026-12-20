@@ -50,9 +50,83 @@ struct Item {
     due: Option<Instant>,
 }
 
-/// A queued notice: its `notice` row when it has one, and its event reference.
+/// Every kind of notice kureha sends to the person by itself: the one list (kureha#166). Each
+/// kind takes the same paths: live delivery by its owner, the cancel of a stop (in the outbox's
+/// memory, and in the record), the replay at a restart, and the day's cap of non-urgent notices.
+/// A new kind is added here first; `tests/notice_kinds.rs` matches on this list without a
+/// default arm, so it does not build until that test drives the new kind through the paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// The DM announcing new pending entries (`notify.rs`).
+    PendingList,
+    /// A morning list (`morning.rs`).
+    MorningList,
+    /// The return of a put-off entry (`later.rs`).
+    Return,
+    /// A notice the partner raised by itself (`notice.rs`).
+    Partner,
+    /// A money cap told to the person (`money.rs`).
+    MoneyCap,
+    /// An offer, a cancel button or an outcome of the send gate (`gate/gate.rs`).
+    Gate,
+    /// A refusal of a draft told to the person (`draft.rs`).
+    DraftRefusal,
+    /// A host the model child's relay refused (`Bot::egress_loop`): it has no row.
+    RefusedHost,
+}
+
+/// What a restart does with a notice of a kind that an earlier run left `queued`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtStart {
+    /// It is sent again.
+    Sent,
+    /// It is marked `dropped`, and its owner makes it again from its own record if it is still
+    /// due.
+    Dropped,
+    /// The kind has no row: nothing is left to replay.
+    NoRow,
+}
+
+impl NoticeKind {
+    /// All kinds.
+    pub const ALL: [NoticeKind; 8] = [
+        NoticeKind::PendingList,
+        NoticeKind::MorningList,
+        NoticeKind::Return,
+        NoticeKind::Partner,
+        NoticeKind::MoneyCap,
+        NoticeKind::Gate,
+        NoticeKind::DraftRefusal,
+        NoticeKind::RefusedHost,
+    ];
+
+    /// Whether a notice of this kind is written down as a `notice` row before it is queued.
+    pub fn has_row(self) -> bool {
+        self != NoticeKind::RefusedHost
+    }
+
+    /// Whether `store::non_urgent_count` counts it towards the day's cap of non-urgent notices.
+    pub fn counts_to_cap(self) -> bool {
+        matches!(
+            self,
+            NoticeKind::MorningList | NoticeKind::Return | NoticeKind::Partner
+        )
+    }
+
+    /// What a restart does with one an earlier run left `queued`.
+    pub fn at_start(self) -> AtStart {
+        match self {
+            NoticeKind::Partner | NoticeKind::Gate => AtStart::Dropped,
+            NoticeKind::RefusedHost => AtStart::NoRow,
+            _ => AtStart::Sent,
+        }
+    }
+}
+
+/// A queued notice: its kind, its `notice` row when it has one, and its event reference.
 #[derive(Debug, Clone)]
 pub(super) struct Notice {
+    pub(super) kind: NoticeKind,
     pub(super) id: Option<i64>,
     pub(super) reference: String,
 }
@@ -70,6 +144,23 @@ pub struct Outbox {
     gate: Arc<Children>,
     /// Counts the cancels; changed under the queue's lock.
     generation: AtomicU64,
+    /// The rows of the notices being sent now: taken from the queue, Discord's answer not yet
+    /// written. A stop leaves them as they are (see [`Outbox::in_flight`]).
+    flying: Mutex<std::collections::HashSet<i64>>,
+}
+
+/// Takes a notice's row out of [`Outbox::in_flight`] when its send is over.
+struct Flight {
+    outbox: Arc<Outbox>,
+    id: Option<i64>,
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.outbox.flying.lock().unwrap().remove(&id);
+        }
+    }
 }
 
 impl Outbox {
@@ -80,7 +171,14 @@ impl Outbox {
             ready: Notify::new(),
             gate,
             generation: AtomicU64::new(0),
+            flying: Mutex::new(std::collections::HashSet::new()),
         }
+    }
+
+    /// The rows of the notices being sent now. Their send's result is not known: a stop leaves
+    /// each `queued`, so that it goes once after a resume if Discord did not take it.
+    pub(super) fn in_flight(&self) -> Vec<i64> {
+        self.flying.lock().unwrap().iter().copied().collect()
     }
 
     /// Puts a notice or health DM whose send failed back at the head of the queue, to be sent
@@ -208,9 +306,16 @@ impl Outbox {
     }
 
     /// Queues a notice whose queueing is already written down. Returns false, leaving it out,
-    /// when the gate is closed; its row, if it has one, then stays `queued` and is sent at the
-    /// next start.
+    /// when the gate is closed; its row, if it has one, is then still `queued`, and the caller
+    /// marks it `dropped` (`Bot::enqueue_or_drop`), as a stop does for the ones it finds.
     pub(super) fn enqueue_notice(&self, channel: u64, msg: Outgoing, notice: Notice) -> bool {
+        // A bot with no event log writes no row, so a kind may lack one; a row-less kind never
+        // has one.
+        debug_assert!(
+            notice.id.is_none() || notice.kind.has_row(),
+            "{:?}",
+            notice.kind
+        );
         let mut queue = self.queue.lock().unwrap();
         // Checked under the queue's lock, which stop's cancel takes too.
         if !self.gate.is_open() {
@@ -312,6 +417,7 @@ impl Outbox {
             if let Some(Notice {
                 id: Some(id),
                 reference,
+                ..
             }) = item.notice
             {
                 notices.push((id, reference));
@@ -355,6 +461,10 @@ impl Outbox {
                 })
         })?;
         let item = queue.remove(at)?;
+        // Noted under the queue's lock, which stop's cancel takes: no row is in neither.
+        if let Some(Notice { id: Some(id), .. }) = &item.notice {
+            self.flying.lock().unwrap().insert(*id);
+        }
         Some((item, self.generation.load(Ordering::SeqCst)))
     }
 
@@ -415,6 +525,10 @@ pub(super) fn spawn_sender<D: Discord>(
                 }
                 continue;
             };
+            let _flight = Flight {
+                outbox: outbox.clone(),
+                id: item.notice.as_ref().and_then(|n| n.id),
+            };
             let Item {
                 channel,
                 msg,
@@ -470,6 +584,7 @@ pub(super) fn spawn_sender<D: Discord>(
                             Some(Notice {
                                 id: Some(id),
                                 reference,
+                                ..
                             }),
                             Some(events),
                             _,
@@ -544,6 +659,7 @@ mod tests {
     async fn a_send_that_fails_after_a_stop_cancelled_is_not_retried() {
         let outbox = Outbox::new(Arc::new(Children::new()));
         let notice = Notice {
+            kind: NoticeKind::PendingList,
             id: Some(5),
             reference: "pending-dm@x".into(),
         };
@@ -613,6 +729,7 @@ mod tests {
         let gate = Arc::new(Children::new());
         let outbox = Outbox::new(gate.clone());
         let notice = Notice {
+            kind: NoticeKind::PendingList,
             id: Some(5),
             reference: "pending-dm@x".into(),
         };
