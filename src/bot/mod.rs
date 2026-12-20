@@ -9,6 +9,7 @@
 
 #[path = "../about_you.rs"]
 pub mod about_you;
+pub mod approval;
 pub mod awaited;
 pub mod bound;
 mod cap;
@@ -375,7 +376,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             return tokio::spawn(async {});
         }
         let inner = self.inner.clone();
-        if let Some(task) = notice::press(&inner, &ev) {
+        if let Some(task) = notice::press(&inner, &ev).or_else(|| approval::press(&inner, &ev)) {
             return task;
         }
         match ev {
