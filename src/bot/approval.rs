@@ -730,15 +730,31 @@ pub fn respond(
     }
 }
 
-fn post(db: &Path, tokens: &Tokens, request: &str, now: Timestamp) -> Response {
-    let announced = header(request, "content-length").and_then(|v| v.parse::<usize>().ok());
-    let body = request.split_once("\r\n\r\n").map_or("", |(_, b)| b);
-    match announced {
-        Some(n) if n > REQUEST_MAX => return text(413, BAD_REQUEST),
-        Some(n) if body.len() != n => return text(400, BAD_REQUEST),
-        None => return text(400, BAD_REQUEST),
-        _ => {}
+/// The body of a POST as its `Content-Length` frames it, or the status that refuses it: 413 when
+/// head and announced body together pass [`REQUEST_MAX`], 400 when no length is announced or the
+/// body is shorter than announced. Bytes past the announced length are not part of the request
+/// (HTTP framing; the connection is closed after the answer), whether or not they were read.
+fn framed_body(request: &str) -> Result<&str, u16> {
+    let Some((head, body)) = request.split_once("\r\n\r\n") else {
+        return Err(400);
+    };
+    let Some(n) = header(request, "content-length").and_then(|v| v.parse::<usize>().ok()) else {
+        return Err(400);
+    };
+    if n.saturating_add(head.len() + 4) > REQUEST_MAX {
+        return Err(413);
     }
+    if body.len() < n {
+        return Err(400);
+    }
+    body.get(..n).ok_or(400)
+}
+
+fn post(db: &Path, tokens: &Tokens, request: &str, now: Timestamp) -> Response {
+    let body = match framed_body(request) {
+        Ok(b) => b,
+        Err(status) => return text(status, BAD_REQUEST),
+    };
     let (Some(id), Some(nonce)) = (
         form_value(body, "id").and_then(|v| v.parse::<i64>().ok()),
         form_value(body, "n"),
@@ -866,8 +882,9 @@ fn to_bytes(r: &Response) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Reads one request whole: the head, then as much body as it announces. A request over
-/// [`REQUEST_MAX`] is answered 413 unread; one cut short is answered by [`respond`] (400).
+/// Reads one request whole: the head, then as much body as it announces, and no more. A request
+/// whose head and announced body pass [`REQUEST_MAX`] is answered 413 unread; one cut short is
+/// answered by [`respond`] (400); bytes past the announced body are not part of the request.
 async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     loopback: bool,
@@ -885,7 +902,7 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
                 .find_map(|l| l.strip_prefix("content-length:"))
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .unwrap_or(0);
-            if want > REQUEST_MAX {
+            if want.saturating_add(end + 4) > REQUEST_MAX {
                 too_large = true;
                 break;
             }
@@ -893,7 +910,7 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
                 break;
             }
         }
-        if buf.len() > REQUEST_MAX + 8192 {
+        if buf.len() > REQUEST_MAX {
             too_large = true;
             break;
         }
@@ -977,5 +994,71 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
             )
             .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOST: &str = "127.0.0.1:4000";
+
+    /// A POST whose head carries `pad` bytes of an extra header, announcing `announced` bytes.
+    fn request(pad: usize, announced: usize, body: &str) -> String {
+        format!(
+            "POST /approve HTTP/1.1\r\nHost: {HOST}\r\nX-Pad: {}\r\nContent-Length: {announced}\r\n\r\n{body}",
+            "p".repeat(pad)
+        )
+    }
+
+    #[test]
+    fn a_request_over_the_cap_with_its_head_is_refused() {
+        // The body alone is within the cap; head and body together are not.
+        let body = "x".repeat(REQUEST_MAX - 100);
+        let r = request(200, body.len(), &body);
+        assert!(r.len() > REQUEST_MAX);
+        let got = respond(
+            Path::new("/nonexistent/kureha.db"),
+            &Tokens::new(),
+            true,
+            &r,
+            Timestamp::UNIX_EPOCH,
+        );
+        assert_eq!(got.status, 413);
+    }
+
+    #[test]
+    fn bytes_past_the_announced_length_are_not_part_of_the_request() {
+        let form = "id=1&n=abc&body=ok";
+        let r = request(0, form.len(), &format!("{form}&body=more"));
+        assert_eq!(framed_body(&r), Ok(form));
+        // Cut short: refused.
+        let r = request(0, form.len() + 5, form);
+        assert_eq!(framed_body(&r), Err(400));
+        // No length: refused.
+        let r = format!("POST /approve HTTP/1.1\r\nHost: {HOST}\r\n\r\n{form}");
+        assert_eq!(framed_body(&r), Err(400));
+    }
+
+    #[tokio::test]
+    async fn the_socket_reader_refuses_a_head_and_body_over_the_cap() {
+        let (mut client, server) = tokio::io::duplex(4 * REQUEST_MAX);
+        let body = "x".repeat(REQUEST_MAX - 100);
+        let r = request(200, body.len(), &body);
+        client.write_all(r.as_bytes()).await.unwrap();
+        answer(
+            server,
+            true,
+            Path::new("/nonexistent/kureha.db"),
+            &Tokens::new(),
+        )
+        .await;
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&out).starts_with("HTTP/1.1 413"),
+            "{}",
+            String::from_utf8_lossy(&out[..out.len().min(200)])
+        );
     }
 }
