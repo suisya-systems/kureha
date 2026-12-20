@@ -11,7 +11,7 @@
 
 use super::notify::{AwaitedPart, Source, morning_message};
 use super::outbox::Notice;
-use super::{Bot, Discord, Model, awaited, later, mail};
+use super::{Bot, Discord, Model, awaited, later};
 use crate::store::{DayCap, Morning};
 use crate::{Error, screen};
 use jiff::Timestamp;
@@ -114,30 +114,19 @@ impl<D: Discord, M: Model> Bot<D, M> {
             Err(e) => return self.log_morning("read the list slot", &e.to_string()),
         }
         // The mail is read, and what is awaited worked out, whether or not makiba can be read.
+        self.read_mail_for_list(events, now).await;
         let settings = self.inner.awaited.lock().unwrap().clone();
         let days = settings.days;
         let ev = events.clone();
         let mail = tokio::task::spawn_blocking(move || {
-            ev.with_conn(|conn| {
-                let read = settings
-                    .mail_dir
-                    .as_deref()
-                    .and_then(|dir| mail::read(conn, 1, dir, now).err());
-                let list = awaited::awaited(conn, 1, now, settings.days, &settings.self_addrs);
-                (read, list)
-            })
+            ev.with_conn(|conn| awaited::awaited(conn, 1, now, settings.days, &settings.self_addrs))
         })
         .await;
         let list = match mail {
-            Ok((read, list)) => {
-                if let Some(e) = read {
-                    self.log_morning("read the mail folder", &e.to_string());
-                }
-                list.unwrap_or_else(|e| {
-                    self.log_morning("work out the awaited replies", &e.to_string());
-                    Vec::new()
-                })
-            }
+            Ok(list) => list.unwrap_or_else(|e| {
+                self.log_morning("work out the awaited replies", &e.to_string());
+                Vec::new()
+            }),
             Err(e) => {
                 self.log_morning("read the mail", &e.to_string());
                 Vec::new()

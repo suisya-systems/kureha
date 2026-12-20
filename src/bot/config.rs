@@ -121,6 +121,22 @@ pub fn unreadable_limit() -> Result<std::time::Duration, Error> {
     }
 }
 
+/// How often the mail folder is read, from `KUREHA_MAIL_MINUTES` (a whole number of minutes, at
+/// least 1; default 5).
+pub fn mail_interval() -> Result<std::time::Duration, Error> {
+    match var("KUREHA_MAIL_MINUTES") {
+        None => Ok(super::awaited::DEFAULT_INTERVAL),
+        Some(raw) => match raw.to_string_lossy().trim().parse::<u64>() {
+            Ok(m) if m >= 1 && m.checked_mul(60).is_some() => {
+                Ok(std::time::Duration::from_secs(m * 60))
+            }
+            _ => Err(Error::Config(
+                "KUREHA_MAIL_MINUTES is not a whole number of minutes, at least 1".into(),
+            )),
+        },
+    }
+}
+
 /// The person's time zone, in which a put-off to "tomorrow 9:00" is read, from
 /// `KUREHA_TIME_ZONE` (an IANA name such as `Asia/Tokyo`); unset, the system's.
 pub fn time_zone() -> Result<jiff::tz::TimeZone, Error> {

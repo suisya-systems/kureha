@@ -12,11 +12,14 @@
 
 use super::{Bot, Discord, Model, mail};
 use crate::Error;
+use crate::store::EventLog;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 /// The setting that names the person's own addresses.
 pub const SELF_SETTING: &str = "KUREHA_MAIL_SELF";
@@ -202,9 +205,93 @@ pub(super) fn section(list: &[Awaited], days: i64, zone: &TimeZone, budget: usiz
     text
 }
 
+/// How often the mail folder is read unless the setting says otherwise.
+pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(300);
+
+/// When the mail folder was last read by the timer, and how often it is.
+pub(super) struct MailRead {
+    every: Duration,
+    /// The last read the timer made; `None` while no timer runs.
+    timer_last: Option<tokio::time::Instant>,
+}
+
+impl Default for MailRead {
+    fn default() -> Self {
+        MailRead {
+            every: DEFAULT_INTERVAL,
+            timer_last: None,
+        }
+    }
+}
+
 impl<D: Discord, M: Model> Bot<D, M> {
     /// Sets where the mail is read from and who the person is, for the morning list.
     pub fn set_awaited(&self, settings: Settings) {
         *self.inner.awaited.lock().unwrap() = settings;
+    }
+
+    /// Sets how often the mail folder is read by [`Bot::mail_loop`] (default 5 minutes).
+    pub fn set_mail_interval(&self, every: Duration) {
+        self.inner.mail_read.lock().unwrap().every = every;
+    }
+
+    /// Reads the mail folder (`KUREHA_MAIL_DIR`) on a timer, until the task is dropped; with no
+    /// folder set, or a bot with no event log, it reads nothing and returns.
+    pub async fn mail_loop(&self) {
+        let Some(events) = self.inner.events.clone() else {
+            return;
+        };
+        if self.inner.awaited.lock().unwrap().mail_dir.is_none() {
+            return;
+        }
+        loop {
+            let every = {
+                let mut mark = self.inner.mail_read.lock().unwrap();
+                mark.timer_last = Some(tokio::time::Instant::now());
+                mark.every
+            };
+            self.read_mail_into(&events, self.inner.now()).await;
+            tokio::time::sleep(every).await;
+        }
+    }
+
+    /// The morning list's read of the mail: skipped when the timer read the folder within its
+    /// interval, so the folder is not read twice in a row.
+    pub(super) async fn read_mail_for_list(&self, events: &Arc<EventLog>, now: Timestamp) {
+        {
+            let mark = self.inner.mail_read.lock().unwrap();
+            if let Some(last) = mark.timer_last
+                && last.elapsed() < mark.every
+            {
+                return;
+            }
+        }
+        self.read_mail_into(events, now).await;
+    }
+
+    /// One read of the folder into the record. A failed read is a log line and, past the
+    /// unreadable limit, one DM naming the setting; it is told again only after a good read.
+    async fn read_mail_into(&self, events: &Arc<EventLog>, now: Timestamp) {
+        let Some(dir) = self.inner.awaited.lock().unwrap().mail_dir.clone() else {
+            return;
+        };
+        let ev = events.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            ev.with_conn(|conn| mail::read(conn, 1, &dir, now))
+        })
+        .await;
+        match result {
+            Ok(Ok(_)) => self.source_read(mail::SOURCE, 0).await,
+            Ok(Err(e)) => {
+                self.inner
+                    .log
+                    .line(&format!("could not read the mail folder: {e}"));
+                self.source_failed(mail::SOURCE, &e).await;
+            }
+            Err(e) => self
+                .inner
+                .log
+                .line(&format!("could not read the mail folder: {e}")),
+        }
     }
 }

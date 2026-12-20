@@ -85,6 +85,14 @@ const TABLE: &[Entry] = &[
         "makiba をまた読めるようになりました。現在の保留は{pending}件です。",
     ),
     e(
+        "mail_unreadable",
+        "メールフォルダを{minutes}分以上読めていません。返信待ちを見落とすかもしれません。kureha が受け取ったエラー：{error}",
+    ),
+    e(
+        "mail_recovered",
+        "メールフォルダをまた読めるようになりました。",
+    ),
+    e(
         "pending_head",
         "makiba に新しい保留が{new}件あります。現在の保留を、決めると進められる作業の多さの順に並べました：",
     ),
@@ -267,6 +275,14 @@ pub enum Text {
     SourceRecovered {
         pending: usize,
     },
+    /// Sent once when the mail folder has been unreadable for `minutes` minutes; `error` names
+    /// the setting.
+    MailUnreadable {
+        minutes: u64,
+        error: String,
+    },
+    /// Sent once when the mail folder that was reported unreadable reads again.
+    MailRecovered,
     PendingHead {
         new: usize,
     },
@@ -339,6 +355,8 @@ impl Text {
             Text::CapReached { .. } => "cap_reached",
             Text::SourceUnreadable { .. } => "source_unreadable",
             Text::SourceRecovered { .. } => "source_recovered",
+            Text::MailUnreadable { .. } => "mail_unreadable",
+            Text::MailRecovered => "mail_recovered",
             Text::PendingHead { .. } => "pending_head",
             Text::PendingHeadUnordered { .. } => "pending_head_unordered",
             Text::PendingHeadCounted { .. } => "pending_head_counted",
@@ -407,7 +425,7 @@ impl Text {
             }
             Text::PendingMore { n } | Text::StopDropUnsaved { n } => vec![("n", n.to_string())],
             Text::CapReached { cap } => vec![("cap", cap.to_string())],
-            Text::SourceUnreadable { minutes, error } => {
+            Text::SourceUnreadable { minutes, error } | Text::MailUnreadable { minutes, error } => {
                 vec![("minutes", minutes.to_string()), ("error", error.clone())]
             }
             Text::SourceRecovered { pending } => vec![("pending", pending.to_string())],
