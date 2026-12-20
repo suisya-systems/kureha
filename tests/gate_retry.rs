@@ -98,7 +98,9 @@ impl Sender for Failing {
     }
 }
 
-/// Takes one from `n` when it is above zero: true while failures are left.
+/// Takes one from `n` when it is above zero: true while failures are left. (`fetch_update` is
+/// `try_update` on newer toolchains; the local one has only the old name.)
+#[allow(deprecated)]
 fn take(n: &AtomicUsize) -> bool {
     n.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
         .is_ok()
