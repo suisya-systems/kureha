@@ -334,7 +334,7 @@ struct ControlBuf([u8; 64]);
 
 /// Sends `fd` over `end` (one byte of data with it). Plain system calls on stack memory.
 fn send_fd(end: RawFd, fd: RawFd) -> Result<(), i32> {
-    let mut byte = [b'L'];
+    let mut byte = *b"L";
     let mut iov = libc::iovec {
         iov_base: byte.as_mut_ptr().cast(),
         iov_len: 1,
