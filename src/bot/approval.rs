@@ -15,7 +15,8 @@
 //! button of the person's own DM (`filter` has passed before [`press`] sees it) and a POST of
 //! the page from the loopback carrying the one-time nonce of a form the page drew. No model
 //! output reaches either. An approval holds ([`live`]) while it is the newest of its draft, the
-//! draft is the newest of its open matter, and the recipients and source version are still the
+//! draft is the newest of its open matter, its body is still the one the approval was given
+//! against (an `approval_bound` event), and the recipients and source version are still the
 //! draft's and the newest version of the source row; [`void_stale`] writes `revoked_at` on the
 //! ones that no longer hold, at start and inside every approval act. Nothing is sent here.
 //!
@@ -39,6 +40,9 @@ const ACCOUNT: i64 = 1;
 
 /// The event that records what a DM showed, which its approve button names.
 pub const OFFERED: &str = "approval_offered";
+
+/// The event that records the draft body an approval was given against (`ref` = approval id).
+pub const BOUND: &str = "approval_bound";
 
 /// The largest request the page reads, head and body; a longer one is refused whole.
 pub const REQUEST_MAX: usize = 1024 * 1024;
@@ -158,8 +162,11 @@ pub fn live(conn: &Connection, id: i64) -> Result<bool, Error> {
     let Some(cur) = current(conn, draft_id)? else {
         return Ok(false);
     };
+    // An approval with no record of the draft body it was given against does not hold.
+    let same_body = bound_draft_body(conn, id)?.is_some_and(|b| b == cur.body);
     Ok(cur.open_and_newest
         && cur.current_version()
+        && same_body
         && cur.recipients == recipients
         && cur.source_version == version)
 }
@@ -288,7 +295,26 @@ fn approve(
             at
         ],
     )?;
+    // The draft body the approval was given against (for an edit, not the approved body): a
+    // later change of the draft's body voids the approval (`live`).
+    let id = tx.last_insert_rowid();
+    let bound = serde_json::json!({ "draft_body": cur.body });
+    store::append(tx, now, BOUND, &id.to_string(), &bound.to_string())?;
     Ok(Outcome::Approved)
+}
+
+/// The draft body approval `id` was given against, from its `approval_bound` event.
+fn bound_draft_body(conn: &Connection, id: i64) -> Result<Option<String>, Error> {
+    let detail: Option<String> = conn
+        .query_row(
+            "SELECT detail FROM event WHERE kind = ?1 AND \"ref\" = ?2 ORDER BY id DESC LIMIT 1",
+            params![BOUND, id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(detail
+        .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
+        .and_then(|v| v["draft_body"].as_str().map(str::to_string)))
 }
 
 fn recipients_line(recipients: &str) -> String {
@@ -1009,6 +1035,70 @@ mod tests {
             "POST /approve HTTP/1.1\r\nHost: {HOST}\r\nX-Pad: {}\r\nContent-Length: {announced}\r\n\r\n{body}",
             "p".repeat(pad)
         )
+    }
+
+    /// A record with one mail, its open matter and one draft; returns (connection, draft id).
+    fn record(name: &str) -> (Connection, i64) {
+        let dir = std::env::temp_dir().join(format!(
+            "kureha-approval-unit-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = store::open(&dir.join("kureha.db")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO source_observation
+                 (account, source, source_ref, version, body, detail, observed_at)
+             VALUES (1, 'mail', '<m1@example.com>', 'v1', 'hi', '{}', '2026-12-20T09:00:00Z');
+             INSERT INTO matter (account, kind, summary, state, written_by, created_at,
+                                 source_observation_id)
+             VALUES (1, 'needs_reply', 's', 'open', 'ai', '2026-12-20T09:00:00Z', 1);
+             INSERT INTO draft (account, matter_id, body, recipients, source_version, written_at)
+             VALUES (1, 1, 'the draft', '[\"a@example.com\"]', 'v1', '2026-12-20T09:00:00Z');",
+        )
+        .unwrap();
+        (conn, 1)
+    }
+
+    fn approve_now(conn: &Connection, draft: i64, edited: Option<&str>, by: By) -> i64 {
+        let seen = Seen {
+            draft_id: draft,
+            body: edited.is_none().then(|| "the draft".to_string()),
+            recipients: "[\"a@example.com\"]".to_string(),
+            source_version: Some("v1".to_string()),
+        };
+        let tx = conn.unchecked_transaction().unwrap();
+        let o = approve(&tx, &seen, edited, by, Timestamp::UNIX_EPOCH).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(o, Outcome::Approved);
+        conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn a_draft_body_changed_after_the_approval_voids_it() {
+        for (name, edited, by) in [
+            ("button", None, By::Button(9)),
+            ("screen", Some("an edited body"), By::Screen),
+        ] {
+            let (conn, d) = record(name);
+            let id: i64 = {
+                approve_now(&conn, d, edited, by);
+                conn.query_row("SELECT max(id) FROM approval", [], |r| r.get(0))
+                    .unwrap()
+            };
+            assert!(live(&conn, id).unwrap(), "{name}");
+            conn.execute("UPDATE draft SET body = 'rewritten' WHERE id = ?1", [d])
+                .unwrap();
+            assert!(
+                !live(&conn, id).unwrap(),
+                "{name}: a rewritten draft keeps it"
+            );
+            assert_eq!(
+                void_stale(&conn, Timestamp::UNIX_EPOCH).unwrap(),
+                1,
+                "{name}"
+            );
+        }
     }
 
     #[test]
