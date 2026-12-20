@@ -217,19 +217,28 @@ impl WorkRoot {
 }
 
 impl Drop for WorkRoot {
+    /// Removes the root with whatever children's folders are left in it. A runner removing its
+    /// child's folder at the same moment can make one pass fail; the next pass finds less.
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        for _ in 0..3 {
+            match std::fs::remove_dir_all(&self.path) {
+                Ok(()) => return,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+                Err(_) => continue,
+            }
+        }
     }
 }
 
 /// One child's own folder and layer. The folder is removed when this is dropped, after the
-/// child was reaped or killed.
+/// child was reaped or killed. It does not keep the work root alive: the root goes when the
+/// last clone of its isolation goes, so an asker that dropped the isolation after its answer
+/// does not wait on the runner's cleanup (a child that left a large tree).
 #[derive(Debug)]
 pub(crate) struct ChildIsolation {
     dir: PathBuf,
     base: Arc<OwnedFd>,
     layer: OwnedFd,
-    _root: Arc<WorkRoot>,
 }
 
 impl ChildIsolation {
@@ -343,7 +352,6 @@ impl Isolation {
             dir,
             base: self.ruleset.clone(),
             layer,
-            _root: self.root.clone(),
         })
     }
 }
