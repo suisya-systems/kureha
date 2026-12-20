@@ -772,8 +772,9 @@ mod tests {
         assert_eq!(states(&db), vec![("confirmed".into(), "old".into())]);
 
         // The same request in fragments, with bytes after the announced body that are not read.
+        // The trailing bytes arrive in the same read as the end of the body.
         let (a, b) = full.split_at(30);
-        let line = send(&db, &tokens, &[a, b, "zzz"]).await;
+        let line = send(&db, &tokens, &[a, &format!("{b}zzz")]).await;
         assert!(line.contains("200"), "{line}");
         let rows = states(&db);
         assert_eq!(rows[0].0, "replaced");
