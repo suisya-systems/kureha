@@ -37,6 +37,9 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
     } else {
         Vec::new()
     };
+    // The gate is closed, so no send starts from here: the notices being sent now are noted
+    // before the cancel and kept through the sweep below, whatever Discord answers meanwhile.
+    let sending = inner.outbox.in_flight();
     let (cancelled, notices) = inner.outbox.cancel_all_notices();
     for work in inner.work.lock().unwrap().drain(..) {
         work.abort();
@@ -92,8 +95,6 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
     // is dropped by the one that wrote it, as the outbox refused it.
     let marked = n_notices - unsaved;
     let mut swept = 0;
-    // A notice being sent now keeps its row: its result is not known.
-    let sending = inner.outbox.in_flight();
     if let Some(events) = inner.events.clone() {
         match tokio::task::spawn_blocking(move || events.queued_notices_dropped(&sending)).await {
             Ok(Ok(n)) => {
