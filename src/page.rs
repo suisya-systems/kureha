@@ -19,8 +19,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 // The page's fixed texts.
 const TITLE: &str = "kureha の画面";
@@ -150,7 +150,7 @@ pub fn respond(
     }
 }
 
-/// The three sections, read from the record through a read-only connection.
+/// The three sections, read from the record through a read-only handle.
 fn read_page(db: &Path, now: Timestamp, zone: &TimeZone) -> Result<String, Error> {
     let conn = Connection::open_with_flags(
         db,
@@ -266,7 +266,13 @@ pub async fn serve(listener: TcpListener, db: PathBuf, tokens: Arc<Tokens>, zone
     }
 }
 
-async fn answer(mut stream: TcpStream, peer: IpAddr, db: &Path, tokens: &Tokens, zone: &TimeZone) {
+async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    peer: IpAddr,
+    db: &Path,
+    tokens: &Tokens,
+    zone: &TimeZone,
+) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 8192 {
