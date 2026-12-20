@@ -23,6 +23,8 @@ pub mod expire;
 mod filter;
 #[path = "../forget.rs"]
 pub mod forget;
+#[path = "../gate/gate.rs"]
+pub mod gate;
 mod health;
 mod history;
 pub mod isolate;
@@ -413,7 +415,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
             return tokio::spawn(async {});
         }
         let inner = self.inner.clone();
-        if let Some(task) = notice::press(&inner, &ev).or_else(|| approval::press(&inner, &ev)) {
+        if let Some(task) = notice::press(&inner, &ev)
+            .or_else(|| approval::press(&inner, &ev))
+            .or_else(|| gate::press(&inner, &ev))
+        {
             return task;
         }
         match ev {
