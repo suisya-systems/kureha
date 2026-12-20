@@ -6,6 +6,7 @@
 //! signals a group itself; it asks each runner to.
 
 use super::isolate::Isolation;
+use super::netns::Bound;
 use std::collections::HashMap;
 use std::future::Future;
 use std::process::Stdio;
@@ -62,15 +63,18 @@ pub trait Model: Send + Sync + 'static {
 pub struct ChildModel {
     argv: Vec<String>,
     isolation: Option<Arc<Isolation>>,
+    bound: Option<Arc<Bound>>,
 }
 
 impl ChildModel {
     /// A model child with no Landlock isolation (the tests' stand-ins). The bot builds its
-    /// model with [`ChildModel::isolated`] and [`Isolation::for_bot`].
+    /// model with [`ChildModel::isolated`] and [`Isolation::for_bot`], bounded by
+    /// [`ChildModel::with_bound`].
     pub fn new(argv: Vec<String>) -> Self {
         ChildModel {
             argv,
             isolation: None,
+            bound: None,
         }
     }
 
@@ -79,13 +83,27 @@ impl ChildModel {
         ChildModel {
             argv,
             isolation: Some(Arc::new(isolation)),
+            bound: None,
         }
+    }
+
+    /// The same model, each child in a network namespace of its own whose only way out is the
+    /// bot's relay to the allowed API hosts (kureha#155, `netns.rs`).
+    pub fn with_bound(mut self, bound: Bound) -> Self {
+        self.bound = Some(Arc::new(bound));
+        self
     }
 }
 
 impl Model for ChildModel {
     async fn ask(&self, children: &Arc<Children>, prompt: String) -> Result<String, ModelError> {
-        let rx = children.spawn(&self.argv, prompt, None, self.isolation.as_deref())?;
+        let rx = children.spawn(
+            &self.argv,
+            prompt,
+            None,
+            self.isolation.as_deref(),
+            self.bound.as_deref(),
+        )?;
         match rx.await {
             Ok(result) => result,
             Err(_) => Err(ModelError::Stopped),
@@ -103,6 +121,7 @@ impl Model for ChildModel {
             prompt,
             Some(deadline),
             self.isolation.as_deref(),
+            self.bound.as_deref(),
         )?;
         match rx.await {
             Ok(result) => result,
@@ -139,6 +158,29 @@ pub struct Children {
     state: Mutex<State>,
     count: watch::Sender<usize>,
     env_allow: Vec<String>,
+    /// How many relays of bounded children are alive (kureha#155).
+    relays: watch::Sender<usize>,
+    /// What the relays refused, each once, in the order first refused: a host name, or `None`
+    /// for a target that does not read as one.
+    refused: watch::Sender<Vec<Option<String>>>,
+}
+
+/// The most refused targets listed in a bot run (and in one call's failure): a child that names
+/// host after host brings at most this many DMs.
+pub const MAX_REFUSED: usize = 20;
+
+/// The proxy every bounded child is pointed at: the relay socket on its own loopback.
+fn proxy_url() -> String {
+    format!("http://127.0.0.1:{}", super::egress::PORT)
+}
+
+/// Lowers the count of live relays when the relay task ends, whichever way.
+struct RelayAlive(Arc<Children>);
+
+impl Drop for RelayAlive {
+    fn drop(&mut self) {
+        self.0.relays.send_modify(|n| *n = n.saturating_sub(1));
+    }
 }
 
 /// The variables a model child gets from the bot's environment; every other one is cleared.
@@ -161,7 +203,44 @@ impl Children {
             }),
             count: watch::Sender::new(0),
             env_allow: DEFAULT_ENV_ALLOW.iter().map(|s| s.to_string()).collect(),
+            relays: watch::Sender::new(0),
+            refused: watch::Sender::new(Vec::new()),
         }
+    }
+
+    /// How many relays of bounded children are alive now.
+    pub fn relays(&self) -> usize {
+        *self.relays.borrow()
+    }
+
+    /// Waits until exactly `n` relays are alive.
+    pub async fn wait_relays(&self, n: usize) {
+        let mut rx = self.relays.subscribe();
+        let _ = rx.wait_for(|alive| *alive == n).await;
+    }
+
+    /// What the relays refused in this run, each once, in the order first refused: a host name,
+    /// or `None` for a target that does not read as one.
+    pub fn refused(&self) -> Vec<Option<String>> {
+        self.refused.borrow().clone()
+    }
+
+    /// Notes a target a relay refused (it is listed once, and only while fewer than
+    /// [`MAX_REFUSED`] are listed).
+    pub fn note_refused(&self, target: Option<String>) {
+        self.refused.send_if_modified(|list| {
+            if list.len() >= MAX_REFUSED || list.contains(&target) {
+                false
+            } else {
+                list.push(target);
+                true
+            }
+        });
+    }
+
+    /// Wakes on each new refused target.
+    pub fn watch_refused(&self) -> watch::Receiver<Vec<Option<String>>> {
+        self.refused.subscribe()
     }
 
     /// Replaces the allow-list of variables a model child inherits.
@@ -206,17 +285,20 @@ impl Children {
         prompt: String,
         deadline: Option<Duration>,
     ) -> Result<oneshot::Receiver<Result<String, ModelError>>, ModelError> {
-        self.spawn(argv, prompt, deadline, None)
+        self.spawn(argv, prompt, deadline, None, None)
     }
 
-    /// `run`, with the child put under `isolation` between fork and exec when one is given.
-    /// When the ruleset cannot be built or applied, no model program runs.
+    /// `run`, with the child put under `isolation` between fork and exec when one is given, and
+    /// in the network `bound` when one is given. When the ruleset or the bound cannot be
+    /// applied, no model program runs; when a bounded child hands over no relay socket, it is
+    /// killed and reaped and the call fails.
     fn spawn(
         self: &Arc<Self>,
         argv: &[String],
         prompt: String,
         deadline: Option<Duration>,
         isolation: Option<&Isolation>,
+        bound: Option<&Bound>,
     ) -> Result<oneshot::Receiver<Result<String, ModelError>>, ModelError> {
         let (program, args) = argv
             .split_first()
@@ -230,16 +312,37 @@ impl Children {
             .map(|i| i.for_child(&dir.0))
             .transpose()
             .map_err(|e| ModelError::Failed(format!("no isolation for {program}: {e}")))?;
+        let side = bound
+            .map(|b| b.for_child())
+            .transpose()
+            .map_err(|e| ModelError::Failed(format!("no network bound for {program}: {e}")))?;
         let mut state = self.state.lock().unwrap();
         if !state.open {
             return Err(ModelError::GateClosed);
         }
         let mut command = Command::new(program);
-        if let Some(fd) = ruleset {
-            // SAFETY: the hook makes two plain system calls and touches no memory of the
-            // parent; the ruleset is held open by `isolation` until `spawn` below returns.
+        let (ours, child_side) = match side {
+            Some((ours, child_side)) => (Some(ours), Some(Arc::new(child_side))),
+            None => (None, None),
+        };
+        if ruleset.is_some() || child_side.is_some() {
+            let child_side = child_side.clone();
+            // SAFETY: the hook makes plain system calls on memory made before the fork and
+            // allocates nothing; the ruleset is held open by `isolation`, and the child's end of
+            // the pair by `child_side`, until `spawn` below returns.
             unsafe {
-                command.pre_exec(move || super::isolate::restrict_self(fd));
+                command.pre_exec(move || {
+                    if let Some(side) = &child_side {
+                        side.enter()?;
+                    }
+                    if let Some(fd) = ruleset {
+                        super::isolate::restrict_self(fd)?;
+                    }
+                    if let Some(side) = &child_side {
+                        side.seal()?;
+                    }
+                    Ok(())
+                });
             }
         }
         command.env_clear();
@@ -248,7 +351,12 @@ impl Children {
                 command.env(name, value);
             }
         }
-        let child = command
+        if bound.is_some() {
+            for name in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+                command.env(name, proxy_url());
+            }
+        }
+        let mut child = command
             .args(args)
             .current_dir(&dir.0)
             .process_group(0)
@@ -261,6 +369,45 @@ impl Children {
             .id()
             .and_then(|p| i32::try_from(p).ok())
             .ok_or_else(|| ModelError::Failed("the model exited before it was seen".into()))?;
+        drop(child_side);
+        // The child handed its relay socket over before its exec, which `spawn` waited for.
+        let relay = match (bound, &ours) {
+            (Some(bound), Some(ours)) => match super::netns::take_listener(ours) {
+                Ok(listener) => Some((bound, listener)),
+                Err(e) => {
+                    kill_group(pgid);
+                    tokio::spawn(async move {
+                        let _ = child.wait().await;
+                    });
+                    return Err(ModelError::Failed(format!(
+                        "no network bound for {program}: {e}"
+                    )));
+                }
+            },
+            _ => None,
+        };
+        let refused_here: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+        let relay = relay.map(|(bound, listener)| {
+            self.relays.send_modify(|n| *n += 1);
+            let alive = RelayAlive(self.clone());
+            let children = self.clone();
+            let here = refused_here.clone();
+            let on_refused: super::egress::OnRefused = Arc::new(move |target: Option<String>| {
+                {
+                    let mut here = here.lock().unwrap();
+                    if here.len() < MAX_REFUSED && !here.contains(&target) {
+                        here.push(target.clone());
+                    }
+                }
+                children.note_refused(target);
+            });
+            let (hosts, dial) = (bound.hosts_shared(), bound.dial());
+            tokio::spawn(async move {
+                let _alive = alive;
+                let _ = super::egress::serve_fd(listener, hosts, dial, on_refused).await;
+            })
+            .abort_handle()
+        });
         let id = state.next_id;
         state.next_id += 1;
         state.spawned += 1;
@@ -281,9 +428,18 @@ impl Children {
             id,
             pgid,
             armed: true,
+            relay,
             _dir: dir,
         };
-        tokio::spawn(runner(guard, child, kill_rx, prompt, deadline, tx));
+        tokio::spawn(runner(
+            guard,
+            child,
+            kill_rx,
+            prompt,
+            deadline,
+            tx,
+            refused_here,
+        ));
         Ok(rx)
     }
 
@@ -342,6 +498,8 @@ struct Guard {
     id: u64,
     pgid: i32,
     armed: bool,
+    /// The bounded child's relay task, aborted when the runner ends (kureha#155).
+    relay: Option<tokio::task::AbortHandle>,
     /// Dropped last: the folder goes when the runner ends, after the child is reaped or killed.
     _dir: TempDir,
 }
@@ -375,6 +533,9 @@ impl Drop for Guard {
         if self.armed {
             kill_group(self.pgid);
         }
+        if let Some(relay) = &self.relay {
+            relay.abort();
+        }
         self.children.remove(self.id);
     }
 }
@@ -386,6 +547,7 @@ async fn runner(
     prompt: String,
     deadline: Option<Duration>,
     tx: oneshot::Sender<Result<String, ModelError>>,
+    refused: Arc<Mutex<Vec<Option<String>>>>,
 ) {
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
@@ -462,5 +624,43 @@ async fn runner(
             .map(|s| s.trim().to_string())
             .map_err(|_| ModelError::Failed("the model printed no UTF-8".into())),
     };
+    // A failure that followed a refusal of its relay names what was refused (kureha#155).
+    let result = match result {
+        Err(ModelError::Failed(why)) => {
+            let refused = refused.lock().unwrap();
+            if refused.is_empty() {
+                Err(ModelError::Failed(why))
+            } else {
+                let named: Vec<&str> = refused
+                    .iter()
+                    .map(|t| t.as_deref().unwrap_or("an unreadable target"))
+                    .collect();
+                Err(ModelError::Failed(format!(
+                    "{why}; the network bound refused: {}",
+                    named.join(", ")
+                )))
+            }
+        }
+        other => other,
+    };
     let _ = tx.send(result);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A child that names many hosts cannot grow the refused list (or the DMs it brings)
+    /// without end: past [`MAX_REFUSED`] targets nothing new is listed.
+    #[test]
+    fn the_refused_list_is_bounded() {
+        let children = Children::new();
+        for i in 0..1000 {
+            children.note_refused(Some(format!("h{i}.test")));
+        }
+        children.note_refused(None);
+        let list = children.refused();
+        assert_eq!(list.len(), MAX_REFUSED);
+        assert_eq!(list[0], Some("h0.test".to_string()));
+    }
 }

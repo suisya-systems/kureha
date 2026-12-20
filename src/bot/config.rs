@@ -200,6 +200,54 @@ pub fn non_urgent_cap() -> Result<u32, Error> {
     }
 }
 
+/// The model provider's API hosts the model child may reach (kureha#155), when
+/// `KUREHA_MODEL_API_HOSTS` is not set.
+pub const DEFAULT_API_HOSTS: &str = "api.anthropic.com";
+
+/// The line a host name of `KUREHA_MODEL_API_HOSTS` that does not read gets, in the person's
+/// language (Japanese). `{host}` is the name as given.
+const BAD_API_HOST: &str = "KUREHA_MODEL_API_HOSTS の「{host}」はホスト名として読めません（英数字、ハイフン、ドットだけのホスト名を、カンマで区切って書いてください）";
+
+/// The hosts the model child may reach through the bot's relay, port 443 always, from
+/// `KUREHA_MODEL_API_HOSTS` (host names separated by commas); unset, [`DEFAULT_API_HOSTS`].
+pub fn model_api_hosts() -> Result<Vec<String>, Error> {
+    match var("KUREHA_MODEL_API_HOSTS") {
+        None => parse_api_hosts(DEFAULT_API_HOSTS),
+        Some(raw) => parse_api_hosts(&raw.to_string_lossy()),
+    }
+}
+
+/// Reads a comma-separated list of host names, lower-cased. A name is letters, digits, `-` and
+/// `.`, holds at least one letter (so no IP literal), and neither starts nor ends with `-` or
+/// `.`; no port. Any other refuses the whole list, naming it.
+pub fn parse_api_hosts(raw: &str) -> Result<Vec<String>, Error> {
+    let mut hosts = Vec::new();
+    for name in raw.split(',') {
+        let name = name.trim();
+        if !is_host_name(name) {
+            return Err(Error::Config(BAD_API_HOST.replace("{host}", name)));
+        }
+        let name = name.to_ascii_lowercase();
+        if !hosts.contains(&name) {
+            hosts.push(name);
+        }
+    }
+    Ok(hosts)
+}
+
+/// Whether `name` reads as a host name, as [`parse_api_hosts`] takes one.
+pub fn is_host_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        && name.bytes().any(|b| b.is_ascii_alphabetic())
+        && !name.starts_with(['-', '.'])
+        && !name.ends_with(['-', '.'])
+        && !name.contains("..")
+}
+
 fn var(k: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(k).filter(|v| !v.is_empty())
 }

@@ -148,13 +148,38 @@
   takes it and replayed at start while it is `queued`. One that a closed gate refuses is marked
   `dropped`. These DMs are not counted in the day's cap of non-urgent notices.
 
-## Risk R-NET: the model child's network
+## The model child's network (kureha#155)
 
-- The model child runs under Landlock (`src/bot/isolate.rs`), which limits files only. It can
-  open any network connection to any host: it needs the model provider's API, and nothing narrows
-  it to that. Since kureha#140 it receives the whole decoded text of mail threads.
+- Every model child of the bot runs in a user and network namespace of its own
+  (`src/bot/netns.rs`), whose only interface is its own loopback. Before its exec the child makes
+  a listener on `127.0.0.1:3128` there and hands it to the bot; `HTTPS_PROXY` (and
+  `https_proxy`, `HTTP_PROXY`, `http_proxy`) point the child at it. A seccomp filter refuses the
+  child every socket family but IPv4, IPv6 and netlink, every socketpair but a stream one, and
+  io_uring: a Unix socket by path reaches out of any namespace (the user's service manager could
+  start a process that reaches any host).
+- The relay in the bot (`src/bot/egress.rs`) passes a connection only when it is `CONNECT
+  <host>:443` for a host of `KUREHA_MODEL_API_HOSTS` (host names separated by commas; default
+  `api.anthropic.com`) and its first TLS record is a ClientHello naming that same host, with no
+  Encrypted Client Hello. Then it dials the host and copies bytes both ways; it never decrypts.
+  Anything else gets 403 or is closed, nothing is dialed, and a log line names the target. The
+  relay ends with its child (`Children::relays()` counts the live ones).
+- A refused target is told to the person once per bot run by DM (`Bot::egress_loop`):
+  `モデルの子プロセスが {host} へつなごうとしましたが、ネットワークの絞りで断りました。モデルのサインインの更新などに要るホストなら、KUREHA_MODEL_API_HOSTS に足してください（いまは {hosts}）。`
+  A model call that fails after its relay refused something names it in its failure
+  (`the network bound refused: <host>`), which the draft and needs-reply events carry.
+- At start, `kureha bot` and `kureha doctor` (its `KUREHA_MODEL` line) apply the bound to a
+  throwaway child, which must fail to reach 192.0.2.1 by TCP and UDP and to make a Unix socket,
+  and must reach the bot through the handed listener. A host without unprivileged user
+  namespaces (`unshare -rn true` fails), or where any step fails, does not start the bot, with
+  a Japanese line naming the step. `tests/egress.rs` runs the bound for real, so CI lifts
+  Ubuntu's AppArmor hold on user namespaces; those tests fail where namespaces are missing.
+- Not bounded: inside the TLS tunnel the child can make any request to the API host (another
+  account's key, the provider's server-side web tools), and Landlock lets it write files other
+  programs may run later. Both need a child with its own tools on.
+- The hosts a `claude -p` signed in by subscription needs to renew its sign-in were not
+  measured; the DM above names one at its first refusal.
 - If `KUREHA_MODEL` leaves the child's own tools on (for `claude -p`: web fetch, web search, a
-  shell), text in a mail can steer it into carrying a thread out, e.g. in a URL it fetches. Run
+  shell), text in a mail can steer it into carrying a thread out through the API host. Run
   `KUREHA_MODEL` with those tools off. `kureha doctor` reads the setting (`src/model_tools.rs`,
   kureha#156; the argument list only, nothing is run) on the `KUREHA_MODEL` line: `ok` when it
   reads `claude -p` with `--tools ""` (or `--disallowedTools` naming Bash, WebFetch and WebSearch)
@@ -162,8 +187,6 @@
   (never `ok`) for another program, a wrapper, a flag it does not know, or no
   `--strict-mcp-config` (MCP servers of the child's own home can add tools). The bot does not
   check it at start.
-- The person accepted this risk on 2026-12-21, with the tools off. A bound to the provider's API
-  host alone (its own network namespace and a local proxy) is a follow-up.
 
 ## Putting an entry off
 

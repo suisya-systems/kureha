@@ -17,6 +17,7 @@ pub mod config;
 pub mod connector;
 pub mod discord;
 pub mod draft;
+pub mod egress;
 mod event;
 pub mod expire;
 mod filter;
@@ -34,6 +35,7 @@ mod model;
 pub mod money;
 mod morning;
 pub mod needs_reply;
+pub mod netns;
 mod notice;
 mod notify;
 mod outbox;
@@ -366,6 +368,37 @@ impl<D: Discord, M: Model> Bot<D, M> {
     /// The registry of model processes, which also holds the gate.
     pub fn children(&self) -> &Arc<Children> {
         &self.inner.children
+    }
+
+    /// Tells the person, once per target in this run, what a model child's relay refused
+    /// (kureha#155), naming the allowed `hosts`, so that a host the model needs (its sign-in
+    /// renewal, say) shows at once rather than as calls that keep failing. The DM is a notice
+    /// without a row: the outbox sends it again until Discord takes it. A target refused while
+    /// the gate is closed, or with no DM channel, is not told in this run.
+    pub async fn egress_loop(&self, hosts: Vec<String>) {
+        let mut refused = self.inner.children.watch_refused();
+        let mut told = 0usize;
+        loop {
+            let list = refused.borrow_and_update().clone();
+            for target in list.iter().skip(told) {
+                let Some(channel) = self.dm_channel().await else {
+                    continue;
+                };
+                let reference = format!("egress@{}", target.as_deref().unwrap_or("unreadable"));
+                self.inner.outbox.enqueue_notice(
+                    channel,
+                    Outgoing::composed(egress::refused_words(target.as_deref(), &hosts)),
+                    outbox::Notice {
+                        id: None,
+                        reference,
+                    },
+                );
+            }
+            told = list.len();
+            if refused.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     /// The queue every work send goes through.
