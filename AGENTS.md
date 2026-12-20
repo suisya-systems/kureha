@@ -149,6 +149,16 @@
   next morning list. The count is read in the same transaction that queues the notice
   (`store.rs`: `queue_morning`, `return_due`).
 
+## "About you" rows
+
+- The partner proposes through `about_you::read_proposals` / `propose_all` (`src/about_you.rs`): one
+  field (`body`), any other refuses the output. A proposal is stored `proposed`, by `ai`, with no
+  confirmation date. A row becomes `confirmed` (with its date) only by a `POST /confirm` from a
+  loopback peer on the about-you page, carrying the one-time nonce of the form drawn for that row;
+  the page itself opens with a one-time token `kureha bot` sends in the DM. `prompt_section` is the
+  only reader for a prompt and reads confirmed rows alone. Nothing calls it yet: a later Issue
+  that puts the section into a prompt must use it.
+
 ## Every row carries its account
 
 - Every table of the database has an `account` column (`tests/schema.rs` holds it). The tables
