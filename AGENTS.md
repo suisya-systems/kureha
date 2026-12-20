@@ -256,6 +256,13 @@
   already received. `send` rows (no mail content) stay. `forget --before` (utterances) is unchanged.
   The handover rows are written by `bot::draft::hand_over`; any later code that sends rows to a
   model must write one per row the same way, or forget cannot list it.
+- The content a draft was shown and approved against (`approval_shown`) is deleted too, through
+  `approval::forget_shown` and `approval::delete_for_drafts` (only the approval module writes
+  those tables); the `event` log is never changed, its approval events hold ids only.
+- Known limits: a backup made before the forget still holds the row (the answer does not say so
+  yet); a `notice` row already queued or sent can hold the mail's subject (a refused-draft DM, the
+  morning list, an awaited line) and is not scrubbed; a DM already sent stays in the chat. The
+  usage line of `kureha` does not name `forget --source`.
 
 ## Every row carries its account
 

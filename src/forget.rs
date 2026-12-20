@@ -126,8 +126,13 @@ pub fn forget(
             params![account, id],
         )?;
     }
-    // Approvals are written by the approval module alone.
+    // Approvals and the content they were shown and bound against (`approval_shown`) are written
+    // by the approval module alone, so it deletes them. The events that name those rows hold
+    // ids only and stay: the event log is never changed.
     derived += super::approval::delete_for_drafts(&tx, account, &draft_ids)?;
+    for id in &draft_ids {
+        derived += super::approval::forget_shown(&tx, *id)?;
+    }
     for sql in [
         format!("DELETE FROM draft WHERE account = ?1 AND matter_id IN ({matters})"),
         format!("DELETE FROM matter WHERE account = ?1 AND source_observation_id IN ({ids})"),
@@ -189,6 +194,7 @@ pub fn words(f: &Forgotten) -> String {
             ));
         }
     }
+    text.push_str("削除前に取ったバックアップには、この内容がまだ残っています。");
     text
 }
 
