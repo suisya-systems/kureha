@@ -152,9 +152,18 @@ message does not give is left out.
 | `from` | the address of the first `From` mailbox, lower case |
 | `date` | the `Date` header as RFC 3339 UTC |
 | `message_id` | the `Message-ID`, as `thread` is written |
+| `subject` | the `Subject` as text (kureha#134): encoded words (`=?charset?B?...?=` or `?Q?`) decoded, control characters made blanks, at most 200 characters. Left out when the message gives none, or when a word is in a charset other than UTF-8, US-ASCII or ISO-8859-1 |
+
+An awaited line names the mail by the `subject` of the thread's newest message from the person (a
+leading `Re:`, `Fwd:` or `Fw:` removed) and, after it, the address (`from`) of the thread's newest
+message from anyone else, where there is one; where no subject is stored it shows the thread key. The
+subject is shown as text only (characters Discord reads as formatting, a link or a mention get a
+backslash before them; a bare address such as `https://example.com` is left as written, which
+Discord may draw as a link) and is not handed to a model.
 
 A row stored before this has `detail` `{}`: it is not judged, and a later read of the same message
-fills its `detail` (nothing else of the row changes). A thread is awaited when its newest message
+fills its `detail` (nothing else of the row changes). A row whose `detail` lacks `subject` is given
+that key alone by a later read of its message. A thread is awaited when its newest message
 (by `date`) is from one of the person's own addresses (`KUREHA_MAIL_SELF`) and is at least
 `KUREHA_AWAITED_DAYS` (default 3) days old; a newer message from anyone else answers it. The list
 is made by the program at each morning-list time; no model decides it and no body is read.

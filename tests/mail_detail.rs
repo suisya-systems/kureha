@@ -66,7 +66,7 @@ fn the_connector_writes_thread_sender_and_date_into_detail() {
 #[test]
 fn a_message_without_headers_gets_the_keys_it_has() {
     let d = dir("bare");
-    fs::write(d.join("new/1.bare"), "Subject: only\n\nbody\n").unwrap();
+    fs::write(d.join("new/1.bare"), "X-Other: only\n\nbody\n").unwrap();
     let c = conn(&d);
     mail::read(&c, 1, &d, at("2026-12-20T09:00:00Z")).unwrap();
     assert_eq!(detail(&c, "1.bare"), serde_json::json!({}));

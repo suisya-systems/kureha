@@ -92,6 +92,38 @@ pub struct Awaited {
     pub last: Timestamp,
     /// Whole days since then.
     pub days: i64,
+    /// The subject of that message, without a leading reply or forward mark; `None` where none
+    /// is stored (kureha#134).
+    pub subject: Option<String>,
+    /// The address of the newest message of the thread from anyone but the person, where one
+    /// is stored.
+    pub other: Option<String>,
+}
+
+/// What `awaited` keeps of a thread while it reads the rows.
+struct Thread {
+    last: Timestamp,
+    mine: bool,
+    subject: Option<String>,
+    other: Option<(Timestamp, String)>,
+}
+
+/// A subject without leading `Re:`, `Fwd:` or `Fw:` marks (any case), trimmed; `None` when
+/// nothing is left.
+fn plain_subject(subject: &str) -> Option<String> {
+    let mut rest = subject.trim();
+    loop {
+        let lower = rest.to_lowercase();
+        let Some(mark) = ["re:", "fwd:", "fw:"]
+            .iter()
+            .find(|m| lower.starts_with(*m))
+        else {
+            break;
+        };
+        // The marks are ASCII, so their length is a boundary of `rest` too.
+        rest = rest[mark.len()..].trim_start();
+    }
+    (!rest.is_empty()).then(|| rest.to_string())
 }
 
 /// The threads of `account`'s mail that `self_addrs` wrote last and that nobody answered for
@@ -116,9 +148,9 @@ pub fn awaited(
         let (source_ref, detail) = row?;
         latest.insert(source_ref, detail);
     }
-    // Per thread: its newest message (by date; on a tie another sender's counts as newer) and
-    // whether that message is the person's.
-    let mut threads: HashMap<String, (Timestamp, bool)> = HashMap::new();
+    // Per thread: its newest message (by date; on a tie another sender's counts as newer), whether
+    // that message is the person's, its subject, and the newest sender who is not the person.
+    let mut threads: HashMap<String, Thread> = HashMap::new();
     for detail in latest.into_values() {
         let Ok(detail) = serde_json::from_str::<serde_json::Value>(&detail) else {
             continue;
@@ -132,20 +164,33 @@ pub fn awaited(
             continue;
         };
         let mine = self_addrs.iter().any(|a| a == from);
-        let entry = threads.entry(thread.to_string()).or_insert((date, mine));
-        if date > entry.0 || (date == entry.0 && !mine) {
-            *entry = (date, mine);
+        let subject = text("subject").map(str::to_string);
+        let entry = threads.entry(thread.to_string()).or_insert(Thread {
+            last: date,
+            mine,
+            subject: subject.clone(),
+            other: None,
+        });
+        if date > entry.last || (date == entry.last && !mine) {
+            entry.last = date;
+            entry.mine = mine;
+            entry.subject = subject;
+        }
+        if !mine && entry.other.as_ref().is_none_or(|(at, _)| date > *at) {
+            entry.other = Some((date, from.to_string()));
         }
     }
     let mut out: Vec<Awaited> = threads
         .into_iter()
-        .filter(|(_, (_, mine))| *mine)
-        .filter_map(|(thread, (last, _))| {
-            let waited = now.duration_since(last).as_hours() / 24;
+        .filter(|(_, t)| t.mine)
+        .filter_map(|(thread, t)| {
+            let waited = now.duration_since(t.last).as_hours() / 24;
             (waited >= days).then_some(Awaited {
                 thread,
-                last,
+                last: t.last,
                 days: waited,
+                subject: t.subject.as_deref().and_then(plain_subject),
+                other: t.other.map(|(_, a)| a),
             })
         })
         .collect();
@@ -162,20 +207,61 @@ fn cut(text: &str, limit: usize) -> String {
     cut
 }
 
+/// `text` as plain text in a Discord message: each character Discord reads as formatting, a
+/// link or a mention is written with a backslash before it. The result is at most `limit`
+/// characters, counting the backslashes, and is cut with `…` between whole characters.
+fn escape_cut(text: &str, limit: usize) -> String {
+    let pieces: Vec<String> = text
+        .chars()
+        .map(|c| {
+            if "\\*_~`|>#[]()<".contains(c) {
+                format!("\\{c}")
+            } else {
+                c.to_string()
+            }
+        })
+        .collect();
+    let width = |p: &[String]| p.iter().map(|s| s.chars().count()).sum::<usize>();
+    if width(&pieces) <= limit {
+        return pieces.concat();
+    }
+    let mut kept = 0;
+    let mut out = String::new();
+    for piece in &pieces {
+        let n = piece.chars().count();
+        if kept + n > limit.saturating_sub(1) {
+            break;
+        }
+        kept += n;
+        out.push_str(piece);
+    }
+    out.push('…');
+    out
+}
+
 fn head(n: usize, days: i64) -> String {
     format!("返信待ち {n}件（自分が最後に送って{days}日以上たったスレッド）")
 }
 
 fn line(item: &Awaited, zone: &TimeZone) -> String {
     let date = zone.to_datetime(item.last).strftime("%-m月%-d日");
-    cut(
-        &format!(
-            "・{} — {date}に送信、{}日待ち",
-            cut(&item.thread, KEY_LIMIT),
-            item.days
-        ),
-        LINE_LIMIT,
-    )
+    // The subject, as text, with the other party's address after it; the thread key where no
+    // subject is stored. The tail is kept whole when the line is cut, so the subject is cut first.
+    let tail = format!(" — {date}に送信、{}日待ち", item.days);
+    let who = match (&item.subject, &item.other) {
+        (Some(_), Some(other)) => format!(" ({})", escape_cut(other, KEY_LIMIT)),
+        _ => String::new(),
+    };
+    let name = match &item.subject {
+        Some(subject) => {
+            let room = LINE_LIMIT
+                .saturating_sub(tail.chars().count() + who.chars().count() + 1)
+                .clamp(2, KEY_LIMIT);
+            escape_cut(subject, room)
+        }
+        None => cut(&item.thread, KEY_LIMIT),
+    };
+    cut(&format!("・{name}{who}{tail}"), LINE_LIMIT)
 }
 
 fn more(n: usize) -> String {
@@ -185,7 +271,7 @@ fn more(n: usize) -> String {
 /// The section of the morning list for `list`: a heading, one line per thread, and a "more" line
 /// when the lines do not fit in `budget` characters. `days` is the setting the list was made
 /// with. Always at least the heading and one line are shown (the caller leaves room for them).
-pub(super) fn section(list: &[Awaited], days: i64, zone: &TimeZone, budget: usize) -> String {
+pub fn section(list: &[Awaited], days: i64, zone: &TimeZone, budget: usize) -> String {
     let mut text = head(list.len(), days);
     for (n, item) in list.iter().enumerate() {
         let line = format!("\n{}", line(item, zone));
