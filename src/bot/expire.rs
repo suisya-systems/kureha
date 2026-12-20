@@ -53,14 +53,17 @@ pub fn expire_bodies(
             "SELECT id, observed_at FROM source_observation
              WHERE account = ?1 AND body_expired_at IS NULL",
         )?;
-        stmt.query_map([account], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?
-        .filter_map(Result::ok)
-        // A time that does not read is never judged old: its body is kept.
-        .filter(|(_, at)| at.parse::<Timestamp>().is_ok_and(|t| t <= cutoff))
-        .map(|(id, _)| id)
-        .collect()
+        let rows = stmt
+            .query_map([account], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?
+            // A read error fails the pass (nothing is changed); the next run tries again.
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            // A time that does not read is never judged old: its body is kept.
+            .filter(|(_, at)| at.parse::<Timestamp>().is_ok_and(|t| t <= cutoff))
+            .map(|(id, _)| id)
+            .collect()
     };
     for id in &due {
         tx.execute(
