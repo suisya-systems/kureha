@@ -79,43 +79,68 @@ pub fn message_with(view: &screen::View, new: usize, why: &BTreeMap<i64, String>
 /// entries are cut to fit what is left, so the section always has room for its heading and a line.
 const AWAITED_RESERVE: usize = 500;
 
-/// The mail sections of the morning list: the threads awaiting a reply, and (kureha#139) the open
-/// matters of mail that needs a reply from the person.
+/// The mail sections of the morning list: the open matters of mail that needs a reply from the
+/// person (kureha#139), the mails that could not be read (kureha#150), and the threads awaiting
+/// a reply (kureha#101).
 pub(super) struct AwaitedPart<'a> {
     pub list: &'a [awaited::Awaited],
     /// The days setting the list was made with.
     pub days: i64,
     pub zone: &'a jiff::tz::TimeZone,
     pub replies: &'a [needs_reply::Open],
+    /// The mails kureha could not read and so did not judge.
+    pub unread: &'a [needs_reply::Unread],
 }
 
 impl AwaitedPart<'_> {
     fn is_empty(&self) -> bool {
-        self.list.is_empty() && self.replies.is_empty()
+        self.list.is_empty() && self.replies.is_empty() && self.unread.is_empty()
     }
 
-    /// The needs-reply section, then the awaited section, within `budget` characters: each that
-    /// has a line shows its heading and at least one line.
+    /// Each non-empty section rendered within the given budget, in the order shown.
+    fn render(&self, which: usize, budget: usize) -> Option<String> {
+        match which {
+            0 if !self.replies.is_empty() => {
+                Some(needs_reply::section(self.replies, self.zone, budget))
+            }
+            1 if !self.unread.is_empty() => {
+                Some(needs_reply::unread_section(self.unread, self.zone, budget))
+            }
+            2 if !self.list.is_empty() => {
+                Some(awaited::section(self.list, self.days, self.zone, budget))
+            }
+            _ => None,
+        }
+    }
+
+    /// The characters the sections need at least: each at its smallest (heading, first line and
+    /// "more" line), and a line break between them.
+    fn minimum(&self) -> usize {
+        let sizes: Vec<usize> = (0..3)
+            .filter_map(|n| self.render(n, 0))
+            .map(|s| s.chars().count())
+            .collect();
+        sizes.iter().sum::<usize>() + sizes.len().saturating_sub(1)
+    }
+
+    /// The sections, within `budget` characters: each shows its heading and at least one line,
+    /// and a section leaves the later ones the room of their smallest form.
     fn sections(&self, budget: usize) -> String {
         let mut out = String::new();
-        if !self.replies.is_empty() {
-            // Room kept for the awaited section's heading, first line and "more" line.
-            let keep = if self.list.is_empty() {
-                0
-            } else {
-                awaited::section(self.list, self.days, self.zone, 0)
-                    .chars()
-                    .count()
-                    + 1
-            };
-            out = needs_reply::section(self.replies, self.zone, budget.saturating_sub(keep));
-        }
-        if !self.list.is_empty() {
+        for n in 0..3 {
+            if self.render(n, 0).is_none() {
+                continue;
+            }
+            // Room kept for the sections after this one, and the break before each.
+            let keep: usize = ((n + 1)..3)
+                .filter_map(|m| self.render(m, 0))
+                .map(|s| s.chars().count() + 1)
+                .sum();
             if !out.is_empty() {
                 out.push('\n');
             }
-            let left = budget.saturating_sub(out.chars().count());
-            out.push_str(&awaited::section(self.list, self.days, self.zone, left));
+            let left = budget.saturating_sub(out.chars().count() + keep);
+            out.push_str(&self.render(n, left).unwrap_or_default());
         }
         out
     }
@@ -170,7 +195,8 @@ pub(super) fn morning_message(
         head,
         &BTreeMap::new(),
         marks,
-        LIMIT - AWAITED_RESERVE,
+        // The mail sections' smallest form, and the break before them, always fit (kureha#150).
+        LIMIT - AWAITED_RESERVE.max(awaited.minimum() + 1),
     );
     let foot = format!("\n{}", Text::PendingFooter.render());
     let body = text.strip_suffix(&foot).unwrap_or(&text);

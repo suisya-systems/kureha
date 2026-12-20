@@ -1204,8 +1204,8 @@ impl EventLog {
     }
 
     /// As [`EventLog::queue_morning`], where the mail lines (threads awaiting a reply, kureha#101,
-    /// and mail that needs a reply, kureha#139) are part of `body` too: the list is empty only
-    /// with no `sources` and no mail line. The notice names the present observation of each of
+    /// mail that needs a reply, kureha#139, and mail that could not be read, kureha#150) are part
+    /// of `body` too: the list is empty only with no `sources` and no mail line. The notice names the present observation of each of
     /// `sources` only.
     pub fn queue_morning_with_awaited(
         &self,
@@ -1216,7 +1216,11 @@ impl EventLog {
         mail: MailLines,
         body: &str,
     ) -> Result<Morning, Error> {
-        let MailLines { awaited, replies } = mail;
+        let MailLines {
+            awaited,
+            replies,
+            unread,
+        } = mail;
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn.transaction()?;
         let done: i64 = tx.query_row(
@@ -1228,7 +1232,7 @@ impl EventLog {
             return Ok(Morning::Done);
         }
         let reference = format!("morning-list@{slot}");
-        if sources.is_empty() && awaited == 0 && replies == 0 {
+        if sources.is_empty() && awaited == 0 && replies == 0 && unread == 0 {
             tx.execute("INSERT INTO list_slot (slot) VALUES (?1)", params![slot])?;
             tx.commit()?;
             return Ok(Morning::Empty);
@@ -1262,12 +1266,8 @@ impl EventLog {
             )?;
         }
         let reference = format!("{reference}#{id}");
-        append(
-            &tx,
-            now,
-            kind::NOTICE_QUEUED,
-            &reference,
-            &if replies > 0 {
+        append(&tx, now, kind::NOTICE_QUEUED, &reference, &{
+            let mut detail = if replies > 0 {
                 format!(
                     "morning list of {} entries and {awaited} awaited and {replies} needing a reply",
                     sources.len()
@@ -1279,8 +1279,12 @@ impl EventLog {
                     "morning list of {} entries and {awaited} awaited",
                     sources.len()
                 )
-            },
-        )?;
+            };
+            if unread > 0 {
+                detail.push_str(&format!(" and {unread} unread"));
+            }
+            detail
+        })?;
         tx.commit()?;
         Ok(Morning::Queued { id, reference })
     }
@@ -1335,6 +1339,8 @@ impl EventLog {
 pub struct MailLines {
     pub awaited: usize,
     pub replies: usize,
+    /// Mails kureha could not read and so did not judge (kureha#150).
+    pub unread: usize,
 }
 
 /// The day's cap of non-urgent notices: the day is `from` to `to` (the person's local day), and

@@ -123,6 +123,14 @@
 - The morning list shows the open ones before the awaited section: `返信が必要なメール {n}件（…）`
   and one line `・{subject} ({from}) — {M月D日}に受信` each, from the record only. A list with only
   these lines goes out, also when makiba cannot be read.
+- The morning list also names the mails kureha could not read and so did not judge (kureha#150),
+  between the needs-reply section and the awaited section: `読めずに判断できなかったメール {n}件（…）`
+  and at most 5 lines of the same form (newest first), then `…ほか{N}件`. A thread counts while
+  its newest message is not the person's, has a kept body, is at most 7 days old and its row has a
+  `needs_reply_judged` event with `outcome=undecodable` (`needs_reply::undecodable_rows`), so it
+  drops out when the person answers, a newer message comes, or the mail is forgotten. The section
+  is absent at zero, and shows nothing of the body. The pending entries are cut so that the
+  smallest form of every mail section (heading, first line, "more" line) always fits in the DM.
 
 ## A draft for each needs-reply matter
 
