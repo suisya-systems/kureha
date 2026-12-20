@@ -502,8 +502,15 @@ fn to_bytes(r: &Response) -> Vec<u8> {
 /// a `Content-Length` that is repeated or not a number, or a `Transfer-Encoding`.
 fn framed_len(buf: &[u8]) -> Result<Option<usize>, ()> {
     let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Ok(None);
+        return if buf.len() > HEAD_BYTES_MAX {
+            Err(())
+        } else {
+            Ok(None)
+        };
     };
+    if end > HEAD_BYTES_MAX {
+        return Err(());
+    }
     let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
     let mut lengths = head
         .lines()
@@ -629,5 +636,46 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
             )
             .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_is_framed_strictly() {
+        let head = |h: &str| format!("POST /correct HTTP/1.1\r\nHost: x\r\n{h}\r\n\r\n");
+        // Waits for the whole announced body.
+        let part = format!("{}ab", head("Content-Length: 4"));
+        assert_eq!(framed_len(part.as_bytes()), Ok(None));
+        // A long Japanese correction (500 characters, form-encoded) fits.
+        let long = format!("{}{}", head("Content-Length: 4500"), "x".repeat(4500));
+        assert_eq!(framed_len(long.as_bytes()), Ok(Some(long.len())));
+        // Bytes beyond the announced body are not part of the request.
+        let extra = format!("{}abcdZZ", head("Content-Length: 4"));
+        assert_eq!(framed_len(extra.as_bytes()), Ok(Some(extra.len() - 2)));
+        // Refused: oversize, repeated or invalid length, chunked, oversize head.
+        for h in [
+            "Content-Length: 99999",
+            "Content-Length: 1\r\nContent-Length: 1",
+            "Content-Length: nope",
+            "Content-Length: 99999999999999999999999",
+            "Transfer-Encoding: chunked",
+        ] {
+            assert_eq!(framed_len(head(h).as_bytes()), Err(()), "{h}");
+        }
+        assert_eq!(
+            framed_len("x".repeat(HEAD_BYTES_MAX + 1).as_bytes()),
+            Err(())
+        );
+    }
+
+    #[test]
+    fn a_nonce_drawn_before_a_deletion_does_not_survive_it() {
+        let tokens = Tokens::new();
+        let n = tokens.nonce_for("delete", 7);
+        tokens.forget_nonces();
+        assert!(!tokens.spend(&n, "delete", 7));
     }
 }
