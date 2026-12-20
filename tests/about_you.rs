@@ -38,8 +38,21 @@ fn post(body: &str) -> String {
 
 /// The `n=` nonce of the form for row `id` in a page body.
 fn nonce_for(page: &str, id: i64) -> String {
+    nonce_in(page, "confirm", id)
+}
+
+/// The nonce of the form posting to `/<action>` for row `id`.
+fn nonce_in(page: &str, action: &str, id: i64) -> String {
+    let form = format!("action=\"/{action}\"");
     let marker = format!("name=\"id\" value=\"{id}\"");
-    let at = page.find(&marker).expect("a form for the row");
+    let at = page
+        .match_indices(&form)
+        .map(|(i, _)| i)
+        .find(|&i| {
+            let end = page[i..].find("</form>").map_or(page.len(), |e| i + e);
+            page[i..end].contains(&marker)
+        })
+        .expect("a form for the row");
     let rest = &page[at..];
     let n = rest.find("name=\"n\" value=\"").expect("a nonce") + "name=\"n\" value=\"".len();
     rest[n..].split('"').next().unwrap().to_string()
@@ -170,4 +183,131 @@ fn a_confirmation_is_one_use_loopback_and_for_a_proposal() {
     let rows = rows(&path);
     assert_eq!(rows[0].1, "confirmed");
     assert_eq!(rows[1].1, "proposed");
+}
+
+fn post_to(path: &str, body: &str) -> String {
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:4000\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// A db with one confirmed row `a`, and the tokens that confirmed it.
+fn confirmed_row(name: &str, body: &str) -> (PathBuf, Tokens, i64) {
+    let path = db(name);
+    let conn = Connection::open(&path).unwrap();
+    let a = about_you::propose(&conn, body, now()).unwrap();
+    let tokens = Tokens::new();
+    let page = respond(&path, &tokens, LOCAL, &get(&tokens.issue()));
+    let n = nonce_for(&page.body, a);
+    assert_eq!(
+        respond(&path, &tokens, LOCAL, &post(&format!("id={a}&n={n}"))).status,
+        200
+    );
+    (path, tokens, a)
+}
+
+fn page_of(path: &Path, tokens: &Tokens) -> String {
+    respond(path, tokens, LOCAL, &get(&tokens.issue())).body
+}
+
+#[test]
+fn corrected_row_replaces_the_old_one() {
+    let (path, tokens, a) = confirmed_row("correct", "works Monday to Friday");
+    let conn = Connection::open(&path).unwrap();
+    let page = page_of(&path, &tokens);
+    assert!(
+        page.contains("works Monday to Friday"),
+        "confirmed rows are listed"
+    );
+    let n = nonce_in(&page, "correct", a);
+    let later: Timestamp = "2026-06-01T00:00:00Z".parse().unwrap();
+    let req = post_to(
+        "/correct",
+        &format!("id={a}&n={n}&body=works+Tuesday+%E3%81%8B%E3%82%89"),
+    );
+    let done = about_you::respond(&path, &tokens, LOCAL, &req, later, &TimeZone::UTC);
+    assert_eq!(done.status, 200);
+
+    let rows = rows(&path);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].1, "replaced");
+    assert_eq!(rows[1].1, "confirmed");
+    assert_eq!(
+        rows[1].2.as_deref(),
+        Some("2026-06-01T00:00:00Z"),
+        "its date"
+    );
+    assert_eq!(rows[1].3, "person");
+    let replaces: i64 = conn
+        .query_row(
+            "SELECT replaces FROM about_you WHERE id = ?1",
+            [rows[1].0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(replaces, a);
+
+    let section = about_you::prompt_section(&conn).unwrap();
+    assert!(section.contains("works Tuesday から"));
+    assert!(
+        !section.contains("Monday"),
+        "the old row no longer reaches a prompt"
+    );
+    assert!(!done.body.contains("Monday"));
+    assert_eq!(respond(&path, &tokens, LOCAL, &req).status, 403, "used");
+}
+
+#[test]
+fn a_correction_needs_a_confirmed_row_a_body_and_its_own_nonce() {
+    let (path, tokens, a) = confirmed_row("correct-refused", "x");
+    let conn = Connection::open(&path).unwrap();
+    let p = about_you::propose(&conn, "still only proposed", now()).unwrap();
+    let page = page_of(&path, &tokens);
+    let (na, np) = (nonce_in(&page, "correct", a), nonce_for(&page, p));
+    let correct = |id: i64, n: &str, body: &str, peer: bool| {
+        let req = post_to("/correct", &format!("id={id}&n={n}&body={body}"));
+        respond(&path, &tokens, peer, &req).status
+    };
+    // A proposal's confirm nonce is not a correction; a blank body changes nothing.
+    assert_eq!(correct(p, &np, "y", LOCAL), 403);
+    assert_eq!(correct(a, &na, "+", LOCAL), 400);
+    assert_eq!(correct(a, &na, "y", REMOTE), 403);
+    let rows = rows(&path);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].1, "confirmed");
+    assert_eq!(rows[1].1, "proposed");
+}
+
+#[test]
+fn deleted_row_no_longer_reaches_a_prompt() {
+    let (path, tokens, a) = confirmed_row("delete", "keeps a diary");
+    let conn = Connection::open(&path).unwrap();
+    // Correct once, so the row has an older version; delete takes that too.
+    let n = nonce_in(&page_of(&path, &tokens), "correct", a);
+    let c = post_to("/correct", &format!("id={a}&n={n}&body=keeps+a+blog"));
+    assert_eq!(respond(&path, &tokens, LOCAL, &c).status, 200);
+    let new_id = rows(&path)[1].0;
+    assert!(
+        about_you::prompt_section(&conn)
+            .unwrap()
+            .contains("keeps a blog")
+    );
+
+    let page = page_of(&path, &tokens);
+    let n = nonce_in(&page, "delete", new_id);
+    // The correct form's nonce is not a delete nonce.
+    let wrong = nonce_in(&page, "correct", new_id);
+    let swapped = post_to("/delete", &format!("id={new_id}&n={wrong}"));
+    assert_eq!(respond(&path, &tokens, LOCAL, &swapped).status, 403);
+    let req = post_to("/delete", &format!("id={new_id}&n={n}"));
+    assert_eq!(respond(&path, &tokens, REMOTE, &req).status, 403);
+    assert!(about_you::prompt_section(&conn).unwrap().contains("blog"));
+    assert_eq!(respond(&path, &tokens, LOCAL, &req).status, 200);
+    assert_eq!(about_you::prompt_section(&conn).unwrap(), "");
+    assert!(
+        rows(&path).is_empty(),
+        "the row and its older version are gone"
+    );
+    assert_eq!(respond(&path, &tokens, LOCAL, &req).status, 403, "used");
 }
