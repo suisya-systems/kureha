@@ -28,6 +28,7 @@ mod notify;
 mod outbox;
 pub mod readiness;
 mod resume;
+pub mod sender;
 pub mod slots;
 mod stalled;
 mod stop;
