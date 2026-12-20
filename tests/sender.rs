@@ -67,10 +67,23 @@ fn crate_holds_no_network_send_path() {
         "the sender interface has more than the dry-run implementation"
     );
 
-    // Outside the Discord bot's own file, no source names network code.
+    // Outside the Discord bot's own file, no source names network code. The localhost page
+    // (kureha#90) only listens: it may name `std::net` (addresses) and `tokio::net` (its
+    // listener), and no other network word, nor `connect` or `client`.
     let discord = root.join("src/bot/discord.rs");
+    let page = root.join("src/page.rs");
     for f in files.iter().filter(|f| **f != discord) {
-        let text = std::fs::read_to_string(f).unwrap();
+        let mut text = std::fs::read_to_string(f).unwrap();
+        if *f == page {
+            for word in ["connect", "client"] {
+                assert!(
+                    !text.contains(word),
+                    "{} names `{word}`: the page may only listen",
+                    f.display()
+                );
+            }
+            text = text.replace("std::net", "").replace("tokio::net", "");
+        }
         for word in NETWORK_WORDS {
             assert!(
                 !text.contains(word),

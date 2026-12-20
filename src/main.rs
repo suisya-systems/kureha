@@ -240,6 +240,7 @@ fn run_bot() -> Result<(), Error> {
         bot.set_list_times(list_times);
         bot.set_non_urgent_cap(non_urgent_cap);
         bot.set_awaited(awaited);
+        tokio::spawn(bot::page::run(bot.clone(), db.clone()));
         let promiser = bot.clone();
         let promises = tokio::spawn(async move { promiser.promise_loop().await });
         let lister = bot.clone();
