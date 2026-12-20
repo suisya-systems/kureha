@@ -671,11 +671,112 @@ mod tests {
         );
     }
 
+    fn temp_db(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("about-you-unit-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kureha.db");
+        crate::store::open(&path).unwrap();
+        path
+    }
+
+    fn now() -> Timestamp {
+        "2026-05-02T03:00:00Z".parse().unwrap()
+    }
+
+    fn states(db: &Path) -> Vec<(String, String)> {
+        let conn = Connection::open(db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT state, body FROM about_you ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn post_req(path: &str, body: &str) -> String {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:4000\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
     #[test]
-    fn a_nonce_drawn_before_a_deletion_does_not_survive_it() {
+    fn a_stale_nonce_cannot_act_on_a_row_that_reuses_a_deleted_id() {
+        let db = temp_db("reuse");
+        let conn = Connection::open(&db).unwrap();
+        let id = propose(&conn, "old", now()).unwrap();
+        assert!(confirm(&conn, id, now()).unwrap());
         let tokens = Tokens::new();
-        let n = tokens.nonce_for("delete", 7);
-        tokens.forget_nonces();
-        assert!(!tokens.spend(&n, "delete", 7));
+        let stale = tokens.nonce_for("confirm", id);
+        let del = tokens.nonce_for("delete", id);
+        let r = respond(
+            &db,
+            &tokens,
+            true,
+            &post_req("/delete", &format!("id={id}&n={del}")),
+            now(),
+            &TimeZone::UTC,
+        );
+        assert_eq!(r.status, 200);
+        // The next row takes the freed id; a form drawn before the deletion cannot confirm it.
+        let reused = propose(&conn, "new", now()).unwrap();
+        assert_eq!(reused, id, "the id is reused");
+        let r = respond(
+            &db,
+            &tokens,
+            true,
+            &post_req("/confirm", &format!("id={id}&n={stale}")),
+            now(),
+            &TimeZone::UTC,
+        );
+        assert_eq!(r.status, 403);
+        assert_eq!(states(&db), vec![("proposed".into(), "new".into())]);
+    }
+
+    /// Sends `chunks` to `answer` one by one (then closes) and returns the status line.
+    async fn send(db: &Path, tokens: &Tokens, chunks: &[&str]) -> String {
+        let (mut client, server) = tokio::io::duplex(65536);
+        let zone = TimeZone::UTC;
+        let serve = answer(server, true, db, tokens, &zone);
+        let talk = async {
+            for c in chunks {
+                // The reader may already have answered and closed; a late byte is then refused.
+                let _ = client.write_all(c.as_bytes()).await;
+                tokio::task::yield_now().await;
+            }
+            let _ = client.shutdown().await;
+            let mut out = String::new();
+            client.read_to_string(&mut out).await.unwrap();
+            out
+        };
+        let (_, out) = tokio::join!(serve, talk);
+        out.lines().next().unwrap_or("").to_string()
+    }
+
+    #[tokio::test]
+    async fn the_reader_acts_only_on_a_whole_framed_request() {
+        let db = temp_db("framed");
+        let conn = Connection::open(&db).unwrap();
+        let id = propose(&conn, "old", now()).unwrap();
+        assert!(confirm(&conn, id, now()).unwrap());
+        let tokens = Tokens::new();
+        let form = |n: &str, body: &str| format!("id={id}&n={n}&body={body}");
+
+        // A body cut short by the peer closing changes nothing, nonce unspent.
+        let n = tokens.nonce_for("correct", id);
+        let full = post_req("/correct", &form(&n, "new"));
+        let cut = &full[..full.len() - 2];
+        assert!(send(&db, &tokens, &[cut]).await.contains("400"));
+        assert_eq!(states(&db), vec![("confirmed".into(), "old".into())]);
+
+        // The same request in fragments, with bytes after the announced body that are not read.
+        let (a, b) = full.split_at(30);
+        let line = send(&db, &tokens, &[a, b, "zzz"]).await;
+        assert!(line.contains("200"), "{line}");
+        let rows = states(&db);
+        assert_eq!(rows[0].0, "replaced");
+        assert_eq!(rows[1], ("confirmed".into(), "new".into()));
     }
 }
