@@ -300,6 +300,16 @@ fn approve(
     let id = tx.last_insert_rowid();
     let bound = serde_json::json!({ "draft_body": cur.body });
     store::append(tx, now, BOUND, &id.to_string(), &bound.to_string())?;
+    // The track record of the kind: the amount the person edited, written by this act alone.
+    super::track::record(
+        tx,
+        seen.draft_id,
+        &cur.body,
+        &body,
+        &cur.recipients,
+        by_name,
+        now,
+    )?;
     Ok(Outcome::Approved)
 }
 
