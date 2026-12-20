@@ -633,9 +633,13 @@ async fn runner(
     };
     guard.armed = false;
 
+    // From here on the child is reaped. The guard (its registry entry, its relay, its working
+    // folder) is dropped before the answer is sent, so an asker that has the answer finds the
+    // child's folder gone (kureha#160).
     if killed {
         writer.abort();
         reader.abort();
+        drop(guard);
         if timed_out {
             let _ = tx.send(Err(ModelError::TimedOut));
         }
@@ -654,6 +658,7 @@ async fn runner(
         _ if end.is_some_and(|end| tokio::time::Instant::now() >= end) => {
             reader.abort();
             writer.abort();
+            drop(guard);
             let _ = tx.send(Err(ModelError::TimedOut));
             return;
         }
@@ -688,6 +693,7 @@ async fn runner(
         }
         other => other,
     };
+    drop(guard);
     let _ = tx.send(result);
 }
 
