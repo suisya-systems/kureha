@@ -1,0 +1,167 @@
+//! kureha#96: "forget" deletes a source row and what was derived from it, keeps a "deleted" row,
+//! and says which model provider was handed the row, and when. A delete that fails part way
+//! deletes nothing.
+
+use jiff::Timestamp;
+use kureha::bot::forget::{self, Refused};
+use kureha::store;
+use rusqlite::Connection;
+
+fn db(name: &str) -> Connection {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("forget-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    store::open(&dir.join("kureha.db")).unwrap()
+}
+
+fn count(c: &Connection, table: &str) -> i64 {
+    c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+/// One mail (`m1`) with a matter, a draft, an approval and a handover to a provider, and
+/// another mail (`m2`) with nothing derived. Returns the id of `m1`.
+fn seed(c: &Connection) -> i64 {
+    for (r, body) in [("m1", "secret one"), ("m2", "secret two")] {
+        c.execute(
+            "INSERT INTO source_observation (source, source_ref, version, body, observed_at)
+             VALUES ('mail', ?1, 'v1', ?2, '2026-12-20T09:00:00Z')",
+            [r, body],
+        )
+        .unwrap();
+    }
+    let id: i64 = c
+        .query_row(
+            "SELECT id FROM source_observation WHERE source_ref = 'm1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    c.execute(
+        "INSERT INTO matter (account, kind, summary, source_observation_id, state, written_by,
+                             created_at)
+         VALUES (1, 'reply', 'answer m1', ?1, 'open', 'ai', '2026-12-20T09:01:00Z')",
+        [id],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO draft (account, matter_id, body, recipients, written_at)
+         VALUES (1, 1, 'draft text', '[]', '2026-12-20T09:03:00Z')",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO approval (account, draft_id, body, recipients, by, at)
+         VALUES (1, 1, 'draft text', '[]', 'screen', '2026-12-20T09:04:00Z')",
+        [],
+    )
+    .unwrap();
+    for (provider, model, at) in [
+        ("provider-a", Some("model-x"), "2026-12-20T09:02:00Z"),
+        ("provider-b", None, "2026-12-20T09:30:00Z"),
+    ] {
+        c.execute(
+            "INSERT INTO handover (account, at, provider, model, source_table, source_id)
+             VALUES (1, ?1, ?2, ?3, 'source_observation', ?4)",
+            rusqlite::params![at, provider, model, id],
+        )
+        .unwrap();
+    }
+    id
+}
+
+#[test]
+fn forgotten_row_is_gone_and_its_handover_listed() {
+    let mut c = db("main");
+    let id = seed(&c);
+    let now: Timestamp = "2026-12-21T08:00:00Z".parse().unwrap();
+
+    let told = forget::forget(&mut c, 1, "mail", "m1", now).unwrap();
+
+    // The row and what was derived from it are gone; the other mail stays.
+    let left: Vec<String> = c
+        .prepare("SELECT source_ref FROM source_observation")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(left, ["m2"]);
+    for t in ["matter", "draft", "approval"] {
+        assert_eq!(
+            count(&c, t),
+            0,
+            "{t} derived from the forgotten row is left"
+        );
+    }
+    // A "deleted" row says which row it was, so it is not read in again.
+    let (src, r, v, tbl, sid): (String, String, String, String, i64) = c
+        .query_row(
+            "SELECT source, source_ref, version, source_table, source_id FROM deleted",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!((src.as_str(), r.as_str(), v.as_str()), ("mail", "m1", "v1"));
+    assert_eq!((tbl.as_str(), sid), ("source_observation", id));
+    // The handovers are kept: that record is what the answer is made from.
+    assert_eq!(count(&c, "handover"), 2);
+
+    // The answer says which provider was handed the row, and when.
+    let text = forget::words(&told);
+    for want in [
+        "provider-a",
+        "model-x",
+        "2026-12-20T09:02:00Z",
+        "provider-b",
+        "2026-12-20T09:30:00Z",
+    ] {
+        assert!(text.contains(want), "{want} missing from: {text}");
+    }
+    assert!(
+        !text.contains("secret"),
+        "the answer repeats the body: {text}"
+    );
+}
+
+#[test]
+fn a_row_never_handed_over_says_so() {
+    let mut c = db("none");
+    seed(&c);
+    let now: Timestamp = "2026-12-21T08:00:00Z".parse().unwrap();
+    let told = forget::forget(&mut c, 1, "mail", "m2", now).unwrap();
+    assert!(told.handovers.is_empty());
+    assert_eq!(count(&c, "source_observation"), 1);
+}
+
+#[test]
+fn a_failed_delete_deletes_nothing_and_says_so() {
+    let mut c = db("fail");
+    seed(&c);
+    // The last step fails, after the derived rows and the "deleted" row were written.
+    c.execute_batch(
+        "CREATE TRIGGER no_source_delete BEFORE DELETE ON source_observation
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    )
+    .unwrap();
+    let now: Timestamp = "2026-12-21T08:00:00Z".parse().unwrap();
+
+    let err = forget::forget(&mut c, 1, "mail", "m1", now).unwrap_err();
+
+    assert!(matches!(err, Refused::Store(_)));
+    assert_eq!(count(&c, "source_observation"), 2);
+    for (t, n) in [("matter", 1), ("draft", 1), ("approval", 1), ("deleted", 0)] {
+        assert_eq!(count(&c, t), n, "{t} changed by a failed forget");
+    }
+    assert!(forget::refused_words(&err).contains("何も削除していません"));
+}
+
+#[test]
+fn an_unknown_row_is_reported_not_forgotten() {
+    let mut c = db("unknown");
+    seed(&c);
+    let now: Timestamp = "2026-12-21T08:00:00Z".parse().unwrap();
+    let err = forget::forget(&mut c, 1, "mail", "nope", now).unwrap_err();
+    assert!(matches!(err, Refused::NotFound));
+    assert_eq!(count(&c, "source_observation"), 2);
+}

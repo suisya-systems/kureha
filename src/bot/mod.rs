@@ -20,6 +20,8 @@ pub mod draft;
 mod event;
 pub mod expire;
 mod filter;
+#[path = "../forget.rs"]
+pub mod forget;
 mod health;
 mod history;
 pub mod isolate;
