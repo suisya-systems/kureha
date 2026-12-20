@@ -87,9 +87,8 @@
   `needs_reply_judged` event for that newest row (`mail-row@<id>`); threads never tried come
   first. With `KUREHA_MAIL_SELF` empty nothing is picked.
 - Handed to the model per thread: the newest 5 messages with a kept body, each only as `n`,
-  `from_person`, `date` and the text after its header block (at most 4000 characters). Bodies are
-  not decoded: an undecoded body is handed as it is until the follow-up Issue lands. Each handed row
-  gets a `handover` row (`provider` `model-command`, `model` `KUREHA_MODEL_NAME`) in the same
+  `from_person`, `date` and its decoded text (at most 4000 characters of it; see "What of a mail
+  reaches a model" below). Each handed row gets a `handover` row (`provider` `model-command`, `model` `KUREHA_MODEL_NAME`) in the same
   transaction that reads it, before the call. The call goes through `Inner::ask_model`, so through
   the gate, the day's call cap and `money::Priced`.
 - The answer is read as `{"needs_reply": bool}` and nothing else; another answer is refused whole
@@ -97,6 +96,28 @@
   pass. On `true`, after checking again that the row is still the thread's newest with a kept body
   and that no open matter is there, one `matter` (`kind` `needs_reply`, `written_by` `ai`,
   `summary` the row's subject) names the row. Nothing is sent.
+- A thread whose newest message has no text part that decodes and at least one part that cannot be
+  decoded is not asked about: no call, no `handover` row, no matter; its row gets
+  `needs_reply_judged` with `outcome=undecodable handed=` and is not picked again. Such rows are
+  counted from the `event` table: `kind = 'needs_reply_judged'` and `detail` containing
+  `outcome=undecodable` (ref `mail-row@<id>`).
+
+## What of a mail reaches a model
+
+- Every place that hands mail text to a model (the needs-reply pass and the draft executor,
+  `src/bot/draft.rs`) reads the stored message through `mail_text::read` (`src/bot/mail_text.rs`,
+  kureha#144) alone; no header is handed. MIME parts are split by their boundary,
+  `quoted-printable` and `base64` undone, and the part's charset decoded: absent, `us-ascii` and
+  `utf-8` as strict UTF-8, any other WHATWG label through `encoding_rs`, with no replacement
+  character.
+- Only `text/plain` is handed, and `text/html` reduced to text where no plain alternative
+  decodes. An attachment (disposition `attachment`, or any `filename`/`name` parameter, RFC 2231
+  forms included) or a part that is not text is the line `[attachment left out]`; its content,
+  name and type are not handed. A part that cannot be decoded is the line
+  `[undecodable part left out]`, never its bytes. A part stored as it came (no transfer encoding)
+  in a charset other than UTF-8 decodes only when it is all ASCII (such as ISO-2022-JP): the
+  connector stores the message as UTF-8 with replacement characters, so other bytes are lost.
+- The needs-reply pass cuts the decoded text to 4000 characters; the draft executor hands it whole.
 - The morning list shows the open ones before the awaited section: `返信が必要なメール {n}件（…）`
   and one line `・{subject} ({from}) — {M月D日}に受信` each, from the record only. A list with only
   these lines goes out, also when makiba cannot be read.
