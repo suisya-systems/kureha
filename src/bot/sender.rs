@@ -72,6 +72,29 @@ impl Sender for DryRunSender {
     }
 }
 
+/// One entry of the list: the holes of [`ENTRY`] filled in one pass, so that a `{...}` inside a
+/// value (a recipient such as `"{body}"@example.com`) stays as written.
+fn entry(number: i64, at: &str, connector: &str, operation: &str, to: &str, body: &str) -> String {
+    let mut out = String::new();
+    let mut rest = ENTRY;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        let j = rest[i..].find('}').map_or(rest.len(), |j| i + j + 1);
+        match &rest[i..j] {
+            "{number}" => out.push_str(&number.to_string()),
+            "{at}" => out.push_str(at),
+            "{connector}" => out.push_str(connector),
+            "{operation}" => out.push_str(operation),
+            "{recipients}" => out.push_str(to),
+            "{body}" => out.push_str(body),
+            other => out.push_str(other),
+        }
+        rest = &rest[j..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// What the dry-run sender wrote, oldest first, for the person (`kureha sends`).
 pub fn list_sends(conn: &Connection) -> Result<String, Error> {
     let mut stmt = conn.prepare(
@@ -81,13 +104,14 @@ pub fn list_sends(conn: &Connection) -> Result<String, Error> {
     )?;
     let rows = stmt
         .query_map(params![DRY_RUN_RESULT], |r| {
-            Ok(ENTRY
-                .replace("{number}", &r.get::<_, i64>(0)?.to_string())
-                .replace("{at}", &r.get::<_, Option<String>>(1)?.unwrap_or_default())
-                .replace("{connector}", &r.get::<_, String>(2)?)
-                .replace("{operation}", &r.get::<_, String>(3)?)
-                .replace("{recipients}", &r.get::<_, String>(4)?)
-                .replace("{body}", &r.get::<_, String>(5)?))
+            Ok(entry(
+                r.get(0)?,
+                &r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                &r.get::<_, String>(2)?,
+                &r.get::<_, String>(3)?,
+                &r.get::<_, String>(4)?,
+                &r.get::<_, String>(5)?,
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     if rows.is_empty() {
