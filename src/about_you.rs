@@ -376,6 +376,20 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
     let _ = stream.shutdown().await;
 }
 
+/// Whether at least one row of the account is in state `proposed`; a record that cannot be read
+/// counts as none (no DM).
+fn proposals_waiting(db: &Path) -> bool {
+    Connection::open(db)
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM about_you WHERE account = ?1 AND state = 'proposed')",
+                params![ACCOUNT],
+                |r| r.get::<_, bool>(0),
+            )
+        })
+        .unwrap_or(false)
+}
+
 /// Runs the page for a bot: binds the loopback interface, hands the person one link in the DM and
 /// serves until dropped. A start that cannot bind or cannot send is a log line.
 pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
@@ -393,16 +407,19 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
         return;
     };
     let tokens = Arc::new(Tokens::new());
-    let url = format!("http://{addr}/?t={}", tokens.issue());
-    match bot.dm_channel().await {
-        Some(channel) => {
-            let msg = Outgoing::model_answer(format!("{DM_LINK}{url}"));
-            bot.inner.outbox.enqueue(channel, msg);
+    // The link is sent only when a row waits in state `proposed`: nothing to decide, no DM.
+    if proposals_waiting(&db) {
+        let url = format!("http://{addr}/?t={}", tokens.issue());
+        match bot.dm_channel().await {
+            Some(channel) => {
+                let msg = Outgoing::model_answer(format!("{DM_LINK}{url}"));
+                bot.inner.outbox.enqueue(channel, msg);
+            }
+            None => bot
+                .inner
+                .log
+                .line("the about-you link could not be sent: no DM channel"),
         }
-        None => bot
-            .inner
-            .log
-            .line("the about-you link could not be sent: no DM channel"),
     }
     let zone = bot.inner.zone();
     loop {

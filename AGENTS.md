@@ -155,7 +155,8 @@
   field (`body`), any other refuses the output. A proposal is stored `proposed`, by `ai`, with no
   confirmation date. A row becomes `confirmed` (with its date) only by a `POST /confirm` from a
   loopback peer on the about-you page, carrying the one-time nonce of the form drawn for that row;
-  the page itself opens with a one-time token `kureha bot` sends in the DM. `prompt_section` is the
+  the page itself opens with a one-time token `kureha bot` sends in the DM at start, only when a
+  row in state `proposed` exists (otherwise no DM). `prompt_section` is the
   only reader for a prompt and reads confirmed rows alone. Nothing calls it yet: a later Issue
   that puts the section into a prompt must use it.
 
