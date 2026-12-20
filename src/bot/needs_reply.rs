@@ -634,33 +634,51 @@ fn cut(text: &str, limit: usize) -> String {
 }
 
 fn line(item: &Open, zone: &TimeZone) -> String {
-    let tail = match item.date {
+    render_line(
+        &item.thread,
+        item.subject.as_deref(),
+        item.from.as_deref(),
+        item.date,
+        zone,
+    )
+}
+
+/// One line of a mail section: the subject (the thread key when there is none), the sender and
+/// the day the mail came, from the record only.
+fn render_line(
+    thread: &str,
+    subject: Option<&str>,
+    from: Option<&str>,
+    date: Option<Timestamp>,
+    zone: &TimeZone,
+) -> String {
+    let tail = match date {
         Some(date) => format!(" — {}に受信", zone.to_datetime(date).strftime("%-m月%-d日")),
         None => String::new(),
     };
-    let who = match &item.from {
+    let who = match from {
         Some(from) => format!(" ({})", escape_cut(from, KEY_LIMIT)),
         None => String::new(),
     };
-    let name = match &item.subject {
+    let name = match subject {
         Some(subject) => {
             let room = LINE_LIMIT
                 .saturating_sub(tail.chars().count() + who.chars().count() + 1)
                 .clamp(2, KEY_LIMIT);
             escape_cut(subject, room)
         }
-        None => escape_cut(&item.thread, KEY_LIMIT),
+        None => escape_cut(thread, KEY_LIMIT),
     };
     cut(&format!("・{name}{who}{tail}"), LINE_LIMIT)
 }
 
-/// The section of the morning list for `list`: a heading, one line per matter, and a "more" line
-/// when the lines do not fit in `budget` characters. The heading and one line are always shown.
-pub fn section(list: &[Open], zone: &TimeZone, budget: usize) -> String {
-    let mut text = head(list.len());
-    for (n, item) in list.iter().enumerate() {
-        let line = format!("\n{}", line(item, zone));
-        let left = list.len() - n - 1;
+/// `head`, then `lines`, then a "more" line, within `budget` characters. `hidden` is how many
+/// more items there are beyond `lines`. The heading and one line are always shown.
+fn assemble(head: String, lines: &[String], hidden: usize, budget: usize) -> String {
+    let mut text = head;
+    for (n, line) in lines.iter().enumerate() {
+        let line = format!("\n{line}");
+        let left = lines.len() - n - 1 + hidden;
         let tail = if left == 0 {
             0
         } else {
@@ -668,12 +686,125 @@ pub fn section(list: &[Open], zone: &TimeZone, budget: usize) -> String {
         };
         if n > 0 && text.chars().count() + line.chars().count() + tail > budget {
             text.push('\n');
-            text.push_str(&more(list.len() - n));
+            text.push_str(&more(lines.len() - n + hidden));
             return text;
         }
         text.push_str(&line);
     }
+    if hidden > 0 {
+        text.push('\n');
+        text.push_str(&more(hidden));
+    }
     text
+}
+
+/// The section of the morning list for `list`: a heading, one line per matter, and a "more" line
+/// when the lines do not fit in `budget` characters. The heading and one line are always shown.
+pub fn section(list: &[Open], zone: &TimeZone, budget: usize) -> String {
+    let lines: Vec<String> = list.iter().map(|item| line(item, zone)).collect();
+    assemble(head(list.len()), &lines, 0, budget)
+}
+
+/// The most mails named by the section of the mail that could not be read; the rest is one
+/// "more" line.
+pub const UNREAD_SHOWN: usize = 5;
+
+/// A mail kureha could not read and did not judge, as the morning list shows it: from the record
+/// only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unread {
+    pub thread: String,
+    /// The subject of the thread's newest row, without a leading reply or forward mark.
+    pub subject: Option<String>,
+    /// The sender of that row.
+    pub from: String,
+    /// When that row was written.
+    pub date: Timestamp,
+}
+
+/// The threads of `account` whose newest message could not be read and so was not judged
+/// (kureha#150), newest first: the newest message is not the person's, has a kept body, is dated
+/// within [`RECENT_DAYS`], and its row has a `needs_reply_judged` event with
+/// `outcome=undecodable`. With no address of the person's own nothing is listed.
+pub fn undecodable_rows(
+    conn: &Connection,
+    account: i64,
+    self_addrs: &[String],
+    now: Timestamp,
+) -> Result<Vec<Unread>, Error> {
+    if self_addrs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let since = now
+        .checked_sub(SignedDuration::from_hours(RECENT_DAYS * 24))
+        .unwrap_or(Timestamp::MIN);
+    let mut judged = conn.prepare(
+        "SELECT EXISTS (SELECT 1 FROM event
+                        WHERE kind = ?1 AND \"ref\" = ?2 AND instr(detail, 'outcome=undecodable') > 0)",
+    )?;
+    let mut detail = conn.prepare("SELECT detail FROM source_observation WHERE id = ?1")?;
+    let mut out = Vec::new();
+    for (thread, list) in threads(conn, account, self_addrs)? {
+        let Some(newest) = list.last() else {
+            continue;
+        };
+        if newest.mine || !newest.kept || newest.date < since {
+            continue;
+        }
+        if !judged.query_row(params![JUDGED, row_ref(newest.id)], |r| r.get::<_, bool>(0))? {
+            continue;
+        }
+        let detail: String = detail.query_row([newest.id], |r| r.get(0))?;
+        let Some((_, from, date)) = parts(&detail) else {
+            continue;
+        };
+        let subject = serde_json::from_str::<serde_json::Value>(&detail)
+            .ok()
+            .and_then(|d| {
+                d.get("subject")
+                    .and_then(|v| v.as_str())
+                    .and_then(plain_subject)
+            });
+        out.push(Unread {
+            thread,
+            subject,
+            from,
+            date,
+        });
+    }
+    out.sort_by(|a, b| b.date.cmp(&a.date).then(a.thread.cmp(&b.thread)));
+    Ok(out)
+}
+
+fn unread_head(n: usize) -> String {
+    format!(
+        "読めずに判断できなかったメール {n}件（本文を読み取れなかったため、返信が必要か確認していません）"
+    )
+}
+
+/// The section of the morning list for the mails that could not be read: a heading, at most
+/// [`UNREAD_SHOWN`] lines in the form of a needs-reply line, and a "more" line, within `budget`
+/// characters. The heading and one line are always shown.
+pub fn unread_section(list: &[Unread], zone: &TimeZone, budget: usize) -> String {
+    let lines: Vec<String> = list
+        .iter()
+        .take(UNREAD_SHOWN)
+        .map(|u| {
+            render_line(
+                &u.thread,
+                u.subject.as_deref(),
+                Some(&u.from),
+                Some(u.date),
+                zone,
+            )
+        })
+        .collect();
+    assemble(
+        unread_head(list.len()),
+        &lines,
+        list.len().saturating_sub(UNREAD_SHOWN),
+        budget,
+    )
 }
 
 impl<D: Discord, M: Model> Bot<D, M> {
