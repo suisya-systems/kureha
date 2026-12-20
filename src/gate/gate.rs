@@ -639,18 +639,24 @@ fn queued_text<D: Discord, M: Model>(
     }
 }
 
-/// The live approvals with no send, and whether each was offered already.
+/// The notice an event's detail names (`notice=<id>`), as SQL over the event `e`.
+const EVENT_NOTICE: &str = "CAST(substr(e.detail, instr(e.detail, 'notice=') + 7) AS INTEGER)";
+
+/// The live approvals with no send, and whether each was offered already: an offer whose notice
+/// is still queued or was accepted by Discord (one dropped by a stop is offered again).
 fn to_offer(conn: &Connection) -> Result<Vec<(i64, bool)>, Error> {
     let ids: Vec<(i64, bool)> = conn
-        .prepare(
-            "SELECT a.id, EXISTS (SELECT 1 FROM event e WHERE e.kind = ?2
-                                  AND e.\"ref\" = 'approval@' || a.id)
+        .prepare(&format!(
+            "SELECT a.id, EXISTS (SELECT 1 FROM event e
+                                  JOIN notice n ON n.id = {EVENT_NOTICE}
+                                  WHERE e.kind = ?2 AND e.\"ref\" = 'approval@' || a.id
+                                    AND n.state IN ('queued', 'sent'))
              FROM approval a
              WHERE a.account = ?1 AND a.revoked_at IS NULL
                AND NOT EXISTS (SELECT 1 FROM send s WHERE s.account = a.account
                                AND s.approval_id = a.id)
-             ORDER BY a.id",
-        )?
+             ORDER BY a.id"
+        ))?
         .query_map(params![ACCOUNT, OFFERED_EVENT], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?
@@ -704,18 +710,19 @@ fn offer_message(conn: &Connection, id: i64) -> Result<Option<Outgoing>, Error> 
     }))
 }
 
-/// Queues a control DM for send `number`: a `notice` row of its own and a `send_control` event,
-/// then the DM with the cancel button through the outbox, whose sender writes the row's
-/// `sent_at` when Discord accepts it; the window runs from then.
-async fn control_dm<D: Discord, M: Model>(
+/// Writes a queued `notice` row with `msg`'s text and the event `kind` on `reference` that names
+/// it, in one transaction, then hands the DM to the outbox, which sends it again until Discord
+/// takes it and then writes the row's `sent_at`. The DM channel is open before anything is
+/// written, so no row is left queued that no one hands over.
+async fn notice_dm<D: Discord, M: Model>(
     bot: &Bot<D, M>,
     events: &EventLog,
-    number: i64,
-    send_after: Timestamp,
+    channel: u64,
+    kind: &str,
+    reference: &str,
+    msg: Outgoing,
 ) {
-    let inner = &bot.inner;
-    let now = inner.now();
-    let msg = queued_text(inner, number, send_after);
+    let now = bot.inner.now();
     let written = events.with_conn(|c| -> Result<i64, Error> {
         let tx = c.unchecked_transaction()?;
         tx.execute(
@@ -723,39 +730,41 @@ async fn control_dm<D: Discord, M: Model>(
             params![msg.text, now.to_string()],
         )?;
         let notice = tx.last_insert_rowid();
-        store::append(
-            &tx,
-            now,
-            CONTROL_EVENT,
-            &send_ref(number),
-            &format!("notice={notice}"),
-        )?;
+        store::append(&tx, now, kind, reference, &format!("notice={notice}"))?;
         tx.commit()?;
         Ok(notice)
     });
-    let notice = match written {
-        Ok(n) => n,
-        Err(e) => {
-            inner.log.line(&format!(
-                "send #{number}: the cancel button could not be queued: {e}"
-            ));
-            return;
-        }
-    };
-    enqueue_notice(bot, events, notice, msg, now).await;
+    match written {
+        Ok(notice) => enqueue_notice(bot, events, channel, notice, msg, now),
+        Err(e) => bot
+            .inner
+            .log
+            .line(&format!("{reference}: a gate DM could not be queued: {e}")),
+    }
+}
+
+/// Queues a control DM for send `number`: the DM with its cancel button, as a notice whose
+/// `sent_at` starts the window.
+async fn control_dm<D: Discord, M: Model>(
+    bot: &Bot<D, M>,
+    events: &EventLog,
+    channel: u64,
+    number: i64,
+    send_after: Timestamp,
+) {
+    let msg = queued_text(&bot.inner, number, send_after);
+    notice_dm(bot, events, channel, CONTROL_EVENT, &send_ref(number), msg).await;
 }
 
 /// Hands a queued notice to the outbox; one a closed gate refuses is marked `dropped`.
-async fn enqueue_notice<D: Discord, M: Model>(
+fn enqueue_notice<D: Discord, M: Model>(
     bot: &Bot<D, M>,
     events: &EventLog,
+    channel: u64,
     notice: i64,
     msg: Outgoing,
     now: Timestamp,
 ) {
-    let Some(channel) = bot.dm_channel().await else {
-        return;
-    };
     let reference = store::notice_ref(now);
     let queued = bot.inner.outbox.enqueue_notice(
         channel,
@@ -772,57 +781,101 @@ async fn enqueue_notice<D: Discord, M: Model>(
     }
 }
 
-/// At a start: the control notices still queued from before, and the sends still waiting.
-type RestartRows = (Vec<(i64, String)>, Vec<(i64, String)>);
-
-fn restart_rows(c: &Connection) -> Result<RestartRows, Error> {
-    let old: Vec<(i64, String)> = c
-        .prepare(
-            "SELECT n.id, e.\"ref\" FROM event e
-             JOIN notice n ON n.id = CAST(substr(e.detail, instr(e.detail, 'notice=') + 7)
-                                          AS INTEGER)
-             WHERE e.kind = ?1 AND n.state = 'queued'",
-        )?
-        .query_map([CONTROL_EVENT], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<_, _>>()?;
-    let waiting: Vec<(i64, String)> = c
-        .prepare(
-            "SELECT number, send_after FROM send WHERE account = ?1 AND state = 'waiting'
-             ORDER BY number",
-        )?
-        .query_map([ACCOUNT], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<_, _>>()?;
-    Ok((old, waiting))
+/// The gate's offers and control DMs of an earlier run still queued: at a start they are
+/// dropped, and made again.
+fn old_queued(c: &Connection) -> Result<Vec<(i64, String)>, Error> {
+    Ok(c.prepare(&format!(
+        "SELECT n.id, e.\"ref\" FROM event e JOIN notice n ON n.id = {EVENT_NOTICE}
+         WHERE e.kind IN (?1, ?2) AND n.state = 'queued'"
+    ))?
+    .query_map([CONTROL_EVENT, OFFERED_EVENT], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })?
+    .collect::<Result<_, _>>()?)
 }
 
-/// One pass of the gate in the running bot: at the first pass of a run, the control DMs of
-/// the waiting sends (their earlier ones still queued are dropped first) and the offer of every
-/// live approval with no send; then the offers not made yet, the sends due, and the notices due.
+/// How long a send numbered in this run is left to the answer to its press, which carries its
+/// cancel button, before a pass sends the button as a DM of its own.
+const PRESS_GRACE: SignedDuration = SignedDuration::from_mins(1);
+
+/// The waiting sends whose cancel button the person has not been shown in this run, and none is
+/// queued for: since the latest start, no `send_shown` event and no `send_control` notice that
+/// is queued or was accepted. A send numbered in this run within [`PRESS_GRACE`] is left out.
+fn needing_control(c: &Connection, now: Timestamp) -> Result<Vec<(i64, String)>, Error> {
+    let start = latest_start(c)?;
+    let rows: Vec<(i64, String, String, bool)> = c
+        .prepare(&format!(
+            "SELECT s.number, s.send_after, s.queued_at,
+                    EXISTS (SELECT 1 FROM event q WHERE q.kind = ?3
+                            AND q.\"ref\" = 'send@' || s.number AND q.id > ?2)
+             FROM send s
+             WHERE s.account = ?1 AND s.state = 'waiting'
+               AND NOT EXISTS (SELECT 1 FROM event e WHERE e.kind = ?4
+                               AND e.\"ref\" = 'send@' || s.number AND e.id > ?2)
+               AND NOT EXISTS (SELECT 1 FROM event e JOIN notice n ON n.id = {EVENT_NOTICE}
+                               WHERE e.kind = ?5 AND e.\"ref\" = 'send@' || s.number
+                                 AND e.id > ?2 AND n.state IN ('queued', 'sent'))
+             ORDER BY s.number"
+        ))?
+        .query_map(
+            params![ACCOUNT, start, QUEUED_EVENT, SHOWN_EVENT, CONTROL_EVENT],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::new();
+    for (number, send_after, queued_at, this_run) in rows {
+        let young = this_run
+            && queued_at
+                .parse::<Timestamp>()
+                .is_ok_and(|q| now < q + PRESS_GRACE);
+        if !young {
+            out.push((number, send_after));
+        }
+    }
+    Ok(out)
+}
+
+/// One pass of the gate in the running bot. It does nothing until the person's DM channel
+/// opens, so that each DM it writes is handed over. At the first pass of a run the gate's
+/// offers and control DMs still queued from before are dropped, and every live approval with
+/// no send is offered again; at each pass, the cancel button of each waiting send not shown in
+/// this run, the offers not made yet, the sends due, and the notices due.
 pub async fn pass<D: Discord, M: Model>(bot: &Bot<D, M>, first: bool) {
     let Some(events) = bot.inner.events.clone() else {
         return;
     };
     let inner = &bot.inner;
+    let Some(channel) = bot.dm_channel().await else {
+        inner.log.line("the gate waits for the DM channel");
+        return;
+    };
     if first {
-        let found = events.with_conn(restart_rows);
-        match found {
-            Ok((old, waiting)) => {
+        match events.with_conn(old_queued) {
+            Ok(old) => {
                 if !old.is_empty()
                     && let Err(e) = events.notices_dropped(&old)
                 {
                     inner
                         .log
-                        .line(&format!("old cancel buttons could not be dropped: {e}"));
-                }
-                for (number, send_after) in waiting {
-                    let after = send_after.parse().unwrap_or_else(|_| inner.now());
-                    control_dm(bot, &events, number, after).await;
+                        .line(&format!("old gate DMs could not be dropped: {e}"));
                 }
             }
             Err(e) => inner
                 .log
-                .line(&format!("the waiting sends could not be read: {e}")),
+                .line(&format!("old gate DMs could not be read: {e}")),
         }
+    }
+    let now = inner.now();
+    match events.with_conn(|c| needing_control(c, now)) {
+        Ok(waiting) => {
+            for (number, send_after) in waiting {
+                let after = send_after.parse().unwrap_or_else(|_| inner.now());
+                control_dm(bot, &events, channel, number, after).await;
+            }
+        }
+        Err(e) => inner
+            .log
+            .line(&format!("the waiting sends could not be read: {e}")),
     }
     // Offers.
     let offers = events.with_conn(|c| -> Result<Vec<(i64, Outgoing)>, Error> {
@@ -840,15 +893,8 @@ pub async fn pass<D: Discord, M: Model>(bot: &Bot<D, M>, first: bool) {
     match offers {
         Ok(offers) => {
             for (id, msg) in offers {
-                let Some(channel) = bot.dm_channel().await else {
-                    break;
-                };
-                if inner.outbox.enqueue(channel, msg) {
-                    let now = inner.now();
-                    let _ = events.with_conn(|c| {
-                        store::append(c, now, OFFERED_EVENT, &format!("approval@{id}"), "")
-                    });
-                }
+                let reference = format!("approval@{id}");
+                notice_dm(bot, &events, channel, OFFERED_EVENT, &reference, msg).await;
             }
         }
         Err(e) => inner
@@ -868,7 +914,7 @@ pub async fn pass<D: Discord, M: Model>(bot: &Bot<D, M>, first: bool) {
     match events.with_conn(|c| tell_due(c, now)) {
         Ok(told) => {
             for (notice, text) in told {
-                enqueue_notice(bot, &events, notice, Outgoing::composed(text), now).await;
+                enqueue_notice(bot, &events, channel, notice, Outgoing::composed(text), now);
             }
         }
         Err(e) => inner
@@ -1007,8 +1053,11 @@ async fn run_press<D: Discord, M: Model>(
         Err(e) => {
             inner.log.line(&format!("followup failed: {e}"));
             // The cancel button must reach the person: it goes again as a DM of its own.
-            if let Some((number, send_after)) = carries {
-                control_dm(&bot, &events, number, send_after).await;
+            // Without a channel, a pass sends it once the channel opens.
+            if let Some((number, send_after)) = carries
+                && let Some(channel) = bot.dm_channel().await
+            {
+                control_dm(&bot, &events, channel, number, send_after).await;
             }
         }
     }
