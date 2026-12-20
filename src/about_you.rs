@@ -9,6 +9,12 @@
 //! for that row. No model output reaches that path. [`prompt_section`] is the only reader that
 //! feeds a prompt, and it reads confirmed rows alone.
 //!
+//! The person also corrects or deletes a confirmed row there (kureha#102), by `POST /correct`
+//! and `POST /delete`, each with the one-time nonce of the form drawn for that action and row.
+//! A correction stores the new text as a `confirmed` row of the person (with the date of the
+//! correction) that `replaces` the old one, which becomes `replaced`; a deletion removes the row
+//! and the older versions it replaced. Neither path is reachable from a model output.
+//!
 //! The page is opened with a one-time token handed to the person in the DM, as the read-only page
 //! (`page.rs`) is. Its texts are here, in the person's language (Japanese).
 
@@ -32,12 +38,21 @@ const ACCOUNT: i64 = 1;
 /// The longest body a proposal may have, in characters.
 const BODY_MAX: usize = 500;
 
+/// The longest request head, and the longest form body, the page reads.
+const HEAD_BYTES_MAX: usize = 8192;
+const BODY_BYTES_MAX: usize = 8192;
+
 // The page's fixed texts.
 const TITLE: &str = "あなたについて";
 const NONE: &str = "確認待ちの項目はありません。";
 const INTRO: &str = "kureha が提案した項目です。確認したものだけが、kureha の判断に使われます。";
 const CONFIRM: &str = "確認する";
 const CONFIRMED_TEXT: &str = "確認しました。この項目は今から使われます。";
+const CONFIRMED_HEAD: &str = "確認済みの項目（kureha の判断に使われています）：";
+const CORRECT: &str = "直す";
+const DELETE: &str = "削除する";
+const CORRECTED_TEXT: &str = "直しました。前の項目は、もう使われません。";
+const DELETED_TEXT: &str = "削除しました。この項目は、もう使われません。";
 const GONE: &str = "この項目は、もう確認待ちではありません。";
 const REFUSED: &str = "このページは開けません。DMでお渡ししたリンクを、1度だけ開けます。";
 const BAD_REQUEST: &str = "この操作は受け付けられません。";
@@ -119,11 +134,76 @@ fn confirm(conn: &Connection, id: i64, now: Timestamp) -> Result<bool, Error> {
     Ok(n == 1)
 }
 
-/// The one-time page tokens handed out, and the one-time nonces of the forms drawn.
+/// Replaces a confirmed row by the person's corrected text, confirmed now. The old row stays as
+/// `replaced` (it never reaches a prompt). False when the row is not confirmed; a blank or
+/// over-long body is an error.
+fn correct(conn: &Connection, id: i64, body: &str, now: Timestamp) -> Result<bool, Error> {
+    let body = body.trim();
+    if body.is_empty() || body.chars().count() > BODY_MAX {
+        return Err(Error::Config(
+            "an about-you correction is blank or too long".into(),
+        ));
+    }
+    let tx = conn.unchecked_transaction()?;
+    let n = tx.execute(
+        "UPDATE about_you SET state = 'replaced' \
+         WHERE id = ?1 AND account = ?2 AND state = 'confirmed'",
+        params![id, ACCOUNT],
+    )?;
+    if n != 1 {
+        return Ok(false);
+    }
+    let at = now.to_string();
+    tx.execute(
+        "INSERT INTO about_you (account, body, state, proposed_by, proposed_at, confirmed_at, \
+         replaces) VALUES (?1, ?2, 'confirmed', 'person', ?3, ?3, ?4)",
+        params![ACCOUNT, body, at, id],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Deletes a confirmed row and the older versions it replaced. False when it is not confirmed.
+fn delete(conn: &Connection, id: i64) -> Result<bool, Error> {
+    let tx = conn.unchecked_transaction()?;
+    let state: Option<String> = tx
+        .query_row(
+            "SELECT state FROM about_you WHERE id = ?1 AND account = ?2",
+            params![id, ACCOUNT],
+            |r| r.get(0),
+        )
+        .ok();
+    if state.as_deref() != Some("confirmed") {
+        return Ok(false);
+    }
+    let mut next = Some(id);
+    while let Some(cur) = next {
+        next = tx
+            .query_row(
+                "SELECT replaces FROM about_you WHERE id = ?1 AND account = ?2",
+                params![cur, ACCOUNT],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten();
+        tx.execute(
+            "DELETE FROM about_you WHERE id = ?1 AND account = ?2",
+            params![cur, ACCOUNT],
+        )?;
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+/// The one-time page tokens handed out, and the one-time nonces of the forms drawn (each for one
+/// action on one row).
 #[derive(Default)]
 pub struct Tokens {
     pages: Mutex<HashSet<String>>,
-    nonces: Mutex<HashMap<String, i64>>,
+    nonces: Mutex<HashMap<String, (&'static str, i64)>>,
+    /// Held for the whole of one request, so a list drawn, a nonce spent, a change made and the
+    /// nonces dropped after a deletion happen one request at a time.
+    op: Mutex<()>,
 }
 
 fn random_hex() -> String {
@@ -150,16 +230,23 @@ impl Tokens {
         self.pages.lock().unwrap().remove(token)
     }
 
-    fn nonce_for(&self, id: i64) -> String {
+    fn nonce_for(&self, action: &'static str, id: i64) -> String {
         let n = random_hex();
-        self.nonces.lock().unwrap().insert(n.clone(), id);
+        self.nonces.lock().unwrap().insert(n.clone(), (action, id));
         n
     }
 
-    /// Spends a nonce; true only when it was drawn for `id`. A wrong pair spends nothing.
-    fn spend(&self, nonce: &str, id: i64) -> bool {
+    /// Drops every nonce drawn. A deleted row's id may be given to a later row, so no form drawn
+    /// before a deletion may act afterwards; the receipt draws fresh ones.
+    fn forget_nonces(&self) {
+        self.nonces.lock().unwrap().clear();
+    }
+
+    /// Spends a nonce; true only when it was drawn for this `action` on `id`. A wrong pair
+    /// spends nothing.
+    fn spend(&self, nonce: &str, action: &str, id: i64) -> bool {
         let mut map = self.nonces.lock().unwrap();
-        if map.get(nonce) == Some(&id) {
+        if map.get(nonce).is_some_and(|&(a, i)| a == action && i == id) {
             map.remove(nonce);
             true
         } else {
@@ -231,6 +318,26 @@ fn form_value<'a>(body: &'a str, key: &str) -> Option<&'a str> {
         .find_map(|kv| kv.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
 }
 
+/// Decodes one `application/x-www-form-urlencoded` value; `None` when it is not UTF-8.
+fn decode(v: &str) -> Option<String> {
+    let bytes = v.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' => {
+                let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 2;
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
 /// Answers one request from a peer that is (`loopback`) or is not on the loopback: the peer and host first, then `GET /?t=<token>` (the list) or
 /// `POST /confirm` with `id` and the row's nonce (the person's confirmation).
 pub fn respond(
@@ -244,6 +351,7 @@ pub fn respond(
     if !loopback || !host_is_loopback(request) || !origin_is_loopback(request) {
         return text(403, REFUSED);
     }
+    let _one_at_a_time = tokens.op.lock().unwrap_or_else(|e| e.into_inner());
     let line = request.lines().next().unwrap_or("");
     let mut parts = line.split_whitespace();
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
@@ -264,7 +372,8 @@ pub fn respond(
                 Err(_) => text(500, NO_RECORD),
             }
         }
-        ("POST", "/confirm") => {
+        ("POST", route @ ("/confirm" | "/correct" | "/delete")) => {
+            let action = &route[1..];
             let body = request.split_once("\r\n\r\n").map_or("", |(_, b)| b);
             let (Some(id), Some(nonce)) = (
                 form_value(body, "id").and_then(|v| v.parse::<i64>().ok()),
@@ -272,18 +381,40 @@ pub fn respond(
             ) else {
                 return text(400, BAD_REQUEST);
             };
-            if !tokens.spend(nonce, id) {
+            // A correction needs a usable body; it is checked before the nonce is spent, so a
+            // blank form can be sent again.
+            let new_body = if action == "correct" {
+                match form_value(body, "body").and_then(decode) {
+                    Some(b) if !b.trim().is_empty() && b.trim().chars().count() <= BODY_MAX => b,
+                    _ => return text(400, BAD_REQUEST),
+                }
+            } else {
+                String::new()
+            };
+            if !tokens.spend(nonce, action, id) {
                 return text(403, REFUSED);
             }
             let done = Connection::open(db)
                 .map_err(Error::from)
-                .and_then(|conn| confirm(&conn, id, now));
+                .and_then(|conn| match action {
+                    "confirm" => confirm(&conn, id, now),
+                    "correct" => correct(&conn, id, &new_body, now),
+                    _ => delete(&conn, id),
+                });
+            let receipt = match action {
+                "confirm" => CONFIRMED_TEXT,
+                "correct" => CORRECTED_TEXT,
+                _ => DELETED_TEXT,
+            };
+            if action == "delete" && matches!(done, Ok(true)) {
+                tokens.forget_nonces();
+            }
             match done {
                 // The receipt carries the rest of the list with fresh nonces, so the next row
-                // can be confirmed without a second link.
-                Ok(true) => match list_page(db, tokens, &format!("<p>{CONFIRMED_TEXT}</p>")) {
+                // can be dealt with without a second link.
+                Ok(true) => match list_page(db, tokens, &format!("<p>{receipt}</p>")) {
                     Ok(body) => Response { status: 200, body },
-                    Err(_) => text(200, CONFIRMED_TEXT),
+                    Err(_) => text(200, receipt),
                 },
                 Ok(false) => text(409, GONE),
                 Err(_) => text(500, NO_RECORD),
@@ -302,17 +433,44 @@ fn list_page(db: &Path, tokens: &Tokens, lead: &str) -> Result<String, Error> {
         )?
         .query_map(params![ACCOUNT], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
+    let confirmed: Vec<(i64, String)> = conn
+        .prepare(
+            "SELECT id, body FROM about_you WHERE account = ?1 AND state = 'confirmed' ORDER BY id",
+        )?
+        .query_map(params![ACCOUNT], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
     let mut out = format!("{lead}<p>{INTRO}</p>");
     if rows.is_empty() {
         out.push_str(&format!("<p>{NONE}</p>"));
     }
     for (id, body) in rows {
-        let n = tokens.nonce_for(id);
+        let n = tokens.nonce_for("confirm", id);
         out.push_str(&format!(
             "<form method=\"post\" action=\"/confirm\"><p style=\"white-space:pre-wrap\">{}</p>\
              <input type=\"hidden\" name=\"id\" value=\"{id}\">\
              <input type=\"hidden\" name=\"n\" value=\"{n}\">\
              <button type=\"submit\">{CONFIRM}</button></form>",
+            escape(&body)
+        ));
+    }
+    if !confirmed.is_empty() {
+        out.push_str(&format!("<h2>{CONFIRMED_HEAD}</h2>"));
+    }
+    for (id, body) in confirmed {
+        let (nc, nd) = (
+            tokens.nonce_for("correct", id),
+            tokens.nonce_for("delete", id),
+        );
+        out.push_str(&format!(
+            "<form method=\"post\" action=\"/correct\">\
+             <input type=\"hidden\" name=\"id\" value=\"{id}\">\
+             <input type=\"hidden\" name=\"n\" value=\"{nc}\">\
+             <textarea name=\"body\" rows=\"3\" cols=\"60\" maxlength=\"{BODY_MAX}\">{}</textarea>\
+             <button type=\"submit\">{CORRECT}</button></form>\
+             <form method=\"post\" action=\"/delete\">\
+             <input type=\"hidden\" name=\"id\" value=\"{id}\">\
+             <input type=\"hidden\" name=\"n\" value=\"{nd}\">\
+             <button type=\"submit\">{DELETE}</button></form>",
             escape(&body)
         ));
     }
@@ -339,6 +497,42 @@ fn to_bytes(r: &Response) -> Vec<u8> {
     .into_bytes()
 }
 
+/// The length of the request in `buf` (head and announced body) once all of it has arrived;
+/// `Ok(None)` while more is needed; `Err` for a request to refuse: a body over `BODY_BYTES_MAX`,
+/// a `Content-Length` that is repeated or not a number, or a `Transfer-Encoding`.
+fn framed_len(buf: &[u8]) -> Result<Option<usize>, ()> {
+    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return if buf.len() > HEAD_BYTES_MAX {
+            Err(())
+        } else {
+            Ok(None)
+        };
+    };
+    if end > HEAD_BYTES_MAX {
+        return Err(());
+    }
+    let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+    let mut lengths = head
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.strip_prefix("content-length:"));
+    let want = match (lengths.next(), lengths.next()) {
+        (None, _) => 0,
+        (Some(v), None) => v.trim().parse::<usize>().map_err(|_| ())?,
+        _ => return Err(()),
+    };
+    if want > BODY_BYTES_MAX
+        || head
+            .lines()
+            .skip(1)
+            .any(|l| l.starts_with("transfer-encoding:"))
+    {
+        return Err(());
+    }
+    let total = end + 4 + want;
+    Ok((buf.len() >= total).then_some(total))
+}
+
 async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     loopback: bool,
@@ -348,21 +542,20 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
 ) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
-    // Read the head, then as much body as it announces (at most 4 KiB).
+    // Read the head, then the whole body it announces. A body over `BODY_BYTES_MAX` (a corrected
+    // row of `BODY_MAX` Japanese characters is 4500 bytes once form-encoded) or a request that
+    // ends before its announced length is refused whole, so nothing is ever acted on cut short.
+    let mut complete = None;
     loop {
-        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
-            let want = head
-                .lines()
-                .find_map(|l| l.strip_prefix("content-length:"))
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(0)
-                .min(4096);
-            if buf.len() >= end + 4 + want {
+        match framed_len(&buf) {
+            Err(()) => break,
+            Ok(Some(total)) => {
+                complete = Some(total);
                 break;
             }
+            Ok(None) => {}
         }
-        if buf.len() >= 8192 {
+        if buf.len() >= HEAD_BYTES_MAX + BODY_BYTES_MAX {
             break;
         }
         match stream.read(&mut chunk).await {
@@ -370,19 +563,26 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     }
-    let request = String::from_utf8_lossy(&buf);
+    let Some(total) = complete else {
+        let _ = stream.write_all(&to_bytes(&text(400, BAD_REQUEST))).await;
+        let _ = stream.shutdown().await;
+        return;
+    };
+    // Only the request as framed: bytes beyond its announced body are not read.
+    let request = String::from_utf8_lossy(&buf[..total]);
     let response = respond(db, tokens, loopback, &request, Timestamp::now(), zone);
     let _ = stream.write_all(&to_bytes(&response)).await;
     let _ = stream.shutdown().await;
 }
 
-/// Whether at least one row of the account is in state `proposed`; a record that cannot be read
-/// counts as none (no DM).
+/// Whether at least one row of the account is in state `proposed` or `confirmed` (something to
+/// confirm, correct or delete); a record that cannot be read counts as none (no DM).
 fn proposals_waiting(db: &Path) -> bool {
     Connection::open(db)
         .and_then(|conn| {
             conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM about_you WHERE account = ?1 AND state = 'proposed')",
+                "SELECT EXISTS (SELECT 1 FROM about_you WHERE account = ?1 \
+                 AND state IN ('proposed', 'confirmed'))",
                 params![ACCOUNT],
                 |r| r.get::<_, bool>(0),
             )
@@ -407,7 +607,8 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
         return;
     };
     let tokens = Arc::new(Tokens::new());
-    // The link is sent only when a row waits in state `proposed`: nothing to decide, no DM.
+    // The link is sent only when a row waits in state `proposed` or `confirmed`: nothing to
+    // decide or correct, no DM.
     if proposals_waiting(&db) {
         let url = format!("http://{addr}/?t={}", tokens.issue());
         match bot.dm_channel().await {
@@ -435,5 +636,148 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
             )
             .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_is_framed_strictly() {
+        let head = |h: &str| format!("POST /correct HTTP/1.1\r\nHost: x\r\n{h}\r\n\r\n");
+        // Waits for the whole announced body.
+        let part = format!("{}ab", head("Content-Length: 4"));
+        assert_eq!(framed_len(part.as_bytes()), Ok(None));
+        // A long Japanese correction (500 characters, form-encoded) fits.
+        let long = format!("{}{}", head("Content-Length: 4500"), "x".repeat(4500));
+        assert_eq!(framed_len(long.as_bytes()), Ok(Some(long.len())));
+        // Bytes beyond the announced body are not part of the request.
+        let extra = format!("{}abcdZZ", head("Content-Length: 4"));
+        assert_eq!(framed_len(extra.as_bytes()), Ok(Some(extra.len() - 2)));
+        // Refused: oversize, repeated or invalid length, chunked, oversize head.
+        for h in [
+            "Content-Length: 99999",
+            "Content-Length: 1\r\nContent-Length: 1",
+            "Content-Length: nope",
+            "Content-Length: 99999999999999999999999",
+            "Transfer-Encoding: chunked",
+        ] {
+            assert_eq!(framed_len(head(h).as_bytes()), Err(()), "{h}");
+        }
+        assert_eq!(
+            framed_len("x".repeat(HEAD_BYTES_MAX + 1).as_bytes()),
+            Err(())
+        );
+    }
+
+    fn temp_db(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("about-you-unit-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kureha.db");
+        crate::store::open(&path).unwrap();
+        path
+    }
+
+    fn now() -> Timestamp {
+        "2026-05-02T03:00:00Z".parse().unwrap()
+    }
+
+    fn states(db: &Path) -> Vec<(String, String)> {
+        let conn = Connection::open(db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT state, body FROM about_you ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn post_req(path: &str, body: &str) -> String {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:4000\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn a_stale_nonce_cannot_act_on_a_row_that_reuses_a_deleted_id() {
+        let db = temp_db("reuse");
+        let conn = Connection::open(&db).unwrap();
+        let id = propose(&conn, "old", now()).unwrap();
+        assert!(confirm(&conn, id, now()).unwrap());
+        let tokens = Tokens::new();
+        let stale = tokens.nonce_for("confirm", id);
+        let del = tokens.nonce_for("delete", id);
+        let r = respond(
+            &db,
+            &tokens,
+            true,
+            &post_req("/delete", &format!("id={id}&n={del}")),
+            now(),
+            &TimeZone::UTC,
+        );
+        assert_eq!(r.status, 200);
+        // The next row takes the freed id; a form drawn before the deletion cannot confirm it.
+        let reused = propose(&conn, "new", now()).unwrap();
+        assert_eq!(reused, id, "the id is reused");
+        let r = respond(
+            &db,
+            &tokens,
+            true,
+            &post_req("/confirm", &format!("id={id}&n={stale}")),
+            now(),
+            &TimeZone::UTC,
+        );
+        assert_eq!(r.status, 403);
+        assert_eq!(states(&db), vec![("proposed".into(), "new".into())]);
+    }
+
+    /// Sends `chunks` to `answer` one by one (then closes) and returns the status line.
+    async fn send(db: &Path, tokens: &Tokens, chunks: &[&str]) -> String {
+        let (mut client, server) = tokio::io::duplex(65536);
+        let zone = TimeZone::UTC;
+        let serve = answer(server, true, db, tokens, &zone);
+        let talk = async {
+            for c in chunks {
+                // The reader may already have answered and closed; a late byte is then refused.
+                let _ = client.write_all(c.as_bytes()).await;
+                tokio::task::yield_now().await;
+            }
+            let _ = client.shutdown().await;
+            let mut out = String::new();
+            client.read_to_string(&mut out).await.unwrap();
+            out
+        };
+        let (_, out) = tokio::join!(serve, talk);
+        out.lines().next().unwrap_or("").to_string()
+    }
+
+    #[tokio::test]
+    async fn the_reader_acts_only_on_a_whole_framed_request() {
+        let db = temp_db("framed");
+        let conn = Connection::open(&db).unwrap();
+        let id = propose(&conn, "old", now()).unwrap();
+        assert!(confirm(&conn, id, now()).unwrap());
+        let tokens = Tokens::new();
+        let form = |n: &str, body: &str| format!("id={id}&n={n}&body={body}");
+
+        // A body cut short by the peer closing changes nothing, nonce unspent.
+        let n = tokens.nonce_for("correct", id);
+        let full = post_req("/correct", &form(&n, "new"));
+        let cut = &full[..full.len() - 2];
+        assert!(send(&db, &tokens, &[cut]).await.contains("400"));
+        assert_eq!(states(&db), vec![("confirmed".into(), "old".into())]);
+
+        // The same request in fragments, with bytes after the announced body that are not read.
+        // The trailing bytes arrive in the same read as the end of the body.
+        let (a, b) = full.split_at(30);
+        let line = send(&db, &tokens, &[a, &format!("{b}zzz")]).await;
+        assert!(line.contains("200"), "{line}");
+        let rows = states(&db);
+        assert_eq!(rows[0].0, "replaced");
+        assert_eq!(rows[1], ("confirmed".into(), "new".into()));
     }
 }
