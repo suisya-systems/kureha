@@ -31,7 +31,8 @@
 //! `KUREHA_MAIL_SELF` (the person's own addresses, separated by commas; with none, no reply is
 //! awaited and no thread is judged as needing a reply), `KUREHA_AWAITED_DAYS` (default 3: days without an answer before a thread is listed
 //! as awaited), `KUREHA_BODY_DAYS` (default 30: days after which a mail body is emptied), `KUREHA_PERSON_ID`,
-//! `KUREHA_MODEL` (a JSON array) and the token file
+//! `KUREHA_MODEL` (a JSON array), `KUREHA_MODEL_API_HOSTS` (the hosts the model child may
+//! reach, through the bot's relay only, separated by commas; default `api.anthropic.com`) and the token file
 //! (`KUREHA_DISCORD_TOKEN_FILE`, else `$XDG_CONFIG_HOME/kureha/discord-token`, which must be
 //! readable by its owner alone). The executor that writes a draft for a matter (`bot::draft`) is not called by the bot yet.
 //! After each timer read of the mail the bot asks the model which new threads need a reply and
@@ -204,6 +205,7 @@ fn service_uninstall() -> Result<(), Error> {
 fn run_bot() -> Result<(), Error> {
     let person = bot::config::person_id()?;
     let argv = bot::config::model_argv()?;
+    let api_hosts = bot::config::model_api_hosts()?;
     let token = bot::config::read_token(&bot::config::token_path()?)?;
     let daily_cap = bot::config::daily_cap()?;
     let unreadable_limit = bot::config::unreadable_limit()?;
@@ -236,7 +238,8 @@ fn run_bot() -> Result<(), Error> {
             config,
             discord,
             bot::money::Priced::from_env(
-                ChildModel::isolated(argv, bot::isolate::Isolation::for_bot()?),
+                ChildModel::isolated(argv, bot::isolate::Isolation::for_bot()?)
+                    .with_bound(bot::netns::Bound::for_bot(api_hosts.clone())?),
                 &db,
             )?,
             Arc::new(StderrLog),
@@ -255,6 +258,8 @@ fn run_bot() -> Result<(), Error> {
                 .ok()
                 .filter(|m| !m.is_empty()),
         );
+        let refusals = bot.clone();
+        let egress = tokio::spawn(async move { refusals.egress_loop(api_hosts).await });
         let mailer = bot.clone();
         let mail = tokio::spawn(async move { mailer.mail_loop().await });
         tokio::spawn(bot::page::run(bot.clone(), db.clone()));
@@ -294,6 +299,7 @@ fn run_bot() -> Result<(), Error> {
         notices.abort();
         money.abort();
         backup.abort();
+        egress.abort();
         result
     });
     // A `makiba screen model` read still running cannot be cancelled; do not wait for it.

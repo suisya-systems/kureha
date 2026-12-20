@@ -1,7 +1,7 @@
 //! The model child runs under Landlock: the kernel refuses it the DB, the files named after the
 //! DB beside it (SQLite's `-wal`, `-shm` and `-journal`, the backups) and the token file, by
 //! whatever path it tries. The program hands it the prompt on stdin and reads its answer on
-//! stdout, as before; the child keeps the network (the model API).
+//! stdout, as before. Its network is bounded to the model API host by `netns.rs` (kureha#155).
 //!
 //! Landlock only grants, so the ruleset is the complement of the protected files: every entry
 //! of every folder above a protected file is granted, except the folders on the way down and the
@@ -466,7 +466,7 @@ fn open_path(path: &Path) -> io::Result<Option<(OwnedFd, Kind)>> {
 /// ended by then. Then it is sent SIGKILL and reaped, waiting at most one more second for that.
 /// A child stuck where SIGKILL cannot end it (an uninterruptible file system wait) is left
 /// unreaped rather than waited for.
-fn wait_within(pid: libc::pid_t, deadline: Duration) -> io::Result<Option<libc::c_int>> {
+pub(super) fn wait_within(pid: libc::pid_t, deadline: Duration) -> io::Result<Option<libc::c_int>> {
     let poll = |status: &mut libc::c_int| -> io::Result<bool> {
         loop {
             // SAFETY: polls the caller's own child, into a local.

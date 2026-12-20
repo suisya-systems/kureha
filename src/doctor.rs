@@ -90,7 +90,32 @@ fn model() -> Check {
             "put the first word on PATH or give its full path",
         );
     };
-    let found = format!("{} is executable", p.display());
+    // The model child's network bound (kureha#155): the same proof `kureha bot` runs at start.
+    let hosts = match bot::config::model_api_hosts() {
+        Ok(h) => h,
+        Err(e) => {
+            return fail(
+                WHAT,
+                e.to_string(),
+                "set KUREHA_MODEL_API_HOSTS to host names separated by commas",
+            );
+        }
+    };
+    let bound = match bot::netns::Bound::for_bot(hosts) {
+        Ok(bound) => bound,
+        Err(e) => {
+            return fail(
+                WHAT,
+                e.to_string(),
+                "run kureha where unprivileged user namespaces are allowed (`unshare -rn true` must work)",
+            );
+        }
+    };
+    let found = format!(
+        "{} is executable; its network goes only to {}",
+        p.display(),
+        bound.hosts().join(", ")
+    );
     // Whether the child runs with web fetch, web search and shell tools off (kureha#156): read
     // from the argument list only; the model is not run.
     match model_tools::classify(&argv) {
