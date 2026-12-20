@@ -1,6 +1,8 @@
 //! kureha#97: a send goes to a dry-run sender that writes it to the record with its number, and no
 //! other sender, mail path or outside post is compiled in. The only network the crate holds is the
-//! Discord DM to the person (`src/bot/discord.rs`) and the model child's own.
+//! Discord DM to the person (`src/bot/discord.rs`) and the model child's way out: the relay in the
+//! bot (`src/bot/egress.rs`, kureha#155) that carries the child's tunnel to the model provider's
+//! API host alone.
 
 use jiff::Timestamp;
 use kureha::bot::sender::{DryRunSender, Outgoing, Sender, list_sends};
@@ -72,6 +74,7 @@ fn crate_holds_no_network_send_path() {
     // listener), and no other network word, nor `connect` or `client`.
     let discord = root.join("src/bot/discord.rs");
     let page = root.join("src/page.rs");
+    let egress = root.join("src/bot/egress.rs");
     for f in files.iter().filter(|f| **f != discord) {
         let mut text = std::fs::read_to_string(f).unwrap();
         if *f == page {
@@ -83,6 +86,28 @@ fn crate_holds_no_network_send_path() {
                 );
             }
             text = text.replace("std::net", "").replace("tokio::net", "");
+        }
+        // The model child's relay (kureha#155) accepts on the listener the child made in its own
+        // network namespace and dials the provider's API host: it may name `std::net`,
+        // `tokio::net` and `TcpStream`, dials in exactly one place, and binds no socket itself.
+        if *f == egress {
+            assert_eq!(
+                text.matches("TcpStream::connect").count(),
+                1,
+                "{} dials in more than one place",
+                f.display()
+            );
+            for word in ["bind", "UdpSocket", "lookup_host"] {
+                assert!(
+                    !text.contains(word),
+                    "{} names `{word}`: the relay only dials the API host",
+                    f.display()
+                );
+            }
+            text = text
+                .replace("std::net", "")
+                .replace("tokio::net", "")
+                .replace("TcpStream", "");
         }
         for word in NETWORK_WORDS {
             assert!(
