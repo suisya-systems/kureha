@@ -147,7 +147,61 @@ const MIGRATIONS: &[&str] = &[
     // tables name the account with no default: a writer must give it. IF NOT EXISTS: a test puts
     // a database back to an older version with these tables still in it.
     ACCOUNTS_SQL,
+    // kureha#123 (`docs/observation-sources.md`): where an observation from a source other than
+    // makiba lives. One shared table with a text source id, a version, a body and the time the
+    // body expired (its row stays then, so its version is not read in again as new); makiba's
+    // `observation` and `present` are left as they are. A matter names a makiba entry or one of
+    // these rows, never both; `deleted` says which source row forget removed. Nothing reads or
+    // writes any of this yet. The account column is written here: `add_account_columns` runs
+    // only at its own version. The added columns come from `add_source_columns` after this SQL.
+    // IF NOT EXISTS: a test puts a database back to an older version with this table still in it.
+    // AUTOINCREMENT: forget deletes a row and keeps the handover and `deleted` rows that name its
+    // id, so an id is never used again for another message.
+    "CREATE TABLE IF NOT EXISTS source_observation (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        account         INTEGER NOT NULL DEFAULT 1,
+        source          TEXT NOT NULL,
+        source_ref      TEXT NOT NULL,
+        version         TEXT NOT NULL,
+        body            TEXT NOT NULL,
+        detail          TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(detail)),
+        observed_at     TEXT NOT NULL,
+        body_expired_at TEXT,
+        UNIQUE (account, source, source_ref, version)
+    );",
 ];
+
+/// The version whose migration adds `source_observation` and the columns that name its rows.
+const SOURCES_VERSION: i64 = 12;
+
+/// The columns kureha#123 adds to tables of an older migration: a matter names a source row
+/// (never together with a makiba entry), and a deleted row says which source row it was. A column
+/// that is there already (a database put back to an older version) is left as it is.
+fn add_source_columns(tx: &rusqlite::Transaction) -> Result<(), Error> {
+    const COLUMNS: &[(&str, &str, &str)] = &[
+        (
+            "matter",
+            "source_observation_id",
+            "INTEGER CHECK (source_observation_id IS NULL OR observation_id IS NULL)",
+        ),
+        ("deleted", "source", "TEXT"),
+        ("deleted", "source_ref", "TEXT"),
+        ("deleted", "version", "TEXT"),
+    ];
+    for (table, column, definition) in COLUMNS {
+        let there: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
+            |r| r.get(0),
+        )?;
+        if !there {
+            tx.execute_batch(&format!(
+                "ALTER TABLE \"{table}\" ADD COLUMN \"{column}\" {definition};"
+            ))?;
+        }
+    }
+    Ok(())
+}
 
 /// The version whose migration adds the account column to every table.
 const ACCOUNTS_VERSION: i64 = 11;
@@ -1385,6 +1439,9 @@ fn migrate(conn: &mut Connection) -> Result<(), Error> {
         tx.execute_batch(sql)?;
         if version == ACCOUNTS_VERSION {
             add_account_columns(&tx)?;
+        }
+        if version == SOURCES_VERSION {
+            add_source_columns(&tx)?;
         }
         tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;
