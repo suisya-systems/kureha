@@ -109,7 +109,10 @@ fact by joining `matter.source_observation_id` (a draft through its matter) and 
 - **Withdrawn** in two ways only: its body expires (row stays, body empty), or forget deletes it
   (row gone, `deleted` row kept).
 - **Created again** only after neither of those, never after forget.
-- **Counted** by nothing yet. `connector_read` keeps the position and "last read at".
+- **Counted** by nothing yet. `connector_read` keeps the position and "last read at". Since
+  kureha#139 a mail row is read by the needs-reply pass (`src/bot/needs_reply.rs`), which hands
+  rows with a kept body that are not in `deleted` to the model, records each in `handover`, and
+  may write a `needs_reply` matter naming the thread's newest row.
 - **Leaves a reader's list**: an expired row leaves the list handed to a model and stays a
   marker; a forgotten row leaves everything.
 

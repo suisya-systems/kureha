@@ -29,11 +29,13 @@
 //! unset, the system's), `KUREHA_MAIL_DIR` (the Maildir folder the mail connector reads on a timer and at each morning-list time),
 //! `KUREHA_MAIL_MINUTES` (minutes between reads of it, default 5),
 //! `KUREHA_MAIL_SELF` (the person's own addresses, separated by commas; with none, no reply is
-//! awaited), `KUREHA_AWAITED_DAYS` (default 3: days without an answer before a thread is listed
+//! awaited and no thread is judged as needing a reply), `KUREHA_AWAITED_DAYS` (default 3: days without an answer before a thread is listed
 //! as awaited), `KUREHA_BODY_DAYS` (default 30: days after which a mail body is emptied), `KUREHA_PERSON_ID`,
 //! `KUREHA_MODEL` (a JSON array) and the token file
 //! (`KUREHA_DISCORD_TOKEN_FILE`, else `$XDG_CONFIG_HOME/kureha/discord-token`, which must be
 //! readable by its owner alone). The executor that writes a draft for a matter (`bot::draft`) is not called by the bot yet.
+//! After each timer read of the mail the bot asks the model which new threads need a reply and
+//! writes a matter for each (`bot::needs_reply`); the morning list names the open ones.
 
 use jiff::Timestamp;
 use kureha::bot::{self, Bot, ChildModel, StderrLog};
@@ -244,6 +246,11 @@ fn run_bot() -> Result<(), Error> {
         bot.set_non_urgent_cap(non_urgent_cap);
         bot.set_awaited(awaited);
         bot.set_mail_interval(mail_interval);
+        bot.set_handover_model(
+            std::env::var("KUREHA_MODEL_NAME")
+                .ok()
+                .filter(|m| !m.is_empty()),
+        );
         let mailer = bot.clone();
         let mail = tokio::spawn(async move { mailer.mail_loop().await });
         tokio::spawn(bot::page::run(bot.clone(), db.clone()));
