@@ -245,19 +245,22 @@ impl<D: Discord, M: Model> Bot<D, M> {
             return;
         }
         loop {
-            let every = {
-                let mut mark = self.inner.mail_read.lock().unwrap();
-                mark.timer_last = Some(tokio::time::Instant::now());
-                mark.every
-            };
-            self.read_mail_into(&events, self.inner.now()).await;
+            {
+                // Held across the read: a morning list that wants the mail waits for it.
+                let _reading = self.inner.mail_gate.lock().await;
+                self.read_mail_into(&events, self.inner.now()).await;
+                // Marked once the read is done, so a list never skips for a read in flight.
+                self.inner.mail_read.lock().unwrap().timer_last = Some(tokio::time::Instant::now());
+            }
+            let every = self.inner.mail_read.lock().unwrap().every;
             tokio::time::sleep(every).await;
         }
     }
 
-    /// The morning list's read of the mail: skipped when the timer read the folder within its
-    /// interval, so the folder is not read twice in a row.
+    /// The morning list's read of the mail: waits for a read in flight, then is skipped when the
+    /// timer read the folder within its interval, so the folder is not read twice in a row.
     pub(super) async fn read_mail_for_list(&self, events: &Arc<EventLog>, now: Timestamp) {
+        let _reading = self.inner.mail_gate.lock().await;
         {
             let mark = self.inner.mail_read.lock().unwrap();
             if let Some(last) = mark.timer_last
