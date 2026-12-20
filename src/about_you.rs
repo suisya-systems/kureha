@@ -216,10 +216,14 @@ fn host_is_loopback(request: &str) -> bool {
     header(request, "host").is_some_and(names_loopback)
 }
 
-/// A request that carries an `Origin` (a browser sends one on a form post) must carry the
-/// loopback's own: a form of another site is refused. `null` is refused too.
+/// A request that carries an `Origin` (a browser sends one on a form post) must carry this page's
+/// own, the `Host` it was sent to (port included): a form of another site or port is refused,
+/// `null` too.
 fn origin_is_loopback(request: &str) -> bool {
-    header(request, "origin").is_none_or(|o| o.strip_prefix("http://").is_some_and(names_loopback))
+    header(request, "origin").is_none_or(|o| {
+        o.strip_prefix("http://")
+            .is_some_and(|rest| Some(rest) == header(request, "host"))
+    })
 }
 
 fn form_value<'a>(body: &'a str, key: &str) -> Option<&'a str> {
@@ -255,7 +259,7 @@ pub fn respond(
                 Some(t) if tokens.redeem(t) => {}
                 _ => return text(403, REFUSED),
             }
-            match list_page(db, tokens) {
+            match list_page(db, tokens, "") {
                 Ok(body) => Response { status: 200, body },
                 Err(_) => text(500, NO_RECORD),
             }
@@ -275,7 +279,12 @@ pub fn respond(
                 .map_err(Error::from)
                 .and_then(|conn| confirm(&conn, id, now));
             match done {
-                Ok(true) => text(200, CONFIRMED_TEXT),
+                // The receipt carries the rest of the list with fresh nonces, so the next row
+                // can be confirmed without a second link.
+                Ok(true) => match list_page(db, tokens, &format!("<p>{CONFIRMED_TEXT}</p>")) {
+                    Ok(body) => Response { status: 200, body },
+                    Err(_) => text(200, CONFIRMED_TEXT),
+                },
                 Ok(false) => text(409, GONE),
                 Err(_) => text(500, NO_RECORD),
             }
@@ -285,7 +294,7 @@ pub fn respond(
 }
 
 /// The proposals, each with a form carrying its own one-time nonce.
-fn list_page(db: &Path, tokens: &Tokens) -> Result<String, Error> {
+fn list_page(db: &Path, tokens: &Tokens, lead: &str) -> Result<String, Error> {
     let conn = Connection::open(db)?;
     let rows: Vec<(i64, String)> = conn
         .prepare(
@@ -293,7 +302,7 @@ fn list_page(db: &Path, tokens: &Tokens) -> Result<String, Error> {
         )?
         .query_map(params![ACCOUNT], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    let mut out = format!("<p>{INTRO}</p>");
+    let mut out = format!("{lead}<p>{INTRO}</p>");
     if rows.is_empty() {
         out.push_str(&format!("<p>{NONE}</p>"));
     }
