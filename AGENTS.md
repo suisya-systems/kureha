@@ -155,7 +155,13 @@
   it to that. Since kureha#140 it receives the whole decoded text of mail threads.
 - If `KUREHA_MODEL` leaves the child's own tools on (for `claude -p`: web fetch, web search, a
   shell), text in a mail can steer it into carrying a thread out, e.g. in a URL it fetches. Run
-  `KUREHA_MODEL` with those tools off. kureha does not read or check that setting yet.
+  `KUREHA_MODEL` with those tools off. `kureha doctor` reads the setting (`src/model_tools.rs`,
+  kureha#156; the argument list only, nothing is run) on the `KUREHA_MODEL` line: `ok` when it
+  reads `claude -p` with `--tools ""` (or `--disallowedTools` naming Bash, WebFetch and WebSearch)
+  and `--strict-mcp-config`; `FAIL` when it reads the tools left on; `WARN` and "cannot tell"
+  (never `ok`) for another program, a wrapper, a flag it does not know, or no
+  `--strict-mcp-config` (MCP servers of the child's own home can add tools). The bot does not
+  check it at start.
 - The person accepted this risk on 2026-12-21, with the tools off. A bound to the provider's API
   host alone (its own network namespace and a local proxy) is a follow-up.
 

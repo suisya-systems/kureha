@@ -4,6 +4,7 @@
 //! only "the first word is an executable"). The database check opens (and so creates) the
 //! database, as `kureha bot` would at start.
 
+use crate::model_tools::{self, Verdict};
 use crate::{Error, bot, screen, store};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,8 @@ pub struct Check {
     pub found: String,
     /// What to do about it; `None` when the check passed.
     pub todo: Option<String>,
+    /// The check passed but could not settle everything it looks at (the line says what).
+    pub warn: bool,
 }
 
 impl Check {
@@ -22,10 +25,11 @@ impl Check {
         self.todo.is_none()
     }
 
-    /// `ok   <what>: <found>` or `FAIL <what>: <found> -- <what to do>`.
+    /// `ok   <what>: <found>`, `WARN <what>: <found>` or `FAIL <what>: <found> -- <what to do>`.
     pub fn line(&self) -> String {
         let one = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         match &self.todo {
+            None if self.warn => format!("WARN {}: {}", self.what, one(&self.found)),
             None => format!("ok   {}: {}", self.what, one(&self.found)),
             Some(todo) => format!("FAIL {}: {} -- {}", self.what, one(&self.found), one(todo)),
         }
@@ -37,6 +41,7 @@ fn pass(what: &'static str, found: impl Into<String>) -> Check {
         what,
         found: found.into(),
         todo: None,
+        warn: false,
     }
 }
 
@@ -45,6 +50,7 @@ fn fail(what: &'static str, found: impl Into<String>, todo: impl Into<String>) -
         what,
         found: found.into(),
         todo: Some(todo.into()),
+        warn: false,
     }
 }
 
@@ -77,13 +83,38 @@ fn model() -> Check {
             );
         }
     };
-    match find_executable(&argv[0]) {
-        Some(p) => pass(WHAT, format!("{} is executable", p.display())),
-        None => fail(
+    let Some(p) = find_executable(&argv[0]) else {
+        return fail(
             WHAT,
             format!("{} is not an executable", argv[0]),
             "put the first word on PATH or give its full path",
+        );
+    };
+    let found = format!("{} is executable", p.display());
+    // Whether the child runs with web fetch, web search and shell tools off (kureha#156): read
+    // from the argument list only; the model is not run.
+    match model_tools::classify(&argv) {
+        Verdict::Off { setting } => pass(
+            WHAT,
+            format!(
+                "{found}。モデルの子プロセスのWeb取得・Web検索・シェルのツールは切ってあります({setting})"
+            ),
         ),
+        Verdict::On { why } => fail(
+            WHAT,
+            format!(
+                "{found}。モデルの子プロセスのWeb取得・Web検索・シェルのツールが切ってありません({why})"
+            ),
+            "KUREHA_MODEL に --tools \"\" と --strict-mcp-config を足してください",
+        ),
+        Verdict::CannotTell { why } => Check {
+            what: WHAT,
+            found: format!(
+                "{found}。ツールが切ってあるか判定できません。切ってある、とは言えません({why})"
+            ),
+            todo: None,
+            warn: true,
+        },
     }
 }
 
