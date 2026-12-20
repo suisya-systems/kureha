@@ -188,3 +188,65 @@ fn a_missing_or_unreadable_folder_names_the_setting() {
             .is_none()
     );
 }
+
+// kureha#103: a body is emptied once its row is older than the set age; the row, its ids and its
+// version stay, so the message is not read in again as new, and a matter or draft that rested on
+// it says the mail expired.
+#[test]
+fn expired_body_is_empty() {
+    use kureha::bot::expire;
+    let d = dir("expire");
+    fs::write(d.join("new/old.host"), "Subject: old\n\nold secret\n").unwrap();
+    let c = conn(&d);
+    mail::read(&c, 1, &d, at("2026-11-01T09:00:00Z")).unwrap();
+    fs::write(d.join("new/young.host"), "Subject: young\n\nyoung text\n").unwrap();
+    mail::read(&c, 1, &d, at("2026-12-19T09:00:00Z")).unwrap();
+    let old_id: i64 = c
+        .query_row(
+            "SELECT id FROM source_observation WHERE source_ref = 'old.host'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    c.execute(
+        "INSERT INTO matter (id, account, kind, summary, state, written_by, created_at,
+                             source_observation_id)
+         VALUES (1, 1, 'needs_reply', 's', 'open', 'ai', '2026-11-01T10:00:00Z', ?1)",
+        [old_id],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO draft (id, account, matter_id, body, recipients, written_at)
+         VALUES (1, 1, 1, 'draft', '[]', '2026-11-01T11:00:00Z')",
+        [],
+    )
+    .unwrap();
+    let now = at("2026-12-20T09:00:00Z");
+    assert_eq!(expire::matter_basis(&c, 1, 1).unwrap(), None);
+
+    assert_eq!(expire::expire_bodies(&c, 1, now, 30).unwrap(), 1);
+
+    let got = rows(&c);
+    assert_eq!(got[0].1, "old.host");
+    assert_eq!(got[0].2, "");
+    assert_eq!(got[1].2, "Subject: young\n\nyoung text\n");
+    // Run again: nothing more, and a changed age applies to rows already there.
+    assert_eq!(expire::expire_bodies(&c, 1, now, 30).unwrap(), 0);
+    assert_eq!(expire::expire_bodies(&c, 1, now, 1).unwrap(), 1);
+    assert_eq!(rows(&c)[1].2, "");
+    // Read again: the row is still there, so the message is not new.
+    let r = mail::read(&c, 1, &d, at("2026-12-20T10:00:00Z")).unwrap();
+    assert_eq!(r.new, 0);
+    assert_eq!(rows(&c).len(), 2);
+    // The matter and the draft say so.
+    let words = expire::matter_basis(&c, 1, 1).unwrap().unwrap();
+    assert!(words.contains("old.host") && words.contains("期限切れ"));
+    assert_eq!(expire::draft_basis(&c, 1, 1).unwrap(), Some(words));
+    assert_eq!(expire::draft_basis(&c, 1, 99).unwrap(), None);
+}
+
+#[test]
+fn body_age_setting_defaults_to_thirty_days() {
+    // Not set in the test environment: the default.
+    assert_eq!(kureha::bot::expire::days().unwrap(), 30);
+}
