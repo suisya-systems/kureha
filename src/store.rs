@@ -155,8 +155,10 @@ const MIGRATIONS: &[&str] = &[
     // writes any of this yet. The account column is written here: `add_account_columns` runs
     // only at its own version. The added columns come from `add_source_columns` after this SQL.
     // IF NOT EXISTS: a test puts a database back to an older version with this table still in it.
+    // AUTOINCREMENT: forget deletes a row and keeps the handover and `deleted` rows that name its
+    // id, so an id is never used again for another message.
     "CREATE TABLE IF NOT EXISTS source_observation (
-        id              INTEGER PRIMARY KEY,
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
         account         INTEGER NOT NULL DEFAULT 1,
         source          TEXT NOT NULL,
         source_ref      TEXT NOT NULL,

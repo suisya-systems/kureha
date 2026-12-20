@@ -47,7 +47,7 @@ which runs only at its own version):
 
 ```sql
 CREATE TABLE source_observation (
-    id              INTEGER PRIMARY KEY,
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,  -- never reused: forget keeps rows naming it
     account         INTEGER NOT NULL DEFAULT 1,
     source          TEXT NOT NULL,          -- 'mail', later 'calendar', 'documents'
     source_ref      TEXT NOT NULL,          -- the source's own text id
