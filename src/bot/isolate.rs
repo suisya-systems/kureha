@@ -3,21 +3,32 @@
 //! whatever path it tries. The program hands it the prompt on stdin and reads its answer on
 //! stdout, as before. Its network is bounded to the model API host by `netns.rs` (kureha#155).
 //!
-//! Landlock only grants, so the ruleset is the complement of the protected files: every entry
-//! of every folder above a protected file is granted, except the folders on the way down and the
-//! protected files themselves. A bind mount that shows a protected file a second time (from
-//! `/proc/self/mountinfo`) is walked the same way. Symbolic links are never granted: one may
-//! point at a folder above a protected file; its target is granted on its own path.
+//! Landlock only grants, so the reading side is the complement of the protected files: every
+//! entry of every folder above a protected file is granted reading, except the folders on the
+//! way down and the protected files themselves. A bind mount that shows a protected file a
+//! second time (from `/proc/self/mountinfo`) is walked the same way. Symbolic links are never
+//! granted: one may point at a folder above a protected file; its target is granted on its own
+//! path.
+//!
+//! Writing is granted in one place only (kureha#160): the child's own fresh working folder,
+//! which is also its `HOME` and `TMPDIR`, so a model CLI keeps its own state there and it goes
+//! with the child. Each child runs under two layers, which the kernel intersects: the base
+//! layer, built once (reading as above, every right beneath this isolation's work root, writing
+//! `/dev/null`), and a child layer built at its spawn (the writing rights beneath its own folder
+//! and on `/dev/null` alone). So a child writes, makes, removes or renames nothing outside its
+//! folder: not the person's home, not another child's folder.
 //!
 //! Landlock ABI 3 or later is required: below it, truncating a file by path is not refused. At
-//! startup the ruleset is applied to a throwaway child that must fail to open each protected
-//! file, so a ruleset the kernel will not enforce stops the bot before any model child runs.
+//! startup both layers are applied to a throwaway child that must fail to open each protected
+//! file, fail to make an entry in a sibling folder and outside the work root, and make one in
+//! its own folder, so layers the kernel will not enforce stop the bot before any model child
+//! runs.
 //!
 //! What this does not cover: a host whose kernel has no Landlock (the bot then does not start);
 //! a hard link to a protected file someone made elsewhere before the child started; a place
 //! the mount table does not show as the same file system (a FUSE re-export, a copy). An entry
-//! made later in a folder above a protected file is refused to the child, and so is a new file
-//! written straight into such a folder (`$HOME` itself, by the default paths).
+//! made later in a folder above a protected file is refused to the child; a file open for
+//! writing before the child started would stay writable, but none is handed to it.
 
 use crate::{Error, store};
 
@@ -26,8 +37,10 @@ use std::ffi::{CString, OsStr, OsString};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The line startup prints when the isolation could not be applied, in the person's language
@@ -39,6 +52,12 @@ const TOO_OLD: &str = "このカーネルの Landlock は ABI {abi} で、ファ
 const NOT_APPLIED: &str = "カーネルが隔離の適用を拒みました";
 const NOT_ENFORCED: &str = "隔離した試しの子プロセスが、守るべきファイルを開けました";
 const NOT_IN_TIME: &str = "隔離を試す子プロセスが時間内に終わりませんでした";
+const WORK_ROOT_NOT_MADE: &str =
+    "モデルの子プロセスの作業フォルダ {path} を用意できませんでした（{error}）";
+const WRITE_NOT_ENFORCED: &str =
+    "隔離した試しの子プロセスが、書いてはいけない場所にファイルを作れました";
+const OWN_FOLDER_NOT_WRITABLE: &str =
+    "隔離した試しの子プロセスが、自分の作業フォルダに書けませんでした";
 
 /// How long the startup proof's child may take.
 const PROOF_DEADLINE: Duration = Duration::from_secs(5);
@@ -107,6 +126,130 @@ fn rights(abi: i64) -> (u64, u64) {
     (all, file)
 }
 
+/// Reading only: on a folder (beneath it), and on a file.
+const READ_DIR_RIGHTS: u64 = EXECUTE | READ_FILE | READ_DIR;
+const READ_FILE_RIGHTS: u64 = EXECUTE | READ_FILE;
+
+/// Every right of the ABI that is not reading: what a child layer handles.
+fn write_rights(abi: i64) -> u64 {
+    rights(abi).0 & !READ_DIR_RIGHTS
+}
+
+/// Makes a Landlock ruleset that handles `handled`.
+fn new_ruleset(handled: u64) -> io::Result<OwnedFd> {
+    let attr = RulesetAttr {
+        handled_access_fs: handled,
+    };
+    // SAFETY: the attribute points at a live struct of the size given.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            &attr as *const RulesetAttr,
+            std::mem::size_of::<RulesetAttr>(),
+            0u32,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the kernel just returned this descriptor (close-on-exec), owned by no one else.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+/// Adds a rule for the path itself (a folder, or a file such as `/dev/null`).
+fn add_path_rule(ruleset: &OwnedFd, path: &Path, rights: u64) -> io::Result<()> {
+    let Some((opened, kind)) = open_path(path)? else {
+        return Err(io::Error::other(format!("{}: not found", path.display())));
+    };
+    if matches!(kind, Kind::Link) {
+        return Err(io::Error::other(format!(
+            "{}: a symbolic link",
+            path.display()
+        )));
+    }
+    add_rule(ruleset, &opened, rights)
+        .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))
+}
+
+/// The layer of one child: the writing rights beneath its own folder, and writing `/dev/null`.
+fn child_layer(abi: i64, dir: &Path) -> io::Result<OwnedFd> {
+    let ruleset = new_ruleset(write_rights(abi))?;
+    add_path_rule(&ruleset, dir, write_rights(abi))?;
+    add_path_rule(&ruleset, Path::new("/dev/null"), WRITE_FILE)?;
+    Ok(ruleset)
+}
+
+/// The folder all of one isolation's children work in, made at startup, removed when the last
+/// clone of its isolation goes.
+#[derive(Debug)]
+struct WorkRoot {
+    path: PathBuf,
+    next: AtomicU64,
+}
+
+impl WorkRoot {
+    /// `<temp>/kureha-isolated-<pid>-<k>`: a prefix no other folder of kureha's uses, and `k`
+    /// counted per process, so two isolations of one process never share a root.
+    fn make() -> io::Result<WorkRoot> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "kureha-isolated-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let made = |path: &Path| {
+            // A leftover of this exact name, from a crashed process whose pid was reused.
+            let _ = std::fs::remove_dir_all(path);
+            std::fs::DirBuilder::new().mode(0o700).create(path)
+        };
+        made(&path).map_err(|e| {
+            io::Error::other(
+                WORK_ROOT_NOT_MADE
+                    .replace("{path}", &path.display().to_string())
+                    .replace("{error}", &e.to_string()),
+            )
+        })?;
+        Ok(WorkRoot {
+            path,
+            next: AtomicU64::new(0),
+        })
+    }
+}
+
+impl Drop for WorkRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// One child's own folder and layer. The folder is removed when this is dropped, after the
+/// child was reaped or killed.
+#[derive(Debug)]
+pub(crate) struct ChildIsolation {
+    dir: PathBuf,
+    base: Arc<OwnedFd>,
+    layer: OwnedFd,
+    _root: Arc<WorkRoot>,
+}
+
+impl ChildIsolation {
+    /// The child's working folder, also its `HOME` and `TMPDIR`.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The base layer and the child's layer, to apply in this order between fork and exec.
+    pub(crate) fn layers(&self) -> (RawFd, RawFd) {
+        (self.base.as_raw_fd(), self.layer.as_raw_fd())
+    }
+}
+
+impl Drop for ChildIsolation {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// The startup error, in the person's language.
 fn cannot_isolate(reason: impl std::fmt::Display) -> Error {
     Error::Io(io::Error::other(
@@ -114,11 +257,13 @@ fn cannot_isolate(reason: impl std::fmt::Display) -> Error {
     ))
 }
 
-/// The Landlock ruleset the model children are put under, built once at startup.
+/// The Landlock base layer the model children are put under, built once at startup, and the
+/// work root their own folders are made in.
 #[derive(Debug, Clone)]
 pub struct Isolation {
     abi: i64,
     ruleset: Arc<OwnedFd>,
+    root: Arc<WorkRoot>,
 }
 
 /// What is protected, from which the ruleset is built.
@@ -149,18 +294,25 @@ impl Isolation {
             ));
         }
         let (db, others) = (db.to_path_buf(), others.to_vec());
-        let ruleset = within(PREPARE_DEADLINE, move || {
+        let (ruleset, root) = within(PREPARE_DEADLINE, move || {
+            let root = WorkRoot::make()?;
             let mounts = Mounts::read()?;
             let (policy, proof) = Policy::new(abi, &db, &others, &mounts)?;
-            let ruleset = policy.ruleset()?;
-            prove(&ruleset, &proof)?;
-            Ok(ruleset)
+            let ruleset = policy.ruleset(&root.path)?;
+            prove_in(abi, &ruleset, &root.path, &proof)?;
+            Ok((ruleset, root))
         })
         .map_err(cannot_isolate)?;
         Ok(Isolation {
             abi,
             ruleset: Arc::new(ruleset),
+            root: Arc::new(root),
         })
+    }
+
+    /// The folder every child of this isolation gets its own folder in.
+    pub fn work_root(&self) -> &Path {
+        &self.root.path
     }
 
     /// The bot's own: the DB (`store::db_path`) and the token file (`config::token_path`).
@@ -168,16 +320,31 @@ impl Isolation {
         Isolation::for_paths(&store::db_path()?, &[super::config::token_path()?])
     }
 
-    /// Grants the child's fresh working folder (made just now, under the temp folder) and
-    /// gives the ruleset to apply. One open and one rule: no folder walk at spawn time. The
-    /// rule of a folder removed later holds nothing: a rule is bound to the folder itself.
-    pub(crate) fn for_child(&self, dir: &Path) -> io::Result<RawFd> {
-        let Some((folder, Kind::Dir)) = open_path(dir)? else {
-            return Err(io::Error::other(format!("{}: not a folder", dir.display())));
-        };
-        add_rule(&self.ruleset, &folder, rights(self.abi).0)
+    /// Makes the child's fresh folder in the work root and the layer that lets it write there
+    /// alone. The shared base layer is not touched: no folder walk at spawn time, and no grant
+    /// a later child would inherit.
+    pub(crate) fn for_child(&self) -> io::Result<ChildIsolation> {
+        let dir = self
+            .root
+            .path
+            .join(self.root.next.fetch_add(1, Ordering::Relaxed).to_string());
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
             .map_err(|e| io::Error::other(format!("{}: {e}", dir.display())))?;
-        Ok(self.ruleset.as_raw_fd())
+        let layer = match child_layer(self.abi, &dir) {
+            Ok(layer) => layer,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(e);
+            }
+        };
+        Ok(ChildIsolation {
+            dir,
+            base: self.ruleset.clone(),
+            layer,
+            _root: self.root.clone(),
+        })
     }
 }
 
@@ -219,16 +386,58 @@ fn add_rule(ruleset: &OwnedFd, opened: &OwnedFd, rights: u64) -> io::Result<()> 
     Ok(())
 }
 
-/// Applies `ruleset` in a forked child that only tries to open each of `paths` and exits: 0
-/// when every open was refused, else what went wrong. A child that has not ended by
-/// `PROOF_DEADLINE` (a stalled file system) is killed, and the isolation is refused.
-fn prove(ruleset: &OwnedFd, paths: &[PathBuf]) -> io::Result<()> {
-    let paths = paths
+/// The startup proof: probe folders `proof-a` (the throwaway child's own) and `proof-b` (a
+/// sibling child's) in `root`, and one outside it, made here and removed after, whatever the
+/// outcome.
+fn prove_in(abi: i64, base: &OwnedFd, root: &Path, protected: &[PathBuf]) -> io::Result<()> {
+    let own = root.join("proof-a");
+    let sibling = root.join("proof-b");
+    let mut outside = root.as_os_str().to_os_string();
+    outside.push("-proof");
+    let outside = PathBuf::from(outside);
+    let result = (|| {
+        for d in [&own, &sibling, &outside] {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::DirBuilder::new().mode(0o700).create(d)?;
+        }
+        let layer = child_layer(abi, &own)?;
+        prove(
+            base,
+            &layer,
+            protected,
+            &[sibling.join("x"), outside.join("x")],
+            &own.join("x"),
+        )
+    })();
+    for d in [&own, &sibling, &outside] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    result
+}
+
+/// Applies the base layer and a child layer in a forked child that tries to open each of
+/// `protected`, to make each folder of `refused`, and to make (and remove) the folder `own`,
+/// and exits: 0 when every open and every refused make was refused and `own` was made, else
+/// what went wrong. A child that has not ended by `PROOF_DEADLINE` (a stalled file system) is
+/// killed, and the isolation is refused.
+fn prove(
+    base: &OwnedFd,
+    layer: &OwnedFd,
+    protected: &[PathBuf],
+    refused: &[PathBuf],
+    own: &Path,
+) -> io::Result<()> {
+    let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(|_| io::Error::other("NUL"));
+    let protected = protected
         .iter()
-        .map(|p| CString::new(p.as_os_str().as_bytes()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| io::Error::other("NUL"))?;
-    let fd = ruleset.as_raw_fd();
+        .map(|p| c(p))
+        .collect::<io::Result<Vec<_>>>()?;
+    let refused = refused
+        .iter()
+        .map(|p| c(p))
+        .collect::<io::Result<Vec<_>>>()?;
+    let own = c(own)?;
+    let (base, layer) = (base.as_raw_fd(), layer.as_raw_fd());
     // SAFETY: the child makes only system calls on memory made before the fork, and ends with
     // `_exit`; it allocates nothing and takes no lock.
     let pid = unsafe { libc::fork() };
@@ -236,23 +445,40 @@ fn prove(ruleset: &OwnedFd, paths: &[PathBuf]) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     if pid == 0 {
-        let code = match restrict_self(fd) {
-            Err(_) => 2,
-            Ok(()) => {
-                let refused = paths.iter().all(|p| {
-                    // SAFETY: a NUL-terminated path; a descriptor opened is closed.
-                    unsafe {
-                        let f = libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
-                        if f >= 0 {
-                            libc::close(f);
-                            false
-                        } else {
-                            *libc::__errno_location() == libc::EACCES
-                        }
-                    }
-                });
-                if refused { 0 } else { 3 }
+        // SAFETY (each block): NUL-terminated paths; a descriptor opened is closed.
+        let not_opened = |p: &CString| unsafe {
+            let f = libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+            if f >= 0 {
+                libc::close(f);
+                false
+            } else {
+                *libc::__errno_location() == libc::EACCES
             }
+        };
+        let not_made = |p: &CString| unsafe {
+            if libc::mkdir(p.as_ptr(), 0o700) == 0 {
+                libc::rmdir(p.as_ptr());
+                false
+            } else {
+                *libc::__errno_location() == libc::EACCES
+            }
+        };
+        let made = |p: &CString| unsafe {
+            libc::mkdir(p.as_ptr(), 0o700) == 0 && libc::rmdir(p.as_ptr()) == 0
+        };
+        let code = if restrict_self(base)
+            .and_then(|()| restrict_self(layer))
+            .is_err()
+        {
+            2
+        } else if !protected.iter().all(not_opened) {
+            3
+        } else if !refused.iter().all(not_made) {
+            4
+        } else if !made(&own) {
+            5
+        } else {
+            0
         };
         // SAFETY: ends the child without running the parent's exit handlers.
         unsafe { libc::_exit(code) };
@@ -264,6 +490,8 @@ fn prove(ruleset: &OwnedFd, paths: &[PathBuf]) -> io::Result<()> {
         (true, 0) => Ok(()),
         (true, 2) => Err(io::Error::other(NOT_APPLIED)),
         (true, 3) => Err(io::Error::other(NOT_ENFORCED)),
+        (true, 4) => Err(io::Error::other(WRITE_NOT_ENFORCED)),
+        (true, 5) => Err(io::Error::other(OWN_FOLDER_NOT_WRITABLE)),
         _ => Err(io::Error::other(format!("{NOT_APPLIED} ({status})"))),
     }
 }
@@ -365,27 +593,14 @@ impl Policy {
                 })
     }
 
-    /// Builds the ruleset: every entry of every folder above a protected file, except those
-    /// folders, the protected files and symbolic links.
-    fn ruleset(&self) -> io::Result<OwnedFd> {
-        let (all, file) = rights(self.abi);
-        let attr = RulesetAttr {
-            handled_access_fs: all,
-        };
-        // SAFETY: the attribute points at a live struct of the size given.
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_landlock_create_ruleset,
-                &attr as *const RulesetAttr,
-                std::mem::size_of::<RulesetAttr>(),
-                0u32,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: the kernel just returned this descriptor, owned by no one else.
-        let ruleset = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
+    /// Builds the base layer: reading every entry of every folder above a protected file,
+    /// except those folders, the protected files and symbolic links; every right beneath the
+    /// work root `root`; writing `/dev/null`.
+    fn ruleset(&self, root: &Path) -> io::Result<OwnedFd> {
+        let all = rights(self.abi).0;
+        let ruleset = new_ruleset(all)?;
+        add_path_rule(&ruleset, root, all)?;
+        add_path_rule(&ruleset, Path::new("/dev/null"), WRITE_FILE)?;
 
         let mut above: BTreeSet<PathBuf> = BTreeSet::new();
         let targets = self
@@ -411,8 +626,8 @@ impl Policy {
                     continue;
                 };
                 let rights = match opened.1 {
-                    Kind::Dir => all,
-                    Kind::Other => file,
+                    Kind::Dir => READ_DIR_RIGHTS,
+                    Kind::Other => READ_FILE_RIGHTS,
                     Kind::Link => continue,
                 };
                 add_rule(&ruleset, &opened.0, rights)

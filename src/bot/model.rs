@@ -64,6 +64,9 @@ pub struct ChildModel {
     argv: Vec<String>,
     isolation: Option<Arc<Isolation>>,
     bound: Option<Arc<Bound>>,
+    /// Variables passed from the bot's environment besides the children registry's own
+    /// (`KUREHA_MODEL_ENV`, kureha#160).
+    env: Vec<String>,
 }
 
 impl ChildModel {
@@ -75,16 +78,27 @@ impl ChildModel {
             argv,
             isolation: None,
             bound: None,
+            env: Vec::new(),
         }
     }
 
-    /// A model child that runs under `isolation`.
+    /// A model child that runs under `isolation`: it writes only its own fresh working folder,
+    /// which is also its `HOME` and `TMPDIR` (kureha#160).
     pub fn isolated(argv: Vec<String>, isolation: Isolation) -> Self {
         ChildModel {
             argv,
             isolation: Some(Arc::new(isolation)),
             bound: None,
+            env: Vec::new(),
         }
+    }
+
+    /// The same model, each child also given these variables from the bot's environment (a
+    /// CLI's credential, as `KUREHA_MODEL_ENV` names them). Those kureha sets for the child
+    /// itself (`HOME`, `TMPDIR`, the proxies) are set after them and win.
+    pub fn with_env(mut self, names: Vec<String>) -> Self {
+        self.env = names;
+        self
     }
 
     /// The same model, each child in a network namespace of its own whose only way out is the
@@ -103,6 +117,7 @@ impl Model for ChildModel {
             None,
             self.isolation.as_deref(),
             self.bound.as_deref(),
+            &self.env,
         )?;
         match rx.await {
             Ok(result) => result,
@@ -122,6 +137,7 @@ impl Model for ChildModel {
             Some(deadline),
             self.isolation.as_deref(),
             self.bound.as_deref(),
+            &self.env,
         )?;
         match rx.await {
             Ok(result) => result,
@@ -285,13 +301,14 @@ impl Children {
         prompt: String,
         deadline: Option<Duration>,
     ) -> Result<oneshot::Receiver<Result<String, ModelError>>, ModelError> {
-        self.spawn(argv, prompt, deadline, None, None)
+        self.spawn(argv, prompt, deadline, None, None, &[])
     }
 
     /// `run`, with the child put under `isolation` between fork and exec when one is given, and
     /// in the network `bound` when one is given. When the ruleset or the bound cannot be
     /// applied, no model program runs; when a bounded child hands over no relay socket, it is
-    /// killed and reaped and the call fails.
+    /// killed and reaped and the call fails. `extra_env` names variables passed from the bot's
+    /// environment besides `env_allow`.
     fn spawn(
         self: &Arc<Self>,
         argv: &[String],
@@ -299,19 +316,28 @@ impl Children {
         deadline: Option<Duration>,
         isolation: Option<&Isolation>,
         bound: Option<&Bound>,
+        extra_env: &[String],
     ) -> Result<oneshot::Receiver<Result<String, ModelError>>, ModelError> {
         let (program, args) = argv
             .split_first()
             .ok_or_else(|| ModelError::Failed("no model command".into()))?;
         // The environment is cleared and the working folder is fresh and empty. With an
-        // isolation, Landlock refuses the child the DB and the token file (`isolate.rs`); the
-        // ruleset was built at startup, and only this folder is added to it here.
-        let dir = TempDir::new()
-            .map_err(|e| ModelError::Failed(format!("no working folder for {program}: {e}")))?;
-        let ruleset = isolation
-            .map(|i| i.for_child(&dir.0))
-            .transpose()
-            .map_err(|e| ModelError::Failed(format!("no isolation for {program}: {e}")))?;
+        // isolation, Landlock refuses the child the DB and the token file and lets it write
+        // only this folder, its `HOME` and `TMPDIR` too (`isolate.rs`): the base layer was
+        // built at startup, and only this child's own layer is built here.
+        let dir = match isolation {
+            Some(i) => WorkDir::Isolated(
+                i.for_child()
+                    .map_err(|e| ModelError::Failed(format!("no isolation for {program}: {e}")))?,
+            ),
+            None => WorkDir::Plain(TempDir::new().map_err(|e| {
+                ModelError::Failed(format!("no working folder for {program}: {e}"))
+            })?),
+        };
+        let ruleset = match &dir {
+            WorkDir::Isolated(child) => Some(child.layers()),
+            WorkDir::Plain(_) => None,
+        };
         let side = bound
             .map(|b| b.for_child())
             .transpose()
@@ -328,15 +354,16 @@ impl Children {
         if ruleset.is_some() || child_side.is_some() {
             let child_side = child_side.clone();
             // SAFETY: the hook makes plain system calls on memory made before the fork and
-            // allocates nothing; the ruleset is held open by `isolation`, and the child's end of
-            // the pair by `child_side`, until `spawn` below returns.
+            // allocates nothing; both layers are held open by `dir`, and the child's end of the
+            // pair by `child_side`, until `spawn` below returns.
             unsafe {
                 command.pre_exec(move || {
                     if let Some(side) = &child_side {
                         side.enter()?;
                     }
-                    if let Some(fd) = ruleset {
-                        super::isolate::restrict_self(fd)?;
+                    if let Some((base, layer)) = ruleset {
+                        super::isolate::restrict_self(base)?;
+                        super::isolate::restrict_self(layer)?;
                     }
                     if let Some(side) = &child_side {
                         side.seal()?;
@@ -346,10 +373,13 @@ impl Children {
             }
         }
         command.env_clear();
-        for name in &self.env_allow {
+        for name in self.env_allow.iter().chain(extra_env) {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
             }
+        }
+        if ruleset.is_some() {
+            command.env("HOME", dir.path()).env("TMPDIR", dir.path());
         }
         if bound.is_some() {
             for name in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
@@ -358,7 +388,7 @@ impl Children {
         }
         let mut child = command
             .args(args)
-            .current_dir(&dir.0)
+            .current_dir(dir.path())
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -501,7 +531,22 @@ struct Guard {
     /// The bounded child's relay task, aborted when the runner ends (kureha#155).
     relay: Option<tokio::task::AbortHandle>,
     /// Dropped last: the folder goes when the runner ends, after the child is reaped or killed.
-    _dir: TempDir,
+    _dir: WorkDir,
+}
+
+/// A child's working folder: its own isolated one (kureha#160), or a plain fresh one.
+enum WorkDir {
+    Isolated(super::isolate::ChildIsolation),
+    Plain(TempDir),
+}
+
+impl WorkDir {
+    fn path(&self) -> &std::path::Path {
+        match self {
+            WorkDir::Isolated(child) => child.dir(),
+            WorkDir::Plain(dir) => &dir.0,
+        }
+    }
 }
 
 /// A fresh empty folder under the temp folder, removed on drop.
