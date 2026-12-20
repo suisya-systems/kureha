@@ -181,8 +181,9 @@ fn read_page(db: &Path, now: Timestamp, zone: &TimeZone) -> Result<String, Error
     let later: Vec<(String, Option<String>, String)> = conn
         .prepare(
             "SELECT o.task_id, o.project, o.recommended_answer, pr.review_at FROM promise pr
-             JOIN observation o ON o.id = pr.observation_id
-             JOIN present p ON p.source_id = o.source_id
+             JOIN observation made ON made.id = pr.observation_id
+             JOIN present p ON p.source_id = made.source_id
+             JOIN observation o ON o.id = p.observation_id
              WHERE pr.state = 'waiting' ORDER BY pr.review_at, pr.id",
         )?
         .query_map([], |r| {
