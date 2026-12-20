@@ -118,7 +118,13 @@ fn model() -> Check {
     );
     // Whether the child runs with web fetch, web search and shell tools off (kureha#156): read
     // from the argument list only; the model is not run.
-    match model_tools::classify(&argv) {
+    match model_tools::classify_with(&argv, &bot::config::model_no_tools()) {
+        Verdict::Declared { program } => pass(
+            WHAT,
+            format!(
+                "{found}。{program} は KUREHA_MODEL_NO_TOOLS に、ツールを持たないモデルとして宣言されています（kureha は確かめません）"
+            ),
+        ),
         Verdict::Off { setting } => pass(
             WHAT,
             format!(
@@ -135,7 +141,15 @@ fn model() -> Check {
         Verdict::CannotTell { why } => Check {
             what: WHAT,
             found: format!(
-                "{found}。ツールが切ってあるか判定できません。切ってある、とは言えません({why})"
+                "{found}。ツールが切ってあるか判定できません。切ってある、とは言えません({why})。{}",
+                if model_tools::is_claude(&argv) {
+                    "このままでは kureha bot は起動しません（KUREHA_MODEL_NO_TOOLS は claude には使えません）".to_string()
+                } else {
+                    format!(
+                        "このままでは kureha bot は起動しません。ツールを持たないモデルなら、KUREHA_MODEL_NO_TOOLS に {} と書いてください",
+                        argv[0]
+                    )
+                }
             ),
             todo: None,
             warn: true,
