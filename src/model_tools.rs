@@ -19,6 +19,48 @@ pub enum Verdict {
     On { why: String },
     /// kureha cannot read it with certainty.
     CannotTell { why: String },
+    /// A program other than `claude` that the person declared, by name, as a model without
+    /// tools of its own (`KUREHA_MODEL_NO_TOOLS`, kureha#161). Kureha does not check the claim.
+    Declared { program: String },
+}
+
+/// Whether the command's program is the Claude Code CLI (by file name).
+pub fn is_claude(argv: &[String]) -> bool {
+    argv[0].rsplit('/').next().unwrap_or(&argv[0]) == "claude"
+}
+
+/// [`classify`], with the programs the person declared: a program other than `claude` whose
+/// name is in `declared` is [`Verdict::Declared`]. `claude` is always read by its flags; a
+/// declaration naming it is ignored, since it has tools of its own.
+pub fn classify_with(argv: &[String], declared: &[String]) -> Verdict {
+    if !is_claude(argv) && declared.iter().any(|d| d == &argv[0]) {
+        return Verdict::Declared {
+            program: argv[0].clone(),
+        };
+    }
+    classify(argv)
+}
+
+/// The line `kureha bot` prints when it does not start, in the person's language (Japanese);
+/// `None` when the command is read as off or declared. The advice follows the program: only a
+/// program other than `claude` can be declared.
+pub fn refusal(argv: &[String], declared: &[String]) -> Option<String> {
+    let (what, why) = match classify_with(argv, declared) {
+        Verdict::Off { .. } | Verdict::Declared { .. } => return None,
+        Verdict::On { why } => ("切ってありません", why),
+        Verdict::CannotTell { why } => ("切ってあるか判定できません", why),
+    };
+    let advice = if is_claude(argv) {
+        "KUREHA_MODEL のツールの設定を --tools \"\"（または --disallowedTools Bash WebFetch WebSearch）の一つだけにし、--strict-mcp-config を足し、知っているフラグだけにしてください（KUREHA_MODEL_NO_TOOLS は claude には使えません）".to_string()
+    } else {
+        format!(
+            "ツールを持たないモデルなら、KUREHA_MODEL_NO_TOOLS に {} と書いてください",
+            argv[0]
+        )
+    };
+    Some(format!(
+        "KUREHA_MODEL のモデルの子プロセスは、Web取得・Web検索・シェルのツールが{what}（{why}）。判定できないものは通さないため、kureha bot を起動しません。{advice}"
+    ))
 }
 
 fn cannot(why: impl Into<String>) -> Verdict {
@@ -82,7 +124,8 @@ pub fn classify(argv: &[String]) -> Verdict {
             | "--output-format"
             | "--max-turns"
             | "--system-prompt"
-            | "--append-system-prompt" => {
+            | "--append-system-prompt"
+            | "--setting-sources" => {
                 if value(&mut i).is_none() {
                     return cannot(format!("{flag} has no value"));
                 }
@@ -176,6 +219,46 @@ mod tests {
 
     fn v(words: &[&str]) -> Verdict {
         classify(&words.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn declared_programs_pass_but_never_claude() {
+        let declared = argv(&["wrapper", "claude"]);
+        assert!(matches!(
+            classify_with(&argv(&["wrapper", "-p"]), &declared),
+            Verdict::Declared { .. }
+        ));
+        assert!(matches!(
+            classify_with(&argv(&["/bin/wrapper"]), &declared),
+            Verdict::CannotTell { .. }
+        ));
+        assert!(matches!(
+            classify_with(&argv(&["claude", "-p"]), &declared),
+            Verdict::On { .. }
+        ));
+        assert!(refusal(&argv(&["wrapper"]), &declared).is_none());
+        assert!(refusal(&argv(&["wrapper"]), &[]).is_some());
+        assert!(refusal(&argv(&["claude", "-p"]), &declared).is_some());
+    }
+
+    #[test]
+    fn setting_sources_is_a_known_flag_with_a_value() {
+        assert!(matches!(
+            v(&[
+                "claude",
+                "-p",
+                "--setting-sources",
+                "project",
+                "--tools",
+                "",
+                "--strict-mcp-config"
+            ]),
+            Verdict::Off { .. }
+        ));
     }
 
     #[test]
