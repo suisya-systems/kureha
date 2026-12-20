@@ -93,6 +93,22 @@ pub fn model_argv() -> Result<Vec<String>, Error> {
     Ok(argv)
 }
 
+/// The programs the person declared, by name, as models without tools of their own
+/// (kureha#161): `KUREHA_MODEL_NO_TOOLS`, names separated by commas; unset, none. A name counts
+/// only when it equals the first word of `KUREHA_MODEL` as written.
+pub fn model_no_tools() -> Vec<String> {
+    var("KUREHA_MODEL_NO_TOOLS")
+        .map(|raw| {
+            raw.to_string_lossy()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The day's cap of model calls, from `KUREHA_DAILY_CAP` (a whole number; default 200).
 pub fn daily_cap() -> Result<u32, Error> {
     match var("KUREHA_DAILY_CAP") {

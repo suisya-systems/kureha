@@ -31,7 +31,9 @@
 //! `KUREHA_MAIL_SELF` (the person's own addresses, separated by commas; with none, no reply is
 //! awaited and no thread is judged as needing a reply), `KUREHA_AWAITED_DAYS` (default 3: days without an answer before a thread is listed
 //! as awaited), `KUREHA_BODY_DAYS` (default 30: days after which a mail body is emptied), `KUREHA_PERSON_ID`,
-//! `KUREHA_MODEL` (a JSON array), `KUREHA_MODEL_API_HOSTS` (the hosts the model child may
+//! `KUREHA_MODEL` (a JSON array; the bot does not start unless it turns the CLI's tools off),
+//! `KUREHA_MODEL_NO_TOOLS` (program names, separated by commas, that the person declares as models without
+//! tools of their own; never for `claude`), `KUREHA_MODEL_API_HOSTS` (the hosts the model child may
 //! reach, through the bot's relay only, separated by commas; default `api.anthropic.com`),
 //! `KUREHA_MODEL_ENV` (variables passed to the model child, separated by commas, such as its
 //! CLI's credential: the child's `HOME` is a fresh folder of its own) and the token file
@@ -205,8 +207,13 @@ fn service_uninstall() -> Result<(), Error> {
 }
 
 fn run_bot() -> Result<(), Error> {
-    let person = bot::config::person_id()?;
+    // First of all: a model command not read as tools-off is refused before anything else is
+    // read or started (kureha#161).
     let argv = bot::config::model_argv()?;
+    if let Some(line) = kureha::model_tools::refusal(&argv, &bot::config::model_no_tools()) {
+        return Err(Error::Config(line));
+    }
+    let person = bot::config::person_id()?;
     let api_hosts = bot::config::model_api_hosts()?;
     let model_env = bot::config::model_env()?;
     let token = bot::config::read_token(&bot::config::token_path()?)?;
@@ -269,6 +276,7 @@ fn run_bot() -> Result<(), Error> {
         tokio::spawn(bot::page::run(bot.clone(), db.clone()));
         tokio::spawn(bot::about_you::run(bot.clone(), db.clone()));
         tokio::spawn(bot::approval::run(bot.clone(), db.clone()));
+        tokio::spawn(bot::gate::run(bot.clone()));
         let promiser = bot.clone();
         let promises = tokio::spawn(async move { promiser.promise_loop().await });
         let lister = bot.clone();

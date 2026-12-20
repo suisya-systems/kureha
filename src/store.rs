@@ -801,14 +801,24 @@ impl EventLog {
         Ok(open == 1)
     }
 
-    /// Writes the gate closed. A stop calls this; it changes no counter.
-    pub fn gate_closed(&self) -> Result<(), Error> {
-        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        let n = conn.execute("UPDATE gate SET open = 0 WHERE id = 1", [])?;
+    /// Writes the gate closed. A stop calls this. In the same transaction every send waiting in
+    /// its undo window is cancelled (kureha#105, `bot::gate::cancel_waiting`) and counted in
+    /// `dropped_sends`, so that no send waits behind a closed gate, whatever happens before the
+    /// stop is done; returns how many were cancelled.
+    pub fn gate_closed(&self) -> Result<usize, Error> {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn.transaction()?;
+        let n = tx.execute("UPDATE gate SET open = 0 WHERE id = 1", [])?;
         if n != 1 {
             return Err(Error::Command("no gate row".into()));
         }
-        Ok(())
+        let cancelled = crate::bot::gate::cancel_waiting(&tx, Timestamp::now())?;
+        tx.execute(
+            "UPDATE gate SET dropped_sends = dropped_sends + ?1 WHERE id = 1",
+            params![cancelled as i64],
+        )?;
+        tx.commit()?;
+        Ok(cancelled)
     }
 
     /// Adds what one stop dropped to the closed gate's counters.
@@ -1445,10 +1455,15 @@ pub struct QueuedNotice {
 /// promise loop alone sends those ([`EventLog::queued_returns`]); so are morning lists, which the
 /// morning loop alone sends ([`EventLog::queued_morning`]); so are the partner's notices, which
 /// the notice loop alone deals with (`bot/notice.rs`); so are the money-cap notices, which
-/// `Bot::money_loop` alone sends (`bot/money.rs`).
+/// `Bot::money_loop` alone sends (`bot/money.rs`); so are the send gate's offers, cancel buttons
+/// and outcome notices, which the gate alone makes again at a start (`gate/gate.rs`): sent
+/// from here they would lose their buttons, and a cancel button's `sent_at` starts a window.
 pub fn queued_notices(conn: &Connection) -> Result<Vec<QueuedNotice>, Error> {
     let mut stmt = conn.prepare(
         "SELECT id, body, created_at FROM notice WHERE state = 'queued'
+         AND id NOT IN (SELECT CAST(substr(detail, instr(detail, 'notice=') + 7) AS INTEGER)
+                        FROM event
+                        WHERE kind IN ('send_offered', 'send_control', 'send_told'))
          AND id NOT IN (SELECT notice_id FROM return_notice)
          AND id NOT IN (SELECT notice_id FROM list_slot WHERE notice_id IS NOT NULL)
          AND id NOT IN (SELECT CAST(substr(\"ref\", instr(\"ref\", '#') + 1) AS INTEGER) FROM event

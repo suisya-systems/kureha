@@ -67,6 +67,15 @@ whether the model command runs with its web fetch, web search and shell tools of
 `claude -p`: `--tools ""` or `--disallowedTools Bash WebFetch WebSearch`, with
 `--strict-mcp-config`); where it cannot tell, the line starts with `WARN` and says so.
 
+`kureha bot` refuses to start (a Japanese line names what is missing) unless `KUREHA_MODEL` is read
+that way as tools-off, whether it says "tools on" or "cannot tell". For `claude -p` the read was
+written for Claude Code 2.1.353 (the version the person reported; the flags `--model` and
+`--setting-sources` are known ones). A program other than `claude`, such as a local model with no
+tools, starts only when you declare it by name in `KUREHA_MODEL_NO_TOOLS` (names separated by
+commas, each equal to the first word of `KUREHA_MODEL` as written). kureha does not check the
+claim, and a declaration naming `claude` is ignored. `kureha doctor` says the declaration, or
+where to make it.
+
 ## Stop and resume
 
 Send the DM `stop`, `停止`, `止めて` or `ストップ` (the whole message), or press the stop button.

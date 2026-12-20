@@ -343,3 +343,24 @@
   a table looks there before it adds a migration.
 - Keys such as `gate`'s single row, `present`'s `source_id` and `list_slot`'s `slot` are not yet
   per account; a second account widens them.
+
+## The send gate
+
+- `src/gate/gate.rs` (kureha#105, `bot::gate`) is the only way from an approved draft to a
+  sender; no file of `src/` but it and `src/bot/sender.rs` names `DryRunSender` or `.deliver(`
+  (`tests/gate.rs` holds it). Approving sends nothing: `gate::run` offers each live approval with
+  no send by a DM with a "送る" button, and the press numbers the send (`gate::submit`).
+- A send is numbered only while the gate row is open, once per approval, when `approval::live`
+  says yes inside the numbering transaction, and when the kind the gate computes itself
+  (`kind::kind_of`, from the approval's own body and recipients, the matter's kind and the `from`
+  of the thread's rows) has no recipient outside the thread, no attachment and no link.
+- The undo window (`gate::UNDO_WINDOW`, 5 minutes) runs from when Discord accepted a message
+  carrying the send's "取り消す" button after the latest `start` event (a `send_shown` event, or a
+  `send_control` notice's `sent_at`); a send never shown waits. At each start every waiting send
+  gets its button again. A stop cancels every waiting send in `EventLog::gate_closed`'s
+  transaction and counts them in the stop and resume replies.
+- Before the sender sees a send, its row is written `unknown`, with every check made again; only
+  the sender's success makes it `sent`. An `unknown` row is never handed over again, and the
+  person is told by a notice that names the send's number only (`send_told`).
+- The limit: these protections stop data being carried out through new channels (new recipients,
+  attachments, links); they do not stop text in a mail from steering what the AI writes.

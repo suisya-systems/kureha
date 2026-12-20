@@ -32,6 +32,10 @@ pub struct Outgoing {
 /// Where a send goes. It returns the send's number.
 pub trait Sender {
     fn send(&self, conn: &Connection, out: &Outgoing) -> Result<i64, Error>;
+
+    /// Takes the send the gate numbered `number` and wrote `unknown` (kureha#105), and writes
+    /// it `sent` once it went. An error leaves it `unknown`: the gate never hands it over again.
+    fn deliver(&self, conn: &Connection, number: i64, out: &Outgoing) -> Result<(), Error>;
 }
 
 /// The one sender: it writes the send to the record as sent, with the result `dry-run`.
@@ -69,6 +73,26 @@ impl Sender for DryRunSender {
         let number = tx.last_insert_rowid();
         tx.commit()?;
         Ok(number)
+    }
+
+    fn deliver(&self, conn: &Connection, number: i64, out: &Outgoing) -> Result<(), Error> {
+        let n = conn.execute(
+            "UPDATE send SET state = 'sent', done_at = ?4, result = ?5
+             WHERE number = ?1 AND account = ?2 AND approval_id = ?3 AND state = 'unknown'",
+            params![
+                number,
+                out.account,
+                out.approval_id,
+                out.at.to_string(),
+                DRY_RUN_RESULT
+            ],
+        )?;
+        if n != 1 {
+            return Err(Error::Config(format!(
+                "send {number} is not one the gate handed over"
+            )));
+        }
+        Ok(())
     }
 }
 
