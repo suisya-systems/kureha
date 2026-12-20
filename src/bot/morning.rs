@@ -9,15 +9,15 @@
 //! A list time of a day is a slot (`<date> <HH:MM>` in the person's zone), written to the
 //! store when it is dealt with, so a restart does not send it twice.
 
-use super::notify::{Source, morning_message};
+use super::notify::{AwaitedPart, Source, morning_message};
 use super::outbox::Notice;
-use super::{Bot, Discord, Model, later};
+use super::{Bot, Discord, Model, awaited, later, mail};
 use crate::store::{DayCap, Morning};
 use crate::{Error, screen};
 use jiff::Timestamp;
 use jiff::civil::Time;
 use jiff::tz::TimeZone;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -113,6 +113,36 @@ impl<D: Discord, M: Model> Bot<D, M> {
             Ok(Err(e)) => return self.log_morning("read the list slot", &e.to_string()),
             Err(e) => return self.log_morning("read the list slot", &e.to_string()),
         }
+        // The mail is read, and what is awaited worked out, whether or not makiba can be read.
+        let settings = self.inner.awaited.lock().unwrap().clone();
+        let days = settings.days;
+        let ev = events.clone();
+        let mail = tokio::task::spawn_blocking(move || {
+            ev.with_conn(|conn| {
+                let read = settings
+                    .mail_dir
+                    .as_deref()
+                    .and_then(|dir| mail::read(conn, 1, dir, now).err());
+                let list = awaited::awaited(conn, 1, now, settings.days, &settings.self_addrs);
+                (read, list)
+            })
+        })
+        .await;
+        let list = match mail {
+            Ok((read, list)) => {
+                if let Some(e) = read {
+                    self.log_morning("read the mail folder", &e.to_string());
+                }
+                list.unwrap_or_else(|e| {
+                    self.log_morning("work out the awaited replies", &e.to_string());
+                    Vec::new()
+                })
+            }
+            Err(e) => {
+                self.log_morning("read the mail", &e.to_string());
+                Vec::new()
+            }
+        };
         let src = source.clone();
         let read = tokio::task::spawn_blocking(move || src.read())
             .await
@@ -120,29 +150,45 @@ impl<D: Discord, M: Model> Bot<D, M> {
             .and_then(|r| r)
             .and_then(|text| screen::read(&text));
         let view = match read {
-            Ok(view) => view,
+            Ok(view) => Some(view),
+            // Awaited replies are still listed (alone); with none, the slot stays open.
+            Err(e) if !list.is_empty() => {
+                self.log_morning("read makiba", &e.to_string());
+                None
+            }
             Err(e) => return self.log_morning("read makiba", &e.to_string()),
         };
-        let ev = events.clone();
-        let known = tokio::task::spawn_blocking(move || {
-            Ok::<_, Error>((ev.put_off_ids()?, ev.present_ids()?, ev.put_off_counts()?))
-        })
-        .await;
-        let (mut left_out, present, counts) = match known {
-            Ok(Ok(k)) => k,
-            Ok(Err(e)) => return self.log_morning("read the put-off entries", &e.to_string()),
-            Err(e) => return self.log_morning("read the put-off entries", &e.to_string()),
+        let mut left_out = HashSet::new();
+        let mut marks = BTreeMap::new();
+        if let Some(view) = &view {
+            let ev = events.clone();
+            let known = tokio::task::spawn_blocking(move || {
+                Ok::<_, Error>((ev.put_off_ids()?, ev.present_ids()?, ev.put_off_counts()?))
+            })
+            .await;
+            let (put_off, present, counts) = match known {
+                Ok(Ok(k)) => k,
+                Ok(Err(e)) => return self.log_morning("read the put-off entries", &e.to_string()),
+                Err(e) => return self.log_morning("read the put-off entries", &e.to_string()),
+            };
+            left_out = put_off;
+            // An entry the announcer has not recorded yet is told at once as new, and is listed
+            // from the next time on: the list's put-off buttons act on recorded observations
+            // only.
+            left_out.extend(
+                view.entries
+                    .iter()
+                    .map(|e| e.id)
+                    .filter(|id| !present.contains(id)),
+            );
+            marks = super::stalled::marks(view, &counts);
+        }
+        let part = AwaitedPart {
+            list: &list,
+            days,
+            zone,
         };
-        // An entry the announcer has not recorded yet is told at once as new, and is listed from
-        // the next time on: the list's put-off buttons act on recorded observations only.
-        left_out.extend(
-            view.entries
-                .iter()
-                .map(|e| e.id)
-                .filter(|id| !present.contains(id)),
-        );
-        let marks = super::stalled::marks(&view, &counts);
-        let listed = morning_message(&view, &left_out, &marks);
+        let listed = morning_message(view.as_ref(), &left_out, &marks, &part);
         // The DM is opened before anything is written: when it cannot be, the slot stays open.
         if listed.is_some() && self.dm_channel().await.is_none() {
             return;
@@ -154,11 +200,13 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let (body, ids) = listed.unwrap_or_default();
         let ev = events.clone();
         let s = slot.to_string();
-        let queued =
-            tokio::task::spawn_blocking(move || ev.queue_morning(&s, now, cap, &ids, &body))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r.map_err(|e| e.to_string()));
+        let awaited_n = list.len();
+        let queued = tokio::task::spawn_blocking(move || {
+            ev.queue_morning_with_awaited(&s, now, cap, &ids, awaited_n, &body)
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()));
         match queued {
             // The row is `queued`; `hand_lists` hands it to the sender.
             Ok(Morning::Queued { .. }) => {}
@@ -195,12 +243,18 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 id: Some(row.id),
                 reference: row.reference,
             };
+            // A list of awaited replies alone names no entry, so it has no put-off buttons.
+            let id = row.id;
+            let has_entries = events
+                .with_conn(|c| crate::store::notice_has_entries(c, id))
+                .unwrap_or(true);
+            let msg = if has_entries {
+                later::with_buttons(row.body, row.id)
+            } else {
+                super::Outgoing::composed(row.body)
+            };
             // A gate closed since the check refuses it; the row stays `queued`.
-            if !self.inner.outbox.enqueue_notice(
-                channel,
-                later::with_buttons(row.body, row.id),
-                notice,
-            ) {
+            if !self.inner.outbox.enqueue_notice(channel, msg, notice) {
                 return;
             }
             handed.insert(row.id);

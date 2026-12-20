@@ -7,6 +7,7 @@
 //! This module is the transport-free core, driven by [`Incoming`] values and talking to Discord
 //! through the [`Discord`] trait; [`discord`] adapts it to serenity.
 
+pub mod awaited;
 mod cap;
 pub mod config;
 pub mod connector;
@@ -173,6 +174,8 @@ struct Inner<D, M> {
     list_times: Mutex<Vec<jiff::civil::Time>>,
     /// How many non-urgent notices may be queued a day.
     non_urgent_cap: Mutex<u32>,
+    /// The mail folder, the person's addresses and the days of the awaited replies (kureha#101).
+    awaited: Mutex<awaited::Settings>,
 }
 
 impl<D, M> Inner<D, M> {
@@ -330,6 +333,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 history: Mutex::new(history::Limits::default()),
                 list_times: Mutex::new(morning::default_list_times()),
                 non_urgent_cap: Mutex::new(morning::DEFAULT_NON_URGENT_CAP),
+                awaited: Mutex::new(awaited::Settings::default()),
             }),
         }
     }
