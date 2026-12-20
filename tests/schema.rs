@@ -132,6 +132,10 @@ fn existing_rows_get_the_one_account_after_a_backup() {
             conn.execute_batch(&format!("DROP TABLE \"{table}\";"))
                 .unwrap();
         }
+        // kureha#123: the table of the later migration has `account` in its unique key, so the
+        // column cannot be dropped from it; put the database back before that migration too.
+        conn.execute_batch("DROP TABLE source_observation;")
+            .unwrap();
         old_tables = tables(&conn);
         for table in &old_tables {
             conn.execute_batch(&format!("ALTER TABLE \"{table}\" DROP COLUMN account;"))
