@@ -157,7 +157,8 @@ message does not give is left out.
 An awaited line names the mail by the `subject` of the thread's newest message from the person (a
 leading `Re:`, `Fwd:` or `Fw:` removed) and, after it, the address (`from`) of the thread's newest
 message from anyone else, where there is one; where no subject is stored it shows the thread key. The
-subject is shown as text only and is not handed to a model.
+subject is shown as text only (characters Discord reads as formatting, a link or a mention get a
+backslash before them) and is not handed to a model.
 
 A row stored before this has `detail` `{}`: it is not judged, and a later read of the same message
 fills its `detail` (nothing else of the row changes). A row whose `detail` lacks `subject` is given

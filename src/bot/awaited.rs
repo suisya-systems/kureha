@@ -204,6 +204,38 @@ fn cut(text: &str, limit: usize) -> String {
     cut
 }
 
+/// `text` as plain text in a Discord message: each character Discord reads as formatting, a
+/// link or a mention is written with a backslash before it. The result is at most `limit`
+/// characters, counting the backslashes, and is cut with `…` between whole characters.
+fn escape_cut(text: &str, limit: usize) -> String {
+    let pieces: Vec<String> = text
+        .chars()
+        .map(|c| {
+            if "\\*_~`|>#[]()<".contains(c) {
+                format!("\\{c}")
+            } else {
+                c.to_string()
+            }
+        })
+        .collect();
+    let width = |p: &[String]| p.iter().map(|s| s.chars().count()).sum::<usize>();
+    if width(&pieces) <= limit {
+        return pieces.concat();
+    }
+    let mut kept = 0;
+    let mut out = String::new();
+    for piece in &pieces {
+        let n = piece.chars().count();
+        if kept + n > limit.saturating_sub(1) {
+            break;
+        }
+        kept += n;
+        out.push_str(piece);
+    }
+    out.push('…');
+    out
+}
+
 fn head(n: usize, days: i64) -> String {
     format!("返信待ち {n}件（自分が最後に送って{days}日以上たったスレッド）")
 }
@@ -214,15 +246,15 @@ fn line(item: &Awaited, zone: &TimeZone) -> String {
     // subject is stored. The tail is kept whole when the line is cut, so the subject is cut first.
     let tail = format!(" — {date}に送信、{}日待ち", item.days);
     let who = match (&item.subject, &item.other) {
-        (Some(_), Some(other)) => format!(" ({})", cut(other, KEY_LIMIT)),
+        (Some(_), Some(other)) => format!(" ({})", escape_cut(other, KEY_LIMIT)),
         _ => String::new(),
     };
     let name = match &item.subject {
         Some(subject) => {
             let room = LINE_LIMIT
                 .saturating_sub(tail.chars().count() + who.chars().count() + 1)
-                .clamp(1, KEY_LIMIT);
-            cut(subject, room)
+                .clamp(2, KEY_LIMIT);
+            escape_cut(subject, room)
         }
         None => cut(&item.thread, KEY_LIMIT),
     };
