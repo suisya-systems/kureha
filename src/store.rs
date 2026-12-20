@@ -187,7 +187,51 @@ const MIGRATIONS: &[&str] = &[
         source_version TEXT,
         at             TEXT NOT NULL
     );",
+    // kureha#96: forget deletes rows that other records still name by id (a send names its
+    // approval, the draft events name `matter@<id>`), so an id must never be given to a later
+    // row: `matter`, `draft` and `approval` are rebuilt with AUTOINCREMENT by
+    // `add_autoincrement` after this (empty) SQL. Their rows and ids are kept.
+    "SELECT 1;",
 ];
+
+/// The version whose migration gives `matter`, `draft` and `approval` AUTOINCREMENT ids.
+const AUTOINCREMENT_VERSION: i64 = 14;
+
+/// Rebuilds `matter`, `draft` and `approval` with `INTEGER PRIMARY KEY AUTOINCREMENT`, from
+/// their own stored definitions (so the columns that later migrations added are kept) and with
+/// every row and id as it was. A table that has AUTOINCREMENT already is left as it is.
+fn add_autoincrement(tx: &rusqlite::Transaction) -> Result<(), Error> {
+    for table in ["matter", "draft", "approval"] {
+        let sql: String = tx.query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |r| r.get(0),
+        )?;
+        if sql.to_uppercase().contains("AUTOINCREMENT") {
+            continue;
+        }
+        let (Some(open), Some(key)) = (sql.find('('), sql.find("INTEGER PRIMARY KEY")) else {
+            return Err(Error::Command(format!(
+                "cannot read the definition of {table}"
+            )));
+        };
+        let body = &sql[open..];
+        let key = key - open;
+        let end = key + "INTEGER PRIMARY KEY".len();
+        let rebuilt = format!(
+            "CREATE TABLE {table}_new {}INTEGER PRIMARY KEY AUTOINCREMENT{}",
+            &body[..key],
+            &body[end..]
+        );
+        tx.execute_batch(&format!(
+            "{rebuilt};
+             INSERT INTO {table}_new SELECT * FROM {table};
+             DROP TABLE {table};
+             ALTER TABLE {table}_new RENAME TO {table};"
+        ))?;
+    }
+    Ok(())
+}
 
 /// The version whose migration adds `source_observation` and the columns that name its rows.
 const SOURCES_VERSION: i64 = 12;
@@ -1504,6 +1548,9 @@ fn migrate(conn: &mut Connection) -> Result<(), Error> {
         }
         if version == SOURCES_VERSION {
             add_source_columns(&tx)?;
+        }
+        if version == AUTOINCREMENT_VERSION {
+            add_autoincrement(&tx)?;
         }
         tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;

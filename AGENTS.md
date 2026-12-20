@@ -259,6 +259,9 @@
 - The content a draft was shown and approved against (`approval_shown`) is deleted too, through
   `approval::forget_shown` and `approval::delete_for_drafts` (only the approval module writes
   those tables); the `event` log is never changed, its approval events hold ids only.
+- `matter`, `draft` and `approval` have AUTOINCREMENT ids (the migration after #149's, rebuilt
+  by `store::add_autoincrement`), because a send names its approval and the draft events name
+  `matter@<id>`: an id of a forgotten row is never given to a later row.
 - Known limits: a backup made before the forget still holds the row (the answer says so); a `notice` row already queued or sent can hold the mail's subject (a refused-draft DM, the
   morning list, an awaited line) and is not scrubbed; a DM already sent stays in the chat. The
   usage line of `kureha` does not name `forget --source`.
