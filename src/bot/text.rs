@@ -148,6 +148,11 @@ const TABLE: &[Entry] = &[
     ),
     e("returned_head", "後回しにした保留の時間になりました："),
     e(
+        "page_link",
+        "画面を開くリンクです（1度だけ、この端末の中でだけ開けます。新しいリンクが要るときは{page_words}と送ってください）：{url}",
+    ),
+    e("page_unavailable", "画面はいま開けません。"),
+    e(
         "returned_line",
         "{part} #{id}   プロジェクト: {project}   タスク: {task}",
     ),
@@ -204,6 +209,26 @@ pub fn is_resume_word(text: &str) -> bool {
 /// The resume words as the stop replies name them: 「resume」か「再開」.
 fn resume_words_quoted() -> String {
     RESUME_WORDS
+        .iter()
+        .map(|w| format!("「{w}」"))
+        .collect::<Vec<_>>()
+        .join("か")
+}
+
+/// The words that ask for a fresh link to the localhost page, each matched as a whole message
+/// after trimming (ASCII case is ignored). No model is asked. English `screen`, then Japanese
+/// gamen.
+pub const PAGE_WORDS: &[&str] = &["screen", "画面"];
+
+/// Whether a message is, as a whole after trimming, one of the page words.
+pub fn is_page_word(text: &str) -> bool {
+    let text = text.trim();
+    PAGE_WORDS.iter().any(|w| text.eq_ignore_ascii_case(w))
+}
+
+/// The page words as the link's text names them: 「screen」か「画面」.
+fn page_words_quoted() -> String {
+    PAGE_WORDS
         .iter()
         .map(|w| format!("「{w}」"))
         .collect::<Vec<_>>()
@@ -329,6 +354,12 @@ pub enum Text {
     LaterFailed,
     /// The first line of the DM that returns a put-off entry.
     ReturnedHead,
+    /// The link that opens the localhost page, once; the page words ask for a new one.
+    PageLink {
+        url: String,
+    },
+    /// The answer to a page word when the page is not running.
+    PageUnavailable,
 }
 
 impl Text {
@@ -371,12 +402,17 @@ impl Text {
             Text::LaterGone => "later_gone",
             Text::LaterFailed => "later_failed",
             Text::ReturnedHead => "returned_head",
+            Text::PageLink { .. } => "page_link",
+            Text::PageUnavailable => "page_unavailable",
         }
     }
 
     fn holes(&self) -> Vec<(&'static str, String)> {
         match self {
             Text::Closed => vec![("resume_words", resume_words_quoted())],
+            Text::PageLink { url } => {
+                vec![("page_words", page_words_quoted()), ("url", url.clone())]
+            }
             Text::Stopped { cancelled, asked } => {
                 vec![
                     ("cancelled", cancelled.to_string()),
