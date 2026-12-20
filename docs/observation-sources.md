@@ -140,6 +140,25 @@ All are in `src/store.rs` unless named. **None changes**: they read `observation
   the rest: **no edit**, because `observation` and `present` do not change. (Under option 1 the
   first would be edited: its duplicate-row insert and old-schema copy name the unique key.)
 
+## What `detail` holds for a mail (kureha#101)
+
+The connector writes these keys from the message's header block when it reads the message, so what
+is awaited is worked out from `detail` alone and an expired body changes nothing. A key the
+message does not give is left out.
+
+| key | value |
+| --- | --- |
+| `thread` | the first id of `References`, else the `In-Reply-To` id, else the message's own `Message-ID`; no angle brackets, lower case |
+| `from` | the address of the first `From` mailbox, lower case |
+| `date` | the `Date` header as RFC 3339 UTC |
+| `message_id` | the `Message-ID`, as `thread` is written |
+
+A row stored before this has `detail` `{}`: it is not judged, and a later read of the same message
+fills its `detail` (nothing else of the row changes). A thread is awaited when its newest message
+(by `date`) is from one of the person's own addresses (`KUREHA_MAIL_SELF`) and is at least
+`KUREHA_AWAITED_DAYS` (default 3) days old; a newer message from anyone else answers it. The list
+is made by the program at each morning-list time; no model decides it and no body is read.
+
 ## What a second and a third source add
 
 A calendar: `source = 'calendar'`, `source_ref` the event id, `version` its `etag` or update

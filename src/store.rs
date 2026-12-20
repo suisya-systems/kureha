@@ -643,6 +643,13 @@ impl EventLog {
         })
     }
 
+    /// Runs `f` on the connection (kureha#101: the mail read and the awaited list of the morning
+    /// list run on it).
+    pub fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        f(&conn)
+    }
+
     pub fn record(&self, kind: &str, reference: &str, detail: &str) {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         if let Err(e) = append(&conn, Timestamp::now(), kind, reference, detail) {
@@ -1131,6 +1138,21 @@ impl EventLog {
         sources: &[i64],
         body: &str,
     ) -> Result<Morning, Error> {
+        self.queue_morning_with_awaited(slot, now, cap, sources, 0, body)
+    }
+
+    /// As [`EventLog::queue_morning`], where `awaited` threads awaiting a reply (kureha#101) are
+    /// part of `body` too: the list is empty only with no `sources` and none awaited. The
+    /// notice names the present observation of each of `sources` only.
+    pub fn queue_morning_with_awaited(
+        &self,
+        slot: &str,
+        now: Timestamp,
+        cap: DayCap,
+        sources: &[i64],
+        awaited: usize,
+        body: &str,
+    ) -> Result<Morning, Error> {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn.transaction()?;
         let done: i64 = tx.query_row(
@@ -1142,7 +1164,7 @@ impl EventLog {
             return Ok(Morning::Done);
         }
         let reference = format!("morning-list@{slot}");
-        if sources.is_empty() {
+        if sources.is_empty() && awaited == 0 {
             tx.execute("INSERT INTO list_slot (slot) VALUES (?1)", params![slot])?;
             tx.commit()?;
             return Ok(Morning::Empty);
@@ -1181,7 +1203,14 @@ impl EventLog {
             now,
             kind::NOTICE_QUEUED,
             &reference,
-            &format!("morning list of {} entries", sources.len()),
+            &if awaited == 0 {
+                format!("morning list of {} entries", sources.len())
+            } else {
+                format!(
+                    "morning list of {} entries and {awaited} awaited",
+                    sources.len()
+                )
+            },
         )?;
         tx.commit()?;
         Ok(Morning::Queued { id, reference })

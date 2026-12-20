@@ -6,6 +6,7 @@
 //! here. Its only buttons put the entries it announces off (kureha#44, `later.rs`), and only a
 //! bot with an event log, which can keep that promise, shows them.
 
+use super::awaited;
 use super::health::HealthDm;
 use super::outbox::Notice;
 use super::text::{Text, pending_line, with_why};
@@ -71,23 +72,48 @@ pub fn message_with(view: &screen::View, new: usize, why: &BTreeMap<i64, String>
     } else {
         Text::PendingHeadCountedUnordered { new, total }
     };
-    Outgoing::composed(list_text(&ranked, head, why, &BTreeMap::new()))
+    Outgoing::composed(list_text(&ranked, head, why, &BTreeMap::new(), LIMIT))
+}
+
+/// The characters of the morning list kept for its awaited-replies section when it has one: the
+/// entries are cut to fit what is left, so the section always has room for its heading and a line.
+const AWAITED_RESERVE: usize = 500;
+
+/// The threads awaiting a reply, as the morning list shows them.
+pub(super) struct AwaitedPart<'a> {
+    pub list: &'a [awaited::Awaited],
+    /// The days setting the list was made with.
+    pub days: i64,
+    pub zone: &'a jiff::tz::TimeZone,
 }
 
 /// The morning list: the ranked entries of `view` that are not in `put_off` (the ids of the
 /// entries the person put off), with its own heading, cut to fit one Discord message. `None`
 /// when nothing is left to list. Also returns the ids listed in the text's order.
+///
+/// kureha#101: with `view` `None` (makiba could not be read) or nothing left to list from it,
+/// the list is the awaited section alone; with both, the section comes after the entries and
+/// before the footer, in the characters the entries leave.
 pub(super) fn morning_message(
-    view: &screen::View,
+    view: Option<&screen::View>,
     put_off: &std::collections::HashSet<i64>,
     marks: &BTreeMap<i64, String>,
+    awaited: &AwaitedPart,
 ) -> Option<(String, Vec<i64>)> {
-    let items: Vec<_> = order::items(view)
-        .into_iter()
-        .filter(|i| !put_off.contains(&i.pending.id))
-        .collect();
+    let items: Vec<_> = view
+        .map(|v| {
+            order::items(v)
+                .into_iter()
+                .filter(|i| !put_off.contains(&i.pending.id))
+                .collect()
+        })
+        .unwrap_or_default();
     if items.is_empty() {
-        return None;
+        if awaited.list.is_empty() {
+            return None;
+        }
+        let text = awaited::section(awaited.list, awaited.days, awaited.zone, LIMIT);
+        return Some((text, Vec::new()));
     }
     let ranked = order::ranked(&items);
     let ordered = ranked
@@ -100,7 +126,24 @@ pub(super) fn morning_message(
         Text::MorningHeadUnordered { total }
     };
     let ids = ranked.iter().map(|i| i.pending.id).collect();
-    Some((list_text(&ranked, head, &BTreeMap::new(), marks), ids))
+    if awaited.list.is_empty() {
+        return Some((
+            list_text(&ranked, head, &BTreeMap::new(), marks, LIMIT),
+            ids,
+        ));
+    }
+    let text = list_text(
+        &ranked,
+        head,
+        &BTreeMap::new(),
+        marks,
+        LIMIT - AWAITED_RESERVE,
+    );
+    let foot = format!("\n{}", Text::PendingFooter.render());
+    let body = text.strip_suffix(&foot).unwrap_or(&text);
+    let budget = LIMIT.saturating_sub(text.chars().count() + 1);
+    let section = awaited::section(awaited.list, awaited.days, awaited.zone, budget);
+    Some((format!("{body}\n{section}{foot}"), ids))
 }
 
 /// `head`, one line per ranked entry (with its "why now" and its stalled mark when given) and
@@ -110,6 +153,7 @@ fn list_text(
     head: Text,
     why: &BTreeMap<i64, String>,
     marks: &BTreeMap<i64, String>,
+    limit: usize,
 ) -> String {
     let total = ranked.len();
     let head = format!("{}\n", head.render());
@@ -127,7 +171,7 @@ fn list_text(
         line.push('\n');
         let more = format!("{}\n", Text::PendingMore { n: total - n }.render());
         let used = text.chars().count() + foot.chars().count();
-        if used + line.chars().count() + more.chars().count() > LIMIT {
+        if used + line.chars().count() + more.chars().count() > limit {
             text.push_str(&more);
             break;
         }

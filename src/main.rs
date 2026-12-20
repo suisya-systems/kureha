@@ -26,7 +26,10 @@
 //! The bot reads `KUREHA_DAILY_CAP` (model calls a day, default 200),
 //! `KUREHA_UNREADABLE_MINUTES` (how long makiba may stay unreadable before the person is told,
 //! default 10), `KUREHA_TIME_ZONE` (the IANA zone a put-off to "tomorrow 9:00" is read in;
-//! unset, the system's), `KUREHA_MAIL_DIR` (reserved: the Maildir folder the mail connector reads; the bot does not call it yet),`KUREHA_PERSON_ID`,
+//! unset, the system's), `KUREHA_MAIL_DIR` (the Maildir folder the mail connector reads at each morning-list time),
+//! `KUREHA_MAIL_SELF` (the person's own addresses, separated by commas; with none, no reply is
+//! awaited), `KUREHA_AWAITED_DAYS` (default 3: days without an answer before a thread is listed
+//! as awaited), `KUREHA_PERSON_ID`,
 //! `KUREHA_MODEL` (a JSON array) and the token file
 //! (`KUREHA_DISCORD_TOKEN_FILE`, else `$XDG_CONFIG_HOME/kureha/discord-token`, which must be
 //! readable by its owner alone).
@@ -201,6 +204,7 @@ fn run_bot() -> Result<(), Error> {
     let (history_turns, history_chars) = bot::config::history_limits()?;
     let list_times = bot::config::list_times()?;
     let non_urgent_cap = bot::config::non_urgent_cap()?;
+    let awaited = bot::awaited::Settings::from_env()?;
     let db = db_path()?;
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir)?;
@@ -235,6 +239,7 @@ fn run_bot() -> Result<(), Error> {
         bot.set_history(history_turns, history_chars);
         bot.set_list_times(list_times);
         bot.set_non_urgent_cap(non_urgent_cap);
+        bot.set_awaited(awaited);
         tokio::spawn(bot::page::run(bot.clone(), db.clone()));
         let promiser = bot.clone();
         let promises = tokio::spawn(async move { promiser.promise_loop().await });
