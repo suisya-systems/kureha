@@ -10,6 +10,7 @@
 #[path = "../about_you.rs"]
 pub mod about_you;
 pub mod awaited;
+pub mod bound;
 mod cap;
 pub mod config;
 pub mod connector;
@@ -146,7 +147,7 @@ impl<D: Discord, M: Model> Clone for Bot<D, M> {
 
 struct Inner<D, M> {
     config: Config,
-    discord: Arc<D>,
+    discord: Arc<bound::Bounded<D>>,
     model: M,
     log: Arc<dyn Log>,
     children: Arc<Children>,
@@ -314,6 +315,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 }
             }
         }
+        // Every send of the bot, its outbox's too, goes through the one bound on length.
+        let discord = Arc::new(bound::Bounded(discord));
         let outbox = Arc::new(Outbox::new(children.clone()));
         let health = Arc::new(Mutex::new(health::Health::new()));
         outbox::spawn_sender(
