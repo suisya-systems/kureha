@@ -19,6 +19,7 @@ pub mod isolate;
 #[path = "../gate/kind.rs"]
 pub mod kind;
 mod later;
+pub mod mail;
 mod model;
 pub mod money;
 mod morning;
