@@ -9,6 +9,12 @@
 //! for that row. No model output reaches that path. [`prompt_section`] is the only reader that
 //! feeds a prompt, and it reads confirmed rows alone.
 //!
+//! The person also corrects or deletes a confirmed row there (kureha#102), by `POST /correct`
+//! and `POST /delete`, each with the one-time nonce of the form drawn for that action and row.
+//! A correction stores the new text as a `confirmed` row of the person (with the date of the
+//! correction) that `replaces` the old one, which becomes `replaced`; a deletion removes the row
+//! and the older versions it replaced. Neither path is reachable from a model output.
+//!
 //! The page is opened with a one-time token handed to the person in the DM, as the read-only page
 //! (`page.rs`) is. Its texts are here, in the person's language (Japanese).
 
@@ -38,6 +44,11 @@ const NONE: &str = "確認待ちの項目はありません。";
 const INTRO: &str = "kureha が提案した項目です。確認したものだけが、kureha の判断に使われます。";
 const CONFIRM: &str = "確認する";
 const CONFIRMED_TEXT: &str = "確認しました。この項目は今から使われます。";
+const CONFIRMED_HEAD: &str = "確認済みの項目（kureha の判断に使われています）：";
+const CORRECT: &str = "直す";
+const DELETE: &str = "削除する";
+const CORRECTED_TEXT: &str = "直しました。前の項目は、もう使われません。";
+const DELETED_TEXT: &str = "削除しました。この項目は、もう使われません。";
 const GONE: &str = "この項目は、もう確認待ちではありません。";
 const REFUSED: &str = "このページは開けません。DMでお渡ししたリンクを、1度だけ開けます。";
 const BAD_REQUEST: &str = "この操作は受け付けられません。";
@@ -119,11 +130,73 @@ fn confirm(conn: &Connection, id: i64, now: Timestamp) -> Result<bool, Error> {
     Ok(n == 1)
 }
 
-/// The one-time page tokens handed out, and the one-time nonces of the forms drawn.
+/// Replaces a confirmed row by the person's corrected text, confirmed now. The old row stays as
+/// `replaced` (it never reaches a prompt). False when the row is not confirmed; a blank or
+/// over-long body is an error.
+fn correct(conn: &Connection, id: i64, body: &str, now: Timestamp) -> Result<bool, Error> {
+    let body = body.trim();
+    if body.is_empty() || body.chars().count() > BODY_MAX {
+        return Err(Error::Config(
+            "an about-you correction is blank or too long".into(),
+        ));
+    }
+    let tx = conn.unchecked_transaction()?;
+    let n = tx.execute(
+        "UPDATE about_you SET state = 'replaced' \
+         WHERE id = ?1 AND account = ?2 AND state = 'confirmed'",
+        params![id, ACCOUNT],
+    )?;
+    if n != 1 {
+        return Ok(false);
+    }
+    let at = now.to_string();
+    tx.execute(
+        "INSERT INTO about_you (account, body, state, proposed_by, proposed_at, confirmed_at, \
+         replaces) VALUES (?1, ?2, 'confirmed', 'person', ?3, ?3, ?4)",
+        params![ACCOUNT, body, at, id],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Deletes a confirmed row and the older versions it replaced. False when it is not confirmed.
+fn delete(conn: &Connection, id: i64) -> Result<bool, Error> {
+    let tx = conn.unchecked_transaction()?;
+    let state: Option<String> = tx
+        .query_row(
+            "SELECT state FROM about_you WHERE id = ?1 AND account = ?2",
+            params![id, ACCOUNT],
+            |r| r.get(0),
+        )
+        .ok();
+    if state.as_deref() != Some("confirmed") {
+        return Ok(false);
+    }
+    let mut next = Some(id);
+    while let Some(cur) = next {
+        next = tx
+            .query_row(
+                "SELECT replaces FROM about_you WHERE id = ?1 AND account = ?2",
+                params![cur, ACCOUNT],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten();
+        tx.execute(
+            "DELETE FROM about_you WHERE id = ?1 AND account = ?2",
+            params![cur, ACCOUNT],
+        )?;
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+/// The one-time page tokens handed out, and the one-time nonces of the forms drawn (each for one
+/// action on one row).
 #[derive(Default)]
 pub struct Tokens {
     pages: Mutex<HashSet<String>>,
-    nonces: Mutex<HashMap<String, i64>>,
+    nonces: Mutex<HashMap<String, (&'static str, i64)>>,
 }
 
 fn random_hex() -> String {
@@ -150,16 +223,17 @@ impl Tokens {
         self.pages.lock().unwrap().remove(token)
     }
 
-    fn nonce_for(&self, id: i64) -> String {
+    fn nonce_for(&self, action: &'static str, id: i64) -> String {
         let n = random_hex();
-        self.nonces.lock().unwrap().insert(n.clone(), id);
+        self.nonces.lock().unwrap().insert(n.clone(), (action, id));
         n
     }
 
-    /// Spends a nonce; true only when it was drawn for `id`. A wrong pair spends nothing.
-    fn spend(&self, nonce: &str, id: i64) -> bool {
+    /// Spends a nonce; true only when it was drawn for this `action` on `id`. A wrong pair
+    /// spends nothing.
+    fn spend(&self, nonce: &str, action: &str, id: i64) -> bool {
         let mut map = self.nonces.lock().unwrap();
-        if map.get(nonce) == Some(&id) {
+        if map.get(nonce).is_some_and(|&(a, i)| a == action && i == id) {
             map.remove(nonce);
             true
         } else {
@@ -231,6 +305,26 @@ fn form_value<'a>(body: &'a str, key: &str) -> Option<&'a str> {
         .find_map(|kv| kv.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
 }
 
+/// Decodes one `application/x-www-form-urlencoded` value; `None` when it is not UTF-8.
+fn decode(v: &str) -> Option<String> {
+    let bytes = v.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' => {
+                let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 2;
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
 /// Answers one request from a peer that is (`loopback`) or is not on the loopback: the peer and host first, then `GET /?t=<token>` (the list) or
 /// `POST /confirm` with `id` and the row's nonce (the person's confirmation).
 pub fn respond(
@@ -264,7 +358,8 @@ pub fn respond(
                 Err(_) => text(500, NO_RECORD),
             }
         }
-        ("POST", "/confirm") => {
+        ("POST", route @ ("/confirm" | "/correct" | "/delete")) => {
+            let action = &route[1..];
             let body = request.split_once("\r\n\r\n").map_or("", |(_, b)| b);
             let (Some(id), Some(nonce)) = (
                 form_value(body, "id").and_then(|v| v.parse::<i64>().ok()),
@@ -272,18 +367,37 @@ pub fn respond(
             ) else {
                 return text(400, BAD_REQUEST);
             };
-            if !tokens.spend(nonce, id) {
+            // A correction needs a usable body; it is checked before the nonce is spent, so a
+            // blank form can be sent again.
+            let new_body = if action == "correct" {
+                match form_value(body, "body").and_then(decode) {
+                    Some(b) if !b.trim().is_empty() && b.trim().chars().count() <= BODY_MAX => b,
+                    _ => return text(400, BAD_REQUEST),
+                }
+            } else {
+                String::new()
+            };
+            if !tokens.spend(nonce, action, id) {
                 return text(403, REFUSED);
             }
             let done = Connection::open(db)
                 .map_err(Error::from)
-                .and_then(|conn| confirm(&conn, id, now));
+                .and_then(|conn| match action {
+                    "confirm" => confirm(&conn, id, now),
+                    "correct" => correct(&conn, id, &new_body, now),
+                    _ => delete(&conn, id),
+                });
+            let receipt = match action {
+                "confirm" => CONFIRMED_TEXT,
+                "correct" => CORRECTED_TEXT,
+                _ => DELETED_TEXT,
+            };
             match done {
                 // The receipt carries the rest of the list with fresh nonces, so the next row
-                // can be confirmed without a second link.
-                Ok(true) => match list_page(db, tokens, &format!("<p>{CONFIRMED_TEXT}</p>")) {
+                // can be dealt with without a second link.
+                Ok(true) => match list_page(db, tokens, &format!("<p>{receipt}</p>")) {
                     Ok(body) => Response { status: 200, body },
-                    Err(_) => text(200, CONFIRMED_TEXT),
+                    Err(_) => text(200, receipt),
                 },
                 Ok(false) => text(409, GONE),
                 Err(_) => text(500, NO_RECORD),
@@ -302,17 +416,44 @@ fn list_page(db: &Path, tokens: &Tokens, lead: &str) -> Result<String, Error> {
         )?
         .query_map(params![ACCOUNT], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
+    let confirmed: Vec<(i64, String)> = conn
+        .prepare(
+            "SELECT id, body FROM about_you WHERE account = ?1 AND state = 'confirmed' ORDER BY id",
+        )?
+        .query_map(params![ACCOUNT], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
     let mut out = format!("{lead}<p>{INTRO}</p>");
     if rows.is_empty() {
         out.push_str(&format!("<p>{NONE}</p>"));
     }
     for (id, body) in rows {
-        let n = tokens.nonce_for(id);
+        let n = tokens.nonce_for("confirm", id);
         out.push_str(&format!(
             "<form method=\"post\" action=\"/confirm\"><p style=\"white-space:pre-wrap\">{}</p>\
              <input type=\"hidden\" name=\"id\" value=\"{id}\">\
              <input type=\"hidden\" name=\"n\" value=\"{n}\">\
              <button type=\"submit\">{CONFIRM}</button></form>",
+            escape(&body)
+        ));
+    }
+    if !confirmed.is_empty() {
+        out.push_str(&format!("<h2>{CONFIRMED_HEAD}</h2>"));
+    }
+    for (id, body) in confirmed {
+        let (nc, nd) = (
+            tokens.nonce_for("correct", id),
+            tokens.nonce_for("delete", id),
+        );
+        out.push_str(&format!(
+            "<form method=\"post\" action=\"/correct\">\
+             <input type=\"hidden\" name=\"id\" value=\"{id}\">\
+             <input type=\"hidden\" name=\"n\" value=\"{nc}\">\
+             <textarea name=\"body\" rows=\"3\" cols=\"60\" maxlength=\"{BODY_MAX}\">{}</textarea>\
+             <button type=\"submit\">{CORRECT}</button></form>\
+             <form method=\"post\" action=\"/delete\">\
+             <input type=\"hidden\" name=\"id\" value=\"{id}\">\
+             <input type=\"hidden\" name=\"n\" value=\"{nd}\">\
+             <button type=\"submit\">{DELETE}</button></form>",
             escape(&body)
         ));
     }
@@ -376,13 +517,14 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
     let _ = stream.shutdown().await;
 }
 
-/// Whether at least one row of the account is in state `proposed`; a record that cannot be read
-/// counts as none (no DM).
+/// Whether at least one row of the account is in state `proposed` or `confirmed` (something to
+/// confirm, correct or delete); a record that cannot be read counts as none (no DM).
 fn proposals_waiting(db: &Path) -> bool {
     Connection::open(db)
         .and_then(|conn| {
             conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM about_you WHERE account = ?1 AND state = 'proposed')",
+                "SELECT EXISTS (SELECT 1 FROM about_you WHERE account = ?1 \
+                 AND state IN ('proposed', 'confirmed'))",
                 params![ACCOUNT],
                 |r| r.get::<_, bool>(0),
             )
@@ -407,7 +549,8 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
         return;
     };
     let tokens = Arc::new(Tokens::new());
-    // The link is sent only when a row waits in state `proposed`: nothing to decide, no DM.
+    // The link is sent only when a row waits in state `proposed` or `confirmed`: nothing to
+    // decide or correct, no DM.
     if proposals_waiting(&db) {
         let url = format!("http://{addr}/?t={}", tokens.issue());
         match bot.dm_channel().await {
