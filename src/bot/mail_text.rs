@@ -175,12 +175,31 @@ fn parse(value: &str) -> (String, Vec<(String, String)>) {
     (main, params)
 }
 
-fn param<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    params
-        .iter()
-        .find(|(n, _)| n == name)
-        .map(|(_, v)| v.as_str())
+/// A parameter that is not given once and plainly: given twice, or in an RFC 2231 extended or
+/// continued form (`name*`, `name*0`, `name*0*`), which is not read here.
+struct Ambiguous;
+
+/// The value of the parameter `name`, if given once in its plain form.
+fn param<'a>(params: &'a [(String, String)], name: &str) -> Result<Option<&'a str>, Ambiguous> {
+    let extended = format!("{name}*");
+    if params.iter().any(|(n, _)| n.starts_with(&extended)) {
+        return Err(Ambiguous);
+    }
+    let mut found = params.iter().filter(|(n, _)| n == name);
+    let first = found.next().map(|(_, v)| v.as_str());
+    if found.next().is_some() {
+        return Err(Ambiguous);
+    }
+    Ok(first)
 }
+
+/// The MIME headers that decide how a part is read; a part giving one of them twice is
+/// undecodable, since which one a mail reader obeys is not known.
+const DECIDING: [&str; 3] = [
+    "content-type",
+    "content-disposition",
+    "content-transfer-encoding",
+];
 
 /// Whether a parameter names a file, in any form RFC 2231 allows (`filename*0*`, `name*1`, ...).
 fn names_a_file(params: &[(String, String)]) -> bool {
@@ -194,6 +213,12 @@ fn names_a_file(params: &[(String, String)]) -> bool {
 /// (RFC 2046), which is not handed.
 fn part(headers: &[(String, String)], body: &str, default: &str, depth: usize) -> Vec<Piece> {
     if depth > MAX_DEPTH {
+        return vec![Piece::Undecodable];
+    }
+    if DECIDING
+        .iter()
+        .any(|name| headers.iter().filter(|(n, _)| n == name).count() > 1)
+    {
         return vec![Piece::Undecodable];
     }
     let (mime, params) = match header(headers, "content-type") {
@@ -230,7 +255,7 @@ fn part(headers: &[(String, String)], body: &str, default: &str, depth: usize) -
 
 /// The pieces of a multipart body.
 fn multipart(subtype: &str, params: &[(String, String)], body: &str, depth: usize) -> Vec<Piece> {
-    let Some(boundary) = param(params, "boundary").filter(|b| !b.is_empty()) else {
+    let Ok(Some(boundary)) = param(params, "boundary").map(|b| b.filter(|b| !b.is_empty())) else {
         return vec![Piece::Undecodable];
     };
     let open = format!("--{boundary}");
@@ -297,6 +322,7 @@ fn decode(headers: &[(String, String)], params: &[(String, String)], body: &str)
     };
     let stored = matches!(bytes, Cow::Borrowed(_));
     let label = param(params, "charset")
+        .ok()?
         .map(|c| c.trim().to_ascii_lowercase())
         .unwrap_or_default();
     let charset = match label.as_str() {
@@ -543,6 +569,39 @@ mod tests {
         let message = "Content-Type: text/plain (a comment); charset=utf-8 (another)\n\
                        Content-Disposition: inline (shown)\n\nshown text";
         assert_eq!(read(message).text, "shown text");
+    }
+
+    #[test]
+    fn a_repeated_mime_header_or_parameter_is_undecodable() {
+        for message in [
+            "Content-Disposition: inline\nContent-Disposition: attachment; filename=secret.txt\n\
+             \nSECRET",
+            "Content-Type: text/plain\nContent-Type: application/pdf\n\nSECRET",
+            "Content-Type: text/plain\nContent-Transfer-Encoding: 7bit\n\
+             Content-Transfer-Encoding: base64\n\nSECRET",
+            "Content-Type: text/plain; charset=utf-8; charset=iso-2022-jp\n\n\
+             \x1b$B2q5D\x1b(B SECRET",
+        ] {
+            let read = read(message);
+            assert!(!read.text.contains("SECRET"), "{message}: {:?}", read.text);
+            assert!(!read.text.contains('\x1b'), "{message}: {:?}", read.text);
+            // As a thread's newest message it is not asked about.
+            assert!(!read.read_any && read.undecodable, "{message}: {read:?}");
+        }
+    }
+
+    #[test]
+    fn an_extended_or_continued_charset_is_undecodable() {
+        for charset in [
+            "charset*=us-ascii''x-unknown-charset",
+            "charset*0=iso-2022; charset*1=-jp",
+            "charset*0*=us-ascii''iso-2022-jp",
+        ] {
+            let message = format!("Content-Type: text/plain; {charset}\n\n\x1b$B2q5D\x1b(B RAW");
+            let read = read(&message);
+            assert_eq!(read.text, UNDECODABLE, "{charset}");
+            assert!(!read.read_any && read.undecodable, "{charset}");
+        }
     }
 
     #[test]

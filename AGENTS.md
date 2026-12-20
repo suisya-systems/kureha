@@ -114,7 +114,9 @@
   decodes. An attachment (any disposition other than `inline`, comments aside, or any
   `filename`/`name` parameter, RFC 2231 forms included) or a part that is not text is the line `[attachment left out]`; its content,
   name and type are not handed. A part that cannot be decoded is the line
-  `[undecodable part left out]`, never its bytes. A part stored as it came (no transfer encoding)
+  `[undecodable part left out]`, never its bytes; so is a part that gives `Content-Type`,
+  `Content-Disposition` or `Content-Transfer-Encoding` twice, or its `charset` or `boundary`
+  twice or in an RFC 2231 form (`charset*`), which are not read. A part stored as it came (no transfer encoding)
   in a charset other than UTF-8 decodes only when it is all ASCII (such as ISO-2022-JP): the
   connector stores the message as UTF-8 with replacement characters, so other bytes are lost.
 - The needs-reply pass cuts the decoded text to 4000 characters; the draft executor hands it whole.
