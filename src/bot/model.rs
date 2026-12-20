@@ -165,6 +165,10 @@ pub struct Children {
     refused: watch::Sender<Vec<Option<String>>>,
 }
 
+/// The most refused targets listed in a bot run (and in one call's failure): a child that names
+/// host after host brings at most this many DMs.
+pub const MAX_REFUSED: usize = 20;
+
 /// The proxy every bounded child is pointed at: the relay socket on its own loopback.
 fn proxy_url() -> String {
     format!("http://127.0.0.1:{}", super::egress::PORT)
@@ -221,10 +225,11 @@ impl Children {
         self.refused.borrow().clone()
     }
 
-    /// Notes a target a relay refused (it is listed once).
+    /// Notes a target a relay refused (it is listed once, and only while fewer than
+    /// [`MAX_REFUSED`] are listed).
     pub fn note_refused(&self, target: Option<String>) {
         self.refused.send_if_modified(|list| {
-            if list.contains(&target) {
+            if list.len() >= MAX_REFUSED || list.contains(&target) {
                 false
             } else {
                 list.push(target);
@@ -390,7 +395,7 @@ impl Children {
             let on_refused: super::egress::OnRefused = Arc::new(move |target: Option<String>| {
                 {
                     let mut here = here.lock().unwrap();
-                    if !here.contains(&target) {
+                    if here.len() < MAX_REFUSED && !here.contains(&target) {
                         here.push(target.clone());
                     }
                 }
@@ -639,4 +644,23 @@ async fn runner(
         other => other,
     };
     let _ = tx.send(result);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A child that names many hosts cannot grow the refused list (or the DMs it brings)
+    /// without end: past [`MAX_REFUSED`] targets nothing new is listed.
+    #[test]
+    fn the_refused_list_is_bounded() {
+        let children = Children::new();
+        for i in 0..1000 {
+            children.note_refused(Some(format!("h{i}.test")));
+        }
+        children.note_refused(None);
+        let list = children.refused();
+        assert_eq!(list.len(), MAX_REFUSED);
+        assert_eq!(list[0], Some("h0.test".to_string()));
+    }
 }
