@@ -346,6 +346,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
             // kureha#139: the new mail is judged after the read, outside the read's lock, so a
             // morning list does not wait for the model.
             self.judge_mail(&events).await;
+            // kureha#140: then one draft for each new needs-reply matter, offered to the person.
+            if let Err(e) = self.draft_matters().await {
+                self.inner
+                    .log
+                    .line(&format!("could not write the drafts: {e}"));
+            }
             let every = self.inner.mail_read.lock().unwrap().every;
             tokio::time::sleep(every).await;
         }

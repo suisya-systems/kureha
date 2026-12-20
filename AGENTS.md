@@ -124,6 +124,41 @@
   and one line `・{subject} ({from}) — {M月D日}に受信` each, from the record only. A list with only
   these lines goes out, also when makiba cannot be read.
 
+## A draft for each needs-reply matter
+
+- After the needs-reply pass, while the gate is open, `Bot::mail_loop` runs one draft pass
+  (`Bot::draft_matters`, `src/bot/draft.rs`, kureha#140). It picks the open `needs_reply`
+  matters with no `draft` row and no `draft_refused` event (ref `matter@<id>`): those never
+  tried first (oldest matter first), then those whose last call failed (oldest failure first).
+  It makes at most 3 model calls a pass (`draft::PER_PASS`), and a failed call ends the pass.
+- Each run is #100's executor (`draft::write_with`), asked through `Inner::ask_model`, so through
+  the gate, the day's call cap and `money::Priced`. `handover` names `model-command` and
+  `KUREHA_MODEL_NAME`. The message the matter names is read at its latest version, and the draft
+  is bound to that version. Another message of the thread is handed only at its latest version,
+  when that version keeps its body and is not in `deleted`; an older version is never handed.
+  Rows of another account or source are never handed.
+- A stored draft is offered with #104's DM (`approval::offer`). An offer DM that Discord refuses
+  is not retried; `approval::run` offers the waiting drafts again at the next start.
+- A refusal (no source, expired, unreadable answer, record error) writes `draft_refused`, and the
+  matter is not tried again. A failed call (also a money or day-cap refusal) writes
+  `draft_failed`, and the matter is tried again in a later pass. The person is told once per
+  matter and outcome: a `notice` row (`queued`) and a `draft_told` event
+  (`outcome=<o> notice=<id>`), written in one transaction. The DM is `draft::words` and a line
+  `件名: {summary}`. It is sent through `Outbox::enqueue_notice`, so it is retried until Discord
+  takes it and replayed at start while it is `queued`. One that a closed gate refuses is marked
+  `dropped`. These DMs are not counted in the day's cap of non-urgent notices.
+
+## Risk R-NET: the model child's network
+
+- The model child runs under Landlock (`src/bot/isolate.rs`), which limits files only. It can
+  open any network connection to any host: it needs the model provider's API, and nothing narrows
+  it to that. Since kureha#140 it receives the whole decoded text of mail threads.
+- If `KUREHA_MODEL` leaves the child's own tools on (for `claude -p`: web fetch, web search, a
+  shell), text in a mail can steer it into carrying a thread out, e.g. in a URL it fetches. Run
+  `KUREHA_MODEL` with those tools off. kureha does not read or check that setting yet.
+- The person accepted this risk on 2026-12-21, with the tools off. A bound to the provider's API
+  host alone (its own network namespace and a local proxy) is a follow-up.
+
 ## Putting an entry off
 
 - A pending DM of a bot with an event log carries two buttons, "1時間後" and "明日9:00"
