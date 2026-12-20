@@ -173,7 +173,7 @@ pub fn forget(
 /// The answer to a forget that was done, for the person.
 pub fn words(f: &Forgotten) -> String {
     let mut text = format!(
-        "「{}」を削除しました（{} 件、関連する記録 {} 件を含む）。「削除済み」の記録だけが残ります。\n",
+        "「{}」を削除しました（{} 件、関連する記録 {} 件を含む）。「削除済み」の印、モデル提供元に渡した記録、送信の記録、操作の履歴は残ります。\n",
         f.source_ref, f.rows, f.derived
     );
     if f.handovers.is_empty() {
