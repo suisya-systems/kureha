@@ -691,16 +691,27 @@ sys.exit(1)
 
 #[test]
 fn doctor_names_the_hosts_of_the_bound() {
+    use std::os::unix::fs::PermissionsExt;
     let dir = scratch("doctor-ok");
+    // A `claude` stand-in, only found and checked for being executable; never run. Its tools
+    // are off in `KUREHA_MODEL`, so the line is `ok` (kureha#156).
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(&claude, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
     // A test fixture: it runs the built kureha binary, not product code (kureha#63).
     #[allow(clippy::disallowed_methods)]
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_kureha"))
         .arg("doctor")
         .env_clear()
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("HOME", &dir)
         .env("KUREHA_DB", dir.join("kureha.db"))
-        .env("KUREHA_MODEL", r#"["sh"]"#)
+        .env(
+            "KUREHA_MODEL",
+            r#"["claude","-p","--tools","","--strict-mcp-config"]"#,
+        )
         .env("KUREHA_MODEL_API_HOSTS", "api.test, login.test")
         .output()
         .unwrap();
@@ -708,7 +719,7 @@ fn doctor_names_the_hosts_of_the_bound() {
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(
         text.lines().any(|l| l.starts_with("ok   KUREHA_MODEL:")
-            && l.ends_with("its network goes only to api.test, login.test")),
+            && l.contains("its network goes only to api.test, login.test")),
         "{text}"
     );
 }
