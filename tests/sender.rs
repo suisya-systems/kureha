@@ -114,7 +114,8 @@ fn crate_holds_no_network_send_path() {
             "libc",
             "tokio",
             "serenity",
-            "schemars"
+            "schemars",
+            "encoding_rs"
         ],
         "a dependency was added: check it holds no way to send"
     );

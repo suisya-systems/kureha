@@ -87,9 +87,8 @@
   `needs_reply_judged` event for that newest row (`mail-row@<id>`); threads never tried come
   first. With `KUREHA_MAIL_SELF` empty nothing is picked.
 - Handed to the model per thread: the newest 5 messages with a kept body, each only as `n`,
-  `from_person`, `date` and the text after its header block (at most 4000 characters). Bodies are
-  not decoded: an undecoded body is handed as it is until the follow-up Issue lands. Each handed row
-  gets a `handover` row (`provider` `model-command`, `model` `KUREHA_MODEL_NAME`) in the same
+  `from_person`, `date` and its decoded text (at most 4000 characters of it; see "What of a mail
+  reaches a model" below). Each handed row gets a `handover` row (`provider` `model-command`, `model` `KUREHA_MODEL_NAME`) in the same
   transaction that reads it, before the call. The call goes through `Inner::ask_model`, so through
   the gate, the day's call cap and `money::Priced`.
 - The answer is read as `{"needs_reply": bool}` and nothing else; another answer is refused whole
@@ -97,9 +96,68 @@
   pass. On `true`, after checking again that the row is still the thread's newest with a kept body
   and that no open matter is there, one `matter` (`kind` `needs_reply`, `written_by` `ai`,
   `summary` the row's subject) names the row. Nothing is sent.
+- A thread whose newest message has no text part that decodes and at least one part that cannot be
+  decoded is not asked about: no call, no `handover` row, no matter; its row gets
+  `needs_reply_judged` with `outcome=undecodable handed=` and is not picked again. Such rows are
+  counted from the `event` table: `kind = 'needs_reply_judged'` and `detail` containing
+  `outcome=undecodable` (ref `mail-row@<id>`).
+
+## What of a mail reaches a model
+
+- Every place that hands mail text to a model (the needs-reply pass and the draft executor,
+  `src/bot/draft.rs`) reads the stored message through `mail_text::read` (`src/bot/mail_text.rs`,
+  kureha#144) alone; no header is handed. MIME parts are split by their boundary,
+  `quoted-printable` and `base64` undone, and the part's charset decoded: absent, `us-ascii` and
+  `utf-8` as strict UTF-8, any other WHATWG label through `encoding_rs`, with no replacement
+  character.
+- Only `text/plain` is handed, and `text/html` reduced to text where no plain alternative
+  decodes. An attachment (any disposition other than `inline`, comments aside, or any
+  `filename`/`name` parameter, RFC 2231 forms included) or a part that is not text is the line `[attachment left out]`; its content,
+  name and type are not handed. A part that cannot be decoded is the line
+  `[undecodable part left out]`, never its bytes; so is a part that gives `Content-Type`,
+  `Content-Disposition` or `Content-Transfer-Encoding` twice, or its `charset` or `boundary`
+  twice or in an RFC 2231 form (`charset*`), which are not read. A part stored as it came (no transfer encoding)
+  in a charset other than UTF-8 decodes only when it is all ASCII (such as ISO-2022-JP): the
+  connector stores the message as UTF-8 with replacement characters, so other bytes are lost.
+- The needs-reply pass cuts the decoded text to 4000 characters; the draft executor hands it whole.
 - The morning list shows the open ones before the awaited section: `返信が必要なメール {n}件（…）`
   and one line `・{subject} ({from}) — {M月D日}に受信` each, from the record only. A list with only
   these lines goes out, also when makiba cannot be read.
+
+## A draft for each needs-reply matter
+
+- After the needs-reply pass, while the gate is open, `Bot::mail_loop` runs one draft pass
+  (`Bot::draft_matters`, `src/bot/draft.rs`, kureha#140). It picks the open `needs_reply`
+  matters with no `draft` row and no `draft_refused` event (ref `matter@<id>`): those never
+  tried first (oldest matter first), then those whose last call failed (oldest failure first).
+  It makes at most 3 model calls a pass (`draft::PER_PASS`), and a failed call ends the pass.
+- Each run is #100's executor (`draft::write_with`), asked through `Inner::ask_model`, so through
+  the gate, the day's call cap and `money::Priced`. `handover` names `model-command` and
+  `KUREHA_MODEL_NAME`. The message the matter names is read at its latest version, and the draft
+  is bound to that version. Another message of the thread is handed only at its latest version,
+  when that version keeps its body and is not in `deleted`; an older version is never handed.
+  Rows of another account or source are never handed.
+- A stored draft is offered with #104's DM (`approval::offer`). An offer DM that Discord refuses
+  is not retried; `approval::run` offers the waiting drafts again at the next start.
+- A refusal (no source, expired, unreadable answer, record error) writes `draft_refused`, and the
+  matter is not tried again. A failed call (also a money or day-cap refusal) writes
+  `draft_failed`, and the matter is tried again in a later pass. The person is told once per
+  matter and outcome: a `notice` row (`queued`) and a `draft_told` event
+  (`outcome=<o> notice=<id>`), written in one transaction. The DM is `draft::words` and a line
+  `件名: {summary}`. It is sent through `Outbox::enqueue_notice`, so it is retried until Discord
+  takes it and replayed at start while it is `queued`. One that a closed gate refuses is marked
+  `dropped`. These DMs are not counted in the day's cap of non-urgent notices.
+
+## Risk R-NET: the model child's network
+
+- The model child runs under Landlock (`src/bot/isolate.rs`), which limits files only. It can
+  open any network connection to any host: it needs the model provider's API, and nothing narrows
+  it to that. Since kureha#140 it receives the whole decoded text of mail threads.
+- If `KUREHA_MODEL` leaves the child's own tools on (for `claude -p`: web fetch, web search, a
+  shell), text in a mail can steer it into carrying a thread out, e.g. in a URL it fetches. Run
+  `KUREHA_MODEL` with those tools off. kureha does not read or check that setting yet.
+- The person accepted this risk on 2026-12-21, with the tools off. A bound to the provider's API
+  host alone (its own network namespace and a local proxy) is a follow-up.
 
 ## Putting an entry off
 

@@ -15,6 +15,7 @@ libc = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "signal", "net"] }
 serenity = { version = "0.12", default-features = false, features = ["client", "gateway", "model", "http", "builder", "rustls_backend"] }
 schemars = "1"
+encoding_rs = "0.8"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
