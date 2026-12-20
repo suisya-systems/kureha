@@ -54,7 +54,7 @@ enum Piece {
 pub fn read(message: &str) -> MailText {
     let message = message.replace("\r\n", "\n");
     let (headers, body) = split(&message);
-    let pieces = part(&headers, body, 0);
+    let pieces = part(&headers, body, "text/plain", 0);
     let read_any = pieces
         .iter()
         .any(|p| matches!(p, Piece::Plain(_) | Piece::Html(_)));
@@ -86,30 +86,43 @@ fn is_field(line: &str) -> bool {
 }
 
 /// The header block (names in lower case, folded lines unfolded) and the body after it. The
-/// block ends at the first empty line, or at the first line that is not a header field, which
-/// then starts the body.
+/// block is every line up to the first empty line. When it holds a header field, it is the header
+/// block: a line in it that is neither a field nor a folded line (an mbox `From ` line, a broken
+/// line) is dropped, never read as body. When it holds no field at all, there is no header block
+/// and the whole text is the body.
 fn split(text: &str) -> (Vec<(String, String)>, &str) {
-    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut block: Vec<&str> = Vec::new();
+    let mut body = "";
     let mut at = 0;
     for line in text.split_inclusive('\n') {
         let bare = line.strip_suffix('\n').unwrap_or(line);
         if bare.is_empty() {
-            return (headers, &text[at + line.len()..]);
+            body = &text[at + line.len()..];
+            break;
         }
-        if bare.starts_with([' ', '\t']) && !headers.is_empty() {
-            if let Some((_, value)) = headers.last_mut() {
+        block.push(bare);
+        at += line.len();
+    }
+    if !block.is_empty() && !block.iter().any(|l| is_field(l)) {
+        return (Vec::new(), text);
+    }
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut folding = false;
+    for bare in block {
+        if bare.starts_with([' ', '\t']) {
+            if let (true, Some((_, value))) = (folding, headers.last_mut()) {
                 value.push(' ');
                 value.push_str(bare.trim());
             }
         } else if is_field(bare) {
             let (name, value) = bare.split_once(':').unwrap_or((bare, ""));
             headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+            folding = true;
         } else {
-            return (headers, &text[at..]);
+            folding = false;
         }
-        at += line.len();
     }
-    (headers, "")
+    (headers, body)
 }
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -166,14 +179,16 @@ fn names_a_file(params: &[(String, String)]) -> bool {
     })
 }
 
-/// The pieces of one part (or of the message itself, at depth 0).
-fn part(headers: &[(String, String)], body: &str, depth: usize) -> Vec<Piece> {
+/// The pieces of one part (or of the message itself, at depth 0). `default` is the type of a part
+/// with no `Content-Type`: `text/plain`, but `message/rfc822` inside `multipart/digest`
+/// (RFC 2046), which is not handed.
+fn part(headers: &[(String, String)], body: &str, default: &str, depth: usize) -> Vec<Piece> {
     if depth > MAX_DEPTH {
         return vec![Piece::Undecodable];
     }
     let (mime, params) = match header(headers, "content-type") {
         Some(v) => parse(v),
-        None => ("text/plain".to_string(), Vec::new()),
+        None => (default.to_string(), Vec::new()),
     };
     let Some((kind, subtype)) = mime.split_once('/') else {
         return vec![Piece::Undecodable];
@@ -227,12 +242,17 @@ fn multipart(subtype: &str, params: &[(String, String)], body: &str, depth: usiz
     if parts.is_empty() {
         return vec![Piece::Undecodable];
     }
+    let default = if subtype == "digest" {
+        "message/rfc822"
+    } else {
+        "text/plain"
+    };
     let read: Vec<Vec<Piece>> = parts
         .iter()
         .map(|lines| {
             let text = lines.join("\n");
             let (headers, body) = split(&text);
-            part(&headers, body, depth + 1)
+            part(&headers, body, default, depth + 1)
         })
         .collect();
     if subtype == "alternative" {
@@ -471,4 +491,37 @@ fn html_text(html: &str) -> String {
         lines.pop();
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_that_is_not_a_field_hands_no_header_and_no_attachment() {
+        for message in [
+            "From: a@example.com\nINVALID\nContent-Disposition: attachment; filename=secret.txt\n\
+             \nSECRET",
+            "From a@example.com Sat Dec 19 09:00:00 2026\nContent-Type: application/pdf\n\nSECRET",
+        ] {
+            let read = read(message);
+            assert_eq!(read.text, ATTACHMENT, "{message}");
+            for absent in ["SECRET", "secret.txt", "Content-", "INVALID", "From"] {
+                assert!(!read.text.contains(absent), "{absent} in {:?}", read.text);
+            }
+        }
+        // A text with no header field at all is read as text.
+        assert_eq!(read("first of thread one").text, "first of thread one");
+    }
+
+    #[test]
+    fn a_digest_part_is_a_message_and_is_not_handed() {
+        let message = "Content-Type: multipart/digest; boundary=d\n\n--d\n\n\
+                       From: c@example.com\nSubject: INNER-SUBJECT\n\nINNER-BODY\n--d--\n";
+        let read = read(message);
+        assert_eq!(read.text, ATTACHMENT);
+        for absent in ["INNER", "From", "c@example.com"] {
+            assert!(!read.text.contains(absent), "{absent} in {:?}", read.text);
+        }
+    }
 }
