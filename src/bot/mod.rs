@@ -27,6 +27,7 @@ pub mod isolate;
 pub mod kind;
 mod later;
 pub mod mail;
+pub mod mail_text;
 mod model;
 pub mod money;
 mod morning;
