@@ -966,7 +966,9 @@ fn morning_with(name: &str, screen: Screen) -> (String, Arc<EventLog>) {
             assert!(waited < 10_000, "watchdog: no matter was written");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(*calls.lock().unwrap(), 1);
+        // One call judged the thread; since kureha#140 the same loop may already have asked once
+        // more, for the matter's draft (held by tests/draft_pass.rs).
+        assert!(*calls.lock().unwrap() >= 1);
         let looper = bot.clone();
         let source = Arc::new(screen);
         tokio::spawn(async move { looper.morning_loop(source).await });
