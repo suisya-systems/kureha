@@ -6,11 +6,11 @@
 //! here. Its only buttons put the entries it announces off (kureha#44, `later.rs`), and only a
 //! bot with an event log, which can keep that promise, shows them.
 
-use super::awaited;
 use super::health::HealthDm;
 use super::outbox::Notice;
 use super::text::{Text, pending_line, with_why};
 use super::{Bot, Discord, Model, ModelError, Outgoing, later, why};
+use super::{awaited, needs_reply};
 use crate::{Error, order, screen, store};
 use jiff::Timestamp;
 use rusqlite::Connection;
@@ -79,12 +79,46 @@ pub fn message_with(view: &screen::View, new: usize, why: &BTreeMap<i64, String>
 /// entries are cut to fit what is left, so the section always has room for its heading and a line.
 const AWAITED_RESERVE: usize = 500;
 
-/// The threads awaiting a reply, as the morning list shows them.
+/// The mail sections of the morning list: the threads awaiting a reply, and (kureha#139) the open
+/// matters of mail that needs a reply from the person.
 pub(super) struct AwaitedPart<'a> {
     pub list: &'a [awaited::Awaited],
     /// The days setting the list was made with.
     pub days: i64,
     pub zone: &'a jiff::tz::TimeZone,
+    pub replies: &'a [needs_reply::Open],
+}
+
+impl AwaitedPart<'_> {
+    fn is_empty(&self) -> bool {
+        self.list.is_empty() && self.replies.is_empty()
+    }
+
+    /// The needs-reply section, then the awaited section, within `budget` characters: each that
+    /// has a line shows its heading and at least one line.
+    fn sections(&self, budget: usize) -> String {
+        let mut out = String::new();
+        if !self.replies.is_empty() {
+            // Room kept for the awaited section's heading, first line and "more" line.
+            let keep = if self.list.is_empty() {
+                0
+            } else {
+                awaited::section(self.list, self.days, self.zone, 0)
+                    .chars()
+                    .count()
+                    + 1
+            };
+            out = needs_reply::section(self.replies, self.zone, budget.saturating_sub(keep));
+        }
+        if !self.list.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            let left = budget.saturating_sub(out.chars().count());
+            out.push_str(&awaited::section(self.list, self.days, self.zone, left));
+        }
+        out
+    }
 }
 
 /// The morning list: the ranked entries of `view` that are not in `put_off` (the ids of the
@@ -109,11 +143,10 @@ pub(super) fn morning_message(
         })
         .unwrap_or_default();
     if items.is_empty() {
-        if awaited.list.is_empty() {
+        if awaited.is_empty() {
             return None;
         }
-        let text = awaited::section(awaited.list, awaited.days, awaited.zone, LIMIT);
-        return Some((text, Vec::new()));
+        return Some((awaited.sections(LIMIT), Vec::new()));
     }
     let ranked = order::ranked(&items);
     let ordered = ranked
@@ -126,7 +159,7 @@ pub(super) fn morning_message(
         Text::MorningHeadUnordered { total }
     };
     let ids = ranked.iter().map(|i| i.pending.id).collect();
-    if awaited.list.is_empty() {
+    if awaited.is_empty() {
         return Some((
             list_text(&ranked, head, &BTreeMap::new(), marks, LIMIT),
             ids,
@@ -142,7 +175,7 @@ pub(super) fn morning_message(
     let foot = format!("\n{}", Text::PendingFooter.render());
     let body = text.strip_suffix(&foot).unwrap_or(&text);
     let budget = LIMIT.saturating_sub(text.chars().count() + 1);
-    let section = awaited::section(awaited.list, awaited.days, awaited.zone, budget);
+    let section = awaited.sections(budget);
     Some((format!("{body}\n{section}{foot}"), ids))
 }
 

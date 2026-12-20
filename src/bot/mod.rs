@@ -9,6 +9,7 @@
 
 #[path = "../about_you.rs"]
 pub mod about_you;
+pub mod approval;
 pub mod awaited;
 pub mod bound;
 mod cap;
@@ -31,6 +32,7 @@ pub mod mail;
 mod model;
 pub mod money;
 mod morning;
+pub mod needs_reply;
 mod notice;
 mod notify;
 mod outbox;
@@ -190,6 +192,8 @@ struct Inner<D, M> {
     mail_read: Mutex<awaited::MailRead>,
     /// Held across a read of the mail folder, so the timer and the morning list never overlap.
     mail_gate: tokio::sync::Mutex<()>,
+    /// The model's name `handover` records for the mail handed to it (kureha#139).
+    handover_model: Mutex<Option<String>>,
 }
 
 impl<D, M> Inner<D, M> {
@@ -352,6 +356,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 awaited: Mutex::new(awaited::Settings::default()),
                 mail_read: Mutex::new(awaited::MailRead::default()),
                 mail_gate: tokio::sync::Mutex::new(()),
+                handover_model: Mutex::new(None),
             }),
         }
     }
@@ -373,7 +378,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             return tokio::spawn(async {});
         }
         let inner = self.inner.clone();
-        if let Some(task) = notice::press(&inner, &ev) {
+        if let Some(task) = notice::press(&inner, &ev).or_else(|| approval::press(&inner, &ev)) {
             return task;
         }
         match ev {

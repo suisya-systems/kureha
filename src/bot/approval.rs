@@ -1,0 +1,1154 @@
+//! An approval of a draft (kureha#104): written only by the person's own act, bound to the body,
+//! the recipients and the source version.
+//!
+//! A draft is shown to the person by DM ([`offer`]): the subject, the recipients and the body in
+//! one fenced block (where Discord draws no link, mention or other markup), with a button
+//! "このまま承認" and a button "画面で直して承認". What the DM showed is written first as an
+//! `approval_offered` event; the approve button names the draft and that event, and its press
+//! approves only when the draft's body, recipients and source version are still, byte for byte,
+//! the ones the event recorded. A DM that cannot show the body faithfully (too long, or a fence
+//! inside it) carries no approve button. The page button answers each press with a fresh
+//! one-time link to the approval page, where the person approves the draft as drawn, or edits
+//! the body and approves the edited text ([`respond`]).
+//!
+//! The approval rows are written here and nowhere else, from those two acts only: a Discord
+//! button of the person's own DM (`filter` has passed before [`press`] sees it) and a POST of
+//! the page from the loopback carrying the one-time nonce of a form the page drew. No model
+//! output reaches either. An approval holds ([`live`]) while it is the newest of its draft, the
+//! draft is the newest of its open matter, its body is still the one the approval was given
+//! against (an `approval_bound` event), and the recipients and source version are still the
+//! draft's and the newest version of the source row; [`void_stale`] writes `revoked_at` on the
+//! ones that no longer hold, at start and inside every approval act. Nothing is sent here.
+//!
+//! The texts shown to the person are this module's own, in the person's language (Japanese).
+
+use super::page::Response;
+use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, Outgoing};
+use crate::Error;
+use crate::store::{self, EventLog};
+use jiff::Timestamp;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::task::JoinHandle;
+
+/// The one account there is (`account` table).
+const ACCOUNT: i64 = 1;
+
+/// The event that records what a DM showed, which its approve button names.
+pub const OFFERED: &str = "approval_offered";
+
+/// The event that records the draft body an approval was given against (`ref` = approval id).
+pub const BOUND: &str = "approval_bound";
+
+/// The largest request the page reads, head and body; a longer one is refused whole.
+pub const REQUEST_MAX: usize = 1024 * 1024;
+
+/// Discord refuses message content over this many characters.
+const MESSAGE_LIMIT: usize = 2000;
+
+const APPROVE_PREFIX: &str = "kureha:approve:";
+const PAGE_ID: &str = "kureha:approval-page";
+const FENCE: &str = "```";
+
+// The DM's texts.
+const DM_HEAD: &str =
+    "返信の下書きです。内容を確かめて、承認してください（承認しても、まだ何も送られません）。";
+const SUBJECT: &str = "件名: ";
+const NO_SUBJECT: &str = "（なし）";
+const TO: &str = "宛先: ";
+const BODY: &str = "本文:";
+const CANNOT_SHOW: &str = "本文をここでは正しく表示できないため、載せていません。「画面で直して承認」から、画面で読んで承認してください。";
+const APPROVE_LABEL: &str = "このまま承認";
+const PAGE_LABEL: &str = "画面で直して承認";
+
+// The answers to a press, and the page's receipts and refusals.
+const APPROVED: &str = "承認しました。まだ何も送っていません。";
+const ALREADY: &str = "この操作はもう受け付けています。";
+const CHANGED: &str =
+    "この下書きは表示した後に変わったため、承認しませんでした。新しい表示から承認してください。";
+const NEWER_SOURCE: &str = "元のメールが新しくなったため、この下書きは承認できません。";
+const GONE: &str = "この下書きは、もう承認待ちではありません。";
+const NOT_WRITTEN: &str = "記録に書けなかったため、承認していません。";
+const LINK: &str = "承認の画面です（1度だけ、この端末の中でだけ開けます）：";
+const NO_PAGE: &str = "承認の画面を開けません。";
+
+// The page's texts.
+const TITLE: &str = "下書きの承認";
+const INTRO: &str = "kureha が書いた返信の下書きです。本文を直してから承認できます。承認しても、まだ何も送られません。";
+const NONE: &str = "承認待ちの下書きはありません。";
+const IS_APPROVED: &str = "承認済みです。直して承認し直すと、前の承認は取り消されます。";
+const APPROVE_EDITED: &str = "この内容で承認";
+const REFUSED: &str = "このページは開けません。DMのボタンから、新しいリンクを受け取ってください。";
+const BAD_REQUEST: &str = "この操作は受け付けられません。";
+const EMPTY: &str = "本文が空のため、承認していません。";
+const NO_RECORD: &str = "記録を読めませんでした。";
+
+/// A draft as the record holds it now, with what decides whether it may be approved.
+struct Current {
+    body: String,
+    recipients: String,
+    source_version: Option<String>,
+    /// The matter is open and this draft is its newest.
+    open_and_newest: bool,
+    /// The `version` of the newest row of the source the matter names.
+    newest_version: Option<String>,
+    /// The `subject` of the mail, when it has one.
+    subject: Option<String>,
+}
+
+impl Current {
+    /// The source version, when it is still the newest version of the source row.
+    fn current_version(&self) -> bool {
+        self.source_version.is_some() && self.source_version == self.newest_version
+    }
+}
+
+fn current(conn: &Connection, draft_id: i64) -> Result<Option<Current>, Error> {
+    Ok(conn
+        .query_row(
+            "SELECT d.body, d.recipients, d.source_version,
+                    m.state = 'open' AND d.id = (SELECT max(d2.id) FROM draft d2
+                                                 WHERE d2.account = d.account
+                                                   AND d2.matter_id = d.matter_id),
+                    (SELECT s2.version FROM source_observation s2
+                     WHERE s2.account = s.account AND s2.source = s.source
+                       AND s2.source_ref = s.source_ref
+                     ORDER BY s2.id DESC LIMIT 1),
+                    json_extract(s.detail, '$.subject')
+             FROM draft d
+             JOIN matter m ON m.id = d.matter_id AND m.account = d.account
+             LEFT JOIN source_observation s
+                    ON s.id = m.source_observation_id AND s.account = d.account
+             WHERE d.id = ?1 AND d.account = ?2",
+            params![draft_id, ACCOUNT],
+            |r| {
+                Ok(Current {
+                    body: r.get(0)?,
+                    recipients: r.get(1)?,
+                    source_version: r.get(2)?,
+                    open_and_newest: r.get::<_, Option<bool>>(3)?.unwrap_or(false),
+                    newest_version: r.get(4)?,
+                    subject: r.get::<_, Option<String>>(5).ok().flatten(),
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Whether approval `id` still holds: not revoked, the newest approval of its draft, the draft
+/// the newest of its open matter, its recipients the draft's, its source version the draft's and
+/// the newest version of the source row.
+pub fn live(conn: &Connection, id: i64) -> Result<bool, Error> {
+    let row: Option<(bool, i64, String, Option<String>, bool)> = conn
+        .query_row(
+            "SELECT a.revoked_at IS NULL, a.draft_id, a.recipients, a.source_version,
+                    NOT EXISTS (SELECT 1 FROM approval a2 WHERE a2.account = a.account
+                                AND a2.draft_id = a.draft_id AND a2.id > a.id)
+             FROM approval a WHERE a.id = ?1 AND a.account = ?2",
+            params![id, ACCOUNT],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((not_revoked, draft_id, recipients, version, newest)) = row else {
+        return Ok(false);
+    };
+    if !not_revoked || !newest {
+        return Ok(false);
+    }
+    let Some(cur) = current(conn, draft_id)? else {
+        return Ok(false);
+    };
+    // An approval with no record of the draft body it was given against does not hold.
+    let same_body = bound_draft_body(conn, id)?.is_some_and(|b| b == cur.body);
+    Ok(cur.open_and_newest
+        && cur.current_version()
+        && same_body
+        && cur.recipients == recipients
+        && cur.source_version == version)
+}
+
+/// Writes `revoked_at` on every approval that no longer holds; returns how many.
+pub fn void_stale(conn: &Connection, now: Timestamp) -> Result<usize, Error> {
+    let ids: Vec<i64> = conn
+        .prepare("SELECT id FROM approval WHERE account = ?1 AND revoked_at IS NULL ORDER BY id")?
+        .query_map(params![ACCOUNT], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut n = 0;
+    for id in ids {
+        if !live(conn, id)? {
+            conn.execute(
+                "UPDATE approval SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+                params![id, now.to_string()],
+            )?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Who approved.
+#[derive(Clone, Copy)]
+enum By {
+    Button(i64),
+    Screen,
+}
+
+/// What an act approves: the body and what the person saw it bound to.
+struct Seen {
+    draft_id: i64,
+    /// The body shown; `None` for the page's edit form, whose body is posted.
+    body: Option<String>,
+    recipients: String,
+    source_version: Option<String>,
+}
+
+/// The outcome of an act.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Approved,
+    Already,
+    Changed,
+    NewerSource,
+    Gone,
+    Empty,
+}
+
+impl Outcome {
+    fn text(&self) -> &'static str {
+        match self {
+            Outcome::Approved => APPROVED,
+            Outcome::Already => ALREADY,
+            Outcome::Changed => CHANGED,
+            Outcome::NewerSource => NEWER_SOURCE,
+            Outcome::Gone => GONE,
+            Outcome::Empty => EMPTY,
+        }
+    }
+}
+
+/// The one place an approval row is written: in one transaction, stale approvals are voided,
+/// the draft is checked against what the person saw, the earlier approvals of the draft are
+/// revoked and the new one is written.
+fn approve(
+    tx: &Transaction,
+    seen: &Seen,
+    posted: Option<&str>,
+    by: By,
+    now: Timestamp,
+) -> Result<Outcome, Error> {
+    if let By::Button(interaction) = by {
+        let done: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM approval WHERE interaction = ?1)",
+            [interaction],
+            |r| r.get(0),
+        )?;
+        if done {
+            return Ok(Outcome::Already);
+        }
+    }
+    void_stale(tx, now)?;
+    let Some(cur) = current(tx, seen.draft_id)? else {
+        return Ok(Outcome::Gone);
+    };
+    if !cur.open_and_newest {
+        return Ok(Outcome::Gone);
+    }
+    if !cur.current_version() {
+        return Ok(Outcome::NewerSource);
+    }
+    if cur.recipients != seen.recipients || cur.source_version != seen.source_version {
+        return Ok(Outcome::Changed);
+    }
+    let body = match (&seen.body, posted) {
+        (Some(shown), None) if *shown == cur.body => shown.clone(),
+        (Some(_), None) => return Ok(Outcome::Changed),
+        (None, Some(text)) if !text.trim().is_empty() => text.to_string(),
+        (None, Some(_)) => return Ok(Outcome::Empty),
+        _ => return Ok(Outcome::Changed),
+    };
+    let at = now.to_string();
+    tx.execute(
+        "UPDATE approval SET revoked_at = ?3
+         WHERE account = ?1 AND draft_id = ?2 AND revoked_at IS NULL",
+        params![ACCOUNT, seen.draft_id, at],
+    )?;
+    let (by_name, interaction) = match by {
+        By::Button(i) => ("discord_button", Some(i)),
+        By::Screen => ("screen", None),
+    };
+    tx.execute(
+        "INSERT INTO approval
+             (account, draft_id, body, recipients, source_version, by, interaction, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            ACCOUNT,
+            seen.draft_id,
+            body,
+            cur.recipients,
+            cur.source_version,
+            by_name,
+            interaction,
+            at
+        ],
+    )?;
+    // The draft body the approval was given against (for an edit, not the approved body): a
+    // later change of the draft's body voids the approval (`live`).
+    let id = tx.last_insert_rowid();
+    let bound = serde_json::json!({ "draft_body": cur.body });
+    store::append(tx, now, BOUND, &id.to_string(), &bound.to_string())?;
+    Ok(Outcome::Approved)
+}
+
+/// The draft body approval `id` was given against, from its `approval_bound` event.
+fn bound_draft_body(conn: &Connection, id: i64) -> Result<Option<String>, Error> {
+    let detail: Option<String> = conn
+        .query_row(
+            "SELECT detail FROM event WHERE kind = ?1 AND \"ref\" = ?2 ORDER BY id DESC LIMIT 1",
+            params![BOUND, id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(detail
+        .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
+        .and_then(|v| v["draft_body"].as_str().map(str::to_string)))
+}
+
+fn recipients_line(recipients: &str) -> String {
+    serde_json::from_str::<Vec<String>>(recipients)
+        .map(|v| v.join(", "))
+        .unwrap_or_else(|_| recipients.to_string())
+}
+
+/// The DM of a draft, and whether it carries the approve button: only when every shown field
+/// sits whole inside the fence and the message fits.
+fn dm_text(cur: &Current) -> (String, bool) {
+    let subject = cur.subject.as_deref().unwrap_or(NO_SUBJECT);
+    let to = recipients_line(&cur.recipients);
+    let full = format!(
+        "{DM_HEAD}\n{FENCE}\n{SUBJECT}{subject}\n{TO}{to}\n{BODY}\n{}\n{FENCE}",
+        cur.body
+    );
+    let faithful = [subject, to.as_str(), cur.body.as_str()]
+        .iter()
+        .all(|f| !f.contains(FENCE))
+        && full.chars().count() <= MESSAGE_LIMIT;
+    if faithful {
+        (full, true)
+    } else {
+        (format!("{DM_HEAD}\n{CANNOT_SHOW}"), false)
+    }
+}
+
+/// Shows draft `draft_id` to the person by DM. True when a DM was queued; false when the draft
+/// is not one that may be approved now (gone, not the newest, or its source moved on), or the
+/// DM could not be queued.
+pub async fn offer<D: Discord, M: Model>(bot: &Bot<D, M>, draft_id: i64) -> Result<bool, Error> {
+    let Some(events) = bot.inner.events.clone() else {
+        return Ok(false);
+    };
+    let now = bot.inner.now();
+    // What the DM shows is written down before it is queued; the button names that record.
+    let built = events.with_conn(|c| -> Result<Option<Outgoing>, Error> {
+        let Some(cur) = current(c, draft_id)? else {
+            return Ok(None);
+        };
+        if !cur.open_and_newest || !cur.current_version() {
+            return Ok(None);
+        }
+        let (text, button) = dm_text(&cur);
+        let mut buttons = Vec::new();
+        if button {
+            let shown = serde_json::json!({
+                "body": cur.body,
+                "recipients": cur.recipients,
+                "source_version": cur.source_version,
+            });
+            store::append(c, now, OFFERED, &draft_id.to_string(), &shown.to_string())?;
+            let event = c.last_insert_rowid();
+            buttons.push(Button {
+                custom_id: format!("{APPROVE_PREFIX}{draft_id}:{event}"),
+                label: APPROVE_LABEL.to_string(),
+            });
+        }
+        buttons.push(Button {
+            custom_id: PAGE_ID.to_string(),
+            label: PAGE_LABEL.to_string(),
+        });
+        Ok(Some(Outgoing { text, buttons }))
+    })?;
+    let Some(msg) = built else {
+        return Ok(false);
+    };
+    match bot.dm_channel().await {
+        Some(channel) => Ok(bot.inner.outbox.enqueue(channel, msg)),
+        None => {
+            bot.inner
+                .log
+                .line("a draft could not be offered: no DM channel");
+            Ok(false)
+        }
+    }
+}
+
+/// The drafts that wait for the person: the newest draft of each open matter, its source
+/// version still the newest, with no approval that holds.
+fn waiting(conn: &Connection) -> Result<Vec<i64>, Error> {
+    let ids: Vec<i64> = conn
+        .prepare(
+            "SELECT d.id FROM draft d JOIN matter m ON m.id = d.matter_id AND m.account = d.account
+             WHERE d.account = ?1 AND m.state = 'open'
+               AND d.id = (SELECT max(d2.id) FROM draft d2
+                           WHERE d2.account = d.account AND d2.matter_id = d.matter_id)
+             ORDER BY d.id",
+        )?
+        .query_map(params![ACCOUNT], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::new();
+    for id in ids {
+        let Some(cur) = current(conn, id)? else {
+            continue;
+        };
+        if cur.current_version() && live_approval(conn, id)?.is_none() {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+/// The body of the approval of `draft_id` that holds, if one does.
+fn live_approval(conn: &Connection, draft_id: i64) -> Result<Option<String>, Error> {
+    let newest: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT id, body FROM approval WHERE account = ?1 AND draft_id = ?2
+             ORDER BY id DESC LIMIT 1",
+            params![ACCOUNT, draft_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match newest {
+        Some((id, body)) if live(conn, id)? => Ok(Some(body)),
+        _ => Ok(None),
+    }
+}
+
+// ---- the buttons ----
+
+/// The page of each running bot, by its event log: where it listens and its tokens.
+type Pages = Mutex<Vec<(usize, String, Arc<Tokens>)>>;
+
+fn pages() -> &'static Pages {
+    static PAGES: OnceLock<Pages> = OnceLock::new();
+    PAGES.get_or_init(Pages::default)
+}
+
+fn key(events: &Arc<EventLog>) -> usize {
+    Arc::as_ptr(events) as usize
+}
+
+enum Pressed {
+    Approve { draft_id: i64, event: i64 },
+    Page,
+}
+
+fn parse(custom_id: &str) -> Option<Pressed> {
+    if custom_id == PAGE_ID {
+        return Some(Pressed::Page);
+    }
+    let (draft, event) = custom_id.strip_prefix(APPROVE_PREFIX)?.split_once(':')?;
+    Some(Pressed::Approve {
+        draft_id: draft.parse().ok()?,
+        event: event.parse().ok()?,
+    })
+}
+
+/// A press of one of this module's buttons, in a task of its own; `None` for any other event.
+pub(super) fn press<D: Discord, M: Model>(
+    inner: &Arc<Inner<D, M>>,
+    ev: &Incoming,
+) -> Option<JoinHandle<()>> {
+    let Incoming::Button {
+        interaction,
+        custom_id,
+        ..
+    } = ev
+    else {
+        return None;
+    };
+    let pressed = parse(custom_id)?;
+    Some(tokio::spawn(run_press(
+        inner.clone(),
+        interaction.clone(),
+        pressed,
+    )))
+}
+
+/// What the `approval_offered` event `event` recorded for `draft_id`; `None` when there is no
+/// such event, it is of another kind or draft, or its detail cannot be read.
+fn offered(conn: &Connection, draft_id: i64, event: i64) -> Result<Option<Seen>, Error> {
+    let detail: Option<String> = conn
+        .query_row(
+            "SELECT detail FROM event WHERE id = ?1 AND kind = ?2 AND \"ref\" = ?3",
+            params![event, OFFERED, draft_id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(detail) = detail else {
+        return Ok(None);
+    };
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Shown {
+        body: String,
+        recipients: String,
+        source_version: Option<String>,
+    }
+    Ok(serde_json::from_str::<Shown>(&detail).ok().map(|s| Seen {
+        draft_id,
+        body: Some(s.body),
+        recipients: s.recipients,
+        source_version: s.source_version,
+    }))
+}
+
+fn press_approve(
+    conn: &Connection,
+    draft_id: i64,
+    event: i64,
+    interaction: i64,
+    now: Timestamp,
+) -> Result<Outcome, Error> {
+    let tx = conn.unchecked_transaction()?;
+    let already: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM approval WHERE interaction = ?1)",
+        [interaction],
+        |r| r.get(0),
+    )?;
+    if already {
+        return Ok(Outcome::Already);
+    }
+    let outcome = match offered(&tx, draft_id, event)? {
+        Some(seen) => approve(&tx, &seen, None, By::Button(interaction), now)?,
+        None => Outcome::Changed,
+    };
+    tx.commit()?;
+    Ok(outcome)
+}
+
+async fn run_press<D: Discord, M: Model>(
+    inner: Arc<Inner<D, M>>,
+    interaction: InteractionRef,
+    pressed: Pressed,
+) {
+    if let Err(e) = inner.discord.defer(&interaction).await {
+        inner.log.line(&format!("defer failed: {e}"));
+    }
+    let text = match pressed {
+        Pressed::Approve { draft_id, event } => match &inner.events {
+            Some(events) => {
+                // Discord's ids fit in 63 bits; one that does not is no press of the person's.
+                let id = i64::try_from(interaction.id).unwrap_or(-1);
+                let now = inner.now();
+                match events.with_conn(|c| press_approve(c, draft_id, event, id, now)) {
+                    Ok(o) => o.text().to_string(),
+                    Err(e) => {
+                        inner.log.line(&format!("an approval was not written: {e}"));
+                        NOT_WRITTEN.to_string()
+                    }
+                }
+            }
+            None => NOT_WRITTEN.to_string(),
+        },
+        Pressed::Page => {
+            let page = inner.events.as_ref().and_then(|events| {
+                let k = key(events);
+                pages()
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(p, _, _)| *p == k)
+                    .map(|(_, addr, tokens)| (addr.clone(), tokens.clone()))
+            });
+            match page {
+                Some((addr, tokens)) => format!("{LINK}http://{addr}/?t={}", tokens.issue()),
+                None => NO_PAGE.to_string(),
+            }
+        }
+    };
+    if let Err(e) = inner
+        .discord
+        .followup(&interaction, Outgoing::composed(text))
+        .await
+    {
+        inner.log.line(&format!("followup failed: {e}"));
+    }
+}
+
+// ---- the page ----
+
+/// The one-time page tokens handed out, and the one-time nonces of the forms drawn, each with
+/// what its form showed.
+#[derive(Default)]
+pub struct Tokens {
+    pages: Mutex<HashSet<String>>,
+    nonces: Mutex<HashMap<String, Seen>>,
+}
+
+fn random_hex() -> String {
+    let mut raw = [0u8; 16];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut raw));
+    filled.expect("/dev/urandom must be readable");
+    raw.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl Tokens {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A new page token.
+    pub fn issue(&self) -> String {
+        let t = random_hex();
+        self.pages.lock().unwrap().insert(t.clone());
+        t
+    }
+
+    fn redeem(&self, token: &str) -> bool {
+        self.pages.lock().unwrap().remove(token)
+    }
+
+    fn nonce_for(&self, seen: Seen) -> String {
+        let n = random_hex();
+        self.nonces.lock().unwrap().insert(n.clone(), seen);
+        n
+    }
+
+    /// Spends a nonce drawn for draft `id`; a nonce of another draft spends nothing.
+    fn spend(&self, nonce: &str, id: i64) -> Option<Seen> {
+        let mut map = self.nonces.lock().unwrap();
+        if map.get(nonce).is_some_and(|s| s.draft_id == id) {
+            map.remove(nonce)
+        } else {
+            None
+        }
+    }
+}
+
+/// Every value from the record that goes into the page goes through here.
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn html(body: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\">\
+         <meta name=\"referrer\" content=\"no-referrer\"><title>{TITLE}</title></head>\
+         <body><h1>{TITLE}</h1>{body}</body></html>"
+    )
+}
+
+fn text(status: u16, t: &str) -> Response {
+    Response {
+        status,
+        body: html(&format!("<p>{}</p>", escape(t))),
+    }
+}
+
+fn header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+    request
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+}
+
+/// Whether `h` (`host`, `host:port` or `[::1]:port`) names the loopback itself.
+fn names_loopback(h: &str) -> bool {
+    let name = if let Some(rest) = h.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        h.split(':').next().unwrap_or("")
+    };
+    matches!(name, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// A request that carries an `Origin` must carry this page's own: the `Host` it was sent to.
+fn origin_is_own(request: &str) -> bool {
+    header(request, "origin").is_none_or(|o| {
+        o.strip_prefix("http://")
+            .is_some_and(|rest| Some(rest) == header(request, "host"))
+    })
+}
+
+/// Decodes one `application/x-www-form-urlencoded` value; `None` when it is not UTF-8.
+fn decode(v: &str) -> Option<String> {
+    let bytes = v.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' => {
+                let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 2;
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn form_value(body: &str, key: &str) -> Option<String> {
+    body.split('&')
+        .find_map(|kv| kv.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
+        .and_then(decode)
+}
+
+/// Answers one request from a peer that is (`loopback`) or is not on the loopback: the peer,
+/// host and origin first; then `GET /?t=<token>` (the list, which writes nothing) or
+/// `POST /approve` with `id`, the form's nonce and, for an edit, `body`.
+pub fn respond(
+    db: &Path,
+    tokens: &Tokens,
+    loopback: bool,
+    request: &str,
+    now: Timestamp,
+) -> Response {
+    if !loopback || !header(request, "host").is_some_and(names_loopback) || !origin_is_own(request)
+    {
+        return text(403, REFUSED);
+    }
+    let line = request.lines().next().unwrap_or("");
+    let mut parts = line.split_whitespace();
+    let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    match (method, target.split('?').next().unwrap_or("")) {
+        ("GET", "/") => {
+            let token = target
+                .split_once('?')
+                .map(|(_, q)| q)
+                .into_iter()
+                .flat_map(|q| q.split('&'))
+                .find_map(|kv| kv.strip_prefix("t="));
+            match token {
+                Some(t) if tokens.redeem(t) => {}
+                _ => return text(403, REFUSED),
+            }
+            match list_page(db, tokens, "") {
+                Ok(body) => Response { status: 200, body },
+                Err(_) => text(500, NO_RECORD),
+            }
+        }
+        ("POST", "/approve") => post(db, tokens, request, now),
+        _ => text(405, BAD_REQUEST),
+    }
+}
+
+/// The body of a POST as its `Content-Length` frames it, or the status that refuses it: 413 when
+/// head and announced body together pass [`REQUEST_MAX`], 400 when no length is announced or the
+/// body is shorter than announced. Bytes past the announced length are not part of the request
+/// (HTTP framing; the connection is closed after the answer), whether or not they were read.
+fn framed_body(request: &str) -> Result<&str, u16> {
+    let Some((head, body)) = request.split_once("\r\n\r\n") else {
+        return Err(400);
+    };
+    let Some(n) = header(request, "content-length").and_then(|v| v.parse::<usize>().ok()) else {
+        return Err(400);
+    };
+    if n.saturating_add(head.len() + 4) > REQUEST_MAX {
+        return Err(413);
+    }
+    if body.len() < n {
+        return Err(400);
+    }
+    body.get(..n).ok_or(400)
+}
+
+fn post(db: &Path, tokens: &Tokens, request: &str, now: Timestamp) -> Response {
+    let body = match framed_body(request) {
+        Ok(b) => b,
+        Err(status) => return text(status, BAD_REQUEST),
+    };
+    let (Some(id), Some(nonce)) = (
+        form_value(body, "id").and_then(|v| v.parse::<i64>().ok()),
+        form_value(body, "n"),
+    ) else {
+        return text(400, BAD_REQUEST);
+    };
+    let posted = form_value(body, "body");
+    let Some(seen) = tokens.spend(&nonce, id) else {
+        return text(403, REFUSED);
+    };
+    let done = Connection::open(db).map_err(Error::from).and_then(|conn| {
+        conn.busy_timeout(Duration::from_secs(5))?;
+        let tx = conn.unchecked_transaction()?;
+        let o = approve(&tx, &seen, posted.as_deref(), By::Screen, now)?;
+        tx.commit()?;
+        Ok(o)
+    });
+    let (status, lead) = match done {
+        Ok(Outcome::Approved) => (200, APPROVED),
+        Ok(Outcome::Empty) => (400, EMPTY),
+        Ok(o) => (409, o.text()),
+        Err(_) => return text(500, NOT_WRITTEN),
+    };
+    // The answer carries the list again with fresh nonces, so the next draft can be dealt with
+    // without a second link.
+    match list_page(db, tokens, &format!("<p>{}</p>", escape(lead))) {
+        Ok(body) => Response { status, body },
+        Err(_) => text(status, lead),
+    }
+}
+
+/// The drafts of open matters (the newest of each), each with an edit form and an as-is form
+/// carrying their own one-time nonces. Read through a read-only handle: a draw writes nothing.
+fn list_page(db: &Path, tokens: &Tokens, lead: &str) -> Result<String, Error> {
+    let conn = Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let ids: Vec<i64> = conn
+        .prepare(
+            "SELECT d.id FROM draft d JOIN matter m ON m.id = d.matter_id AND m.account = d.account
+             WHERE d.account = ?1 AND m.state = 'open'
+               AND d.id = (SELECT max(d2.id) FROM draft d2
+                           WHERE d2.account = d.account AND d2.matter_id = d.matter_id)
+             ORDER BY d.id",
+        )?
+        .query_map(params![ACCOUNT], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut out = format!("{lead}<p>{INTRO}</p>");
+    let mut any = false;
+    for id in ids {
+        let Some(cur) = current(&conn, id)? else {
+            continue;
+        };
+        any = true;
+        let subject = cur.subject.as_deref().unwrap_or(NO_SUBJECT);
+        out.push_str(&format!(
+            "<section><h2>{SUBJECT}{}</h2><p>{TO}{}</p>",
+            escape(subject),
+            escape(&recipients_line(&cur.recipients))
+        ));
+        if !cur.current_version() {
+            out.push_str(&format!(
+                "<p style=\"white-space:pre-wrap\">{}</p><p>{NEWER_SOURCE}</p></section>",
+                escape(&cur.body)
+            ));
+            continue;
+        }
+        let approved = live_approval(&conn, id)?;
+        if approved.is_some() {
+            out.push_str(&format!("<p>{IS_APPROVED}</p>"));
+        }
+        let shown = approved.unwrap_or_else(|| cur.body.clone());
+        let edit = tokens.nonce_for(Seen {
+            draft_id: id,
+            body: None,
+            recipients: cur.recipients.clone(),
+            source_version: cur.source_version.clone(),
+        });
+        let as_is = tokens.nonce_for(Seen {
+            draft_id: id,
+            body: Some(cur.body.clone()),
+            recipients: cur.recipients.clone(),
+            source_version: cur.source_version.clone(),
+        });
+        out.push_str(&format!(
+            "<form method=\"post\" action=\"/approve\" data-kind=\"edit\" data-draft=\"{id}\">\
+             <input type=\"hidden\" name=\"id\" value=\"{id}\">\
+             <input type=\"hidden\" name=\"n\" value=\"{edit}\">\
+             <textarea name=\"body\" rows=\"12\" cols=\"80\">{}</textarea>\
+             <p><button type=\"submit\">{APPROVE_EDITED}</button></p></form>\
+             <form method=\"post\" action=\"/approve\" data-kind=\"as-is\" data-draft=\"{id}\">\
+             <p style=\"white-space:pre-wrap\">{}</p>\
+             <input type=\"hidden\" name=\"id\" value=\"{id}\">\
+             <input type=\"hidden\" name=\"n\" value=\"{as_is}\">\
+             <p><button type=\"submit\">{APPROVE_LABEL}</button></p></form></section>",
+            escape(&shown),
+            escape(&cur.body)
+        ));
+    }
+    if !any {
+        out.push_str(&format!("<p>{NONE}</p>"));
+    }
+    Ok(html(&out))
+}
+
+fn to_bytes(r: &Response) -> Vec<u8> {
+    let reason = match r.status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Content Too Large",
+        _ => "Internal Server Error",
+    };
+    format!(
+        "HTTP/1.1 {} {reason}\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
+         Connection: close\r\n\r\n{}",
+        r.status,
+        r.body.len(),
+        r.body
+    )
+    .into_bytes()
+}
+
+/// Reads one request whole: the head, then as much body as it announces, and no more. A request
+/// whose head and announced body pass [`REQUEST_MAX`] is answered 413 unread; one cut short is
+/// answered by [`respond`] (400); bytes past the announced body are not part of the request.
+async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    loopback: bool,
+    db: &Path,
+    tokens: &Tokens,
+) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut too_large = false;
+    loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+            let want = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if want.saturating_add(end + 4) > REQUEST_MAX {
+                too_large = true;
+                break;
+            }
+            if buf.len() >= end + 4 + want {
+                break;
+            }
+        }
+        if buf.len() > REQUEST_MAX {
+            too_large = true;
+            break;
+        }
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let response = if too_large {
+        text(413, BAD_REQUEST)
+    } else {
+        respond(
+            db,
+            tokens,
+            loopback,
+            &String::from_utf8_lossy(&buf),
+            Timestamp::now(),
+        )
+    };
+    let _ = stream.write_all(&to_bytes(&response)).await;
+    let _ = stream.shutdown().await;
+}
+
+/// Runs the approval page for a bot: binds the loopback interface, makes the page reachable from
+/// the DM's page button, voids the approvals that no longer hold, offers each draft that waits
+/// and serves until dropped. A start that cannot bind is a log line.
+pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
+    let Some(events) = bot.inner.events.clone() else {
+        return;
+    };
+    // The loopback listener is the read-only page's (`page::bind`); this module only answers.
+    let listener = match super::page::bind().await {
+        Ok(l) => l,
+        Err(e) => {
+            bot.inner
+                .log
+                .line(&format!("the approval page could not start: {e}"));
+            return;
+        }
+    };
+    let Ok(addr) = listener.local_addr() else {
+        return;
+    };
+    let tokens = Arc::new(Tokens::new());
+    {
+        let mut pages = pages().lock().unwrap();
+        let k = key(&events);
+        pages.retain(|(p, _, _)| *p != k);
+        pages.push((k, addr.to_string(), tokens.clone()));
+    }
+    let now = bot.inner.now();
+    let ready = events.with_conn(|c| {
+        void_stale(c, now)?;
+        waiting(c)
+    });
+    match ready {
+        Ok(ids) => {
+            for id in ids {
+                if let Err(e) = offer(&bot, id).await {
+                    bot.inner
+                        .log
+                        .line(&format!("draft {id} could not be offered: {e}"));
+                }
+            }
+        }
+        Err(e) => bot
+            .inner
+            .log
+            .line(&format!("the drafts to approve could not be read: {e}")),
+    }
+    loop {
+        let Ok((stream, peer)) = listener.accept().await else {
+            continue;
+        };
+        let loopback = peer.ip().to_canonical().is_loopback();
+        let (db, tokens) = (db.clone(), tokens.clone());
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                answer(stream, loopback, &db, &tokens),
+            )
+            .await;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOST: &str = "127.0.0.1:4000";
+
+    /// A POST whose head carries `pad` bytes of an extra header, announcing `announced` bytes.
+    fn request(pad: usize, announced: usize, body: &str) -> String {
+        format!(
+            "POST /approve HTTP/1.1\r\nHost: {HOST}\r\nX-Pad: {}\r\nContent-Length: {announced}\r\n\r\n{body}",
+            "p".repeat(pad)
+        )
+    }
+
+    /// A record with one mail, its open matter and one draft; returns (connection, draft id).
+    fn record(name: &str) -> (Connection, i64) {
+        let dir = std::env::temp_dir().join(format!(
+            "kureha-approval-unit-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = store::open(&dir.join("kureha.db")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO source_observation
+                 (account, source, source_ref, version, body, detail, observed_at)
+             VALUES (1, 'mail', '<m1@example.com>', 'v1', 'hi', '{}', '2026-12-20T09:00:00Z');
+             INSERT INTO matter (account, kind, summary, state, written_by, created_at,
+                                 source_observation_id)
+             VALUES (1, 'needs_reply', 's', 'open', 'ai', '2026-12-20T09:00:00Z', 1);
+             INSERT INTO draft (account, matter_id, body, recipients, source_version, written_at)
+             VALUES (1, 1, 'the draft', '[\"a@example.com\"]', 'v1', '2026-12-20T09:00:00Z');",
+        )
+        .unwrap();
+        (conn, 1)
+    }
+
+    fn approve_now(conn: &Connection, draft: i64, edited: Option<&str>, by: By) -> i64 {
+        let seen = Seen {
+            draft_id: draft,
+            body: edited.is_none().then(|| "the draft".to_string()),
+            recipients: "[\"a@example.com\"]".to_string(),
+            source_version: Some("v1".to_string()),
+        };
+        let tx = conn.unchecked_transaction().unwrap();
+        let o = approve(&tx, &seen, edited, by, Timestamp::UNIX_EPOCH).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(o, Outcome::Approved);
+        conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn a_draft_body_changed_after_the_approval_voids_it() {
+        for (name, edited, by) in [
+            ("button", None, By::Button(9)),
+            ("screen", Some("an edited body"), By::Screen),
+        ] {
+            let (conn, d) = record(name);
+            let id: i64 = {
+                approve_now(&conn, d, edited, by);
+                conn.query_row("SELECT max(id) FROM approval", [], |r| r.get(0))
+                    .unwrap()
+            };
+            assert!(live(&conn, id).unwrap(), "{name}");
+            conn.execute("UPDATE draft SET body = 'rewritten' WHERE id = ?1", [d])
+                .unwrap();
+            assert!(
+                !live(&conn, id).unwrap(),
+                "{name}: a rewritten draft keeps it"
+            );
+            assert_eq!(
+                void_stale(&conn, Timestamp::UNIX_EPOCH).unwrap(),
+                1,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_over_the_cap_with_its_head_is_refused() {
+        // The body alone is within the cap; head and body together are not.
+        let body = "x".repeat(REQUEST_MAX - 100);
+        let r = request(200, body.len(), &body);
+        assert!(r.len() > REQUEST_MAX);
+        let got = respond(
+            Path::new("/nonexistent/kureha.db"),
+            &Tokens::new(),
+            true,
+            &r,
+            Timestamp::UNIX_EPOCH,
+        );
+        assert_eq!(got.status, 413);
+    }
+
+    #[test]
+    fn bytes_past_the_announced_length_are_not_part_of_the_request() {
+        let form = "id=1&n=abc&body=ok";
+        let r = request(0, form.len(), &format!("{form}&body=more"));
+        assert_eq!(framed_body(&r), Ok(form));
+        // Cut short: refused.
+        let r = request(0, form.len() + 5, form);
+        assert_eq!(framed_body(&r), Err(400));
+        // No length: refused.
+        let r = format!("POST /approve HTTP/1.1\r\nHost: {HOST}\r\n\r\n{form}");
+        assert_eq!(framed_body(&r), Err(400));
+    }
+
+    #[tokio::test]
+    async fn the_socket_reader_refuses_a_head_and_body_over_the_cap() {
+        let (mut client, server) = tokio::io::duplex(4 * REQUEST_MAX);
+        let body = "x".repeat(REQUEST_MAX - 100);
+        let r = request(200, body.len(), &body);
+        client.write_all(r.as_bytes()).await.unwrap();
+        answer(
+            server,
+            true,
+            Path::new("/nonexistent/kureha.db"),
+            &Tokens::new(),
+        )
+        .await;
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&out).starts_with("HTTP/1.1 413"),
+            "{}",
+            String::from_utf8_lossy(&out[..out.len().min(200)])
+        );
+    }
+}

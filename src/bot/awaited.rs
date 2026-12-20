@@ -110,7 +110,7 @@ struct Thread {
 
 /// A subject without leading `Re:`, `Fwd:` or `Fw:` marks (any case), trimmed; `None` when
 /// nothing is left.
-fn plain_subject(subject: &str) -> Option<String> {
+pub(super) fn plain_subject(subject: &str) -> Option<String> {
     let mut rest = subject.trim();
     loop {
         let lower = rest.to_lowercase();
@@ -210,7 +210,7 @@ fn cut(text: &str, limit: usize) -> String {
 /// `text` as plain text in a Discord message: each character Discord reads as formatting, a
 /// link or a mention is written with a backslash before it. The result is at most `limit`
 /// characters, counting the backslashes, and is cut with `…` between whole characters.
-fn escape_cut(text: &str, limit: usize) -> String {
+pub(super) fn escape_cut(text: &str, limit: usize) -> String {
     let pieces: Vec<String> = text
         .chars()
         .map(|c| {
@@ -264,7 +264,7 @@ fn line(item: &Awaited, zone: &TimeZone) -> String {
     cut(&format!("・{name}{who}{tail}"), LINE_LIMIT)
 }
 
-fn more(n: usize) -> String {
+pub(super) fn more(n: usize) -> String {
     format!("…ほか{n}件")
 }
 
@@ -330,6 +330,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
         if self.inner.awaited.lock().unwrap().mail_dir.is_none() {
             return;
         }
+        if self.inner.awaited.lock().unwrap().self_addrs.is_empty() {
+            self.inner.log.line(&format!(
+                "{SELF_SETTING} is not set: no mail thread is judged as needing a reply"
+            ));
+        }
         loop {
             {
                 // Held across the read: a morning list that wants the mail waits for it.
@@ -338,6 +343,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 // Marked once the read is done, so a list never skips for a read in flight.
                 self.inner.mail_read.lock().unwrap().timer_last = Some(tokio::time::Instant::now());
             }
+            // kureha#139: the new mail is judged after the read, outside the read's lock, so a
+            // morning list does not wait for the model.
+            self.judge_mail(&events).await;
             let every = self.inner.mail_read.lock().unwrap().every;
             tokio::time::sleep(every).await;
         }
