@@ -7,6 +7,8 @@
 //! This module is the transport-free core, driven by [`Incoming`] values and talking to Discord
 //! through the [`Discord`] trait; [`discord`] adapts it to serenity.
 
+#[path = "../about_you.rs"]
+pub mod about_you;
 pub mod awaited;
 mod cap;
 pub mod config;

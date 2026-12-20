@@ -247,6 +247,7 @@ fn run_bot() -> Result<(), Error> {
         let mailer = bot.clone();
         let mail = tokio::spawn(async move { mailer.mail_loop().await });
         tokio::spawn(bot::page::run(bot.clone(), db.clone()));
+        tokio::spawn(bot::about_you::run(bot.clone(), db.clone()));
         let promiser = bot.clone();
         let promises = tokio::spawn(async move { promiser.promise_loop().await });
         let lister = bot.clone();

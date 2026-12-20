@@ -1,0 +1,439 @@
+//! "About you" rows (kureha#94): the AI proposes, the person confirms on the page.
+//!
+//! The partner reaches the record through [`read_proposals`] and [`propose_all`] only. A proposal
+//! has one field, the body, and refuses any other, so a model output carries no state and no date;
+//! [`propose`] always stores `state = 'proposed'`, `proposed_by = 'ai'`, with no confirmation date.
+//!
+//! The one place a row becomes `confirmed` (with its confirmation date) is [`respond`], on a
+//! `POST /confirm` from a loopback peer that carries the one-time nonce of a form the page drew
+//! for that row. No model output reaches that path. [`prompt_section`] is the only reader that
+//! feeds a prompt, and it reads confirmed rows alone.
+//!
+//! The page is opened with a one-time token handed to the person in the DM, as the read-only page
+//! (`page.rs`) is. Its texts are here, in the person's language (Japanese).
+
+use super::page::Response;
+use super::{Bot, Discord, Model, Outgoing};
+use crate::Error;
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use rusqlite::{Connection, params};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// The one account there is (`account` table).
+const ACCOUNT: i64 = 1;
+
+/// The longest body a proposal may have, in characters.
+const BODY_MAX: usize = 500;
+
+// The page's fixed texts.
+const TITLE: &str = "あなたについて";
+const NONE: &str = "確認待ちの項目はありません。";
+const INTRO: &str = "kureha が提案した項目です。確認したものだけが、kureha の判断に使われます。";
+const CONFIRM: &str = "確認する";
+const CONFIRMED_TEXT: &str = "確認しました。この項目は今から使われます。";
+const GONE: &str = "この項目は、もう確認待ちではありません。";
+const REFUSED: &str = "このページは開けません。DMでお渡ししたリンクを、1度だけ開けます。";
+const BAD_REQUEST: &str = "この操作は受け付けられません。";
+const NO_RECORD: &str = "記録を読めませんでした。";
+const DM_LINK: &str = "「あなたについて」の確認ページです（1度だけ、この端末の中でだけ開けます）：";
+const PROMPT_HEAD: &str = "About the person (confirmed by the person):";
+
+/// What the partner may hand over: one field. Any other field refuses the whole output.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Proposed {
+    pub body: String,
+}
+
+/// Reads the partner's output: a JSON array of [`Proposed`].
+pub fn read_proposals(text: &str) -> Result<Vec<Proposed>, serde_json::Error> {
+    serde_json::from_str(text)
+}
+
+/// Stores one proposal. Never confirmed; a blank or over-long body is refused.
+pub fn propose(conn: &Connection, body: &str, now: Timestamp) -> Result<i64, Error> {
+    let body = body.trim();
+    if body.is_empty() || body.chars().count() > BODY_MAX {
+        return Err(Error::Config(
+            "an about-you proposal is blank or too long".into(),
+        ));
+    }
+    conn.execute(
+        "INSERT INTO about_you (account, body, state, proposed_by, proposed_at) \
+         VALUES (?1, ?2, 'proposed', 'ai', ?3)",
+        params![ACCOUNT, body, now.to_string()],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Stores each usable proposal; a blank or over-long one is dropped. Returns the new ids.
+pub fn propose_all(
+    conn: &Connection,
+    proposals: &[Proposed],
+    now: Timestamp,
+) -> Result<Vec<i64>, Error> {
+    let mut ids = Vec::new();
+    for p in proposals {
+        match propose(conn, &p.body, now) {
+            Ok(id) => ids.push(id),
+            Err(Error::Config(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(ids)
+}
+
+/// The text a prompt may carry about the person: confirmed rows only, oldest first; empty when
+/// there are none.
+pub fn prompt_section(conn: &Connection) -> Result<String, Error> {
+    let mut stmt = conn.prepare(
+        "SELECT body FROM about_you WHERE account = ?1 AND state = 'confirmed' ORDER BY id",
+    )?;
+    let bodies: Vec<String> = stmt
+        .query_map(params![ACCOUNT], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    if bodies.is_empty() {
+        return Ok(String::new());
+    }
+    let mut out = format!("{PROMPT_HEAD}\n");
+    for b in bodies {
+        out.push_str(&format!("- {b}\n"));
+    }
+    Ok(out)
+}
+
+/// Marks a proposed row confirmed, with the date. False when it is not a proposal.
+fn confirm(conn: &Connection, id: i64, now: Timestamp) -> Result<bool, Error> {
+    let n = conn.execute(
+        "UPDATE about_you SET state = 'confirmed', confirmed_at = ?3 \
+         WHERE id = ?1 AND account = ?2 AND state = 'proposed'",
+        params![id, ACCOUNT, now.to_string()],
+    )?;
+    Ok(n == 1)
+}
+
+/// The one-time page tokens handed out, and the one-time nonces of the forms drawn.
+#[derive(Default)]
+pub struct Tokens {
+    pages: Mutex<HashSet<String>>,
+    nonces: Mutex<HashMap<String, i64>>,
+}
+
+fn random_hex() -> String {
+    let mut raw = [0u8; 16];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut raw));
+    filled.expect("/dev/urandom must be readable");
+    raw.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl Tokens {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A new page token.
+    pub fn issue(&self) -> String {
+        let t = random_hex();
+        self.pages.lock().unwrap().insert(t.clone());
+        t
+    }
+
+    fn redeem(&self, token: &str) -> bool {
+        self.pages.lock().unwrap().remove(token)
+    }
+
+    fn nonce_for(&self, id: i64) -> String {
+        let n = random_hex();
+        self.nonces.lock().unwrap().insert(n.clone(), id);
+        n
+    }
+
+    /// Spends a nonce; true only when it was drawn for `id`. A wrong pair spends nothing.
+    fn spend(&self, nonce: &str, id: i64) -> bool {
+        let mut map = self.nonces.lock().unwrap();
+        if map.get(nonce) == Some(&id) {
+            map.remove(nonce);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn html(body: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\">\
+         <meta name=\"referrer\" content=\"no-referrer\"><title>{TITLE}</title></head>\
+         <body><h1>{TITLE}</h1>{body}</body></html>"
+    )
+}
+
+fn text(status: u16, t: &str) -> Response {
+    Response {
+        status,
+        body: html(&format!("<p>{}</p>", escape(t))),
+    }
+}
+
+fn header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+    request
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+}
+
+/// Whether `h` (`host`, `host:port` or `[::1]:port`) names the loopback itself.
+fn names_loopback(h: &str) -> bool {
+    let name = if let Some(rest) = h.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        h.split(':').next().unwrap_or("")
+    };
+    matches!(name, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// The host a request names must be the loopback itself (so a rebound name is refused).
+fn host_is_loopback(request: &str) -> bool {
+    header(request, "host").is_some_and(names_loopback)
+}
+
+/// A request that carries an `Origin` (a browser sends one on a form post) must carry this page's
+/// own, the `Host` it was sent to (port included): a form of another site or port is refused,
+/// `null` too.
+fn origin_is_loopback(request: &str) -> bool {
+    header(request, "origin").is_none_or(|o| {
+        o.strip_prefix("http://")
+            .is_some_and(|rest| Some(rest) == header(request, "host"))
+    })
+}
+
+fn form_value<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    body.split('&')
+        .find_map(|kv| kv.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
+}
+
+/// Answers one request from a peer that is (`loopback`) or is not on the loopback: the peer and host first, then `GET /?t=<token>` (the list) or
+/// `POST /confirm` with `id` and the row's nonce (the person's confirmation).
+pub fn respond(
+    db: &Path,
+    tokens: &Tokens,
+    loopback: bool,
+    request: &str,
+    now: Timestamp,
+    _zone: &TimeZone,
+) -> Response {
+    if !loopback || !host_is_loopback(request) || !origin_is_loopback(request) {
+        return text(403, REFUSED);
+    }
+    let line = request.lines().next().unwrap_or("");
+    let mut parts = line.split_whitespace();
+    let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    match (method, target.split('?').next().unwrap_or("")) {
+        ("GET", "/") => {
+            let token = target
+                .split_once('?')
+                .map(|(_, q)| q)
+                .into_iter()
+                .flat_map(|q| q.split('&'))
+                .find_map(|kv| kv.strip_prefix("t="));
+            match token {
+                Some(t) if tokens.redeem(t) => {}
+                _ => return text(403, REFUSED),
+            }
+            match list_page(db, tokens, "") {
+                Ok(body) => Response { status: 200, body },
+                Err(_) => text(500, NO_RECORD),
+            }
+        }
+        ("POST", "/confirm") => {
+            let body = request.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+            let (Some(id), Some(nonce)) = (
+                form_value(body, "id").and_then(|v| v.parse::<i64>().ok()),
+                form_value(body, "n"),
+            ) else {
+                return text(400, BAD_REQUEST);
+            };
+            if !tokens.spend(nonce, id) {
+                return text(403, REFUSED);
+            }
+            let done = Connection::open(db)
+                .map_err(Error::from)
+                .and_then(|conn| confirm(&conn, id, now));
+            match done {
+                // The receipt carries the rest of the list with fresh nonces, so the next row
+                // can be confirmed without a second link.
+                Ok(true) => match list_page(db, tokens, &format!("<p>{CONFIRMED_TEXT}</p>")) {
+                    Ok(body) => Response { status: 200, body },
+                    Err(_) => text(200, CONFIRMED_TEXT),
+                },
+                Ok(false) => text(409, GONE),
+                Err(_) => text(500, NO_RECORD),
+            }
+        }
+        _ => text(405, BAD_REQUEST),
+    }
+}
+
+/// The proposals, each with a form carrying its own one-time nonce.
+fn list_page(db: &Path, tokens: &Tokens, lead: &str) -> Result<String, Error> {
+    let conn = Connection::open(db)?;
+    let rows: Vec<(i64, String)> = conn
+        .prepare(
+            "SELECT id, body FROM about_you WHERE account = ?1 AND state = 'proposed' ORDER BY id",
+        )?
+        .query_map(params![ACCOUNT], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut out = format!("{lead}<p>{INTRO}</p>");
+    if rows.is_empty() {
+        out.push_str(&format!("<p>{NONE}</p>"));
+    }
+    for (id, body) in rows {
+        let n = tokens.nonce_for(id);
+        out.push_str(&format!(
+            "<form method=\"post\" action=\"/confirm\"><p style=\"white-space:pre-wrap\">{}</p>\
+             <input type=\"hidden\" name=\"id\" value=\"{id}\">\
+             <input type=\"hidden\" name=\"n\" value=\"{n}\">\
+             <button type=\"submit\">{CONFIRM}</button></form>",
+            escape(&body)
+        ));
+    }
+    Ok(html(&out))
+}
+
+fn to_bytes(r: &Response) -> Vec<u8> {
+    let reason = match r.status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        _ => "Internal Server Error",
+    };
+    format!(
+        "HTTP/1.1 {} {reason}\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
+         Connection: close\r\n\r\n{}",
+        r.status,
+        r.body.len(),
+        r.body
+    )
+    .into_bytes()
+}
+
+async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    loopback: bool,
+    db: &Path,
+    tokens: &Tokens,
+    zone: &TimeZone,
+) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    // Read the head, then as much body as it announces (at most 4 KiB).
+    loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+            let want = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0)
+                .min(4096);
+            if buf.len() >= end + 4 + want {
+                break;
+            }
+        }
+        if buf.len() >= 8192 {
+            break;
+        }
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let request = String::from_utf8_lossy(&buf);
+    let response = respond(db, tokens, loopback, &request, Timestamp::now(), zone);
+    let _ = stream.write_all(&to_bytes(&response)).await;
+    let _ = stream.shutdown().await;
+}
+
+/// Whether at least one row of the account is in state `proposed`; a record that cannot be read
+/// counts as none (no DM).
+fn proposals_waiting(db: &Path) -> bool {
+    Connection::open(db)
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM about_you WHERE account = ?1 AND state = 'proposed')",
+                params![ACCOUNT],
+                |r| r.get::<_, bool>(0),
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Runs the page for a bot: binds the loopback interface, hands the person one link in the DM and
+/// serves until dropped. A start that cannot bind or cannot send is a log line.
+pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
+    // The loopback listener is the read-only page's (`page::bind`); this module only answers on it.
+    let listener = match super::page::bind().await {
+        Ok(l) => l,
+        Err(e) => {
+            bot.inner
+                .log
+                .line(&format!("the about-you page could not start: {e}"));
+            return;
+        }
+    };
+    let Ok(addr) = listener.local_addr() else {
+        return;
+    };
+    let tokens = Arc::new(Tokens::new());
+    // The link is sent only when a row waits in state `proposed`: nothing to decide, no DM.
+    if proposals_waiting(&db) {
+        let url = format!("http://{addr}/?t={}", tokens.issue());
+        match bot.dm_channel().await {
+            Some(channel) => {
+                let msg = Outgoing::model_answer(format!("{DM_LINK}{url}"));
+                bot.inner.outbox.enqueue(channel, msg);
+            }
+            None => bot
+                .inner
+                .log
+                .line("the about-you link could not be sent: no DM channel"),
+        }
+    }
+    let zone = bot.inner.zone();
+    loop {
+        let Ok((stream, peer)) = listener.accept().await else {
+            continue;
+        };
+        let loopback = peer.ip().to_canonical().is_loopback();
+        let (db, tokens, zone) = (db.clone(), tokens.clone(), zone.clone());
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                answer(stream, loopback, &db, &tokens, &zone),
+            )
+            .await;
+        });
+    }
+}
