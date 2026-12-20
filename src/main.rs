@@ -26,7 +26,7 @@
 //! The bot reads `KUREHA_DAILY_CAP` (model calls a day, default 200),
 //! `KUREHA_UNREADABLE_MINUTES` (how long makiba may stay unreadable before the person is told,
 //! default 10), `KUREHA_TIME_ZONE` (the IANA zone a put-off to "tomorrow 9:00" is read in;
-//! unset, the system's), `KUREHA_MAIL_DIR` (a Maildir folder read into the record, read-only), `KUREHA_PERSON_ID`,
+//! unset, the system's), `KUREHA_MAIL_DIR` (reserved: the Maildir folder the mail connector reads; the bot does not call it yet),`KUREHA_PERSON_ID`,
 //! `KUREHA_MODEL` (a JSON array) and the token file
 //! (`KUREHA_DISCORD_TOKEN_FILE`, else `$XDG_CONFIG_HOME/kureha/discord-token`, which must be
 //! readable by its owner alone).

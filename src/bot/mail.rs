@@ -94,8 +94,11 @@ fn message_files(dir: &Path) -> Result<Vec<PathBuf>, Error> {
 /// Reads the folder once into the record and notes "last read at" as `now`. A failed read writes
 /// nothing, and does not move "last read at".
 pub fn read(conn: &Connection, account: i64, dir: &Path, now: Timestamp) -> Result<Report, Error> {
-    let mut messages = Vec::new();
-    for path in message_files(dir)? {
+    let files = message_files(dir)?;
+    // One message in memory at a time; an error leaves the transaction to roll back.
+    let tx = conn.unchecked_transaction()?;
+    let mut report = Report { new: 0, skipped: 0 };
+    for path in files {
         let bytes = match fs::read(&path) {
             Ok(b) => b,
             // A mail client moved or removed it since the listing.
@@ -103,12 +106,7 @@ pub fn read(conn: &Connection, account: i64, dir: &Path, now: Timestamp) -> Resu
             Err(e) => return Err(unreadable(dir, e)),
         };
         let file = path.file_name().unwrap_or_default().to_string_lossy();
-        messages.push((stable_name(&file).to_string(), bytes));
-    }
-
-    let tx = conn.unchecked_transaction()?;
-    let mut report = Report { new: 0, skipped: 0 };
-    for (source_ref, bytes) in messages {
+        let source_ref = stable_name(&file).to_string();
         let version = content_hash(&bytes);
         let forgotten: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM deleted
