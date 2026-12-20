@@ -201,6 +201,9 @@ fn delete(conn: &Connection, id: i64) -> Result<bool, Error> {
 pub struct Tokens {
     pages: Mutex<HashSet<String>>,
     nonces: Mutex<HashMap<String, (&'static str, i64)>>,
+    /// Held for the whole of one request, so a list drawn, a nonce spent, a change made and the
+    /// nonces dropped after a deletion happen one request at a time.
+    op: Mutex<()>,
 }
 
 fn random_hex() -> String {
@@ -348,6 +351,7 @@ pub fn respond(
     if !loopback || !host_is_loopback(request) || !origin_is_loopback(request) {
         return text(403, REFUSED);
     }
+    let _one_at_a_time = tokens.op.lock().unwrap_or_else(|e| e.into_inner());
     let line = request.lines().next().unwrap_or("");
     let mut parts = line.split_whitespace();
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
@@ -493,6 +497,35 @@ fn to_bytes(r: &Response) -> Vec<u8> {
     .into_bytes()
 }
 
+/// The length of the request in `buf` (head and announced body) once all of it has arrived;
+/// `Ok(None)` while more is needed; `Err` for a request to refuse: a body over `BODY_BYTES_MAX`,
+/// a `Content-Length` that is repeated or not a number, or a `Transfer-Encoding`.
+fn framed_len(buf: &[u8]) -> Result<Option<usize>, ()> {
+    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Ok(None);
+    };
+    let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+    let mut lengths = head
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.strip_prefix("content-length:"));
+    let want = match (lengths.next(), lengths.next()) {
+        (None, _) => 0,
+        (Some(v), None) => v.trim().parse::<usize>().map_err(|_| ())?,
+        _ => return Err(()),
+    };
+    if want > BODY_BYTES_MAX
+        || head
+            .lines()
+            .skip(1)
+            .any(|l| l.starts_with("transfer-encoding:"))
+    {
+        return Err(());
+    }
+    let total = end + 4 + want;
+    Ok((buf.len() >= total).then_some(total))
+}
+
 async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     loopback: bool,
@@ -505,22 +538,15 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
     // Read the head, then the whole body it announces. A body over `BODY_BYTES_MAX` (a corrected
     // row of `BODY_MAX` Japanese characters is 4500 bytes once form-encoded) or a request that
     // ends before its announced length is refused whole, so nothing is ever acted on cut short.
-    let mut complete = false;
+    let mut complete = None;
     loop {
-        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
-            let want = head
-                .lines()
-                .find_map(|l| l.strip_prefix("content-length:"))
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            if want > BODY_BYTES_MAX {
+        match framed_len(&buf) {
+            Err(()) => break,
+            Ok(Some(total)) => {
+                complete = Some(total);
                 break;
             }
-            if buf.len() >= end + 4 + want {
-                complete = true;
-                break;
-            }
+            Ok(None) => {}
         }
         if buf.len() >= HEAD_BYTES_MAX + BODY_BYTES_MAX {
             break;
@@ -530,12 +556,13 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     }
-    if !complete {
+    let Some(total) = complete else {
         let _ = stream.write_all(&to_bytes(&text(400, BAD_REQUEST))).await;
         let _ = stream.shutdown().await;
         return;
-    }
-    let request = String::from_utf8_lossy(&buf);
+    };
+    // Only the request as framed: bytes beyond its announced body are not read.
+    let request = String::from_utf8_lossy(&buf[..total]);
     let response = respond(db, tokens, loopback, &request, Timestamp::now(), zone);
     let _ = stream.write_all(&to_bytes(&response)).await;
     let _ = stream.shutdown().await;
