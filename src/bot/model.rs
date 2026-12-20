@@ -179,11 +179,27 @@ pub struct Children {
     /// What the relays refused, each once, in the order first refused: a host name, or `None`
     /// for a target that does not read as one.
     refused: watch::Sender<Vec<Option<String>>>,
+    /// The part of `refused` the person is to be told about (kureha#172): a target a call that
+    /// failed had refused, or one noted with [`Children::note_refused`]. A target refused in a
+    /// call that still ended ok is listed in `refused` only: nothing is asked of the person.
+    to_tell: watch::Sender<Vec<Option<String>>>,
 }
 
 /// The most refused targets listed in a bot run (and in one call's failure): a child that names
 /// host after host brings at most this many DMs.
 pub const MAX_REFUSED: usize = 20;
+
+/// Adds `target` to a bounded list of refused targets, once.
+fn push_once(list: &watch::Sender<Vec<Option<String>>>, target: Option<String>) {
+    list.send_if_modified(|list| {
+        if list.len() >= MAX_REFUSED || list.contains(&target) {
+            false
+        } else {
+            list.push(target);
+            true
+        }
+    });
+}
 
 /// The proxy every bounded child is pointed at: the relay socket on its own loopback.
 fn proxy_url() -> String {
@@ -221,6 +237,7 @@ impl Children {
             env_allow: DEFAULT_ENV_ALLOW.iter().map(|s| s.to_string()).collect(),
             relays: watch::Sender::new(0),
             refused: watch::Sender::new(Vec::new()),
+            to_tell: watch::Sender::new(Vec::new()),
         }
     }
 
@@ -244,19 +261,23 @@ impl Children {
     /// Notes a target a relay refused (it is listed once, and only while fewer than
     /// [`MAX_REFUSED`] are listed).
     pub fn note_refused(&self, target: Option<String>) {
-        self.refused.send_if_modified(|list| {
-            if list.len() >= MAX_REFUSED || list.contains(&target) {
-                false
-            } else {
-                list.push(target);
-                true
-            }
-        });
+        self.list_refused(target.clone());
+        self.tell_refused(target);
     }
 
-    /// Wakes on each new refused target.
+    /// Lists a refused target without asking anything of the person.
+    fn list_refused(&self, target: Option<String>) {
+        push_once(&self.refused, target);
+    }
+
+    /// Marks a refused target as one the person is to be told about.
+    fn tell_refused(&self, target: Option<String>) {
+        push_once(&self.to_tell, target);
+    }
+
+    /// Wakes on each new refused target the person is to be told about.
     pub fn watch_refused(&self) -> watch::Receiver<Vec<Option<String>>> {
-        self.refused.subscribe()
+        self.to_tell.subscribe()
     }
 
     /// Replaces the allow-list of variables a model child inherits.
@@ -429,7 +450,8 @@ impl Children {
                         here.push(target.clone());
                     }
                 }
-                children.note_refused(target);
+                // Listed now; told to the person only if the call fails (kureha#172).
+                children.list_refused(target);
             });
             let (hosts, dial) = (bound.hosts_shared(), bound.dial());
             tokio::spawn(async move {
@@ -637,6 +659,7 @@ async fn runner(
         writer.abort();
         reader.abort();
         if timed_out {
+            tell_refused_of(&guard.children, &refused);
             let _ = tx.send(Err(ModelError::TimedOut));
         }
         // Dropping `tx` unsent tells the asker it was stopped.
@@ -654,6 +677,7 @@ async fn runner(
         _ if end.is_some_and(|end| tokio::time::Instant::now() >= end) => {
             reader.abort();
             writer.abort();
+            tell_refused_of(&guard.children, &refused);
             let _ = tx.send(Err(ModelError::TimedOut));
             return;
         }
@@ -688,7 +712,19 @@ async fn runner(
         }
         other => other,
     };
+    if result.is_err() {
+        tell_refused_of(&guard.children, &refused);
+    }
     let _ = tx.send(result);
+}
+
+/// A call that failed hands what its relay refused to the person's DMs (kureha#172); a call
+/// that ended ok never does, whatever its child tried on the side.
+fn tell_refused_of(children: &Children, refused: &Mutex<Vec<Option<String>>>) {
+    let list = refused.lock().unwrap().clone();
+    for target in list {
+        children.tell_refused(target);
+    }
 }
 
 #[cfg(test)]
