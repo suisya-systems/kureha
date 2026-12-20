@@ -19,7 +19,7 @@
 //! `notice_message`, `list_slot` (one row per list time, with no notice, so no other loop sends
 //! the notice) and the event log.
 
-use super::outbox::Notice;
+use super::outbox::{Notice, NoticeKind};
 use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, ModelError, Outgoing};
 use super::{Source, morning, why};
 use crate::proposal::{self, ObservationId, Proposal, Reason};
@@ -744,6 +744,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             .await;
         if let Some(Dealt::Queued { id, reference }) = dealt {
             let notice = Notice {
+                kind: NoticeKind::Partner,
                 id: Some(id),
                 reference,
             };

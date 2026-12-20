@@ -7,7 +7,7 @@
 //! bot with an event log, which can keep that promise, shows them.
 
 use super::health::HealthDm;
-use super::outbox::Notice;
+use super::outbox::{Notice, NoticeKind};
 use super::text::{Text, pending_line, with_why};
 use super::{Bot, Discord, Model, ModelError, Outgoing, later, why};
 use super::{awaited, needs_reply};
@@ -310,16 +310,17 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 Some(id) => later::with_buttons(q.body, id),
                 None => Outgoing::composed(q.body),
             };
-            // A gate closed since the check refuses it; its row stays `queued` and is sent at the
-            // next start.
-            self.inner.outbox.enqueue_notice(
+            // A gate closed since the check refuses it; its row is then dropped.
+            self.enqueue_or_drop(
                 channel,
                 msg,
                 Notice {
+                    kind: NoticeKind::PendingList,
                     id: q.id,
                     reference: q.reference,
                 },
-            );
+            )
+            .await;
         }
         // A read that recorded `gone` may have left a sent DM with nothing for its buttons.
         self.take_off_gone_buttons().await;
@@ -400,6 +401,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let mut n = 0;
         for q in queued {
             let notice = Notice {
+                // A refusal of a draft is replayed here too: it is `queued` and no loop owns it.
+                kind: NoticeKind::PendingList,
                 id: Some(q.id),
                 reference: store::notice_ref(q.created_at),
             };
@@ -409,7 +412,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             } else {
                 Outgoing::composed(q.body)
             };
-            if !self.inner.outbox.enqueue_notice(channel, msg, notice) {
+            if !self.enqueue_or_drop(channel, msg, notice).await {
                 break;
             }
             n += 1;
@@ -496,6 +499,32 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 None
             }
         }
+    }
+
+    /// Hands a queued notice to the outbox. One the closed gate refuses was cancelled by a stop
+    /// that came after its row was written: its row is marked `dropped` at once, never left
+    /// `queued` for a restart or a resume to send (kureha#166). Returns whether it was queued.
+    pub(super) async fn enqueue_or_drop(
+        &self,
+        channel: u64,
+        msg: Outgoing,
+        notice: Notice,
+    ) -> bool {
+        let (id, reference) = (notice.id, notice.reference.clone());
+        if self.inner.outbox.enqueue_notice(channel, msg, notice) {
+            return true;
+        }
+        if let (Some(id), Some(events)) = (id, self.inner.events.clone()) {
+            let dropped =
+                tokio::task::spawn_blocking(move || events.notices_dropped(&[(id, reference)]))
+                    .await;
+            if !matches!(dropped, Ok(Ok(()))) {
+                self.inner
+                    .log
+                    .line("could not mark a notice the closed gate refused dropped");
+            }
+        }
+        false
     }
 
     /// The model's checked "why now" per entry, from one model call. Empty when the call fails,

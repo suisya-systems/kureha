@@ -37,7 +37,9 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
     } else {
         Vec::new()
     };
-    let (cancelled, notices) = inner.outbox.cancel_all_notices();
+    // The notices being sent now are noted with the cancel, under the queue's lock, and kept
+    // through the sweep below, whatever Discord answers meanwhile.
+    let (cancelled, notices, sending) = inner.outbox.cancel_noting_in_flight();
     for work in inner.work.lock().unwrap().drain(..) {
         work.abort();
     }
@@ -87,10 +89,31 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
         }
     }
 
+    // Then every notice row still `queued` that the outbox never held (kureha#166): neither a
+    // restart nor a resume sends it. A row that is queued after this, while the gate is closed,
+    // is dropped by the one that wrote it, as the outbox refused it.
+    let marked = n_notices - unsaved;
+    let mut swept = 0;
+    if let Some(events) = inner.events.clone() {
+        match tokio::task::spawn_blocking(move || events.queued_notices_dropped(&sending)).await {
+            Ok(Ok(n)) => {
+                swept = n;
+                // The ones the first write could not mark are dropped now, and counted here.
+                unsaved = 0;
+            }
+            Ok(Err(e)) => inner
+                .log
+                .line(&format!("could not drop the queued notices: {e}")),
+            Err(e) => inner
+                .log
+                .line(&format!("could not drop the queued notices: {e}")),
+        }
+    }
+
     // What this stop dropped, for the resume reply.
     let dropped = Dropped {
         sends: cancelled as u64,
-        notices: (n_notices - unsaved) as u64,
+        notices: (marked + swept) as u64,
         calls: stopped.asked as u64,
     };
     // Counts that cannot be written to the gate row are kept in memory, where a resume in this

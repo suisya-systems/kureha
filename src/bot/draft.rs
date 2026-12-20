@@ -545,6 +545,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             channel,
             super::Outgoing::composed(text),
             super::outbox::Notice {
+                kind: super::NoticeKind::DraftRefusal,
                 id: Some(notice),
                 reference: reference.clone(),
             },

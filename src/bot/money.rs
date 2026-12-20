@@ -339,14 +339,18 @@ impl<D: super::Discord, M: Model> super::Bot<D, M> {
                         {
                             for q in fresh {
                                 let notice = super::outbox::Notice {
+                                    kind: super::NoticeKind::MoneyCap,
                                     id: Some(q.id),
                                     reference: store::notice_ref(q.created_at),
                                 };
-                                if !self.inner.outbox.enqueue_notice(
-                                    channel,
-                                    super::Outgoing::composed(q.body),
-                                    notice,
-                                ) {
+                                if !self
+                                    .enqueue_or_drop(
+                                        channel,
+                                        super::Outgoing::composed(q.body),
+                                        notice,
+                                    )
+                                    .await
+                                {
                                     break;
                                 }
                                 handed.insert(q.id);
