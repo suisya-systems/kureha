@@ -178,6 +178,23 @@ pub fn live(conn: &Connection, id: i64) -> Result<bool, Error> {
         && cur.source_version == version)
 }
 
+/// Deletes the approvals of the drafts `draft_ids` of `account`; returns how many. Called by
+/// `forget` (kureha#96) alone, inside its transaction, for the drafts of a forgotten source row.
+pub fn delete_for_drafts(
+    tx: &Transaction,
+    account: i64,
+    draft_ids: &[i64],
+) -> Result<usize, Error> {
+    let mut n = 0;
+    for id in draft_ids {
+        n += tx.execute(
+            "DELETE FROM approval WHERE account = ?1 AND draft_id = ?2",
+            params![account, id],
+        )?;
+    }
+    Ok(n)
+}
+
 /// Writes `revoked_at` on every approval that no longer holds; returns how many.
 pub fn void_stale(conn: &Connection, now: Timestamp) -> Result<usize, Error> {
     let ids: Vec<i64> = conn

@@ -251,6 +251,27 @@
   only reader for a prompt and reads confirmed rows alone. Nothing calls it yet: a later Issue
   that puts the section into a prompt must use it.
 
+## Forgetting a source row
+
+- `kureha forget --source <source> --ref <ref>` (`src/forget.rs`) deletes every version of that
+  `source_observation` row of the one account, and what was derived from it (the matters that name
+  it, their drafts and approvals, their track-record rows), and keeps one `deleted` row per
+  version (so the connector does not read it in again), all in one transaction: a failure
+  deletes nothing and the answer says so. `handover` rows stay, and the answer lists them (which
+  provider, which model, when, how many rows) and says kureha cannot delete what a provider
+  already received. `send` rows (no mail content) stay. `forget --before` (utterances) is unchanged.
+  The handover rows are written by `bot::draft::hand_over`; any later code that sends rows to a
+  model must write one per row the same way, or forget cannot list it.
+- The content a draft was shown and approved against (`approval_shown`) is deleted too, through
+  `approval::forget_shown` and `approval::delete_for_drafts` (only the approval module writes
+  those tables); the `event` log is never changed, its approval events hold ids only.
+- `matter`, `draft` and `approval` have AUTOINCREMENT ids (the migration after #149's, rebuilt
+  by `store::add_autoincrement`), because a send names its approval and the draft events name
+  `matter@<id>`: an id of a forgotten row is never given to a later row.
+- Known limits: a backup made before the forget still holds the row (the answer says so); a `notice` row already queued or sent can hold the mail's subject (a refused-draft DM, the
+  morning list, an awaited line) and is not scrubbed; a DM already sent stays in the chat. The
+  usage line of `kureha` does not name `forget --source`.
+
 ## Every row carries its account
 
 - Every table of the database has an `account` column (`tests/schema.rs` holds it). The tables

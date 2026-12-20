@@ -348,8 +348,8 @@ fn the_migration_adds_the_table_and_keeps_the_guard() {
     {
         let c = Connection::open(&path).unwrap();
         c.execute_batch("DROP TABLE approval_shown;").unwrap();
-        c.pragma_update(None, "user_version", store::SCHEMA_VERSION - 1)
-            .unwrap();
+        // The version before the kureha#149 migration (the 13th), whatever is appended after it.
+        c.pragma_update(None, "user_version", 12).unwrap();
         store::append(&c, now(), "start", "bot", "").unwrap();
     }
     let c = store::open(&path).unwrap();
