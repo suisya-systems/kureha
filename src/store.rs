@@ -1138,21 +1138,23 @@ impl EventLog {
         sources: &[i64],
         body: &str,
     ) -> Result<Morning, Error> {
-        self.queue_morning_with_awaited(slot, now, cap, sources, 0, body)
+        self.queue_morning_with_awaited(slot, now, cap, sources, MailLines::default(), body)
     }
 
-    /// As [`EventLog::queue_morning`], where `awaited` threads awaiting a reply (kureha#101) are
-    /// part of `body` too: the list is empty only with no `sources` and none awaited. The
-    /// notice names the present observation of each of `sources` only.
+    /// As [`EventLog::queue_morning`], where the mail lines (threads awaiting a reply, kureha#101,
+    /// and mail that needs a reply, kureha#139) are part of `body` too: the list is empty only
+    /// with no `sources` and no mail line. The notice names the present observation of each of
+    /// `sources` only.
     pub fn queue_morning_with_awaited(
         &self,
         slot: &str,
         now: Timestamp,
         cap: DayCap,
         sources: &[i64],
-        awaited: usize,
+        mail: MailLines,
         body: &str,
     ) -> Result<Morning, Error> {
+        let MailLines { awaited, replies } = mail;
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn.transaction()?;
         let done: i64 = tx.query_row(
@@ -1164,7 +1166,7 @@ impl EventLog {
             return Ok(Morning::Done);
         }
         let reference = format!("morning-list@{slot}");
-        if sources.is_empty() && awaited == 0 {
+        if sources.is_empty() && awaited == 0 && replies == 0 {
             tx.execute("INSERT INTO list_slot (slot) VALUES (?1)", params![slot])?;
             tx.commit()?;
             return Ok(Morning::Empty);
@@ -1203,7 +1205,12 @@ impl EventLog {
             now,
             kind::NOTICE_QUEUED,
             &reference,
-            &if awaited == 0 {
+            &if replies > 0 {
+                format!(
+                    "morning list of {} entries and {awaited} awaited and {replies} needing a reply",
+                    sources.len()
+                )
+            } else if awaited == 0 {
                 format!("morning list of {} entries", sources.len())
             } else {
                 format!(
@@ -1258,6 +1265,14 @@ impl EventLog {
             .collect::<Result<_, _>>()?;
         Ok(rows)
     }
+}
+
+/// How many mail lines a morning list carries: threads awaiting a reply (kureha#101) and open
+/// matters of mail that needs a reply (kureha#139).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MailLines {
+    pub awaited: usize,
+    pub replies: usize,
 }
 
 /// The day's cap of non-urgent notices: the day is `from` to `to` (the person's local day), and

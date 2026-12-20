@@ -11,8 +11,8 @@
 
 use super::notify::{AwaitedPart, Source, morning_message};
 use super::outbox::Notice;
-use super::{Bot, Discord, Model, awaited, later};
-use crate::store::{DayCap, Morning};
+use super::{Bot, Discord, Model, awaited, later, needs_reply};
+use crate::store::{DayCap, MailLines, Morning};
 use crate::{Error, screen};
 use jiff::Timestamp;
 use jiff::civil::Time;
@@ -132,6 +132,27 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 Vec::new()
             }
         };
+        // kureha#139: the open needs-reply matters, after closing those the person answered.
+        let self_addrs = self.inner.awaited.lock().unwrap().self_addrs.clone();
+        let ev = events.clone();
+        let open = tokio::task::spawn_blocking(move || {
+            ev.with_conn(|conn| {
+                needs_reply::close_answered(conn, 1, &self_addrs, now)?;
+                needs_reply::open_matters(conn, 1)
+            })
+        })
+        .await;
+        let replies = match open {
+            Ok(Ok(replies)) => replies,
+            Ok(Err(e)) => {
+                self.log_morning("read the mail that needs a reply", &e.to_string());
+                Vec::new()
+            }
+            Err(e) => {
+                self.log_morning("read the mail that needs a reply", &e.to_string());
+                Vec::new()
+            }
+        };
         let src = source.clone();
         let read = tokio::task::spawn_blocking(move || src.read())
             .await
@@ -140,8 +161,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
             .and_then(|text| screen::read(&text));
         let view = match read {
             Ok(view) => Some(view),
-            // Awaited replies are still listed (alone); with none, the slot stays open.
-            Err(e) if !list.is_empty() => {
+            // The mail sections are still listed (alone); with neither, the slot stays open.
+            Err(e) if !list.is_empty() || !replies.is_empty() => {
                 self.log_morning("read makiba", &e.to_string());
                 None
             }
@@ -176,6 +197,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             list: &list,
             days,
             zone,
+            replies: &replies,
         };
         let listed = morning_message(view.as_ref(), &left_out, &marks, &part);
         // The DM is opened before anything is written: when it cannot be, the slot stays open.
@@ -189,9 +211,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let (body, ids) = listed.unwrap_or_default();
         let ev = events.clone();
         let s = slot.to_string();
-        let awaited_n = list.len();
+        let mail = MailLines {
+            awaited: list.len(),
+            replies: replies.len(),
+        };
         let queued = tokio::task::spawn_blocking(move || {
-            ev.queue_morning_with_awaited(&s, now, cap, &ids, awaited_n, &body)
+            ev.queue_morning_with_awaited(&s, now, cap, &ids, mail, &body)
         })
         .await
         .map_err(|e| e.to_string())

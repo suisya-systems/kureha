@@ -74,6 +74,33 @@
   one DM names the error (which names `KUREHA_MAIL_DIR`), and one more says it reads again. It
   goes through the same `health.rs` marks as makiba, under the source name `mail`.
 
+## Mail that needs a reply
+
+- After each timer read of the mail folder, while the gate is open, `Bot::mail_loop` runs one pass
+  of `needs_reply::judge_new_mail` (`src/bot/needs_reply.rs`, kureha#139). The messages that take
+  part are the latest version of each mail message whose `detail` has `thread`, `from` and a valid
+  `date`, ordered by (`date`, the person's message below anyone else's, row id).
+- First, an open `needs_reply` matter whose thread has a later message from `KUREHA_MAIL_SELF` is
+  set `done` (`needs_reply_closed` event); the morning list does the same before it lists.
+- Then the program picks at most 5 threads whose newest message is from someone else, with a kept
+  body, not in `deleted`, at most 7 days old, with no open `needs_reply` matter and no
+  `needs_reply_judged` event for that newest row (`mail-row@<id>`); threads never tried come
+  first. With `KUREHA_MAIL_SELF` empty nothing is picked.
+- Handed to the model per thread: the newest 5 messages with a kept body, each only as `n`,
+  `from_person`, `date` and the text after its header block (at most 4000 characters). Bodies are
+  not decoded: an undecoded body is handed as it is until the follow-up Issue lands. Each handed row
+  gets a `handover` row (`provider` `model-command`, `model` `KUREHA_MODEL_NAME`) in the same
+  transaction that reads it, before the call. The call goes through `Inner::ask_model`, so through
+  the gate, the day's call cap and `money::Priced`.
+- The answer is read as `{"needs_reply": bool}` and nothing else; another answer is refused whole
+  (`outcome=unreadable`, not asked again). A failed call writes `needs_reply_failed` and ends the
+  pass. On `true`, after checking again that the row is still the thread's newest with a kept body
+  and that no open matter is there, one `matter` (`kind` `needs_reply`, `written_by` `ai`,
+  `summary` the row's subject) names the row. Nothing is sent.
+- The morning list shows the open ones before the awaited section: `返信が必要なメール {n}件（…）`
+  and one line `・{subject} ({from}) — {M月D日}に受信` each, from the record only. A list with only
+  these lines goes out, also when makiba cannot be read.
+
 ## Putting an entry off
 
 - A pending DM of a bot with an event log carries two buttons, "1時間後" and "明日9:00"
