@@ -315,6 +315,16 @@ fn approve(
         now,
     )?;
     store::append(tx, now, BOUND, &id.to_string(), &shown_detail(row))?;
+    // The track record of the kind: the amount the person edited, written by this act alone.
+    super::track::record(
+        tx,
+        seen.draft_id,
+        &cur.body,
+        &body,
+        &cur.recipients,
+        by_name,
+        now,
+    )?;
     Ok(Outcome::Approved)
 }
 
