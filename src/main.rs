@@ -32,7 +32,7 @@
 //! as awaited), `KUREHA_BODY_DAYS` (default 30: days after which a mail body is emptied), `KUREHA_PERSON_ID`,
 //! `KUREHA_MODEL` (a JSON array) and the token file
 //! (`KUREHA_DISCORD_TOKEN_FILE`, else `$XDG_CONFIG_HOME/kureha/discord-token`, which must be
-//! readable by its owner alone).
+//! readable by its owner alone). The executor that writes a draft for a matter (`bot::draft`) is not called by the bot yet.
 
 use jiff::Timestamp;
 use kureha::bot::{self, Bot, ChildModel, StderrLog};

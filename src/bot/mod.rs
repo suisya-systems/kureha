@@ -12,6 +12,7 @@ mod cap;
 pub mod config;
 pub mod connector;
 pub mod discord;
+pub mod draft;
 mod event;
 pub mod expire;
 mod filter;
