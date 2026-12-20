@@ -150,6 +150,7 @@ fn run_week(args: &[String]) -> Result<(), Error> {
     } else {
         kureha::week::render(&week)
     };
+    let text = kureha::bot::track::append(&conn, &week, json, text)?;
     std::io::Write::write_all(&mut std::io::stdout().lock(), text.as_bytes())?;
     Ok(())
 }

@@ -44,6 +44,7 @@ pub mod slots;
 mod stalled;
 mod stop;
 pub mod text;
+pub mod track;
 pub mod why;
 
 pub use event::{Button, Incoming, InteractionRef, Outgoing};
