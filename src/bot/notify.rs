@@ -360,7 +360,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
 
     /// A read of `source` failed: once it has failed since its last good read for longer than the
     /// limit, the person gets one DM with the error. No DM per failed read.
-    async fn source_failed(&self, source: &str, error: &Error) {
+    pub(super) async fn source_failed(&self, source: &str, error: &Error) {
         let (due, limit) = {
             let mut health = self.inner.health.lock().unwrap();
             (
@@ -374,9 +374,13 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let Some(channel) = self.dm_channel().await else {
             return;
         };
-        let text = Text::SourceUnreadable {
-            minutes: limit.as_secs().div_ceil(60),
-            error: excerpt(&error.to_string()),
+        let minutes = limit.as_secs().div_ceil(60);
+        let error = excerpt(&error.to_string());
+        // The mail folder's warning names its setting (the error text does), not makiba.
+        let text = if source == super::mail::SOURCE {
+            Text::MailUnreadable { minutes, error }
+        } else {
+            Text::SourceUnreadable { minutes, error }
         };
         let dm = HealthDm {
             source: source.to_string(),
@@ -390,7 +394,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
 
     /// `source` was read: when the person was told it is unreadable, one DM says how many entries
     /// are pending now.
-    async fn source_read(&self, source: &str, pending: usize) {
+    pub(super) async fn source_read(&self, source: &str, pending: usize) {
         let back = self
             .inner
             .health
@@ -403,7 +407,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let Some(channel) = self.dm_channel().await else {
             return;
         };
-        let text = Text::SourceRecovered { pending };
+        let text = if source == super::mail::SOURCE {
+            Text::MailRecovered
+        } else {
+            Text::SourceRecovered { pending }
+        };
         let dm = HealthDm {
             source: source.to_string(),
             warning: false,

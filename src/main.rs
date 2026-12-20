@@ -26,7 +26,8 @@
 //! The bot reads `KUREHA_DAILY_CAP` (model calls a day, default 200),
 //! `KUREHA_UNREADABLE_MINUTES` (how long makiba may stay unreadable before the person is told,
 //! default 10), `KUREHA_TIME_ZONE` (the IANA zone a put-off to "tomorrow 9:00" is read in;
-//! unset, the system's), `KUREHA_MAIL_DIR` (the Maildir folder the mail connector reads at each morning-list time),
+//! unset, the system's), `KUREHA_MAIL_DIR` (the Maildir folder the mail connector reads on a timer and at each morning-list time),
+//! `KUREHA_MAIL_MINUTES` (minutes between reads of it, default 5),
 //! `KUREHA_MAIL_SELF` (the person's own addresses, separated by commas; with none, no reply is
 //! awaited), `KUREHA_AWAITED_DAYS` (default 3: days without an answer before a thread is listed
 //! as awaited), `KUREHA_BODY_DAYS` (default 30: days after which a mail body is emptied), `KUREHA_PERSON_ID`,
@@ -205,6 +206,7 @@ fn run_bot() -> Result<(), Error> {
     let list_times = bot::config::list_times()?;
     let non_urgent_cap = bot::config::non_urgent_cap()?;
     let awaited = bot::awaited::Settings::from_env()?;
+    let mail_interval = bot::config::mail_interval()?;
     let db = db_path()?;
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir)?;
@@ -241,6 +243,9 @@ fn run_bot() -> Result<(), Error> {
         bot.set_list_times(list_times);
         bot.set_non_urgent_cap(non_urgent_cap);
         bot.set_awaited(awaited);
+        bot.set_mail_interval(mail_interval);
+        let mailer = bot.clone();
+        let mail = tokio::spawn(async move { mailer.mail_loop().await });
         tokio::spawn(bot::page::run(bot.clone(), db.clone()));
         let promiser = bot.clone();
         let promises = tokio::spawn(async move { promiser.promise_loop().await });
@@ -272,6 +277,7 @@ fn run_bot() -> Result<(), Error> {
         announce.abort();
         promises.abort();
         morning.abort();
+        mail.abort();
         notices.abort();
         money.abort();
         backup.abort();

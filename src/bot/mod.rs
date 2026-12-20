@@ -180,6 +180,10 @@ struct Inner<D, M> {
     non_urgent_cap: Mutex<u32>,
     /// The mail folder, the person's addresses and the days of the awaited replies (kureha#101).
     awaited: Mutex<awaited::Settings>,
+    /// When the mail folder was last read and whether a timer reads it (see `awaited.rs`).
+    mail_read: Mutex<awaited::MailRead>,
+    /// Held across a read of the mail folder, so the timer and the morning list never overlap.
+    mail_gate: tokio::sync::Mutex<()>,
 }
 
 impl<D, M> Inner<D, M> {
@@ -338,6 +342,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 list_times: Mutex::new(morning::default_list_times()),
                 non_urgent_cap: Mutex::new(morning::DEFAULT_NON_URGENT_CAP),
                 awaited: Mutex::new(awaited::Settings::default()),
+                mail_read: Mutex::new(awaited::MailRead::default()),
+                mail_gate: tokio::sync::Mutex::new(()),
             }),
         }
     }

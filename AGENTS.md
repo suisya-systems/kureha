@@ -65,6 +65,15 @@
   child's process group is killed and reaped, and the read fails like any other failed read, so
   a hung makiba is counted as unreadable; a late answer is never used.
 
+## When the mail folder cannot be read
+
+- With `KUREHA_MAIL_DIR` set, `kureha bot` reads the Maildir folder every `KUREHA_MAIL_MINUTES`
+  (default 5) through `Bot::mail_loop`; unset, it reads nothing. The morning list's read of the
+  folder (`read_mail_for_list`) is skipped when that timer read within its interval.
+- A failed read is a log line; once the folder has been unreadable for `KUREHA_UNREADABLE_MINUTES`
+  one DM names the error (which names `KUREHA_MAIL_DIR`), and one more says it reads again. It
+  goes through the same `health.rs` marks as makiba, under the source name `mail`.
+
 ## Putting an entry off
 
 - A pending DM of a bot with an event log carries two buttons, "1時間後" and "明日9:00"
