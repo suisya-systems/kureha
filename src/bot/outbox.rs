@@ -402,7 +402,15 @@ impl Outbox {
     /// Empties the queue; returns how many waiting sends it dropped, and the notices among them
     /// that have a row, as (id, event reference).
     pub(super) fn cancel_all_notices(&self) -> (usize, Vec<(i64, String)>) {
+        let (n, notices, _) = self.cancel_noting_in_flight();
+        (n, notices)
+    }
+
+    /// As [`Outbox::cancel_all_notices`], and the rows of the notices being sent, sampled under
+    /// the queue's lock, which `pop` holds from its gate check to noting its row: none is missed.
+    pub(super) fn cancel_noting_in_flight(&self) -> (usize, Vec<(i64, String)>, Vec<i64>) {
         let mut queue = self.queue.lock().unwrap();
+        let sending = self.in_flight();
         let n = queue.len();
         let mut notes = self.notes.lock().unwrap();
         let mut notices = Vec::new();
@@ -423,7 +431,7 @@ impl Outbox {
                 notices.push((id, reference));
             }
         }
-        (n, notices)
+        (n, notices, sending)
     }
 
     /// How many sends are waiting.

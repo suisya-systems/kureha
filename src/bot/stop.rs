@@ -37,10 +37,9 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
     } else {
         Vec::new()
     };
-    // The gate is closed, so no send starts from here: the notices being sent now are noted
-    // before the cancel and kept through the sweep below, whatever Discord answers meanwhile.
-    let sending = inner.outbox.in_flight();
-    let (cancelled, notices) = inner.outbox.cancel_all_notices();
+    // The notices being sent now are noted with the cancel, under the queue's lock, and kept
+    // through the sweep below, whatever Discord answers meanwhile.
+    let (cancelled, notices, sending) = inner.outbox.cancel_noting_in_flight();
     for work in inner.work.lock().unwrap().drain(..) {
         work.abort();
     }
