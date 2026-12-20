@@ -226,16 +226,18 @@ pub fn respond_session(
         },
         Err(_) => Response::refused(500, NO_RECORD),
     };
-    if session_cookie(request).is_some_and(|s| tokens.in_session(s, now)) {
-        return (page(read_page(db, now, zone)), None);
-    }
     let token = target
         .split_once('?')
         .map(|(_, q)| q)
         .into_iter()
         .flat_map(|q| q.split('&'))
         .find_map(|kv| kv.strip_prefix("t="));
+    // An unspent token is handled first, also in a session: opening it spends it. A used token
+    // (a reload) falls back to the session.
     let Some(token) = token.filter(|t| tokens.holds(t)) else {
+        if session_cookie(request).is_some_and(|s| tokens.in_session(s, now)) {
+            return (page(read_page(db, now, zone)), None);
+        }
         return refused(403, REFUSED);
     };
     let body = read_page(db, now, zone);
