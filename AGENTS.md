@@ -160,6 +160,18 @@
   only reader for a prompt and reads confirmed rows alone. Nothing calls it yet: a later Issue
   that puts the section into a prompt must use it.
 
+## Forgetting a source row
+
+- `kureha forget --source <source> --ref <ref>` (`src/forget.rs`) deletes every version of that
+  `source_observation` row of the one account, and what was derived from it (the matters that name
+  it, their drafts and approvals, their track-record rows), and keeps one `deleted` row per
+  version (so the connector does not read it in again), all in one transaction: a failure
+  deletes nothing and the answer says so. `handover` rows stay, and the answer lists them (which
+  provider, which model, when, how many rows) and says kureha cannot delete what a provider
+  already received. `send` rows (no mail content) stay. `forget --before` (utterances) is unchanged.
+  The handover rows are written by `bot::draft::hand_over`; any later code that sends rows to a
+  model must write one per row the same way, or forget cannot list it.
+
 ## Every row carries its account
 
 - Every table of the database has an `account` column (`tests/schema.rs` holds it). The tables

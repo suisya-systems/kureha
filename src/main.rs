@@ -57,6 +57,9 @@ fn main() -> ExitCode {
         [a] if a == "sends" => db_path().and_then(|db| bot::sender::print_sends(&db)),
         [a] if a == "ready" => db_path().and_then(|p| bot::readiness::run(&p, Timestamp::now())),
         [a, flag, t] if a == "forget" && flag == "--before" => run_forget(t),
+        [a, f1, s, f2, r] if a == "forget" && f1 == "--source" && f2 == "--ref" => {
+            db_path().and_then(|p| bot::forget::run(&p, s, r))
+        }
         [a, b] if a == "schema" && b == "proposal" => print_proposal_schema(),
         [a, b] if a == "service" && b == "install" => service_install(),
         [a, b] if a == "service" && b == "uninstall" => service_uninstall(),

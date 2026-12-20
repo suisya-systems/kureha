@@ -1,0 +1,200 @@
+//! "Forget" a source row (kureha#96).
+//!
+//! [`forget`] deletes every version of one source row (`source`, `source_ref`) of an account, and
+//! what was derived from it in the record: the matters that name it, their drafts and approvals,
+//! and the track-record rows of those drafts. It keeps one `deleted` row per source row, which
+//! also stops the connector from reading the same version in again. It leaves the `handover`
+//! rows alone: they are what the answer is made from. The whole of it is one transaction, so a
+//! failure part way deletes nothing.
+//!
+//! kureha cannot delete what a model provider already received; the answer says which provider
+//! was handed the row, and when, and that this part stays. The sends (numbered, holding no
+//! content of the mail) are left as they are. Its texts are here, in the person's language
+//! (Japanese).
+
+use crate::Error;
+use jiff::Timestamp;
+use rusqlite::{Connection, params};
+use std::path::Path;
+
+/// The one account there is (`account` table).
+const ACCOUNT: i64 = 1;
+
+/// One handover of the forgotten rows: one provider, one time, so many rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Handed {
+    pub at: String,
+    pub provider: String,
+    pub model: Option<String>,
+    pub rows: usize,
+}
+
+/// What a forget did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Forgotten {
+    pub source: String,
+    pub source_ref: String,
+    /// The versions of the source row that were deleted.
+    pub rows: usize,
+    /// The derived rows that were deleted with them (matters, drafts, approvals, track record).
+    pub derived: usize,
+    /// Every handover of the deleted rows to a model provider, oldest first.
+    pub handovers: Vec<Handed>,
+}
+
+/// Why nothing was forgotten.
+#[derive(Debug)]
+pub enum Refused {
+    /// There is no such source row.
+    NotFound,
+    /// The record failed; everything is as it was.
+    Store(Error),
+}
+
+impl From<rusqlite::Error> for Refused {
+    fn from(e: rusqlite::Error) -> Self {
+        Refused::Store(e.into())
+    }
+}
+
+/// Forgets the source row `source`/`source_ref` of `account`, all in one transaction.
+pub fn forget(
+    conn: &mut Connection,
+    account: i64,
+    source: &str,
+    source_ref: &str,
+    now: Timestamp,
+) -> Result<Forgotten, Refused> {
+    let tx = conn.transaction()?;
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, version FROM source_observation
+             WHERE account = ?1 AND source = ?2 AND source_ref = ?3 ORDER BY id",
+        )?;
+        stmt.query_map(params![account, source, source_ref], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<Result<_, _>>()?
+    };
+    if rows.is_empty() {
+        return Err(Refused::NotFound);
+    }
+    // Integer ids from the record itself, so they are safe to put in the statements.
+    let ids = rows
+        .iter()
+        .map(|(id, _)| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let handovers: Vec<Handed> = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT at, provider, model, count(*) FROM handover
+             WHERE account = ?1 AND source_table = 'source_observation' AND source_id IN ({ids})
+             GROUP BY at, provider, model ORDER BY at, provider"
+        ))?;
+        stmt.query_map(params![account], |r| {
+            Ok(Handed {
+                at: r.get(0)?,
+                provider: r.get(1)?,
+                model: r.get(2)?,
+                rows: r.get::<_, i64>(3)? as usize,
+            })
+        })?
+        .collect::<Result<_, _>>()?
+    };
+
+    // What was derived from the rows, the last-made kind first.
+    let matters =
+        format!("SELECT id FROM matter WHERE account = ?1 AND source_observation_id IN ({ids})");
+    let drafts = format!("SELECT id FROM draft WHERE account = ?1 AND matter_id IN ({matters})");
+    let mut derived = 0;
+    for sql in [
+        format!("DELETE FROM track_record WHERE account = ?1 AND draft_id IN ({drafts})"),
+        format!("DELETE FROM approval WHERE account = ?1 AND draft_id IN ({drafts})"),
+        format!("DELETE FROM draft WHERE account = ?1 AND matter_id IN ({matters})"),
+        format!("DELETE FROM matter WHERE account = ?1 AND source_observation_id IN ({ids})"),
+    ] {
+        derived += tx.execute(&sql, params![account])?;
+    }
+
+    for (id, version) in &rows {
+        tx.execute(
+            "INSERT INTO deleted (account, at, source_table, source_id, forget_ref, source,
+                                  source_ref, version)
+             VALUES (?1, ?2, 'source_observation', ?3, ?4, ?5, ?6, ?7)",
+            params![
+                account,
+                now.to_string(),
+                id,
+                format!("forget@{now}"),
+                source,
+                source_ref,
+                version
+            ],
+        )?;
+    }
+    tx.execute(
+        &format!("DELETE FROM source_observation WHERE account = ?1 AND id IN ({ids})"),
+        params![account],
+    )?;
+    tx.commit()?;
+    Ok(Forgotten {
+        source: source.to_string(),
+        source_ref: source_ref.to_string(),
+        rows: rows.len(),
+        derived,
+        handovers,
+    })
+}
+
+/// The answer to a forget that was done, for the person.
+pub fn words(f: &Forgotten) -> String {
+    let mut text = format!(
+        "「{}」を削除しました（{} 件、関連する記録 {} 件を含む）。「削除済み」の記録だけが残ります。\n",
+        f.source_ref, f.rows, f.derived
+    );
+    if f.handovers.is_empty() {
+        text.push_str("この内容は、モデル提供元には渡していません。");
+    } else {
+        text.push_str(
+            "次のモデル提供元には、すでに渡してあります。渡した分は kureha からは削除できません：\n",
+        );
+        for h in &f.handovers {
+            let model = h
+                .model
+                .as_deref()
+                .map(|m| format!("（{m}）"))
+                .unwrap_or_default();
+            text.push_str(&format!(
+                "- {}{model}、{}、{} 件\n",
+                h.provider, h.at, h.rows
+            ));
+        }
+    }
+    text
+}
+
+/// The answer to a forget that did nothing, for the person.
+pub fn refused_words(r: &Refused) -> String {
+    match r {
+        Refused::NotFound => "その記録は見つかりませんでした。何も削除していません。".to_string(),
+        Refused::Store(_) => {
+            "削除の途中で失敗したため、何も削除していません。もう一度お試しください。".to_string()
+        }
+    }
+}
+
+/// `kureha forget --source <source> --ref <ref>`: forgets the row and prints the answer.
+pub fn run(db: &Path, source: &str, source_ref: &str) -> Result<(), Error> {
+    let mut conn = crate::store::open(db)?;
+    match forget(&mut conn, ACCOUNT, source, source_ref, Timestamp::now()) {
+        Ok(f) => println!("{}", words(&f)),
+        Err(r) => {
+            println!("{}", refused_words(&r));
+            if let Refused::Store(e) = r {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
