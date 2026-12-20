@@ -421,7 +421,7 @@ fn maildir(name: &str, messages: &[Mail]) -> PathBuf {
             .map(|r| format!("In-Reply-To: <{r}>\nReferences: <{r}>\n"))
             .unwrap_or_default();
         let text = format!(
-            "Message-ID: <{id}>\n{refs}From: {from}\nTo: x@example.com\nDate: {date}\nSubject: s\n\nbody\n"
+            "Message-ID: <{id}>\n{refs}From: {from}\nTo: x@example.com\nDate: {date}\nSubject: {id}\n\nbody\n"
         );
         std::fs::write(d.join("new").join(id), text).unwrap();
     }
