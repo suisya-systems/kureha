@@ -4,9 +4,10 @@
 //! A draft is shown to the person by DM ([`offer`]): the subject, the recipients and the body in
 //! one fenced block (where Discord draws no link, mention or other markup), with a button
 //! "このまま承認" and a button "画面で直して承認". What the DM showed is written first as an
-//! `approval_offered` event; the approve button names the draft and that event, and its press
-//! approves only when the draft's body, recipients and source version are still, byte for byte,
-//! the ones the event recorded. A DM that cannot show the body faithfully (too long, or a fence
+//! `approval_shown` row (kind `offered`) and an `approval_offered` event naming that row by id;
+//! the approve button names the draft and that event, and its press approves only when the
+//! draft's body, recipients and source version are still, byte for byte, the ones the row
+//! recorded. A row deleted since (forget, [`forget_shown`]) approves nothing (kureha#149). A DM that cannot show the body faithfully (too long, or a fence
 //! inside it) carries no approve button. The page button answers each press with a fresh
 //! one-time link to the approval page, where the person approves the draft as drawn, or edits
 //! the body and approves the edited text ([`respond`]).
@@ -16,9 +17,13 @@
 //! the page from the loopback carrying the one-time nonce of a form the page drew. No model
 //! output reaches either. An approval holds ([`live`]) while it is the newest of its draft, the
 //! draft is the newest of its open matter, its body is still the one the approval was given
-//! against (an `approval_bound` event), and the recipients and source version are still the
+//! against (an `approval_shown` row of kind `bound`, which an `approval_bound` event names), and
+//! the recipients and source version are still the
 //! draft's and the newest version of the source row; [`void_stale`] writes `revoked_at` on the
 //! ones that no longer hold, at start and inside every approval act. Nothing is sent here.
+//!
+//! The event log is append-only and keeps no draft content: the two approval events hold only
+//! `{"shown": <row id>}`. The `approval_shown` rows are written and deleted here and nowhere else.
 //!
 //! The texts shown to the person are this module's own, in the person's language (Japanese).
 
@@ -38,10 +43,12 @@ use tokio::task::JoinHandle;
 /// The one account there is (`account` table).
 const ACCOUNT: i64 = 1;
 
-/// The event that records what a DM showed, which its approve button names.
+/// The event that names the `approval_shown` row of what a DM showed (`ref` = draft id), which
+/// its approve button names.
 pub const OFFERED: &str = "approval_offered";
 
-/// The event that records the draft body an approval was given against (`ref` = approval id).
+/// The event that names the `approval_shown` row of the draft an approval was given against
+/// (`ref` = approval id).
 pub const BOUND: &str = "approval_bound";
 
 /// The largest request the page reads, head and body; a longer one is refused whole.
@@ -163,7 +170,7 @@ pub fn live(conn: &Connection, id: i64) -> Result<bool, Error> {
         return Ok(false);
     };
     // An approval with no record of the draft body it was given against does not hold.
-    let same_body = bound_draft_body(conn, id)?.is_some_and(|b| b == cur.body);
+    let same_body = bound_draft_body(conn, id, draft_id)?.is_some_and(|b| b == cur.body);
     Ok(cur.open_and_newest
         && cur.current_version()
         && same_body
@@ -295,16 +302,100 @@ fn approve(
             at
         ],
     )?;
-    // The draft body the approval was given against (for an edit, not the approved body): a
-    // later change of the draft's body voids the approval (`live`).
+    // The draft the approval was given against (for an edit, not the approved body): a later
+    // change of the draft's body voids the approval (`live`). The event names the row only.
     let id = tx.last_insert_rowid();
-    let bound = serde_json::json!({ "draft_body": cur.body });
-    store::append(tx, now, BOUND, &id.to_string(), &bound.to_string())?;
+    let row = write_shown(
+        tx,
+        seen.draft_id,
+        SHOWN_BOUND,
+        &cur.body,
+        &cur.recipients,
+        cur.source_version.as_deref(),
+        now,
+    )?;
+    store::append(tx, now, BOUND, &id.to_string(), &shown_detail(row))?;
     Ok(Outcome::Approved)
 }
 
-/// The draft body approval `id` was given against, from its `approval_bound` event.
-fn bound_draft_body(conn: &Connection, id: i64) -> Result<Option<String>, Error> {
+/// The `approval_shown` kind of what a DM showed.
+const SHOWN_OFFERED: &str = "offered";
+/// The `approval_shown` kind of the draft an approval was given against.
+const SHOWN_BOUND: &str = "bound";
+
+/// Writes one `approval_shown` row; returns its id.
+fn write_shown(
+    conn: &Connection,
+    draft_id: i64,
+    kind: &str,
+    body: &str,
+    recipients: &str,
+    source_version: Option<&str>,
+    now: Timestamp,
+) -> Result<i64, Error> {
+    conn.execute(
+        "INSERT INTO approval_shown
+             (account, draft_id, kind, body, recipients, source_version, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            ACCOUNT,
+            draft_id,
+            kind,
+            body,
+            recipients,
+            source_version,
+            now.to_string()
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// The detail of an approval event: the id of its `approval_shown` row and nothing else.
+fn shown_detail(row: i64) -> String {
+    serde_json::json!({ "shown": row }).to_string()
+}
+
+/// The row id an approval event's detail names; `None` when the detail is anything else.
+fn shown_of(detail: &str) -> Option<i64> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Detail {
+        shown: i64,
+    }
+    serde_json::from_str::<Detail>(detail).ok().map(|d| d.shown)
+}
+
+/// The body, recipients and source version of `approval_shown` row `row`, when it is a row of
+/// `kind` for `draft_id`.
+fn read_shown(
+    conn: &Connection,
+    row: i64,
+    draft_id: i64,
+    kind: &str,
+) -> Result<Option<(String, String, Option<String>)>, Error> {
+    Ok(conn
+        .query_row(
+            "SELECT body, recipients, source_version FROM approval_shown
+             WHERE id = ?1 AND account = ?2 AND draft_id = ?3 AND kind = ?4",
+            params![row, ACCOUNT, draft_id, kind],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?)
+}
+
+/// Deletes the `approval_shown` rows of draft `draft_id`; returns how many. Its offered DMs then
+/// approve nothing, and its approvals no longer hold. The one delete of these rows, for forget.
+pub fn forget_shown(conn: &Connection, draft_id: i64) -> Result<usize, Error> {
+    Ok(conn.execute(
+        "DELETE FROM approval_shown WHERE account = ?1 AND draft_id = ?2",
+        params![ACCOUNT, draft_id],
+    )?)
+}
+
+/// The draft body approval `id` (of draft `draft_id`) was given against: the row its newest
+/// `approval_bound` event names. `None` when there is no event, its detail names no row, or the
+/// row is gone.
+fn bound_draft_body(conn: &Connection, id: i64, draft_id: i64) -> Result<Option<String>, Error> {
     let detail: Option<String> = conn
         .query_row(
             "SELECT detail FROM event WHERE kind = ?1 AND \"ref\" = ?2 ORDER BY id DESC LIMIT 1",
@@ -312,9 +403,10 @@ fn bound_draft_body(conn: &Connection, id: i64) -> Result<Option<String>, Error>
             |r| r.get(0),
         )
         .optional()?;
-    Ok(detail
-        .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
-        .and_then(|v| v["draft_body"].as_str().map(str::to_string)))
+    let Some(row) = detail.as_deref().and_then(shown_of) else {
+        return Ok(None);
+    };
+    Ok(read_shown(conn, row, draft_id, SHOWN_BOUND)?.map(|(body, _, _)| body))
 }
 
 fn recipients_line(recipients: &str) -> String {
@@ -362,12 +454,16 @@ pub async fn offer<D: Discord, M: Model>(bot: &Bot<D, M>, draft_id: i64) -> Resu
         let (text, button) = dm_text(&cur);
         let mut buttons = Vec::new();
         if button {
-            let shown = serde_json::json!({
-                "body": cur.body,
-                "recipients": cur.recipients,
-                "source_version": cur.source_version,
-            });
-            store::append(c, now, OFFERED, &draft_id.to_string(), &shown.to_string())?;
+            let row = write_shown(
+                c,
+                draft_id,
+                SHOWN_OFFERED,
+                &cur.body,
+                &cur.recipients,
+                cur.source_version.as_deref(),
+                now,
+            )?;
+            store::append(c, now, OFFERED, &draft_id.to_string(), &shown_detail(row))?;
             let event = c.last_insert_rowid();
             buttons.push(Button {
                 custom_id: format!("{APPROVE_PREFIX}{draft_id}:{event}"),
@@ -486,9 +582,18 @@ pub(super) fn press<D: Discord, M: Model>(
     )))
 }
 
-/// What the `approval_offered` event `event` recorded for `draft_id`; `None` when there is no
-/// such event, it is of another kind or draft, or its detail cannot be read.
-fn offered(conn: &Connection, draft_id: i64, event: i64) -> Result<Option<Seen>, Error> {
+/// What an approve button's `approval_offered` event leads to.
+enum Offered {
+    /// No such event, one of another kind or draft, or a detail that names no row.
+    NoEvent,
+    /// The event names a row that is gone (forget deleted it).
+    NoRow,
+    /// What the DM showed, from the row the event names.
+    Shown(Seen),
+}
+
+/// What the `approval_offered` event `event` of `draft_id` names.
+fn offered(conn: &Connection, draft_id: i64, event: i64) -> Result<Offered, Error> {
     let detail: Option<String> = conn
         .query_row(
             "SELECT detail FROM event WHERE id = ?1 AND kind = ?2 AND \"ref\" = ?3",
@@ -496,22 +601,18 @@ fn offered(conn: &Connection, draft_id: i64, event: i64) -> Result<Option<Seen>,
             |r| r.get(0),
         )
         .optional()?;
-    let Some(detail) = detail else {
-        return Ok(None);
+    let Some(row) = detail.as_deref().and_then(shown_of) else {
+        return Ok(Offered::NoEvent);
     };
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Shown {
-        body: String,
-        recipients: String,
-        source_version: Option<String>,
-    }
-    Ok(serde_json::from_str::<Shown>(&detail).ok().map(|s| Seen {
-        draft_id,
-        body: Some(s.body),
-        recipients: s.recipients,
-        source_version: s.source_version,
-    }))
+    Ok(match read_shown(conn, row, draft_id, SHOWN_OFFERED)? {
+        Some((body, recipients, source_version)) => Offered::Shown(Seen {
+            draft_id,
+            body: Some(body),
+            recipients,
+            source_version,
+        }),
+        None => Offered::NoRow,
+    })
 }
 
 fn press_approve(
@@ -531,8 +632,10 @@ fn press_approve(
         return Ok(Outcome::Already);
     }
     let outcome = match offered(&tx, draft_id, event)? {
-        Some(seen) => approve(&tx, &seen, None, By::Button(interaction), now)?,
-        None => Outcome::Changed,
+        Offered::Shown(seen) => approve(&tx, &seen, None, By::Button(interaction), now)?,
+        // A missing recorded row never approves: the press closes.
+        Offered::NoRow => Outcome::Gone,
+        Offered::NoEvent => Outcome::Changed,
     };
     tx.commit()?;
     Ok(outcome)

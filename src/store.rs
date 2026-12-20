@@ -169,6 +169,24 @@ const MIGRATIONS: &[&str] = &[
         body_expired_at TEXT,
         UNIQUE (account, source, source_ref, version)
     );",
+    // kureha#149: the draft content an approval was offered (`offered`, what a DM showed) and
+    // bound against (`bound`), in a table whose rows forget can delete; the `approval_offered`
+    // and `approval_bound` events name a row by id and hold none of it. Only
+    // `src/bot/approval.rs` writes or deletes these rows. Nothing to move: no event of either
+    // kind was written before this version (no draft is written outside the tests). No index: a
+    // test drops `account` from every table, which an index on it would refuse. IF NOT EXISTS: a
+    // test puts a database back to an older version with this table still in it. AUTOINCREMENT:
+    // the events keep naming a deleted row's id, so an id is never used again.
+    "CREATE TABLE IF NOT EXISTS approval_shown (
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        account        INTEGER NOT NULL,
+        draft_id       INTEGER NOT NULL,
+        kind           TEXT NOT NULL CHECK (kind IN ('offered', 'bound')),
+        body           TEXT NOT NULL,
+        recipients     TEXT NOT NULL CHECK (json_valid(recipients)),
+        source_version TEXT,
+        at             TEXT NOT NULL
+    );",
 ];
 
 /// The version whose migration adds `source_observation` and the columns that name its rows.
