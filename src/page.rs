@@ -5,16 +5,23 @@
 //! the person in the DM. A request with no token, a wrong or used one, from a non-loopback
 //! address, or with a method other than GET is refused, and the refusal shows nothing of the
 //! record. The peer and the method are checked before the token, so a refused request never
-//! spends one. The record is opened read-only, so the page cannot change it.
+//! spends one, and neither does a failed read of the record: the token is spent only by the
+//! request that gets the page. The record is opened read-only, so the page cannot change it.
+//!
+//! The link opens once, but the open sets a session cookie that lets the same browser reload for
+//! [`SESSION_SECS`] (kureha#133). The person asks for a fresh link with a page word in the DM
+//! (`text::PAGE_WORDS`); a new link replaces the unspent one, so only the latest unspent link
+//! opens the page. Sessions already open stay until they expire.
 //!
 //! The page's own texts are here, in the person's language (Japanese).
 
-use super::{Bot, Discord, Model, Outgoing};
+use super::text::Text;
+use super::{Bot, Discord, Inner, Model, Outgoing, send_direct};
 use crate::Error;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rusqlite::{Connection, OpenFlags};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -31,33 +38,78 @@ const NONE: &str = "なし";
 const BACK_AT: &str = "戻る時刻";
 const REFUSED: &str = "このページは開けません。DMでお渡ししたリンクを、1度だけ開けます。";
 const BAD_METHOD: &str = "この画面は見るだけです。";
-const DM_LINK: &str = "画面を開くリンクです（1度だけ、この端末の中でだけ開けます）：";
 const NO_RECORD: &str = "記録を読めませんでした。";
 
-/// The one-time tokens that have been handed out and not yet used.
+/// How long a session opened by a token lasts, from the open.
+pub const SESSION_SECS: i64 = 3600;
+const COOKIE: &str = "kureha_page";
+
 #[derive(Default)]
-pub struct Tokens(Mutex<HashSet<String>>);
+struct State {
+    /// The one-time tokens that have been handed out and not yet used.
+    tokens: HashSet<String>,
+    /// The sessions a token opened, each with when it ends.
+    sessions: HashMap<String, Timestamp>,
+}
+
+/// The one-time tokens that have been handed out and not yet used, and the sessions they opened.
+#[derive(Default)]
+pub struct Tokens(Mutex<State>);
+
+fn random_hex() -> String {
+    let mut raw = [0u8; 16];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut raw));
+    // Without a source of randomness no token is handed out that could be guessed.
+    filled.expect("/dev/urandom must be readable");
+    raw.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 impl Tokens {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Makes a new token: 128 random bits, hex.
+    /// Makes a new token: 128 random bits, hex. An earlier token that is not yet used stops
+    /// working: one link is open at a time.
     pub fn issue(&self) -> String {
-        let mut raw = [0u8; 16];
-        let filled = std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut raw));
-        // Without a source of randomness no token is handed out that could be guessed.
-        filled.expect("/dev/urandom must be readable");
-        let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-        self.0.lock().unwrap().insert(token.clone());
+        let token = random_hex();
+        let mut state = self.0.lock().unwrap();
+        state.tokens.clear();
+        state.tokens.insert(token.clone());
         token
+    }
+
+    /// Whether a token was issued and is not yet used.
+    fn holds(&self, token: &str) -> bool {
+        self.0.lock().unwrap().tokens.contains(token)
     }
 
     /// Uses a token: true once, for a token that was issued.
     fn redeem(&self, token: &str) -> bool {
-        self.0.lock().unwrap().remove(token)
+        self.0.lock().unwrap().tokens.remove(token)
+    }
+
+    /// Opens a session that ends [`SESSION_SECS`] after `now`.
+    fn open_session(&self, now: Timestamp) -> String {
+        let id = random_hex();
+        let end = now
+            .checked_add(jiff::SignedDuration::from_secs(SESSION_SECS))
+            .unwrap_or(now);
+        let mut state = self.0.lock().unwrap();
+        state.sessions.retain(|_, e| *e > now);
+        state.sessions.insert(id.clone(), end);
+        id
+    }
+
+    /// Whether a session is open at `now`.
+    fn in_session(&self, id: &str, now: Timestamp) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .sessions
+            .get(id)
+            .is_some_and(|end| *end > now)
     }
 }
 
@@ -76,7 +128,7 @@ impl Response {
         }
     }
 
-    fn to_bytes(&self) -> Vec<u8> {
+    fn to_bytes(&self, session: Option<&str>) -> Vec<u8> {
         let reason = match self.status {
             200 => "OK",
             403 => "Forbidden",
@@ -84,10 +136,18 @@ impl Response {
             500 => "Internal Server Error",
             _ => "Error",
         };
+        let cookie = session
+            .map(|s| {
+                format!(
+                    "Set-Cookie: {COOKIE}={s}; Path=/; HttpOnly; SameSite=Strict; \
+                     Max-Age={SESSION_SECS}\r\n"
+                )
+            })
+            .unwrap_or_default();
         format!(
             "HTTP/1.1 {} {reason}\r\nContent-Type: text/html; charset=utf-8\r\n\
              Content-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
-             Connection: close\r\n\r\n{}",
+             {cookie}Connection: close\r\n\r\n{}",
             self.status,
             self.body.len(),
             self.body
@@ -112,8 +172,7 @@ fn html(title: &str, body: &str) -> String {
     )
 }
 
-/// Answers one request from `peer`. The peer and the method are checked first, then the token,
-/// which is spent only by a request that gets the page.
+/// Answers one request from `peer`; see [`respond_session`], whose session is dropped here.
 pub fn respond(
     db: &Path,
     tokens: &Tokens,
@@ -122,14 +181,53 @@ pub fn respond(
     now: Timestamp,
     zone: &TimeZone,
 ) -> Response {
+    respond_session(db, tokens, peer, request, now, zone).0
+}
+
+/// The session id in the request's cookie header, if any.
+fn session_cookie(request: &str) -> Option<&str> {
+    let prefix = format!("{COOKIE}=");
+    request
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("cookie"))
+        .flat_map(|(_, v)| v.split(';'))
+        .find_map(|kv| kv.trim().strip_prefix(prefix.as_str()))
+}
+
+/// Answers one request from `peer`, and gives the id of the session the answer opens, if it
+/// opens one. The peer and the method are checked first. A request in an open session gets the
+/// page, whatever token its link carries (a reload sends the link again). Otherwise the token is
+/// checked, and it is spent only by a request that gets the page: a failed read keeps it.
+pub fn respond_session(
+    db: &Path,
+    tokens: &Tokens,
+    peer: IpAddr,
+    request: &str,
+    now: Timestamp,
+    zone: &TimeZone,
+) -> (Response, Option<String>) {
+    let refused = |status, text| (Response::refused(status, text), None);
     if !peer.to_canonical().is_loopback() {
-        return Response::refused(403, REFUSED);
+        return refused(403, REFUSED);
     }
     let line = request.lines().next().unwrap_or("");
     let mut parts = line.split_whitespace();
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     if method != "GET" {
-        return Response::refused(405, BAD_METHOD);
+        return refused(405, BAD_METHOD);
+    }
+    let page = |body: Result<String, Error>| match body {
+        Ok(body) => Response {
+            status: 200,
+            body: html(TITLE, &body),
+        },
+        Err(_) => Response::refused(500, NO_RECORD),
+    };
+    if session_cookie(request).is_some_and(|s| tokens.in_session(s, now)) {
+        return (page(read_page(db, now, zone)), None);
     }
     let token = target
         .split_once('?')
@@ -137,17 +235,18 @@ pub fn respond(
         .into_iter()
         .flat_map(|q| q.split('&'))
         .find_map(|kv| kv.strip_prefix("t="));
-    match token {
-        Some(t) if tokens.redeem(t) => {}
-        _ => return Response::refused(403, REFUSED),
+    let Some(token) = token.filter(|t| tokens.holds(t)) else {
+        return refused(403, REFUSED);
+    };
+    let body = read_page(db, now, zone);
+    if body.is_err() {
+        return (page(body), None);
     }
-    match read_page(db, now, zone) {
-        Ok(body) => Response {
-            status: 200,
-            body: html(TITLE, &body),
-        },
-        Err(_) => Response::refused(500, NO_RECORD),
+    // Spent only now that the page is read; of two requests with one token, one gets it.
+    if !tokens.redeem(token) {
+        return refused(403, REFUSED);
     }
+    (page(body), Some(tokens.open_session(now)))
 }
 
 /// The three sections, read from the record through a read-only handle.
@@ -282,13 +381,39 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     let request = String::from_utf8_lossy(&buf);
-    let response = respond(db, tokens, peer, &request, Timestamp::now(), zone);
-    let _ = stream.write_all(&response.to_bytes()).await;
+    let (response, session) = respond_session(db, tokens, peer, &request, Timestamp::now(), zone);
+    let _ = stream
+        .write_all(&response.to_bytes(session.as_deref()))
+        .await;
     let _ = stream.shutdown().await;
 }
 
+/// Where the page listens and the tokens it hands out, kept by the bot so that a page word in
+/// the DM can issue a fresh one.
+pub(super) struct Link {
+    addr: SocketAddr,
+    tokens: Arc<Tokens>,
+}
+
+/// A fresh one-time link, or `None` while the page is not running.
+fn fresh_url<D, M>(inner: &Inner<D, M>) -> Option<String> {
+    let link = inner.page.lock().unwrap();
+    let link = link.as_ref()?;
+    Some(format!("http://{}/?t={}", link.addr, link.tokens.issue()))
+}
+
+/// Answers a page word: sends a fresh link in the DM, whatever the gate (no model is asked).
+pub(super) async fn send_link<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64) {
+    let text = match fresh_url(&inner) {
+        Some(url) => Text::PageLink { url },
+        None => Text::PageUnavailable,
+    };
+    send_direct(&inner, channel, Outgoing::fixed(text)).await;
+}
+
 /// Runs the page for a bot: binds the loopback interface, hands the person one link in the DM and
-/// serves until dropped. A start that cannot bind or cannot send is a log line.
+/// serves until dropped. A start that cannot bind or cannot send is a log line; the link can be
+/// asked for again with a page word.
 pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
     let listener = match bind().await {
         Ok(l) => l,
@@ -303,10 +428,14 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
         return;
     };
     let tokens = Arc::new(Tokens::new());
-    let url = format!("http://{addr}/?t={}", tokens.issue());
+    *bot.inner.page.lock().unwrap() = Some(Link {
+        addr,
+        tokens: tokens.clone(),
+    });
+    let url = fresh_url(&bot.inner).expect("the link was just set");
     match bot.dm_channel().await {
         Some(channel) => {
-            let msg = Outgoing::model_answer(format!("{DM_LINK}{url}"));
+            let msg = Outgoing::fixed(Text::PageLink { url });
             bot.inner.outbox.enqueue(channel, msg);
         }
         None => bot

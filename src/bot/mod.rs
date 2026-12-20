@@ -196,6 +196,8 @@ struct Inner<D, M> {
     mail_gate: tokio::sync::Mutex<()>,
     /// The model's name `handover` records for the mail handed to it (kureha#139).
     handover_model: Mutex<Option<String>>,
+    /// Where the localhost page listens and the tokens it hands out, once it runs (kureha#133).
+    page: Mutex<Option<page::Link>>,
 }
 
 impl<D, M> Inner<D, M> {
@@ -359,6 +361,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 mail_read: Mutex::new(awaited::MailRead::default()),
                 mail_gate: tokio::sync::Mutex::new(()),
                 handover_model: Mutex::new(None),
+                page: Mutex::new(None),
             }),
         }
     }
@@ -389,6 +392,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
             }
             Incoming::Message { channel, text, .. } if is_resume_word(&text) => {
                 tokio::spawn(resume::run(inner, channel))
+            }
+            Incoming::Message { channel, text, .. } if text::is_page_word(&text) => {
+                tokio::spawn(page::send_link(inner, channel))
             }
             Incoming::Button {
                 interaction,
