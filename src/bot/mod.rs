@@ -13,6 +13,8 @@ pub mod approval;
 pub mod awaited;
 pub mod bound;
 mod cap;
+#[path = "../gate/checks.rs"]
+pub mod checks;
 pub mod config;
 pub mod connector;
 pub mod discord;
