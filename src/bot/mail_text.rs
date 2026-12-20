@@ -11,8 +11,8 @@
 //! - `quoted-printable` and `base64` are undone; the part's charset is turned into text (absent,
 //!   `us-ascii` and `utf-8` as strict UTF-8, any other WHATWG label through `encoding_rs`, with no
 //!   replacement character).
-//! - Only `text/plain` and `text/html` (reduced to text) are handed. An attachment (a disposition
-//!   `attachment`, or any file-name parameter) or a part that is not text becomes the line
+//! - Only `text/plain` and `text/html` (reduced to text) are handed. An attachment (any
+//!   disposition other than `inline`, or any file-name parameter) or a part that is not text becomes the line
 //!   [`ATTACHMENT`]: never its content, name or type.
 //! - A part that cannot be decoded becomes the line [`UNDECODABLE`]: never its bytes, encoded or
 //!   not. A part kept as stored in a charset other than UTF-8 is decoded only when it is all
@@ -133,18 +133,28 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
 }
 
 /// A structured header value: its main value in lower case, and its parameters (names in lower
-/// case, values without quotes).
+/// case, values without quotes). Comments (`(...)` outside quotes, nested) are dropped.
 fn parse(value: &str) -> (String, Vec<(String, String)>) {
     let mut items: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
     let mut escaped = false;
+    // How deep inside a comment `( ... )` the scan is; a comment is not part of any value.
+    let mut comment = 0usize;
     for c in value.chars() {
         if escaped {
-            current.push(c);
+            if comment == 0 {
+                current.push(c);
+            }
             escaped = false;
-        } else if quoted && c == '\\' {
+        } else if (quoted || comment > 0) && c == '\\' {
             escaped = true;
+        } else if !quoted && c == '(' {
+            comment += 1;
+        } else if comment > 0 {
+            if c == ')' {
+                comment -= 1;
+            }
         } else if c == '"' {
             quoted = !quoted;
         } else if c == ';' && !quoted {
@@ -196,10 +206,12 @@ fn part(headers: &[(String, String)], body: &str, default: &str, depth: usize) -
     if kind.is_empty() || subtype.is_empty() {
         return vec![Piece::Undecodable];
     }
-    let (disposition, disposition_params) = header(headers, "content-disposition")
-        .map(parse)
-        .unwrap_or_default();
-    if disposition == "attachment" || names_a_file(&disposition_params) || names_a_file(&params) {
+    // A disposition is handed only when it is `inline`: `attachment`, and any value not known
+    // here, is an attachment.
+    let disposition = header(headers, "content-disposition").map(parse);
+    let not_inline = disposition.as_ref().is_some_and(|(d, _)| d != "inline");
+    let disposition_params = disposition.map(|(_, p)| p).unwrap_or_default();
+    if not_inline || names_a_file(&disposition_params) || names_a_file(&params) {
         return vec![Piece::Attachment];
     }
     match (kind, subtype) {
@@ -512,6 +524,25 @@ mod tests {
         }
         // A text with no header field at all is read as text.
         assert_eq!(read("first of thread one").text, "first of thread one");
+    }
+
+    #[test]
+    fn a_disposition_other_than_inline_is_an_attachment_comments_or_not() {
+        for disposition in [
+            "attachment (private)",
+            "(note) attachment",
+            "Attachment",
+            "x-unknown-disposition",
+            "attachment(x)",
+        ] {
+            let message =
+                format!("Content-Type: text/plain\nContent-Disposition: {disposition}\n\nSECRET");
+            assert_eq!(read(&message).text, ATTACHMENT, "{disposition}");
+        }
+        // Comments are not part of a value.
+        let message = "Content-Type: text/plain (a comment); charset=utf-8 (another)\n\
+                       Content-Disposition: inline (shown)\n\nshown text";
+        assert_eq!(read(message).text, "shown text");
     }
 
     #[test]

@@ -111,8 +111,8 @@
   `utf-8` as strict UTF-8, any other WHATWG label through `encoding_rs`, with no replacement
   character.
 - Only `text/plain` is handed, and `text/html` reduced to text where no plain alternative
-  decodes. An attachment (disposition `attachment`, or any `filename`/`name` parameter, RFC 2231
-  forms included) or a part that is not text is the line `[attachment left out]`; its content,
+  decodes. An attachment (any disposition other than `inline`, comments aside, or any
+  `filename`/`name` parameter, RFC 2231 forms included) or a part that is not text is the line `[attachment left out]`; its content,
   name and type are not handed. A part that cannot be decoded is the line
   `[undecodable part left out]`, never its bytes. A part stored as it came (no transfer encoding)
   in a charset other than UTF-8 decodes only when it is all ASCII (such as ISO-2022-JP): the
