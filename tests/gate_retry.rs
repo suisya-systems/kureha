@@ -196,6 +196,65 @@ async fn an_offer_discord_refused_goes_again_with_its_button() {
     assert_eq!(offers.len(), 1, "{:?}", discord.sent());
 }
 
+/// Writes a queued gate DM of an earlier run: a notice row and the event `kind` naming it.
+fn queued_gate_dm(c: &Connection, kind: &str, reference: &str) -> i64 {
+    c.execute(
+        "INSERT INTO notice (state, body, created_at)
+         VALUES ('queued', 'old', '2026-12-20T10:00:00Z')",
+        [],
+    )
+    .unwrap();
+    let notice = c.last_insert_rowid();
+    store::append(
+        c,
+        t("2026-12-20T10:00:00Z"),
+        kind,
+        reference,
+        &format!("notice={notice}"),
+    )
+    .unwrap();
+    notice
+}
+
+#[test]
+fn the_generic_replay_leaves_the_gate_dms_to_the_gate() {
+    let path = db("replay");
+    let c = Connection::open(&path).unwrap();
+    let offer = queued_gate_dm(&c, gate::OFFERED_EVENT, "approval@1");
+    let control = queued_gate_dm(&c, gate::CONTROL_EVENT, "send@1");
+    let told = queued_gate_dm(&c, gate::TOLD_EVENT, "send@2");
+    let ids: Vec<i64> = store::queued_notices(&c)
+        .unwrap()
+        .into_iter()
+        .map(|q| q.id)
+        .collect();
+    for gate_dm in [offer, control, told] {
+        assert!(!ids.contains(&gate_dm), "{ids:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_whose_dm_opens_late_still_offers_again() {
+    let path = db("late-start");
+    let c = Connection::open(&path).unwrap();
+    let a = approved(&c, 1);
+    // An offer an earlier run left queued, then a start.
+    queued_gate_dm(&c, gate::OFFERED_EVENT, &format!("approval@{a}"));
+    store::append(&c, t("2026-12-20T10:07:00Z"), store::kind::START, "bot", "").unwrap();
+    let discord = Arc::new(StandIn::default());
+    discord.fail_opens.store(1, Ordering::SeqCst);
+    let bot = make_bot(&path, discord.clone());
+    let gate_task = tokio::spawn(gate::run(bot.clone()));
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    gate_task.abort();
+    let sent = discord.sent();
+    assert!(
+        sent.iter()
+            .any(|m| button_ids(m) == vec![format!("kureha:send:{a}")]),
+        "{sent:?}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn what_a_pass_could_not_hand_over_goes_once_the_dm_opens() {
     let path = db("dm-open");

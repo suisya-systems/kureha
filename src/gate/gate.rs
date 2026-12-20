@@ -781,14 +781,15 @@ fn enqueue_notice<D: Discord, M: Model>(
     }
 }
 
-/// The gate's offers and control DMs of an earlier run still queued: at a start they are
-/// dropped, and made again.
+/// The gate's DMs of an earlier run still queued (offers, cancel buttons, outcome notices): at
+/// a start they are dropped, and made again. `store::queued_notices` leaves them out, so the
+/// gate alone recovers them.
 fn old_queued(c: &Connection) -> Result<Vec<(i64, String)>, Error> {
     Ok(c.prepare(&format!(
         "SELECT n.id, e.\"ref\" FROM event e JOIN notice n ON n.id = {EVENT_NOTICE}
-         WHERE e.kind IN (?1, ?2) AND n.state = 'queued'"
+         WHERE e.kind IN (?1, ?2, ?3) AND n.state = 'queued'"
     ))?
-    .query_map([CONTROL_EVENT, OFFERED_EVENT], |r| {
+    .query_map([CONTROL_EVENT, OFFERED_EVENT, TOLD_EVENT], |r| {
         Ok((r.get(0)?, r.get(1)?))
     })?
     .collect::<Result<_, _>>()?)
@@ -835,34 +836,33 @@ fn needing_control(c: &Connection, now: Timestamp) -> Result<Vec<(i64, String)>,
     Ok(out)
 }
 
-/// One pass of the gate in the running bot. It does nothing until the person's DM channel
-/// opens, so that each DM it writes is handed over. At the first pass of a run the gate's
-/// offers and control DMs still queued from before are dropped, and every live approval with
-/// no send is offered again; at each pass, the cancel button of each waiting send not shown in
-/// this run, the offers not made yet, the sends due, and the notices due.
-pub async fn pass<D: Discord, M: Model>(bot: &Bot<D, M>, first: bool) {
+/// One pass of the gate in the running bot; false when it did nothing, and the next pass is the
+/// first again. It does nothing until the person's DM channel opens, so that each DM it writes
+/// is handed over. At the first pass of a run the gate's DMs still queued from before are
+/// dropped (it does nothing more when they cannot be), and every live approval with no send is
+/// offered again; at each pass, the cancel button of each waiting send not shown in this run,
+/// the offers not made yet, the sends due, and the notices due.
+pub async fn pass<D: Discord, M: Model>(bot: &Bot<D, M>, first: bool) -> bool {
     let Some(events) = bot.inner.events.clone() else {
-        return;
+        return false;
     };
     let inner = &bot.inner;
     let Some(channel) = bot.dm_channel().await else {
         inner.log.line("the gate waits for the DM channel");
-        return;
+        return false;
     };
     if first {
-        match events.with_conn(old_queued) {
-            Ok(old) => {
-                if !old.is_empty()
-                    && let Err(e) = events.notices_dropped(&old)
-                {
-                    inner
-                        .log
-                        .line(&format!("old gate DMs could not be dropped: {e}"));
-                }
-            }
-            Err(e) => inner
+        let dropped = events
+            .with_conn(old_queued)
+            .and_then(|old| match old.is_empty() {
+                true => Ok(()),
+                false => events.notices_dropped(&old),
+            });
+        if let Err(e) = dropped {
+            inner
                 .log
-                .line(&format!("old gate DMs could not be read: {e}")),
+                .line(&format!("old gate DMs could not be dropped: {e}"));
+            return false;
         }
     }
     let now = inner.now();
@@ -921,14 +921,15 @@ pub async fn pass<D: Discord, M: Model>(bot: &Bot<D, M>, first: bool) {
             .log
             .line(&format!("the send notices could not be written: {e}")),
     }
+    true
 }
 
-/// Runs the gate for a bot: a pass every 15 seconds while the gate is open.
+/// Runs the gate for a bot: a pass every 15 seconds while the gate is open. A run's first pass
+/// stays first until one does its work.
 pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>) {
     let mut first = true;
     loop {
-        if bot.inner.children.is_open() {
-            pass(&bot, first).await;
+        if bot.inner.children.is_open() && pass(&bot, first).await {
             first = false;
         }
         tokio::time::sleep(TICK).await;
