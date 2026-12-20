@@ -40,6 +40,8 @@ pub fn classify(argv: &[String]) -> Verdict {
     // `--tools` value as given, and the `--disallowedTools` names.
     let mut tools: Option<String> = None;
     let mut denied: Vec<String> = Vec::new();
+    // How many of `--tools` and `--disallowedTools` the command has: more than one is not read.
+    let mut tool_flags = 0;
     let mut i = 1;
     while i < argv.len() {
         let arg = argv[i].as_str();
@@ -60,6 +62,19 @@ pub fn classify(argv: &[String]) -> Verdict {
             }
         };
         match flag {
+            "-p" | "--print" | "--strict-mcp-config" | "--no-session-persistence" | "--verbose"
+                if inline.is_some() =>
+            {
+                return cannot(format!(
+                    "{arg}: kureha does not read a value given to {flag}"
+                ));
+            }
+            "--tools" | "--disallowedTools" | "--disallowed-tools" if tool_flags > 0 => {
+                return cannot(format!(
+                    "{flag} comes after another tool setting: kureha does not read how the \
+                     settings combine"
+                ));
+            }
             "-p" | "--print" => print = true,
             "--strict-mcp-config" => strict_mcp = true,
             "--no-session-persistence" | "--verbose" => {}
@@ -72,11 +87,15 @@ pub fn classify(argv: &[String]) -> Verdict {
                     return cannot(format!("{flag} has no value"));
                 }
             }
-            "--tools" => match value(&mut i) {
-                Some(v) => tools = Some(v),
-                None => return cannot("--tools has no value"),
-            },
+            "--tools" => {
+                tool_flags += 1;
+                match value(&mut i) {
+                    Some(v) => tools = Some(v),
+                    None => return cannot("--tools has no value"),
+                }
+            }
             "--disallowedTools" | "--disallowed-tools" => {
+                tool_flags += 1;
                 if let Some(v) = &inline {
                     denied.extend(
                         v.split([',', ' '])
@@ -190,6 +209,28 @@ mod tests {
             ]),
             Verdict::On { .. }
         ));
+    }
+
+    #[test]
+    fn a_value_on_a_bare_flag_is_not_read() {
+        assert!(matches!(
+            v(&["claude", "-p", "--tools", "", "--strict-mcp-config=false"]),
+            Verdict::CannotTell { .. }
+        ));
+    }
+
+    #[test]
+    fn repeated_tool_settings_are_not_read() {
+        for words in [
+            ["--tools", "Bash", "--tools", ""],
+            ["--tools", "", "--tools", "Bash"],
+            ["--disallowedTools", "Bash", "--disallowedTools", "WebFetch"],
+            ["--tools", "", "--disallowedTools", "Bash"],
+        ] {
+            let mut argv = vec!["claude", "-p", "--strict-mcp-config"];
+            argv.extend(words);
+            assert!(matches!(v(&argv), Verdict::CannotTell { .. }), "{words:?}");
+        }
     }
 
     #[test]
