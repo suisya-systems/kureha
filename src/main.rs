@@ -29,7 +29,7 @@
 //! unset, the system's), `KUREHA_MAIL_DIR` (the Maildir folder the mail connector reads at each morning-list time),
 //! `KUREHA_MAIL_SELF` (the person's own addresses, separated by commas; with none, no reply is
 //! awaited), `KUREHA_AWAITED_DAYS` (default 3: days without an answer before a thread is listed
-//! as awaited), `KUREHA_PERSON_ID`,
+//! as awaited), `KUREHA_BODY_DAYS` (default 30: days after which a mail body is emptied), `KUREHA_PERSON_ID`,
 //! `KUREHA_MODEL` (a JSON array) and the token file
 //! (`KUREHA_DISCORD_TOKEN_FILE`, else `$XDG_CONFIG_HOME/kureha/discord-token`, which must be
 //! readable by its owner alone).
@@ -210,6 +210,7 @@ fn run_bot() -> Result<(), Error> {
         std::fs::create_dir_all(dir)?;
     }
     let conn = store::open(&db)?;
+    bot::expire::spawn(db.clone(), bot::expire::days()?);
     let events = Arc::new(store::EventLog::open(&db)?);
     events.record(store::kind::START, "bot", "");
     let events_for_backup = Arc::clone(&events);

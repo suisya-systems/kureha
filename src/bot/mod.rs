@@ -13,6 +13,7 @@ pub mod config;
 pub mod connector;
 pub mod discord;
 mod event;
+pub mod expire;
 mod filter;
 mod health;
 mod history;
