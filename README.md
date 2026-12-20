@@ -50,7 +50,10 @@ with `KUREHA_DISCORD_TOKEN_FILE`.
 
 `kureha doctor` checks, in one run, everything the bot needs to start (person id, model command,
 token file, makiba on `PATH`, database), one line per check, and exits non-zero if any failed. It
-never prints the token and never calls Discord.
+never prints the token and never calls Discord. On the model line it also says, in Japanese,
+whether the model command runs with its web fetch, web search and shell tools off (for
+`claude -p`: `--tools ""` or `--disallowedTools Bash WebFetch WebSearch`, with
+`--strict-mcp-config`); where it cannot tell, the line starts with `WARN` and says so.
 
 ## Stop and resume
 
