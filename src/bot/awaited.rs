@@ -102,25 +102,21 @@ pub fn awaited(
 ) -> Result<Vec<Awaited>, Error> {
     // The latest version of each message; the body is not selected.
     let mut stmt = conn.prepare(
-        "SELECT source_ref, detail, observed_at FROM source_observation
+        "SELECT source_ref, detail FROM source_observation
          WHERE account = ?1 AND source = ?2 ORDER BY id",
     )?;
     let rows = stmt.query_map(params![account, mail::SOURCE], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })?;
-    let mut latest: HashMap<String, (String, String)> = HashMap::new();
+    let mut latest: HashMap<String, String> = HashMap::new();
     for row in rows {
-        let (source_ref, detail, observed_at) = row?;
-        latest.insert(source_ref, (detail, observed_at));
+        let (source_ref, detail) = row?;
+        latest.insert(source_ref, detail);
     }
     // Per thread: its newest message (by date; on a tie another sender's counts as newer) and
     // whether that message is the person's.
     let mut threads: HashMap<String, (Timestamp, bool)> = HashMap::new();
-    for (detail, observed_at) in latest.into_values() {
+    for detail in latest.into_values() {
         let Ok(detail) = serde_json::from_str::<serde_json::Value>(&detail) else {
             continue;
         };
@@ -128,10 +124,8 @@ pub fn awaited(
         let (Some(thread), Some(from)) = (text("thread"), text("from")) else {
             continue;
         };
-        let Some(date) = text("date")
-            .and_then(|d| d.parse::<Timestamp>().ok())
-            .or_else(|| observed_at.parse::<Timestamp>().ok())
-        else {
+        // A message without a valid date in `detail` is not judged: its time would be invented.
+        let Some(date) = text("date").and_then(|d| d.parse::<Timestamp>().ok()) else {
             continue;
         };
         let mine = self_addrs.iter().any(|a| a == from);

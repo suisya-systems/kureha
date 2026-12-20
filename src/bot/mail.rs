@@ -58,10 +58,28 @@ fn first_id(value: &str) -> Option<String> {
 
 /// The address of the first mailbox of a `From` value, in lower case.
 fn first_address(value: &str) -> Option<String> {
-    let mailbox = value.split(',').next()?;
-    let address = match (mailbox.find('<'), mailbox.find('>')) {
-        (Some(a), Some(b)) if a < b => &mailbox[a + 1..b],
-        _ => mailbox,
+    // The first `<...>` outside a quoted name (`"Doe, Jane" <a@b>`), else the text up to the
+    // first comma outside quotes.
+    let mut quoted = false;
+    let mut open = None;
+    let mut comma = value.len();
+    for (i, c) in value.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '<' if !quoted && open.is_none() => open = Some(i),
+            ',' if !quoted && open.is_none() => {
+                comma = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let address = match open {
+        Some(a) => {
+            let rest = &value[a + 1..];
+            &rest[..rest.find('>')?]
+        }
+        None => &value[..comma],
     };
     let address = address.trim().to_lowercase();
     (address.contains('@') && !address.contains(char::is_whitespace)).then_some(address)
