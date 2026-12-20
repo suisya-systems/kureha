@@ -41,11 +41,17 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
     for work in inner.work.lock().unwrap().drain(..) {
         work.abort();
     }
+    // The sends that waited in their undo window, cancelled in the record with the closed gate
+    // and counted there for the resume reply (kureha#105).
+    let mut record_cancelled = 0;
     let gate_unsaved = match closing {
         None => false,
         Some(task) => {
             let failed = match task.await {
-                Ok(Ok(())) => None,
+                Ok(Ok(n)) => {
+                    record_cancelled = n;
+                    None
+                }
                 Ok(Err(e)) => Some(e.to_string()),
                 Err(e) => Some(e.to_string()),
             };
@@ -125,7 +131,11 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
         super::edit_ended(&inner, channel, id, Text::NoteStopped).await;
     }
 
-    let mut replies = vec![stop_reply_naming(&stopped, cancelled, &unconfirmed)];
+    let mut replies = vec![stop_reply_naming(
+        &stopped,
+        cancelled + record_cancelled,
+        &unconfirmed,
+    )];
     if unsaved > 0 {
         replies.push(Text::StopDropUnsaved { n: unsaved });
     }

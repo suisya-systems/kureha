@@ -801,14 +801,24 @@ impl EventLog {
         Ok(open == 1)
     }
 
-    /// Writes the gate closed. A stop calls this; it changes no counter.
-    pub fn gate_closed(&self) -> Result<(), Error> {
-        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        let n = conn.execute("UPDATE gate SET open = 0 WHERE id = 1", [])?;
+    /// Writes the gate closed. A stop calls this. In the same transaction every send waiting in
+    /// its undo window is cancelled (kureha#105, `bot::gate::cancel_waiting`) and counted in
+    /// `dropped_sends`, so that no send waits behind a closed gate, whatever happens before the
+    /// stop is done; returns how many were cancelled.
+    pub fn gate_closed(&self) -> Result<usize, Error> {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn.transaction()?;
+        let n = tx.execute("UPDATE gate SET open = 0 WHERE id = 1", [])?;
         if n != 1 {
             return Err(Error::Command("no gate row".into()));
         }
-        Ok(())
+        let cancelled = crate::bot::gate::cancel_waiting(&tx, Timestamp::now())?;
+        tx.execute(
+            "UPDATE gate SET dropped_sends = dropped_sends + ?1 WHERE id = 1",
+            params![cancelled as i64],
+        )?;
+        tx.commit()?;
+        Ok(cancelled)
     }
 
     /// Adds what one stop dropped to the closed gate's counters.
