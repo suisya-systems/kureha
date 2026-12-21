@@ -15,17 +15,20 @@ fn samples() -> Vec<Sample> {
             previous: Some(
                 "山田様\n\nご請求の件、確認して 3 月 5 日までにお返事します。".to_string(),
             ),
+            claims: None,
         },
         Sample {
             body: "佐藤様\n\n打ち合わせは 14 時からで結構です。会議室は前回と同じ 2 階でお願いします。"
                 .to_string(),
             source: "打ち合わせを 14 時からにできますか。場所は 2 階の会議室です。".to_string(),
             previous: None,
+            claims: None,
         },
         Sample {
             body: "鈴木様\n\n見積もりの 3 件、拝見しました。来週中にお返事します。".to_string(),
             source: "見積もりを 3 件お送りします。ご検討ください。".to_string(),
             previous: None,
+            claims: None,
         },
     ]
 }
@@ -186,6 +189,7 @@ fn check_passing_a_mutated_draft_is_refused() {
         body: "１９日に伺います。".to_string(),
         source: String::new(),
         previous: None,
+        claims: None,
     };
     assert_eq!(
         Mutator::ChangeNumber.apply(&wide).unwrap().body,
