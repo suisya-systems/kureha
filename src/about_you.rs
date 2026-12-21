@@ -596,6 +596,36 @@ fn proposals_waiting(db: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Where the about-you page listens, the tokens it hands out and its record, kept by the bot so
+/// that a page word in the DM can issue a fresh link to it (kureha#180).
+pub(super) struct Link {
+    addr: String,
+    tokens: Arc<Tokens>,
+    db: PathBuf,
+}
+
+/// Answers a page word with a fresh one-time link to this page, only while a row of the account
+/// is in state `proposed` or `confirmed`; with none, or while the page is not running, nothing is
+/// sent. Sent whatever the gate (no model is asked).
+pub(super) async fn send_link<D: Discord, M: Model>(inner: &super::Inner<D, M>, channel: u64) {
+    let url = {
+        let link = inner.about_you.lock().unwrap();
+        let Some(link) = link.as_ref() else {
+            return;
+        };
+        if !proposals_waiting(&link.db) {
+            return;
+        }
+        format!("http://{}/?t={}", link.addr, link.tokens.issue())
+    };
+    super::send_direct(
+        inner,
+        channel,
+        Outgoing::model_answer(format!("{DM_LINK}{url}")),
+    )
+    .await;
+}
+
 /// Runs the page for a bot: binds the loopback interface, hands the person one link in the DM and
 /// serves until dropped. A start that cannot bind or cannot send is a log line.
 pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
@@ -613,6 +643,11 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
         return;
     };
     let tokens = Arc::new(Tokens::new());
+    *bot.inner.about_you.lock().unwrap() = Some(Link {
+        addr: addr.to_string(),
+        tokens: tokens.clone(),
+        db: db.clone(),
+    });
     // The link is sent only when a row waits in state `proposed` or `confirmed`: nothing to
     // decide or correct, no DM.
     if proposals_waiting(&db) {
