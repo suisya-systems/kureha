@@ -360,6 +360,12 @@
   gone) and a needs-reply judgement are neither stored nor recorded as a refusal, the person is
   told nothing, and the next pass asks again about what is left. Later code that stores a model's
   answer about such rows does the same.
+- Which rows a draft was written from (kureha#193): `bot::draft::store` writes one `draft_source`
+  row per `source_observation` row handed, in the transaction of the draft's insert; only
+  `forget::forget` deletes them, with the draft. Forget deletes a draft of another mail that has
+  such a row for the forgotten mail while it has no approval, and keeps an approved one; the
+  answer shows both counts. A draft stored before the table has no row, so it stays, and the answer
+  counts those of the same thread. Later code that stores a draft writes its rows the same way.
 - Known limits: a backup made before the forget still holds the row (the answer says so); a `notice` row already queued or sent can hold the mail's subject (a refused-draft DM, the
   morning list, an awaited line) and is not scrubbed; a DM already sent stays in the chat. The
   usage line of `kureha` does not name `forget --source`.

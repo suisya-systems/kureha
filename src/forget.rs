@@ -5,7 +5,9 @@
 //! and the track-record rows of those drafts. The methods learned from those drafts are emptied
 //! (`methods::forget`; their rows stay, with no text). A draft of another mail written with such
 //! a method is deleted too while it has no approval, and the draft pass writes it again; one the
-//! person approved stays. It keeps one `deleted` row per source row, which
+//! person approved stays. The same holds for a draft of another mail that was written from the
+//! forgotten one (kureha#193, `draft_source`); a draft stored before that table has no record of
+//! its rows, so it stays and the answer counts it. It keeps one `deleted` row per source row, which
 //! also stops the connector from reading the same version in again. It leaves the `handover`
 //! rows alone: they are what the answer is made from. The whole of it is one transaction, so a
 //! failure part way deletes nothing.
@@ -46,6 +48,21 @@ pub struct Forgotten {
     /// What became of the drafts of other mails written with a method learned from the deleted
     /// rows; `None` when no method was learned from them.
     pub with_method: Option<WithMethod>,
+    /// What became of the drafts of other mails that were written from the deleted rows
+    /// (`draft_source`); `None` when none was.
+    pub with_thread: Option<WithThread>,
+    /// The drafts of other mails of the same thread that have no `draft_source` row (stored
+    /// before kureha#193): they stay, since nothing says whether they were written from it.
+    pub unrecorded: usize,
+}
+
+/// The drafts of other mails that were written from the deleted rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WithThread {
+    /// Those the person approved: they stay, with their approvals.
+    pub kept: usize,
+    /// Those with no approval: deleted, and written again by the draft pass.
+    pub deleted: usize,
 }
 
 /// The drafts of other mails written with a method that a forget emptied.
@@ -186,9 +203,51 @@ pub fn forget(
         kept,
         deleted: others.len() - kept,
     });
+    // kureha#193: the drafts of other matters that were written from the forgotten rows, by
+    // `draft_source`. The same rule: an approved one stays. One already counted above is not
+    // counted again.
+    let from_rows: Vec<(i64, bool)> = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT d.id, EXISTS (SELECT 1 FROM approval a
+                                  WHERE a.account = d.account AND a.draft_id = d.id)
+             FROM draft d
+             WHERE d.account = ?1
+               AND d.matter_id NOT IN ({matters})
+               AND EXISTS (SELECT 1 FROM draft_source s
+                           WHERE s.draft_id = d.id AND s.source_observation_id IN ({ids}))
+             ORDER BY d.id"
+        ))?;
+        let all: Vec<(i64, bool)> = stmt
+            .query_map(params![account], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        all.into_iter()
+            .filter(|(id, _)| !others.iter().any(|(o, _)| o == id))
+            .collect()
+    };
+    let thread_kept = from_rows.iter().filter(|(_, approved)| *approved).count();
+    let with_thread = (!from_rows.is_empty()).then_some(WithThread {
+        kept: thread_kept,
+        deleted: from_rows.len() - thread_kept,
+    });
+    // Drafts of other mails of the same thread with no record of what they were written from.
+    let unrecorded: i64 = tx.query_row(
+        &format!(
+            "SELECT count(*) FROM draft d
+             JOIN matter m ON m.id = d.matter_id AND m.account = d.account
+             JOIN source_observation o ON o.id = m.source_observation_id
+             WHERE d.account = ?1 AND o.id NOT IN ({ids})
+               AND json_extract(o.detail, '$.thread') IN
+                   (SELECT json_extract(f.detail, '$.thread') FROM source_observation f
+                    WHERE f.id IN ({ids}) AND json_extract(f.detail, '$.thread') IS NOT NULL)
+               AND NOT EXISTS (SELECT 1 FROM draft_source s WHERE s.draft_id = d.id)"
+        ),
+        params![account],
+        |r| r.get(0),
+    )?;
     let gone: Vec<i64> = draft_ids
         .into_iter()
         .chain(others.iter().filter(|(_, a)| !a).map(|(id, _)| *id))
+        .chain(from_rows.iter().filter(|(_, a)| !a).map(|(id, _)| *id))
         .collect();
 
     let mut derived = super::methods::forget(&tx, account, &method_ids, now)?;
@@ -208,6 +267,7 @@ pub fn forget(
             "DELETE FROM draft WHERE account = ?1 AND id = ?2",
             params![account, id],
         )?;
+        tx.execute("DELETE FROM draft_source WHERE draft_id = ?1", [id])?;
     }
     derived += tx.execute(
         &format!("DELETE FROM matter WHERE account = ?1 AND source_observation_id IN ({ids})"),
@@ -242,6 +302,8 @@ pub fn forget(
         derived,
         handovers,
         with_method,
+        with_thread,
+        unrecorded: unrecorded as usize,
     })
 }
 
@@ -255,6 +317,18 @@ pub fn words(f: &Forgotten) -> String {
         text.push_str(&format!(
             "ここから学んだ書き方も空にしました。その書き方で書いた、ほかのメールの下書きのうち、承認済みの {} 件は残し、まだ承認していない {} 件は削除しました（その書き方を使わずに書き直します）。\n",
             w.kept, w.deleted
+        ));
+    }
+    if let Some(w) = &f.with_thread {
+        text.push_str(&format!(
+            "このメールを読んで書いた、ほかのメールの下書きのうち、承認済みの {} 件は残し、まだ承認していない {} 件は削除しました（このメールを使わずに書き直します）。\n",
+            w.kept, w.deleted
+        ));
+    }
+    if f.unrecorded > 0 {
+        text.push_str(&format!(
+            "同じやり取りのほかのメールの下書き {} 件は、このメールを使ったかどうかの記録がないため、残しました。\n",
+            f.unrecorded
         ));
     }
     if f.handovers.is_empty() {

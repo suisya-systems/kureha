@@ -192,6 +192,20 @@ const MIGRATIONS: &[&str] = &[
     // row: `matter`, `draft` and `approval` are rebuilt with AUTOINCREMENT by
     // `add_autoincrement` after this (empty) SQL. Their rows and ids are kept.
     "SELECT 1;",
+    // kureha#193: which `source_observation` rows a draft was written from (the mail its matter
+    // names and the thread mails handed with it), so forget can delete a stored draft of another
+    // mail that was written from a forgotten one. Ids only. Only `draft::store` writes a row, in
+    // the transaction of the draft's own insert; only `forget::forget` deletes them, with the
+    // draft. A draft stored before this version has no row: nothing tells what it was written
+    // from. `account` is in no key or index: a test drops it from every table. IF NOT EXISTS: a
+    // test puts a database back to an older version with this table still in it.
+    "CREATE TABLE IF NOT EXISTS draft_source (
+        account               INTEGER NOT NULL,
+        draft_id              INTEGER NOT NULL,
+        source_observation_id INTEGER NOT NULL,
+        PRIMARY KEY (draft_id, source_observation_id)
+    );
+    CREATE INDEX IF NOT EXISTS draft_source_row ON draft_source (source_observation_id);",
 ];
 
 /// The version whose migration gives `matter`, `draft` and `approval` AUTOINCREMENT ids.

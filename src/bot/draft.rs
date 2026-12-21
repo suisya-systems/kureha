@@ -346,6 +346,14 @@ pub fn store(
         ],
     )?;
     let id = tx.last_insert_rowid();
+    // kureha#193: which rows it was written from, for forget.
+    for row in &handed.row_ids {
+        tx.execute(
+            "INSERT OR IGNORE INTO draft_source (account, draft_id, source_observation_id)
+             VALUES (?1, ?2, ?3)",
+            params![account, id, row],
+        )?;
+    }
     tx.commit()?;
     Ok(id)
 }
