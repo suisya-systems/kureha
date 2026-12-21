@@ -275,6 +275,8 @@ pub fn forget(
             params![account, id],
         )?;
         tx.execute("DELETE FROM draft_source WHERE draft_id = ?1", [id])?;
+        // kureha#195: the claims a draft makes hold what a mail said; they go with the draft.
+        tx.execute("DELETE FROM draft_claim WHERE draft_id = ?1", [id])?;
     }
     derived += tx.execute(
         &format!("DELETE FROM matter WHERE account = ?1 AND source_observation_id IN ({ids})"),

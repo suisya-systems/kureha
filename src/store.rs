@@ -206,6 +206,19 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (draft_id, source_observation_id)
     );
     CREATE INDEX IF NOT EXISTS draft_source_row ON draft_source (source_observation_id);",
+    // kureha#195: the claims a draft makes (kureha#177): which value in its body comes from which
+    // `source_observation` row. `value` can hold what a mail said, so `forget::forget` deletes the
+    // rows with the draft on every path that deletes one. Nothing reads or writes it yet.
+    // `account` is in no key or index: a test drops it from every table. IF NOT EXISTS: a test
+    // puts a database back to an older version with this table still in it.
+    "CREATE TABLE IF NOT EXISTS draft_claim (
+        account               INTEGER NOT NULL,
+        draft_id              INTEGER NOT NULL,
+        claim                 TEXT NOT NULL,
+        value                 TEXT NOT NULL,
+        source_observation_id INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS draft_claim_draft ON draft_claim (draft_id);",
 ];
 
 /// The version whose migration gives `matter`, `draft` and `approval` AUTOINCREMENT ids.
