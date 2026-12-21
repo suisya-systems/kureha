@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 /// One real past draft as it was sent: its body, the text of the source it answered (the thread
 /// as the executor was handed it), the draft sent before it in the same thread, if any, and the
-/// claims its executor wrote with it (`None` when the record holds none, kureha#177).
+/// claims its executor wrote with it, with the person's own numerals (kureha#177).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sample {
     pub body: String,
@@ -45,8 +45,8 @@ pub trait Check: Send + Sync {
     fn kind(&self) -> &str;
     /// The fixed mutators whose broken drafts it must reject.
     fn catches(&self) -> &'static [Mutator];
-    /// Whether it judges by the claims table. Such a check is not tried on a past draft that has
-    /// none (one stored before kureha#177, above all).
+    /// Whether it judges by the claims table. Such a check is not tried on a past draft with no
+    /// claim (one stored before kureha#177, above all).
     fn needs_claims(&self) -> bool {
         false
     }
@@ -351,7 +351,10 @@ pub fn admit(check: Box<dyn Check>, past: &[Sample]) -> Result<InUse, NotAdmitte
     let past: Vec<(usize, &Sample)> = past
         .iter()
         .enumerate()
-        .filter(|(_, s)| !check.needs_claims() || s.claims.is_some())
+        .filter(|(_, s)| {
+            let has_claims = s.claims.as_ref().is_some_and(|c| !c.rows.is_empty());
+            !check.needs_claims() || has_claims
+        })
         .collect();
     if past.is_empty() {
         return Err(if check.needs_claims() {
