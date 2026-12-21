@@ -23,7 +23,7 @@ use crate::store::{self, EventLog};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use std::net::SocketAddr;
+use std::fmt::Display;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -316,7 +316,8 @@ fn why(e: &ModelError) -> String {
 impl<D: Discord, M: Model> Bot<D, M> {
     /// One pass: asks the model for about-you rows when a call is due, stores what it proposes,
     /// and DMs a fresh link to the page (`tokens` and `addr` are the page's) when it stored one.
-    pub async fn about_you_pass(&self, tokens: &Tokens, addr: SocketAddr) -> Result<Pass, Error> {
+    /// `addr` is only written into the link; nothing here opens a connection.
+    pub async fn about_you_pass(&self, tokens: &Tokens, addr: impl Display) -> Result<Pass, Error> {
         let Some(events) = self.inner.events.clone() else {
             return Ok(Pass::NotAsked);
         };
@@ -381,13 +382,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
 
 /// Makes a pass at start and every [`EVERY`], until the task is dropped. A failed pass is a log
 /// line.
-pub(super) async fn run<D: Discord, M: Model>(
-    bot: Bot<D, M>,
-    tokens: Arc<Tokens>,
-    addr: SocketAddr,
-) {
+pub(super) async fn run<D: Discord, M: Model>(bot: Bot<D, M>, tokens: Arc<Tokens>, addr: String) {
     loop {
-        if let Err(e) = bot.about_you_pass(&tokens, addr).await {
+        if let Err(e) = bot.about_you_pass(&tokens, &addr).await {
             bot.inner
                 .log
                 .line(&format!("the about-you pass failed: {e}"));

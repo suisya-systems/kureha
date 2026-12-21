@@ -629,7 +629,11 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
         }
     }
     // kureha#142: the pass that asks the model for proposals hands out links to this page.
-    tokio::spawn(super::about_you_ask::run(bot.clone(), tokens.clone(), addr));
+    tokio::spawn(super::about_you_ask::run(
+        bot.clone(),
+        tokens.clone(),
+        addr.to_string(),
+    ));
     let zone = bot.inner.zone();
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
