@@ -81,7 +81,13 @@
   part are the latest version of each mail message whose `detail` has `thread`, `from` and a valid
   `date`, ordered by (`date`, the person's message below anyone else's, row id).
 - First, an open `needs_reply` matter whose thread has a later message from `KUREHA_MAIL_SELF` is
-  set `done` (`needs_reply_closed` event); the morning list does the same before it lists.
+  set `done` (`needs_reply_closed` event, ref `matter@<id>`, empty detail); the morning list does
+  the same before it lists. Neither `needs_reply_*` event holds the mail's thread header: the
+  append-only log is out of forget's reach, so the judged event's detail is only
+  `outcome=<yes|no|undecodable|unreadable> handed=<ids>`. Events written before kureha#153 may
+  still hold `thread=<header>`; they stay (the trigger `event_is_append_only_d` is not dropped).
+  To count them: `SELECT kind, count(*) FROM event WHERE kind IN ('needs_reply_judged',
+  'needs_reply_closed') AND detail LIKE '%thread=%' GROUP BY kind`.
 - Then the program picks at most 5 threads whose newest message is from someone else, with a kept
   body, not in `deleted`, at most 7 days old, with no open `needs_reply` matter and no
   `needs_reply_judged` event for that newest row (`mail-row@<id>`); threads never tried come

@@ -282,13 +282,7 @@ pub fn close_answered(
                 "UPDATE matter SET state = 'done', closed_at = ?2 WHERE id = ?1 AND state = 'open'",
                 params![matter, now.to_string()],
             )?;
-            store::append(
-                &tx,
-                now,
-                CLOSED,
-                &format!("matter@{matter}"),
-                &format!("thread={thread}"),
-            )?;
+            store::append(&tx, now, CLOSED, &format!("matter@{matter}"), "")?;
         }
     }
     tx.commit()?;
@@ -513,11 +507,8 @@ fn judged(
         now,
         JUDGED,
         &row_ref(c.newest),
-        &format!(
-            "thread={} outcome={outcome} handed={}",
-            c.thread,
-            ids.join(",")
-        ),
+        // No thread header: forget cannot reach the append-only log (kureha#153).
+        &format!("outcome={outcome} handed={}", ids.join(",")),
     )
 }
 
