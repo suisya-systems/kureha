@@ -175,8 +175,9 @@ fn run_forget(before: &str) -> Result<(), Error> {
         .parse()
         .map_err(|e: jiff::Error| Error::Command(format!("--before {before:?}: {e}")))?;
     let mut conn = store::open(&db_path()?)?;
-    let count = store::forget_before(&mut conn, before, Timestamp::now())?;
+    let (count, handed) = store::forget_before_listing(&mut conn, before, Timestamp::now())?;
     println!("forgot {count} utterance(s) said before {before}");
+    println!("{}", kureha::bot::forget::handed_words(&handed));
     Ok(())
 }
 

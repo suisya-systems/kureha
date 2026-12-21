@@ -514,9 +514,15 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
     let (prompt, pending) = match &inner.events {
         Some(events) => {
             let limits = *inner.history.lock().unwrap();
-            let prompt = history::record_person(events, limits, &text, inner.log.as_ref());
-            // kureha#142: the rows the person confirmed go first; no other row reaches it.
             let model = inner.handover_model.lock().unwrap().clone();
+            let prompt = history::record_person(
+                events,
+                limits,
+                (model.as_deref(), inner.now()),
+                &text,
+                inner.log.as_ref(),
+            );
+            // kureha#142: the rows the person confirmed go first; no other row reaches it.
             (
                 about_you_ask::with_confirmed(
                     events,

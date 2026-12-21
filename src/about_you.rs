@@ -53,6 +53,8 @@ const CORRECT: &str = "直す";
 const DELETE: &str = "削除する";
 const CORRECTED_TEXT: &str = "直しました。前の項目は、もう使われません。";
 const DELETED_TEXT: &str = "削除しました。この項目は、もう使われません。";
+const HANDED_HEAD: &str =
+    "この項目は、すでに次のモデル提供元に渡してあります。渡した分は kureha からは取り戻せません：";
 const GONE: &str = "この項目は、もう確認待ちではありません。";
 const REFUSED: &str = "このページは開けません。DMでお渡ししたリンクを、1度だけ開けます。";
 const BAD_REQUEST: &str = "この操作は受け付けられません。";
@@ -169,8 +171,9 @@ fn correct(conn: &Connection, id: i64, body: &str, now: Timestamp) -> Result<boo
     Ok(true)
 }
 
-/// Deletes a confirmed row and the older versions it replaced. False when it is not confirmed.
-fn delete(conn: &Connection, id: i64) -> Result<bool, Error> {
+/// Deletes a confirmed row and the older versions it replaced; `None` when it is not confirmed,
+/// else the handovers of those rows to a model provider (kureha#181), which stay.
+fn delete(conn: &Connection, id: i64) -> Result<Option<Vec<super::forget::Handed>>, Error> {
     let tx = conn.unchecked_transaction()?;
     let state: Option<String> = tx
         .query_row(
@@ -180,10 +183,12 @@ fn delete(conn: &Connection, id: i64) -> Result<bool, Error> {
         )
         .ok();
     if state.as_deref() != Some("confirmed") {
-        return Ok(false);
+        return Ok(None);
     }
+    let mut gone = Vec::new();
     let mut next = Some(id);
     while let Some(cur) = next {
+        gone.push(cur);
         next = tx
             .query_row(
                 "SELECT replaces FROM about_you WHERE id = ?1 AND account = ?2",
@@ -197,8 +202,9 @@ fn delete(conn: &Connection, id: i64) -> Result<bool, Error> {
             params![cur, ACCOUNT],
         )?;
     }
+    let handed = super::forget::handed_of(&tx, ACCOUNT, "about_you", &gone)?;
     tx.commit()?;
-    Ok(true)
+    Ok(Some(handed))
 }
 
 /// The one-time page tokens handed out, and the one-time nonces of the forms drawn (each for one
@@ -400,12 +406,25 @@ pub fn respond(
             if !tokens.spend(nonce, action, id) {
                 return text(403, REFUSED);
             }
+            let mut handed = String::new();
             let done = Connection::open(db)
                 .map_err(Error::from)
                 .and_then(|conn| match action {
                     "confirm" => confirm(&conn, id, now),
                     "correct" => correct(&conn, id, &new_body, now),
-                    _ => delete(&conn, id),
+                    _ => delete(&conn, id).map(|h| {
+                        let said = h.is_some();
+                        if let Some(h) = h.filter(|h| !h.is_empty()) {
+                            handed = format!(
+                                "<p style=\"white-space:pre-wrap\">{}</p>",
+                                escape(&format!(
+                                    "{HANDED_HEAD}\n{}",
+                                    super::forget::handed_lines(&h)
+                                ))
+                            );
+                        }
+                        said
+                    }),
                 });
             let receipt = match action {
                 "confirm" => CONFIRMED_TEXT,
@@ -418,7 +437,7 @@ pub fn respond(
             match done {
                 // The receipt carries the rest of the list with fresh nonces, so the next row
                 // can be dealt with without a second link.
-                Ok(true) => match list_page(db, tokens, &format!("<p>{receipt}</p>")) {
+                Ok(true) => match list_page(db, tokens, &format!("<p>{receipt}</p>{handed}")) {
                     Ok(body) => Response { status: 200, body },
                     Err(_) => text(200, receipt),
                 },

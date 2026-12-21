@@ -340,25 +340,63 @@ pub fn words(f: &Forgotten) -> String {
             f.unrecorded
         ));
     }
-    if f.handovers.is_empty() {
-        text.push_str("この内容は、モデル提供元には渡していません。");
-    } else {
-        text.push_str(
-            "次のモデル提供元には、すでに渡してあります。渡した分は kureha からは削除できません：\n",
-        );
-        for h in &f.handovers {
-            let model = h
-                .model
-                .as_deref()
-                .map(|m| format!("（{m}）"))
-                .unwrap_or_default();
-            text.push_str(&format!(
-                "- {}{model}、{}、{} 件\n",
-                h.provider, h.at, h.rows
-            ));
-        }
-    }
+    text.push_str(&handed_words(&f.handovers));
     text.push_str("削除前に取ったバックアップには、この内容がまだ残っています。");
+    text
+}
+
+/// The handovers of `ids` of one source table (`handover.source_table`), oldest first; one entry
+/// per provider, model and time (kureha#181: `forget --before` and the page's delete use it).
+pub fn handed_of(
+    conn: &Connection,
+    account: i64,
+    table: &str,
+    ids: &[i64],
+) -> Result<Vec<Handed>, Error> {
+    let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT at, provider, model, count(*) FROM handover
+         WHERE account = ?1 AND source_table = ?2 AND source_id IN ({list})
+         GROUP BY at, provider, model ORDER BY at, provider"
+    ))?;
+    let rows = stmt.query_map(params![account, table], |r| {
+        Ok(Handed {
+            at: r.get(0)?,
+            provider: r.get(1)?,
+            model: r.get(2)?,
+            rows: r.get::<_, i64>(3)? as usize,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The lines that say which provider was handed the rows, and when, and that kureha cannot take
+/// it back; with none, that nothing was handed.
+pub fn handed_words(handed: &[Handed]) -> String {
+    if handed.is_empty() {
+        return "この内容は、モデル提供元には渡していません。".to_string();
+    }
+    let mut text = String::from(
+        "次のモデル提供元には、すでに渡してあります。渡した分は kureha からは削除できません：\n",
+    );
+    text.push_str(&handed_lines(handed));
+    text
+}
+
+/// One line per handover: provider, model, time, how many rows.
+pub fn handed_lines(handed: &[Handed]) -> String {
+    let mut text = String::new();
+    for h in handed {
+        let model = h
+            .model
+            .as_deref()
+            .map(|m| format!("（{m}）"))
+            .unwrap_or_default();
+        text.push_str(&format!(
+            "- {}{model}、{}、{} 件\n",
+            h.provider, h.at, h.rows
+        ));
+    }
     text
 }
 

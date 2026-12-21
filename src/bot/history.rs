@@ -3,6 +3,7 @@
 //! the last turns, then the new message. The model child never sees the database.
 
 use crate::store::{EventLog, Utterance, Who};
+use jiff::Timestamp;
 use std::sync::Arc;
 
 /// How many turns a prompt may carry, and how many characters of them.
@@ -51,9 +52,16 @@ pub fn prompt(earlier: &[Utterance], message: &str) -> String {
 /// Records the person's message and returns the prompt for it, with the latest turns before it
 /// within `limits`. A record that cannot be written or read is a log line, and the prompt is the
 /// message alone: the record never stops an answer.
+///
+/// kureha#181: one `handover` row (`source_table` `utterance`) is written per turn the prompt
+/// carries, the new message included, in one transaction before the prompt is used (a stopped
+/// answer carries no text, so it has none). When they cannot be written the earlier turns are
+/// left out and only the new message's own row is tried again, so no turn goes unrecorded unless
+/// that fails too (a log line).
 pub fn record_person(
     events: &EventLog,
     limits: Limits,
+    handover: (Option<&str>, Timestamp),
     message: &str,
     log: &dyn super::Log,
 ) -> String {
@@ -64,13 +72,48 @@ pub fn record_person(
             return message.to_string();
         }
     };
-    match events.said_before(id, limits.turns, limits.chars) {
-        Ok(earlier) => prompt(&earlier, message),
+    let earlier = match events.said_before(id, limits.turns, limits.chars) {
+        Ok(earlier) => earlier,
         Err(e) => {
             log.line(&format!("could not read the earlier turns: {e}"));
-            message.to_string()
+            Vec::new()
         }
+    };
+    let mut ids: Vec<i64> = earlier
+        .iter()
+        .filter(|u| !u.stopped)
+        .map(|u| u.id)
+        .collect();
+    ids.push(id);
+    let (model, now) = handover;
+    let written = events.with_conn(|c| hand_over(c, model, now, &ids));
+    if let Err(e) = written {
+        log.line(&format!("could not record the turns handed over: {e}"));
+        if let Err(e) = events.with_conn(|c| hand_over(c, model, now, &[id])) {
+            log.line(&format!("could not record the message handed over: {e}"));
+        }
+        return message.to_string();
     }
+    prompt(&earlier, message)
+}
+
+/// Writes one `handover` row for each of the utterances `ids`, in one transaction.
+fn hand_over(
+    conn: &rusqlite::Connection,
+    model: Option<&str>,
+    now: Timestamp,
+    ids: &[i64],
+) -> Result<(), crate::Error> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    for id in ids {
+        tx.execute(
+            "INSERT INTO handover (account, at, provider, model, source_table, source_id)
+             VALUES (1, ?1, ?2, ?3, 'utterance', ?4)",
+            rusqlite::params![now.to_string(), super::needs_reply::PROVIDER, model, id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// The answer to one DM, until it is given or given up. Dropped without either (a stop aborted

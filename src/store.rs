@@ -621,6 +621,16 @@ pub fn forget_before(
     before: Timestamp,
     now: Timestamp,
 ) -> Result<usize, Error> {
+    Ok(forget_before_listing(conn, before, now)?.0)
+}
+
+/// [`forget_before`], and the handovers to a model provider of the utterances it deleted
+/// (kureha#181), read in the same transaction; the `handover` rows stay.
+pub fn forget_before_listing(
+    conn: &mut Connection,
+    before: Timestamp,
+    now: Timestamp,
+) -> Result<(usize, Vec<crate::bot::forget::Handed>), Error> {
     let tx = conn.transaction()?;
     // Times are RFC 3339 in UTC with the same shape, so text order is time order only when
     // compared as instants: read them back and compare.
@@ -635,6 +645,7 @@ pub fn forget_before(
             }
         }
     }
+    let handed = crate::bot::forget::handed_of(&tx, 1, "utterance", &ids)?;
     for id in &ids {
         tx.execute("DELETE FROM utterance WHERE id = ?1", params![id])?;
     }
@@ -646,7 +657,7 @@ pub fn forget_before(
         &format!("count={} before={before}", ids.len()),
     )?;
     tx.commit()?;
-    Ok(ids.len())
+    Ok((ids.len(), handed))
 }
 
 /// What the stops dropped while the gate was closed.
