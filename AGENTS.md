@@ -513,6 +513,16 @@
   (`Check::needs_claims`), so it comes into use once a draft with a claimed number was sent.
   `Mutator::ChangeNumber` changes a number to one that neither the claims nor the person's own
   numerals hold.
+- The second check, `金額の出どころ` (kureha#178, `src/gate/amounts.rs`), is the amount check of the
+  same kind. An amount is a numeral with a unit (`円`, `ドル`, `ユーロ`, `yen`, `JPY`, `USD`, `EUR`
+  after it, or `¥`, `$`, `€` before it); `1万2000円` is read as `1万` and `2000円`, so only the
+  second is one. Each amount of the body must stand as an amount in the text of a mail a claim names,
+  and that claim's value must hold its numeral; the sources are `Claims` rows of kureha#177, none of
+  its own. An amount the person typed (its numeral is in `Claims::by_person`) passes. It is tried
+  only on past drafts that have a claims table and an amount (`Check::needs_amount`); with none it
+  is `NotAdmitted::NoPastAmounts`, which kureha#198 tells. `Mutator::ChangeNumber` changes the first
+  amount's number when the body has one. A check for a reply that quotes what the request did not ask
+  about is not built: code cannot read what was asked (kureha#215 holds a narrower one).
 - A check of the list that is not admitted stops nothing, so the person is told (kureha#198,
   `checked::tell_unused`): `gate::run` looks after its first pass and then every 5 minutes, and a
   DM goes once per check and reason (`NotAdmitted::code`), and once when the check is in use again,

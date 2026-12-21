@@ -52,18 +52,56 @@ impl Claims {
 
 /// Full-width forms as ASCII, and each run of white space as one space.
 fn normal(text: &str) -> Vec<char> {
-    let mut out: Vec<char> = Vec::new();
-    for c in text.trim().chars() {
+    normal_at(text).into_iter().map(|(c, _)| c).collect()
+}
+
+/// [`normal`], each char with the byte offset in `text` of the char it stands for.
+fn normal_at(text: &str) -> Vec<(char, usize)> {
+    let base = text.len() - text.trim_start().len();
+    let mut out: Vec<(char, usize)> = Vec::new();
+    for (i, c) in text.trim().char_indices() {
         let c = match c {
             '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
             c if c.is_whitespace() => ' ',
             c => c,
         };
-        if c != ' ' || out.last() != Some(&' ') {
-            out.push(c);
+        if c != ' ' || out.last().map(|(l, _)| *l) != Some(' ') {
+            out.push((c, base + i));
         }
     }
     out
+}
+
+/// A numeral of a text: its place in the normal text, the byte offset in the text of its first
+/// char, and its one form (see [`numerals`]).
+pub(super) struct Located {
+    pub from: usize,
+    pub to: usize,
+    pub at: usize,
+    pub value: String,
+}
+
+/// The normal text, and where each of its numerals stands.
+pub(super) fn located(text: &str) -> (Vec<char>, Vec<Located>) {
+    let pairs = normal_at(text);
+    let chars: Vec<char> = pairs.iter().map(|(c, _)| *c).collect();
+    let found = spans(&chars)
+        .into_iter()
+        .map(|(from, to)| {
+            let n: String = chars[from..to].iter().filter(|c| **c != ',').collect();
+            let value = match n.strip_prefix('0') {
+                Some(one) if one.len() == 1 => one.to_string(),
+                _ => n,
+            };
+            Located {
+                from,
+                to,
+                at: pairs[from].1,
+                value,
+            }
+        })
+        .collect();
+    (chars, found)
 }
 
 /// The end of the run of digits that starts at `at`.
@@ -115,17 +153,7 @@ fn spans(text: &[char]) -> Vec<(usize, usize)> {
 /// The numerals of `text`, each in one form: ASCII digits, no comma between thousands, and no zero
 /// before a single digit (`09:05` holds `9` and `5`).
 pub fn numerals(text: &str) -> BTreeSet<String> {
-    let text = normal(text);
-    spans(&text)
-        .into_iter()
-        .map(|(from, to)| {
-            let n: String = text[from..to].iter().filter(|c| **c != ',').collect();
-            match n.strip_prefix('0') {
-                Some(one) if one.len() == 1 => one.to_string(),
-                _ => n,
-            }
-        })
-        .collect()
+    located(text).1.into_iter().map(|n| n.value).collect()
 }
 
 /// Whether `value` stands in `source`, never as a part of a longer numeral.
