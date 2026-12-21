@@ -112,6 +112,31 @@ fn a_first_method_after_an_empty_baseline_drops_a_delegated_kind() {
 }
 
 #[test]
+fn a_kind_met_after_start_gets_its_baseline_when_it_comes_to_the_ladder() {
+    let c = open("met-later");
+    ladder::on_start(&c, &argv("a"), at(0)).unwrap();
+    for n in 1..=2 * RISE_AFTER as i64 {
+        sample_at(&c, n);
+    }
+    assert_eq!(ladder::stage_of(&c, KIND).unwrap(), Stage::Delegated);
+    method_row(&c, 1, "approved");
+    ladder::on_start(&c, &argv("a"), at(100)).unwrap();
+    assert_eq!(ladder::stage_of(&c, KIND).unwrap(), Stage::Delayed);
+}
+
+/// A sample at the step the kind is at.
+fn sample_at(c: &Connection, n: i64) {
+    let stage = ladder::stage_of(c, KIND).unwrap();
+    c.execute(
+        "INSERT INTO track_record (account, kind, stage, edited, edit_amount, by, at)
+         VALUES (1, ?1, ?2, 0, 0, 'screen', ?3)",
+        params![KIND, stage.as_str(), at(n).to_string()],
+    )
+    .unwrap();
+    ladder::settle(c, KIND, at(n)).unwrap();
+}
+
+#[test]
 fn old_drafts_approved_after_a_change_do_not_count() {
     let c = open("old-drafts");
     ladder::model_changed(&c, &argv("a"), at(0)).unwrap();

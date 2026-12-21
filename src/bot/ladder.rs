@@ -37,6 +37,8 @@ const MODEL_SEEN: &str = "ladder_model_seen";
 /// The event kind that holds the approved methods last seen for a kind (ref: the kind; detail:
 /// the fingerprint).
 const METHODS_SEEN: &str = "ladder_methods_seen";
+/// The event kind that holds the first methods seen for a kind: a baseline, not a change.
+const METHODS_BASE: &str = "ladder_methods_base";
 /// The event kind that says a kind was dropped; its detail names the cause.
 const DROPPED: &str = "ladder_dropped";
 
@@ -116,6 +118,7 @@ fn drop_one(conn: &Connection, kind: &str, why: &str, now: Timestamp) -> Result<
 /// row, in the same transaction. Only the rows written at the kind's current step since it began
 /// count.
 pub fn settle(conn: &Connection, kind: &str, now: Timestamp) -> Result<(), Error> {
+    baseline(conn, kind, now)?;
     let (stage, since) = row(conn, kind)?.unwrap_or((Stage::ShowOnly, String::new()));
     // A kind with no row yet has no start of its own to restart: the latest change of the model
     // or of its methods is.
@@ -268,9 +271,9 @@ pub fn methods_changed(conn: &Connection, now: Timestamp) -> Result<usize, Error
         .prepare(
             "SELECT kind FROM kind_stage WHERE account = ?1
              UNION SELECT kind FROM track_record WHERE account = ?1
-             UNION SELECT \"ref\" FROM event WHERE kind = ?2",
+             UNION SELECT \"ref\" FROM event WHERE kind IN (?2, ?3)",
         )?
-        .query_map(params![ACCOUNT, METHODS_SEEN], |r| r.get(0))?
+        .query_map(params![ACCOUNT, METHODS_SEEN, METHODS_BASE], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     kinds.extend(known);
     let mut dropped = 0;
@@ -281,16 +284,52 @@ pub fn methods_changed(conn: &Connection, now: Timestamp) -> Result<usize, Error
             .map(|r| format!("{}@{}", r.1, r.2))
             .collect();
         let print = serde_json::to_string(&set)?;
-        match last_seen(conn, METHODS_SEEN, &kind)? {
-            Some(b) if b == print => continue,
+        match last_methods(conn, &kind)? {
+            Some(b) if b == print => {}
             // The first set seen of a kind (empty or not) is a baseline, not a change. Once a
             // kind's empty set has been seen, its first method is a change.
-            None => {}
-            Some(_) => changed(conn, &kind, "method changed", now, &mut dropped)?,
+            None => store::append(conn, now, METHODS_BASE, &kind, &print)?,
+            Some(_) => {
+                changed(conn, &kind, "method changed", now, &mut dropped)?;
+                store::append(conn, now, METHODS_SEEN, &kind, &print)?;
+            }
         }
-        store::append(conn, now, METHODS_SEEN, &kind, &print)?;
     }
     Ok(dropped)
+}
+
+/// The set of approved methods last seen for a kind, as a baseline or as a change.
+fn last_methods(conn: &Connection, kind: &str) -> Result<Option<String>, Error> {
+    Ok(conn
+        .query_row(
+            "SELECT detail FROM event WHERE kind IN (?1, ?2) AND \"ref\" = ?3
+             ORDER BY id DESC LIMIT 1",
+            params![METHODS_SEEN, METHODS_BASE, kind],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// A kind that comes to the ladder takes the methods it has then as its baseline, so that its
+/// first method after that is a change. Called by [`settle`].
+fn baseline(conn: &Connection, kind: &str, now: Timestamp) -> Result<(), Error> {
+    if last_methods(conn, kind)?.is_some() {
+        return Ok(());
+    }
+    let set: BTreeSet<String> = conn
+        .prepare(
+            "SELECT name, version FROM method
+             WHERE account = ?1 AND kind = ?2 AND state = 'approved'",
+        )?
+        .query_map(params![ACCOUNT, kind], |r| {
+            Ok(format!(
+                "{}@{}",
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    store::append(conn, now, METHODS_BASE, kind, &serde_json::to_string(&set)?)
 }
 
 /// What the program does at its start: takes the model command and the methods in.
