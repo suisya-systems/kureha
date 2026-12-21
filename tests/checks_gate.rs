@@ -356,7 +356,7 @@ fn a_refused_draft_sent_unchanged_counts_as_a_false_reject() {
     assert_eq!(numbers_of(&c), (4, 2));
 
     // A check no longer known keeps its numbers, and what is printed is names and counts only.
-    let all = checked::counts(&c, &Checks::program()).unwrap();
+    let all = checked::counts(&c, &Checks::default()).unwrap();
     assert_eq!(
         all,
         vec![Count {

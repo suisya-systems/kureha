@@ -146,7 +146,7 @@ async fn draft_that_does_not_match_the_schema_is_refused() {
 fn the_schema_has_a_body_and_no_recipient_approval_or_kind() {
     let schema = draft::schema();
     let props = schema["properties"].as_object().unwrap();
-    assert_eq!(props.keys().collect::<Vec<_>>(), vec!["body"]);
+    assert_eq!(props.keys().collect::<Vec<_>>(), vec!["body", "claims"]);
     assert_eq!(schema["additionalProperties"], false);
 }
 

@@ -6,7 +6,9 @@
 //! handed and the body sent before it in the thread. A past draft whose mails are no longer whole
 //! (forgotten, expired, or stored before `draft_source`) is not tried, and a check with none left
 //! is not admitted. The draft being judged is not let through that way: when its own mails are
-//! not whole, every admitted check flags it.
+//! not whole, every admitted check flags it. Each draft comes with the claims table its executor
+//! wrote ([`claims_of`], kureha#177); a check that judges by it is tried only on past drafts that
+//! have one.
 //!
 //! The record is three events, which hold ids and the check's fixed name, never a reason or any
 //! mail text:
@@ -27,6 +29,7 @@
 //! The texts shown to the person are this module's own, in the person's language (Japanese).
 
 use super::checks::{Check, Checks, InUse, NotAdmitted, Sample, Verdict, admit};
+use super::claims::{Claim, Claims, numerals};
 use super::mail_text;
 use crate::Error;
 use crate::store;
@@ -171,6 +174,39 @@ fn source_text(conn: &Connection, draft_id: i64) -> Result<Option<String>, Error
     Ok(texts.map(|t| t.join("\n\n")))
 }
 
+/// The claims table of draft `draft_id`, whose body to send is `body` (kureha#177); with no row when
+/// the record holds none. A claim's mail counts only when the executor was handed it.
+fn claims_of(conn: &Connection, draft_id: i64, body: &str) -> Result<Claims, Error> {
+    let rows: Vec<Claim> = conn
+        .prepare(
+            "SELECT c.claim, c.value, CASE WHEN o.body_expired_at IS NULL THEN o.body END
+             FROM draft_claim c
+             LEFT JOIN draft_source d
+                    ON d.account = c.account AND d.draft_id = c.draft_id
+                   AND d.source_observation_id = c.source_observation_id
+             LEFT JOIN source_observation o
+                    ON o.id = d.source_observation_id AND o.account = d.account
+             WHERE c.account = ?1 AND c.draft_id = ?2
+             ORDER BY c.rowid",
+        )?
+        .query_map(params![ACCOUNT, draft_id], |r| {
+            let mail: Option<String> = r.get(2)?;
+            Ok(Claim {
+                claim: r.get(0)?,
+                value: r.get(1)?,
+                source: mail.map(|m| mail_text::read(&m).text),
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    let written: String = conn.query_row(
+        "SELECT body FROM draft WHERE account = ?1 AND id = ?2",
+        params![ACCOUNT, draft_id],
+        |r| r.get(0),
+    )?;
+    let by_person = &numerals(body) - &numerals(&written);
+    Ok(Claims { rows, by_person })
+}
+
 /// The sends that went over a refusal, per check.
 fn sent_over(conn: &Connection) -> Result<BTreeSet<(String, i64)>, Error> {
     let rows: Vec<(String, i64)> = conn
@@ -201,6 +237,7 @@ fn past_of(conn: &Connection, sent: &[Sent], kind: &str) -> Result<Vec<(i64, Sam
                     body: s.body.clone(),
                     source,
                     previous: before.map(|p| p.body.clone()),
+                    claims: Some(claims_of(conn, s.draft_id, &s.body)?),
                 },
             ));
         }
@@ -339,7 +376,9 @@ pub(super) fn flags(
             ))
         },
     )?;
+    let claims = Some(claims_of(conn, draft_id, &body)?);
     let draft = source_text(conn, draft_id)?.map(|source| Sample {
+        claims,
         body,
         source,
         previous: sent
@@ -585,4 +624,38 @@ pub fn print(db: &std::path::Path) -> Result<(), Error> {
     let text = render(&counts(&conn, &Checks::program())?);
     std::io::Write::write_all(&mut std::io::stdout().lock(), text.as_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bot::claims::ClaimsCheck;
+
+    #[test]
+    fn a_numeral_the_person_added_to_a_draft_with_no_claims_is_theirs() {
+        let dir = std::env::temp_dir().join(format!("kureha-checked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = store::open(&dir.join("kureha.db")).unwrap();
+        for (written, body, passes) in [
+            ("承知しました。", "承知しました。14 時に。", true),
+            ("9 時に。", "9 時に。14 時まで。", false),
+        ] {
+            conn.execute(
+                "INSERT INTO draft (account, matter_id, body, recipients, written_at)
+                 VALUES (1, 1, ?1, '[]', '2026-12-21T09:00:00Z')",
+                [written],
+            )
+            .unwrap();
+            let sample = Sample {
+                body: body.to_string(),
+                source: String::new(),
+                previous: None,
+                claims: Some(claims_of(&conn, conn.last_insert_rowid(), body).unwrap()),
+            };
+            let verdict = ClaimsCheck::new().judge(&sample);
+            assert_eq!(verdict == Verdict::Pass, passes, "{body}: {verdict:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

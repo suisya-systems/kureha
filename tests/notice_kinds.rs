@@ -10,6 +10,7 @@ use jiff::Timestamp;
 use jiff::civil::Time;
 use jiff::tz::{self, TimeZone};
 use kureha::Error;
+use kureha::bot::checks::Checks;
 use kureha::bot::gate::{self, OFFERED_EVENT};
 use kureha::bot::{
     AtStart, Bot, Children, Clock, Config, Discord, Incoming, InteractionRef, Log, Model,
@@ -179,6 +180,8 @@ fn make_bot(path: &Path, discord: &Arc<StandIn>) -> Bot<StandIn, Mixed> {
     }));
     bot.set_time_zone(TimeZone::fixed(tz::offset(9)));
     bot.set_list_times(Vec::new());
+    // No check of the gate, so no DM that one is not in use among the notices counted here.
+    bot.set_checks(Checks::default());
     bot
 }
 
