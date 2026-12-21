@@ -8,6 +8,9 @@
 //! `kureha week [--json] [--until <time>]`: the last seven days' numbers, from the event log
 //! only (no model call).
 //!
+//! `kureha checks`: per gate check, how many drafts it refused and how many of those the person
+//! then sent unchanged; counts only.
+//!
 //! `kureha forget --before <time>`: delete the recorded DM conversation said before that time
 //! and write one event with the count.
 //!
@@ -62,6 +65,7 @@ fn main() -> ExitCode {
         [a, rest @ ..] if a == "week" => run_week(rest),
         [a] if a == "spend" => db_path().and_then(|db| bot::money::print_spend(&db)),
         [a] if a == "sends" => db_path().and_then(|db| bot::sender::print_sends(&db)),
+        [a] if a == "checks" => db_path().and_then(|db| bot::checked::print(&db)),
         [a] if a == "ready" => db_path().and_then(|p| bot::readiness::run(&p, Timestamp::now())),
         [a, flag, t] if a == "forget" && flag == "--before" => run_forget(t),
         [a, f1, s, f2, r] if a == "forget" && f1 == "--source" && f2 == "--ref" => {
@@ -73,7 +77,7 @@ fn main() -> ExitCode {
         _ => {
             eprintln!(
                 "usage: kureha [order | bot | doctor | events [--since <time>] | \
-                 week [--json] [--until <time>] | ready | forget --before <time> | spend | sends | schema proposal | service install | \
+                 week [--json] [--until <time>] | ready | forget --before <time> | spend | sends | checks | schema proposal | service install | \
                  service uninstall]"
             );
             return ExitCode::from(2);

@@ -14,6 +14,8 @@ pub mod approval;
 pub mod awaited;
 pub mod bound;
 mod cap;
+#[path = "../gate/checked.rs"]
+pub mod checked;
 #[path = "../gate/checks.rs"]
 pub mod checks;
 pub mod config;
@@ -210,6 +212,8 @@ struct Inner<D, M> {
     /// Where the about-you page listens, once it runs, so a page word can issue a link to it
     /// (kureha#180).
     about_you: Mutex<Option<about_you::Link>>,
+    /// The checks the send gate runs on each path (kureha#176).
+    checks: Mutex<checks::Checks>,
 }
 
 impl<D, M> Inner<D, M> {
@@ -291,6 +295,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
     /// minutes).
     pub fn set_unreadable_limit(&self, limit: Duration) {
         self.inner.health.lock().unwrap().set_limit(limit);
+    }
+
+    /// Sets the checks the send gate runs (default [`checks::Checks::program`]).
+    pub fn set_checks(&self, checks: checks::Checks) {
+        *self.inner.checks.lock().unwrap() = checks;
     }
 
     /// Makes the bot and starts its outbox sender. Must be called inside a tokio runtime.
@@ -375,6 +384,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 handover_model: Mutex::new(None),
                 page: Mutex::new(None),
                 about_you: Mutex::new(None),
+                checks: Mutex::new(checks::Checks::program()),
             }),
         }
     }

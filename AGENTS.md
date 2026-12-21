@@ -447,5 +447,15 @@
 - Before the sender sees a send, its row is written `unknown`, with every check made again; only
   the sender's success makes it `sent`. An `unknown` row is never handed over again, and the
   person is told by a notice that names the send's number only (`send_told`).
+- The checks (kureha#176, `src/gate/checked.rs`): `gate::judge` is the one judgement, asked by the
+  offer, `submit` and the claim, and it runs the checks of the kind in `Checks::program()` (none
+  yet) that are admitted on the record's own past drafts, worked out again each time. Under "show
+  only" a refused draft carries a warning and the button "警告を承知で送る", which sends over the
+  checks that warning named (`check_warned` event) and no other; at a higher step the refusal is
+  hard. A send a check cancels at the claim (`refused:check`) may be offered and numbered again.
+  `check_refused` and `send_over_refusal` events (ids and the check's name only) give the numbers
+  `kureha checks` prints: refusals, and false rejects (refused, then sent unchanged). A draft sent
+  over a check's own refusal is not among the past drafts that check is tried on. A new path that
+  decides on a send asks `judge`; a check whose rule changes takes a new name.
 - The limit: these protections stop data being carried out through new channels (new recipients,
   attachments, links); they do not stop text in a mail from steering what the AI writes.

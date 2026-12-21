@@ -14,6 +14,13 @@
 //! or kureha died while it ran) is never handed over again: the gate shows the case to the
 //! person ([`tell_due`]).
 //!
+//! Every path that decides on a send (the offer, [`submit`] and the claim of [`dispatch_due`])
+//! asks [`judge`], which also runs the admitted checks of the kind (`checked.rs`, kureha#176).
+//! While the kind acts at "show only", a draft a check refuses is shown with a warning and a
+//! button that sends it anyway, over the checks that warning named and no other; at a higher
+//! step the refusal is hard. A send a check cancels at the claim was handed to no one, so its
+//! approval is offered again and may be numbered anew.
+//!
 //! The limit of these protections: they stop data being carried out through new channels (new
 //! recipients, attachments, links); they do not stop text in a mail from steering what the AI
 //! writes.
@@ -23,13 +30,17 @@
 //! language (Japanese).
 
 use super::approval;
+use super::bound::MESSAGE_LIMIT;
+use super::checked::{self, Flag};
+use super::checks::Checks;
 use super::kind::{Audience, Connector, Kind, Operation, SendContent, kind_of};
+use super::ladder::{self, Stage};
 use super::sender::{DryRunSender, Outgoing as SendOut, Sender};
 use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, Outgoing};
 use crate::Error;
 use crate::store::{self, EventLog};
 use jiff::{SignedDuration, Timestamp};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -54,6 +65,7 @@ pub const OFFERED_EVENT: &str = "send_offered";
 
 const SEND_PREFIX: &str = "kureha:send:";
 const CANCEL_PREFIX: &str = "kureha:send-cancel:";
+const ANYWAY_PREFIX: &str = "kureha:send-anyway:";
 
 // The texts.
 const OFFER: &str = "承認済みの返信を送信にできます。「送る」を押すと番号を付け、5分待ってから送信として記録します（その間は取り消せます）。今の kureha は記録するだけで、実際には誰にも送りません。";
@@ -71,6 +83,11 @@ const NEW_RECIPIENT: &str = "元のやり取りにいない宛先が含まれて
 const ATTACHMENT: &str = "添付があります。";
 const LINK: &str = "リンクが含まれています。";
 const OPERATION: &str = "返信以外の送信は、まだ扱えません。";
+const CHECK: &str = "検査が止めました。";
+const WARNING: &str = "この返信には検査の警告があります。内容を確かめてから決めてください。";
+const WARNING_HOW: &str = "「警告を承知で送る」を押すと番号を付け、5分待ってから送信として記録します（その間は取り消せます）。今の kureha は記録するだけで、実際には誰にも送りません。";
+const ANYWAY_LABEL: &str = "警告を承知で送る";
+const TOO_MANY: &str = "検査の警告が多く、ここに表示しきれないため、送信にできません。";
 const CANCELLED: &str = "送信 #{n} を取り消しました。記録も送信もしていません。";
 const CANCEL_SENT: &str =
     "送信 #{n} はもう送信として記録しました（実際には誰にも送っていません）。取り消せません。";
@@ -117,7 +134,13 @@ pub enum Refused {
     Operation,
     /// The approval no longer holds.
     NotLive,
+    /// An admitted check of the kind.
+    Check,
 }
+
+/// The `result` of a send a check cancelled at the claim: the one end of a send after which its
+/// approval may be numbered again.
+const CHECK_RESULT: &str = "refused:check";
 
 impl Refused {
     /// The reason in the person's words.
@@ -128,6 +151,7 @@ impl Refused {
             Refused::Link => LINK,
             Refused::Operation => OPERATION,
             Refused::NotLive => NOT_LIVE,
+            Refused::Check => CHECK,
         }
     }
 
@@ -138,6 +162,7 @@ impl Refused {
             Refused::Link => "link",
             Refused::Operation => "operation",
             Refused::NotLive => "not-live",
+            Refused::Check => "check",
         }
     }
 
@@ -148,6 +173,7 @@ impl Refused {
             Refused::Link,
             Refused::Operation,
             Refused::NotLive,
+            Refused::Check,
         ]
         .into_iter()
         .find(|r| r.code() == code)
@@ -223,9 +249,54 @@ fn content_of(conn: &Connection, approval_id: i64) -> Result<Option<Content>, Er
     }))
 }
 
-/// The gate's kind of the send of approval `approval_id`, and what it refuses. `None` when the
-/// approval is gone.
-fn judge(conn: &Connection, approval_id: i64) -> Result<Option<(Kind, Option<Refused>)>, Error> {
+/// What the gate finds of a send.
+struct Judged {
+    kind: Kind,
+    /// What it refuses of the kind itself; no check is run then.
+    refused: Option<Refused>,
+    /// The checks of the kind that do not let the draft through.
+    flags: Vec<Flag>,
+    /// The step the kind acts at now.
+    stage: Stage,
+}
+
+/// What a path does with a send.
+enum Ruling {
+    Pass,
+    Refuse(Refused),
+    /// "Show only": the person decides, once shown the checks.
+    Warn,
+}
+
+impl Judged {
+    /// `seen`: the checks a warning named to the person, who then chose to send.
+    fn ruling(&self, seen: &[String]) -> Ruling {
+        if let Some(r) = self.refused {
+            return Ruling::Refuse(r);
+        }
+        if self.flags.is_empty() {
+            return Ruling::Pass;
+        }
+        if self.stage != Stage::ShowOnly {
+            return Ruling::Refuse(Refused::Check);
+        }
+        if self.flags.iter().all(|f| seen.iter().any(|s| s == f.check)) {
+            Ruling::Pass
+        } else {
+            Ruling::Warn
+        }
+    }
+}
+
+/// The one judgement of a send, for every path: the gate's kind of the send of approval
+/// `approval_id`, what it refuses of it, and what the admitted checks of the kind say. `None`
+/// when the approval is gone.
+fn judge(
+    conn: &Connection,
+    checks: &Checks,
+    approval_id: i64,
+    now: Timestamp,
+) -> Result<Option<Judged>, Error> {
     let Some(c) = content_of(conn, approval_id)? else {
         return Ok(None);
     };
@@ -248,7 +319,66 @@ fn judge(conn: &Connection, approval_id: i64) -> Result<Option<(Kind, Option<Ref
     } else {
         refusal(&kind)
     };
-    Ok(Some((kind, refused)))
+    let flags = match refused {
+        Some(_) => Vec::new(),
+        None => checked::flags(conn, checks, &kind.key(), approval_id)?,
+    };
+    let stage = ladder::effective_stage(conn, &kind.key(), now)?;
+    Ok(Some(Judged {
+        kind,
+        refused,
+        flags,
+        stage,
+    }))
+}
+
+/// The recipients and the subject of approval `id`, as the gate's DMs show them.
+fn send_lines(conn: &Connection, id: i64) -> Result<String, Error> {
+    let (recipients, subject): (String, Option<String>) = conn.query_row(
+        "SELECT a.recipients, json_extract(s.detail, '$.subject')
+         FROM approval a
+         JOIN draft d ON d.id = a.draft_id AND d.account = a.account
+         JOIN matter m ON m.id = d.matter_id AND m.account = a.account
+         LEFT JOIN source_observation s ON s.id = m.source_observation_id
+                                       AND s.account = a.account
+         WHERE a.id = ?1 AND a.account = ?2",
+        params![id, ACCOUNT],
+        |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1).ok().flatten())),
+    )?;
+    let to = serde_json::from_str::<Vec<String>>(&recipients)
+        .map(|v| v.join(", "))
+        .unwrap_or(recipients);
+    Ok(format!(
+        "{TO}{}\n{SUBJECT}{}",
+        super::awaited::escape_cut(&to, 300),
+        super::awaited::escape_cut(subject.as_deref().unwrap_or(NO_SUBJECT), 200)
+    ))
+}
+
+/// `before`, one line per flag and `after`, within Discord's limit; `None` when the checks cannot
+/// all be named in it.
+fn with_flags(before: &str, flags: &[Flag], after: &str) -> Option<String> {
+    let fixed = before.chars().count() + after.chars().count() + 2;
+    let lines = checked::lines(flags, MESSAGE_LIMIT.checked_sub(fixed)?)?;
+    Some(format!("{before}\n{lines}\n{after}"))
+}
+
+/// The warning that the checks of `flags` refuse approval `id`'s draft, with the button that sends
+/// it anyway. The button names the event that holds the checks shown, so a warning that cannot
+/// name them all has none.
+fn warning(conn: &Connection, id: i64, flags: &[Flag], now: Timestamp) -> Result<Outgoing, Error> {
+    let lines = send_lines(conn, id)?;
+    let Some(text) = with_flags(WARNING, flags, &format!("{WARNING_HOW}\n{lines}")) else {
+        return Ok(Outgoing::composed(format!("{TOO_MANY}\n{lines}")));
+    };
+    let event = checked::warned(conn, id, flags, now)?;
+    Ok(Outgoing {
+        text,
+        buttons: vec![Button {
+            custom_id: format!("{ANYWAY_PREFIX}{id}:{event}"),
+            label: ANYWAY_LABEL.to_string(),
+        }],
+    })
 }
 
 fn gate_open(conn: &Connection) -> Result<bool, Error> {
@@ -277,12 +407,27 @@ pub enum Submitted {
     /// The approval no longer holds.
     NotLive,
     Refused(Refused),
+    /// A check refused the draft under "show only": not numbered, and this is what the person is
+    /// shown, with the button that sends it anyway.
+    Warned(Outgoing),
+}
+
+/// [`submit_with`], with the program's own checks and over no warning.
+pub fn submit(conn: &Connection, approval_id: i64, now: Timestamp) -> Result<Submitted, Error> {
+    submit_with(conn, &Checks::program(), approval_id, None, now)
 }
 
 /// Numbers the send of approval `approval_id`, in one transaction: the gate is open, the
-/// approval has no send yet, still holds ([`approval::live`], inside this transaction), and the
-/// kind the gate computes passes.
-pub fn submit(conn: &Connection, approval_id: i64, now: Timestamp) -> Result<Submitted, Error> {
+/// approval has no send yet (but for one a check cancelled at the claim), still holds
+/// ([`approval::live`], inside this transaction), the kind the gate computes passes, and so do
+/// its checks. `warned` is the event of the warning the person chose to send over, if any.
+pub fn submit_with(
+    conn: &Connection,
+    checks: &Checks,
+    approval_id: i64,
+    warned: Option<i64>,
+    now: Timestamp,
+) -> Result<Submitted, Error> {
     let tx = conn.unchecked_transaction()?;
     if !gate_open(&tx)? {
         return Ok(Submitted::Closed);
@@ -290,8 +435,9 @@ pub fn submit(conn: &Connection, approval_id: i64, now: Timestamp) -> Result<Sub
     let existing: Option<(i64, String)> = tx
         .query_row(
             "SELECT number, state FROM send WHERE account = ?1 AND approval_id = ?2
+               AND NOT (state = 'cancelled' AND coalesce(result, '') = ?3)
              ORDER BY number LIMIT 1",
-            params![ACCOUNT, approval_id],
+            params![ACCOUNT, approval_id, CHECK_RESULT],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -306,14 +452,28 @@ pub fn submit(conn: &Connection, approval_id: i64, now: Timestamp) -> Result<Sub
         tx.commit()?;
         return Ok(Submitted::NotLive);
     }
-    let Some((kind, refused)) = judge(&tx, approval_id)? else {
+    let Some(judged) = judge(&tx, checks, approval_id, now)? else {
         tx.commit()?;
         return Ok(Submitted::NotLive);
     };
-    if let Some(r) = refused {
-        tx.commit()?;
-        return Ok(Submitted::Refused(r));
+    checked::record(&tx, approval_id, &judged.flags, now)?;
+    let seen = match warned {
+        Some(event) => checked::shown(&tx, approval_id, event)?,
+        None => Vec::new(),
+    };
+    match judged.ruling(&seen) {
+        Ruling::Pass => {}
+        Ruling::Refuse(r) => {
+            tx.commit()?;
+            return Ok(Submitted::Refused(r));
+        }
+        Ruling::Warn => {
+            let msg = warning(&tx, approval_id, &judged.flags, now)?;
+            tx.commit()?;
+            return Ok(Submitted::Warned(msg));
+        }
     }
+    let kind = judged.kind;
     let send_after = now + UNDO_WINDOW;
     tx.execute(
         "INSERT INTO send (account, approval_id, kind, connector, operation, state, queued_at,
@@ -333,10 +493,38 @@ pub fn submit(conn: &Connection, approval_id: i64, now: Timestamp) -> Result<Sub
         now,
         QUEUED_EVENT,
         &send_ref(number),
-        &format!("approval={approval_id}"),
+        &match warned {
+            Some(event) => format!("approval={approval_id}{WARNED_IN_DETAIL}{event}"),
+            None => format!("approval={approval_id}"),
+        },
     )?;
+    checked::link(&tx, approval_id, number, now)?;
     tx.commit()?;
     Ok(Submitted::Queued { number, send_after })
+}
+
+/// What precedes the warning's event in the detail of the `send_queued` event of a send the person
+/// sent over it.
+const WARNED_IN_DETAIL: &str = " warned=";
+
+/// The checks send `number` of approval `approval_id` was sent over: those the warning its
+/// `send_queued` event names showed.
+fn sent_over(conn: &Connection, number: i64, approval_id: i64) -> Result<Vec<String>, Error> {
+    let detail: Option<String> = conn
+        .query_row(
+            "SELECT detail FROM event WHERE kind = ?1 AND \"ref\" = ?2 ORDER BY id DESC LIMIT 1",
+            params![QUEUED_EVENT, send_ref(number)],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let event = detail
+        .as_deref()
+        .and_then(|d| d.split_once(WARNED_IN_DETAIL))
+        .and_then(|(_, event)| event.parse().ok());
+    match event {
+        Some(event) => checked::shown(conn, approval_id, event),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// What [`cancel`] did.
@@ -453,11 +641,21 @@ pub enum Dispatched {
     Stopped(i64),
 }
 
+/// [`dispatch_due_with`], with the program's own checks.
+pub fn dispatch_due(
+    conn: &Connection,
+    sender: &dyn Sender,
+    now: Timestamp,
+) -> Result<Vec<Dispatched>, Error> {
+    dispatch_due_with(conn, &Checks::program(), sender, now)
+}
+
 /// Hands every send whose window has run out to `sender`, oldest first. Each is checked again
 /// in a transaction that writes it `unknown` before the sender sees it; only the sender's own
 /// success makes it `sent`. Rows in any other state than `waiting` are never read here.
-pub fn dispatch_due(
+pub fn dispatch_due_with(
     conn: &Connection,
+    checks: &Checks,
     sender: &dyn Sender,
     now: Timestamp,
 ) -> Result<Vec<Dispatched>, Error> {
@@ -495,22 +693,29 @@ pub fn dispatch_due(
         }
         approval::void_stale(&tx, now)?;
         let judged = if approval::live(&tx, approval_id)? {
-            judge(&tx, approval_id)?
+            judge(&tx, checks, approval_id, now)?
         } else {
             None
         };
-        let kind = match judged {
-            Some((kind, None)) => kind,
-            Some((_, Some(r))) => {
+        let refused = match &judged {
+            None => Some(Refused::NotLive),
+            Some(j) => {
+                checked::record(&tx, approval_id, &j.flags, now)?;
+                match j.ruling(&sent_over(&tx, number, approval_id)?) {
+                    Ruling::Pass => None,
+                    Ruling::Refuse(r) => Some(r),
+                    // A check no warning showed: the next pass offers the approval with it.
+                    Ruling::Warn => Some(Refused::Check),
+                }
+            }
+        };
+        let kind = match (judged, refused) {
+            (Some(j), None) => j.kind,
+            (_, refused) => {
+                let r = refused.unwrap_or(Refused::NotLive);
                 refuse_at_claim(&tx, number, r, now)?;
                 tx.commit()?;
                 out.push(Dispatched::Cancelled(number, r));
-                continue;
-            }
-            None => {
-                refuse_at_claim(&tx, number, Refused::NotLive, now)?;
-                tx.commit()?;
-                out.push(Dispatched::Cancelled(number, Refused::NotLive));
                 continue;
             }
         };
@@ -643,23 +848,31 @@ fn queued_text<D: Discord, M: Model>(
 const EVENT_NOTICE: &str = "CAST(substr(e.detail, instr(e.detail, 'notice=') + 7) AS INTEGER)";
 
 /// The live approvals with no send, and whether each was offered already: an offer whose notice
-/// is still queued or was accepted by Discord (one dropped by a stop is offered again).
+/// is still queued or was accepted by Discord (one dropped by a stop is offered again). A send a
+/// check cancelled at the claim is no send here, and only an offer made after it counts.
 fn to_offer(conn: &Connection) -> Result<Vec<(i64, bool)>, Error> {
     let ids: Vec<(i64, bool)> = conn
         .prepare(&format!(
             "SELECT a.id, EXISTS (SELECT 1 FROM event e
                                   JOIN notice n ON n.id = {EVENT_NOTICE}
                                   WHERE e.kind = ?2 AND e.\"ref\" = 'approval@' || a.id
-                                    AND n.state IN ('queued', 'sent'))
+                                    AND n.state IN ('queued', 'sent')
+                                    AND e.id > (SELECT coalesce(max(c.id), 0) FROM event c
+                                                JOIN send s ON c.\"ref\" = 'send@' || s.number
+                                                WHERE c.kind = ?3 AND s.account = a.account
+                                                  AND s.approval_id = a.id))
              FROM approval a
              WHERE a.account = ?1 AND a.revoked_at IS NULL
                AND NOT EXISTS (SELECT 1 FROM send s WHERE s.account = a.account
-                               AND s.approval_id = a.id)
+                               AND s.approval_id = a.id
+                               AND NOT (s.state = 'cancelled'
+                                        AND coalesce(s.result, '') = ?4))
              ORDER BY a.id"
         ))?
-        .query_map(params![ACCOUNT, OFFERED_EVENT], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?
+        .query_map(
+            params![ACCOUNT, OFFERED_EVENT, CANCELLED_EVENT, CHECK_RESULT],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?
         .collect::<Result<_, _>>()?;
     let mut out = Vec::new();
     for (id, offered) in ids {
@@ -671,43 +884,40 @@ fn to_offer(conn: &Connection) -> Result<Vec<(i64, bool)>, Error> {
 }
 
 /// The offer DM of approval `id`: the recipients, the subject and, when the gate would let it
-/// pass, the button that numbers it.
-fn offer_message(conn: &Connection, id: i64) -> Result<Option<Outgoing>, Error> {
-    let Some((_, refused)) = judge(conn, id)? else {
+/// pass, the button that numbers it; what a check refused is written down in the same
+/// transaction as the warning.
+fn offer_message(
+    conn: &Connection,
+    checks: &Checks,
+    id: i64,
+    now: Timestamp,
+) -> Result<Option<Outgoing>, Error> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let Some(judged) = judge(&tx, checks, id, now)? else {
         return Ok(None);
     };
-    let (recipients, subject): (String, Option<String>) = conn.query_row(
-        "SELECT a.recipients, json_extract(s.detail, '$.subject')
-         FROM approval a
-         JOIN draft d ON d.id = a.draft_id AND d.account = a.account
-         JOIN matter m ON m.id = d.matter_id AND m.account = a.account
-         LEFT JOIN source_observation s ON s.id = m.source_observation_id
-                                       AND s.account = a.account
-         WHERE a.id = ?1 AND a.account = ?2",
-        params![id, ACCOUNT],
-        |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1).ok().flatten())),
-    )?;
-    let to = serde_json::from_str::<Vec<String>>(&recipients)
-        .map(|v| v.join(", "))
-        .unwrap_or(recipients);
-    let lines = format!(
-        "{TO}{}\n{SUBJECT}{}",
-        super::awaited::escape_cut(&to, 300),
-        super::awaited::escape_cut(subject.as_deref().unwrap_or(NO_SUBJECT), 200)
-    );
-    Ok(Some(match refused {
-        None => Outgoing {
-            text: format!("{OFFER}\n{lines}"),
+    checked::record(&tx, id, &judged.flags, now)?;
+    let msg = match judged.ruling(&[]) {
+        Ruling::Pass => Outgoing {
+            text: format!("{OFFER}\n{}", send_lines(&tx, id)?),
             buttons: vec![Button {
                 custom_id: format!("{SEND_PREFIX}{id}"),
                 label: SEND_LABEL.to_string(),
             }],
         },
-        Some(r) => Outgoing {
-            text: format!("{OFFER_REFUSED}{}\n{lines}", r.words()),
-            buttons: Vec::new(),
-        },
-    }))
+        Ruling::Refuse(r) => {
+            let why = format!("{OFFER_REFUSED}{}", r.words());
+            let lines = send_lines(&tx, id)?;
+            let named = match judged.flags.is_empty() {
+                true => None,
+                false => with_flags(&why, &judged.flags, &lines),
+            };
+            Outgoing::composed(named.unwrap_or_else(|| format!("{why}\n{lines}")))
+        }
+        Ruling::Warn => warning(&tx, id, &judged.flags, now)?,
+    };
+    tx.commit()?;
+    Ok(Some(msg))
 }
 
 /// Writes a queued `notice` row with `msg`'s text and the event `kind` on `reference` that names
@@ -879,13 +1089,15 @@ pub async fn pass<D: Discord, M: Model>(bot: &Bot<D, M>, first: bool) -> bool {
             .line(&format!("the waiting sends could not be read: {e}")),
     }
     // Offers.
+    let checks = inner.checks.lock().unwrap().clone();
+    let now = inner.now();
     let offers = events.with_conn(|c| -> Result<Vec<(i64, Outgoing)>, Error> {
         let mut out = Vec::new();
         for (id, offered) in to_offer(c)? {
             if offered && !first {
                 continue;
             }
-            if let Some(msg) = offer_message(c, id)? {
+            if let Some(msg) = offer_message(c, &checks, id, now)? {
                 out.push((id, msg));
             }
         }
@@ -905,7 +1117,7 @@ pub async fn pass<D: Discord, M: Model>(bot: &Bot<D, M>, first: bool) -> bool {
     // Sends due, then the cases the person is shown.
     if inner.children.is_open() {
         let now = inner.now();
-        if let Err(e) = events.with_conn(|c| dispatch_due(c, &DryRunSender, now)) {
+        if let Err(e) = events.with_conn(|c| dispatch_due_with(c, &checks, &DryRunSender, now)) {
             inner
                 .log
                 .line(&format!("the sends due could not be handed over: {e}"));
@@ -940,7 +1152,8 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>) {
 // ---- the buttons ----
 
 enum Pressed {
-    Send(i64),
+    /// The approval, and the event of the warning it is sent over ("send anyway").
+    Send(i64, Option<i64>),
     Cancel(i64),
 }
 
@@ -948,11 +1161,12 @@ fn parse(custom_id: &str) -> Option<Pressed> {
     if let Some(n) = custom_id.strip_prefix(CANCEL_PREFIX) {
         return n.parse().ok().map(Pressed::Cancel);
     }
-    custom_id
-        .strip_prefix(SEND_PREFIX)?
-        .parse()
-        .ok()
-        .map(Pressed::Send)
+    if let Some(rest) = custom_id.strip_prefix(ANYWAY_PREFIX) {
+        let (id, event) = rest.split_once(':')?;
+        return Some(Pressed::Send(id.parse().ok()?, Some(event.parse().ok()?)));
+    }
+    let id = custom_id.strip_prefix(SEND_PREFIX)?.parse().ok()?;
+    Some(Pressed::Send(id, None))
 }
 
 /// A press of one of this module's buttons, in a task of its own; `None` for any other event.
@@ -994,9 +1208,10 @@ async fn run_press<D: Discord, M: Model>(
     let now = inner.now();
     // The message, and the send whose cancel button it carries.
     let (msg, carries) = match pressed {
-        Pressed::Send(approval_id) => {
+        Pressed::Send(approval_id, warned) => {
+            let checks = inner.checks.lock().unwrap().clone();
             let done = if inner.children.is_open() {
-                events.with_conn(|c| submit(c, approval_id, now))
+                events.with_conn(|c| submit_with(c, &checks, approval_id, warned, now))
             } else {
                 Ok(Submitted::Closed)
             };
@@ -1016,6 +1231,7 @@ async fn run_press<D: Discord, M: Model>(
                 }
                 Ok(Submitted::Closed) => (Outgoing::composed(CLOSED.to_string()), None),
                 Ok(Submitted::NotLive) => (Outgoing::composed(NOT_LIVE.to_string()), None),
+                Ok(Submitted::Warned(msg)) => (msg, None),
                 Ok(Submitted::Refused(r)) => (
                     Outgoing::composed(format!("{OFFER_REFUSED}{}", r.words())),
                     None,
