@@ -394,9 +394,28 @@
   drafts of a forgotten method, the drafts of another mail written from the forgotten one); an
   approved draft stays with its claims. `value` can hold what a mail said. Later code that deletes
   a draft deletes its claims too.
-- Known limits: a backup made before the forget still holds the row (the answer says so); a `notice` row already queued or sent can hold the mail's subject (a refused-draft DM, the
-  morning list, an awaited line) and is not scrubbed; a DM already sent stays in the chat. The
-  usage line of `kureha` does not name `forget --source`.
+- The `notice` rows that can hold text of a mail (kureha#205, `forget::forget_notices`):
+  - A gate offer (`send_offered`). Its DM carries the checks' reasons, which can quote any mail the
+    draft was written from or the reply sent before it; its row never does (`gate::GateText`): it
+    keeps the checks' names, the recipients and the subject. Forget empties the row of an offer of
+    a deleted draft.
+  - A refused draft (`draft_told`) holds the subject. Forget empties the row of a deleted matter.
+  - A morning list holds the subjects and senders of several mails, with no record of which, so
+    forget empties every one, also those sent. A sent one keeps its row and its `list_slot` row
+    (it is not made again); it is gone from the page's "told today", and its put-off buttons are no
+    longer taken off (`store::gone_buttons`): a press for an entry that is gone says so and writes
+    nothing. A list whose mail was read before a forget is not written (`Morning::Forgotten`).
+  - Forget drops and empties every offer and morning list still `queued`, and a queued refusal of
+    a deleted matter. The outbox's sender sends a notice only while its row is `queued`, asked
+    right before Discord. The gate offers a live approval again, and with its `list_slot` row gone
+    today's list is made again. A new notice that can hold text of a mail is handled there too.
+  - The others hold no mail text: pending lists, returns and the partner's notices are made from
+    makiba's entries, the money caps, the gate's cancel buttons and outcomes, and the checks not in
+    use from fixed words, numbers and names.
+- Known limits: a backup made before the forget still holds the row (the answer says so); a DM
+  already sent, or being sent at the forget, stays in the chat; the DM that shows a draft
+  (`approval::offer`) has no row, so one waiting in the outbox's memory at the forget still goes
+  out. The usage line of `kureha` does not name `forget --source`.
 
 ## The delegation ladder (kureha#108)
 

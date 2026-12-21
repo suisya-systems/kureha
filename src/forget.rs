@@ -257,7 +257,9 @@ pub fn forget(
         .chain(from_rows.iter().filter(|(_, a)| !a).map(|(id, _)| *id))
         .collect();
 
-    let mut derived = super::methods::forget(&tx, account, &method_ids, now)?;
+    // Read by the approvals and matters deleted below, so before them.
+    let mut derived = forget_notices(&tx, account, &gone, &matters, now)?;
+    derived += super::methods::forget(&tx, account, &method_ids, now)?;
     for id in &gone {
         derived += tx.execute(
             "DELETE FROM track_record WHERE account = ?1 AND draft_id = ?2",
@@ -314,6 +316,74 @@ pub fn forget(
         with_thread,
         unrecorded: unrecorded as usize,
     })
+}
+
+/// The notices that can hold text of the forgotten mail (kureha#205), in the forget's transaction.
+///
+/// - The gate's offers of the drafts `drafts` and the refusals told of the matters `matters` (a
+///   subselect) name the mail's subject: their rows are emptied, and returned as a count.
+/// - Every offer still queued and every morning list, sent or not, is emptied, since any of them
+///   may quote the mail or name its subject and sender, and nothing records which.
+/// - Each of those still queued is dropped. The outbox's sender sends only a queued row, so none
+///   goes out. The gate offers a live approval again at its next pass, and with its slot free the
+///   morning loop makes today's list again, both from what is left. A list already sent keeps its
+///   row and its slot, so it is not made again.
+fn forget_notices(
+    tx: &Connection,
+    account: i64,
+    drafts: &[i64],
+    matters: &str,
+    now: Timestamp,
+) -> Result<usize, Error> {
+    let drafts = drafts
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let notice = super::gate::EVENT_NOTICE;
+    let named: Vec<i64> = tx
+        .prepare(&format!(
+            "SELECT DISTINCT n.id FROM event e JOIN notice n ON n.id = {notice}
+             WHERE n.body <> ''
+               AND ((e.kind = ?2 AND e.\"ref\" IN
+                        (SELECT 'approval@' || id FROM approval
+                         WHERE account = ?1 AND draft_id IN ({drafts})))
+                    OR (e.kind = ?3 AND e.\"ref\" IN
+                        (SELECT 'matter@' || id FROM matter WHERE id IN ({matters}))))
+             ORDER BY n.id"
+        ))?
+        .query_map(
+            params![account, super::gate::OFFERED_EVENT, super::draft::TOLD],
+            |r| r.get(0),
+        )?
+        .collect::<Result<_, _>>()?;
+    let any: Vec<i64> = tx
+        .prepare(&format!(
+            "SELECT id FROM notice
+             WHERE (state = 'queued' AND id IN (SELECT {notice} FROM event e WHERE e.kind = ?1))
+                OR id IN (SELECT notice_id FROM list_slot WHERE notice_id IS NOT NULL)
+             ORDER BY id"
+        ))?
+        .query_map([super::gate::OFFERED_EVENT], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for id in named.iter().chain(&any) {
+        let dropped = tx.execute(
+            "UPDATE notice SET state = 'dropped' WHERE id = ?1 AND state = 'queued'",
+            [id],
+        )?;
+        if dropped == 1 {
+            tx.execute("DELETE FROM list_slot WHERE notice_id = ?1", [id])?;
+            crate::store::append(
+                tx,
+                now,
+                crate::store::kind::NOTICE_DROPPED,
+                &format!("notice@{id}"),
+                "withdrawn by forget",
+            )?;
+        }
+        tx.execute("UPDATE notice SET body = '' WHERE id = ?1", [id])?;
+    }
+    Ok(named.len())
 }
 
 /// The answer to a forget that was done, for the person.

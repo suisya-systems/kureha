@@ -941,13 +941,15 @@ impl EventLog {
     }
 
     /// The sent messages that still carry put-off buttons although none of the entries their
-    /// notice names is present any more, oldest first.
+    /// notice names is present any more, oldest first. One whose text a forget emptied
+    /// (kureha#205) is left out: there is no text to edit it to, so its buttons stay, and a press
+    /// is answered that the entry is gone.
     pub fn gone_buttons(&self) -> Result<Vec<GoneButtons>, Error> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let mut stmt = conn.prepare(
             "SELECT m.notice_id, m.channel, m.message_id, n.body
              FROM notice_message m JOIN notice n ON n.id = m.notice_id
-             WHERE m.buttons_off = 0 AND n.state = 'sent'
+             WHERE m.buttons_off = 0 AND n.state = 'sent' AND n.body <> ''
                AND EXISTS (SELECT 1 FROM notice_entry WHERE notice_id = m.notice_id)
                AND NOT EXISTS (
                    SELECT 1 FROM notice_entry ne
@@ -1279,13 +1281,18 @@ impl EventLog {
         sources: &[i64],
         body: &str,
     ) -> Result<Morning, Error> {
-        self.queue_morning_with_awaited(slot, now, cap, sources, MailLines::default(), body)
+        let mail = MailLines::default();
+        self.queue_morning_with_awaited(slot, now, cap, sources, mail, None, body)
     }
 
     /// As [`EventLog::queue_morning`], where the mail lines (threads awaiting a reply, kureha#101,
     /// mail that needs a reply, kureha#139, and mail that could not be read, kureha#150) are part
     /// of `body` too: the list is empty only with no `sources` and no mail line. The notice names the present observation of each of
     /// `sources` only.
+    ///
+    /// `forgets` is [`last_forget`] from before the mail was read: when a mail was forgotten since
+    /// (kureha#205), `body` may name it, so nothing is written and the slot stays open.
+    #[allow(clippy::too_many_arguments)]
     pub fn queue_morning_with_awaited(
         &self,
         slot: &str,
@@ -1293,6 +1300,7 @@ impl EventLog {
         cap: DayCap,
         sources: &[i64],
         mail: MailLines,
+        forgets: Option<i64>,
         body: &str,
     ) -> Result<Morning, Error> {
         let MailLines {
@@ -1309,6 +1317,11 @@ impl EventLog {
         )?;
         if done > 0 {
             return Ok(Morning::Done);
+        }
+        if let Some(before) = forgets
+            && last_forget(&tx)? != before
+        {
+            return Ok(Morning::Forgotten);
         }
         let reference = format!("morning-list@{slot}");
         if sources.is_empty() && awaited == 0 && replies == 0 && unread == 0 {
@@ -1436,6 +1449,8 @@ pub struct DayCap {
 pub enum Morning {
     /// The slot was dealt with before: nothing written.
     Done,
+    /// A mail was forgotten since the list's mail was read: nothing written, the slot stays open.
+    Forgotten,
     /// Nothing was pending and not put off: nothing is sent.
     Empty,
     /// The day's cap was used up: nothing is sent, a `capped` event was written.
@@ -1510,6 +1525,20 @@ pub fn notice_has_entries(conn: &Connection, id: i64) -> Result<bool, Error> {
         |r| r.get(0),
     )?;
     Ok(n > 0)
+}
+
+/// The newest `deleted` row, 0 with none: it changes with every forget of a source row.
+pub fn last_forget(conn: &Connection) -> Result<i64, Error> {
+    Ok(conn.query_row("SELECT coalesce(max(id), 0) FROM deleted", [], |r| r.get(0))?)
+}
+
+/// Whether notice `id` is still to be sent: the outbox's sender asks right before Discord.
+pub fn notice_queued(conn: &Connection, id: i64) -> Result<bool, Error> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM notice WHERE id = ?1 AND state = 'queued')",
+        params![id],
+        |r| r.get(0),
+    )?)
 }
 
 /// A notice still to be sent.
