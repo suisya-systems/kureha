@@ -118,7 +118,8 @@ fn rows(path: &std::path::Path) -> i64 {
         .unwrap()
 }
 
-/// Waits until `done` holds; the cap only catches a hang.
+/// Waits until `done` holds, stepping paused time one timer tick at a time (so a tick costs one
+/// check, not thousands); the cap only catches a hang.
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
@@ -126,7 +127,7 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
             start.elapsed() < Duration::from_secs(10),
             "timed out waiting for {what}"
         );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(EVERY).await;
     }
 }
 
