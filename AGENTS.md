@@ -307,9 +307,29 @@
   confirmation date. A row becomes `confirmed` (with its date) only by a `POST /confirm` from a
   loopback peer on the about-you page, carrying the one-time nonce of the form drawn for that row;
   the page itself opens with a one-time token `kureha bot` sends in the DM at start, only when a
-  row in state `proposed` exists (otherwise no DM). `prompt_section` is the
-  only reader for a prompt and reads confirmed rows alone. Nothing calls it yet: a later Issue
-  that puts the section into a prompt must use it.
+  row in state `proposed` or `confirmed` exists (otherwise no DM). `prompt_section` (and
+  `prompt_rows`, which also gives the rows' ids) is the only reader for a prompt and reads
+  confirmed rows alone.
+- The bot asks for proposals (`src/bot/about_you_ask.rs`, kureha#142): a pass started by
+  `about_you::run` once the page listens, at start and every 30 minutes. It calls the model at most
+  once a local day (`KUREHA_TIME_ZONE`), only while the gate is open, fewer than 10 rows are
+  `proposed`, and the person said something after the cursor. Handed: the person's own utterances
+  (`who = 'person'`, not stopped) after the cursor, oldest first, at most 20 and 4000 characters,
+  and the confirmed rows; never `proposed` rows, kureha's answers or mail. One `handover` row per
+  row handed (`utterance` or `about_you`) and the day's slot (`about_you_handed` event) are written
+  in one transaction before the call, so a restart during the call does not call again that day.
+  The call goes through `Inner::ask_model` (gate, day's call cap, `money::Priced`).
+- The answer is read through `read_proposals`, at most 3 items, else refused whole
+  (`about_you_asked` with `outcome=unreadable`); each body is stored `proposed` by `ai`, one the
+  table already holds dropped. `about_you_asked` carries the cursor (`upto_at`, `upto_id`); a
+  failed or refused call writes `about_you_failed` and leaves the cursor, so the same utterances
+  are handed again on a later day. Only when a pass stored a proposal, one DM with a fresh page
+  link: `「あなたについて」に、確認待ちの項目が{n}件あります（…）：{url}` (not counted in the
+  day's cap of non-urgent notices).
+- The DM answer's prompt starts with `prompt_section`'s text (`About the person (confirmed by
+  the person):` and `- <body>` per confirmed row) and a blank line when a row is confirmed; with
+  none it is as before. The rows are read and one `handover` row each written in one
+  transaction; a failure leaves the section out. No other prompt carries the rows.
 
 ## Forgetting a source row
 
