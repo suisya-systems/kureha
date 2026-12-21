@@ -20,14 +20,18 @@
 //! A draft sent over a check's own refusal is counted as its false reject and is not among the
 //! past drafts that check is tried on; it stays one for every other check.
 //!
+//! A check that is not admitted stops nothing, so the person is told ([`tell_unused`],
+//! kureha#198): once per check and reason, and once when it is in use again. What was told is the
+//! [`TOLD`] events (`check@<name>`), each naming its state and its notice, never mail text.
+//!
 //! The texts shown to the person are this module's own, in the person's language (Japanese).
 
-use super::checks::{Checks, Sample, Verdict, admit};
+use super::checks::{Check, Checks, InUse, NotAdmitted, Sample, Verdict, admit};
 use super::mail_text;
 use crate::Error;
 use crate::store;
 use jiff::Timestamp;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -38,8 +42,14 @@ const ACCOUNT: i64 = 1;
 pub const REFUSED: &str = "check_refused";
 pub const WARNED: &str = "check_warned";
 pub const OVER: &str = "send_over_refusal";
+pub const TOLD: &str = "check_told";
+
+/// The state a [`TOLD`] event names when the check is in use again; any other is a
+/// [`NotAdmitted::code`].
+const IN_USE: &str = "in-use";
 
 // The texts.
+const UNUSED_MEANS: &str = "この検査が使えるようになるまで、下書きはこの検査を通さずに扱います。また使えるようになったら知らせます。";
 const NO_SOURCE: &str = "元のメールの本文が残っていないため、確かめられません。";
 const COUNTS: &str = "検査ごとの件数（止めた下書き／そのうち、そのまま送られたもの）:";
 const NO_COUNTS: &str = "検査の記録はまだありません。";
@@ -176,19 +186,9 @@ fn sent_over(conn: &Connection) -> Result<BTreeSet<(String, i64)>, Error> {
         .collect()
 }
 
-/// The admitted checks of kind `kind` that do not let approval `approval_id`'s draft through.
-pub(super) fn flags(
-    conn: &Connection,
-    checks: &Checks,
-    kind: &str,
-    approval_id: i64,
-) -> Result<Vec<Flag>, Error> {
-    let of_kind: Vec<_> = checks.iter().filter(|c| c.kind() == kind).collect();
-    if of_kind.is_empty() {
-        return Ok(Vec::new());
-    }
-    let sent = sent(conn)?;
-    let mut past: Vec<(i64, Sample)> = Vec::new();
+/// The past drafts of kind `kind` among `sent` whose mails are whole, each with its send's number.
+fn past_of(conn: &Connection, sent: &[Sent], kind: &str) -> Result<Vec<(i64, Sample)>, Error> {
+    let mut past = Vec::new();
     for (i, s) in sent.iter().enumerate() {
         if s.kind != kind {
             continue;
@@ -205,6 +205,122 @@ pub(super) fn flags(
             ));
         }
     }
+    Ok(past)
+}
+
+/// Whether `check` is in use on the past drafts `past`, those sent over its own refusal (`over`)
+/// left out: the one answer, for the gate's judgement and for what the person is told.
+fn admitted(
+    check: &Arc<dyn Check>,
+    past: &[(i64, Sample)],
+    over: &BTreeSet<(String, i64)>,
+) -> Result<InUse, NotAdmitted> {
+    let name = check.name().to_string();
+    let samples: Vec<Sample> = past
+        .iter()
+        .filter(|(number, _)| !over.contains(&(name.clone(), *number)))
+        .map(|(_, s)| s.clone())
+        .collect();
+    admit(Box::new(Arc::clone(check)), &samples)
+}
+
+/// Queues the person's DM for each check of `checks` whose state they were not told: a `notice`
+/// row and a [`TOLD`] event, all in one transaction. Returns each notice's id and text.
+///
+/// An event counts while its notice is queued or sent; one whose notice was dropped (a stop, a
+/// restart) was never told. Each reason is told once until "in use again" is told, which starts
+/// over; a check in use is told only when it was told not to be. While a check's notice is
+/// queued nothing more is written for it, so its DMs never overtake each other.
+pub(super) fn tell_unused(
+    conn: &Connection,
+    checks: &Checks,
+    now: Timestamp,
+) -> Result<Vec<(i64, String)>, Error> {
+    let mut out = Vec::new();
+    if checks.iter().next().is_none() {
+        return Ok(out);
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let sent = sent(&tx)?;
+    let over = sent_over(&tx)?;
+    let mut past: BTreeMap<String, Vec<(i64, Sample)>> = BTreeMap::new();
+    for check in checks.iter() {
+        let name = check.name();
+        let reference = format!("check@{name}");
+        let Some(told) = told_unused(&tx, &reference)? else {
+            continue;
+        };
+        if !past.contains_key(check.kind()) {
+            past.insert(check.kind().to_string(), past_of(&tx, &sent, check.kind())?);
+        }
+        let (state, text) = match admitted(check, &past[check.kind()], &over) {
+            Ok(_) if told.is_empty() => continue,
+            Ok(_) => (
+                IN_USE.to_string(),
+                format!("検査「{name}」をまた使っています。"),
+            ),
+            Err(why) if told.contains(&why.code()) => continue,
+            Err(why) => (
+                why.code(),
+                format!("{}\n{UNUSED_MEANS}", why.words_without_mail(name)),
+            ),
+        };
+        tx.execute(
+            "INSERT INTO notice (state, body, created_at) VALUES ('queued', ?1, ?2)",
+            params![text, now.to_string()],
+        )?;
+        let notice = tx.last_insert_rowid();
+        let detail = format!("state={state} notice={notice}");
+        store::append(&tx, now, TOLD, &reference, &detail)?;
+        out.push((notice, text));
+    }
+    tx.commit()?;
+    Ok(out)
+}
+
+/// The reasons the person was told the check of `reference` is not in use for, since they were
+/// last told it is; `None` while one of its notices is still queued.
+fn told_unused(conn: &Connection, reference: &str) -> Result<Option<BTreeSet<String>>, Error> {
+    let rows: Vec<(String, String)> = conn
+        .prepare(&format!(
+            "SELECT e.detail, n.state FROM event e JOIN notice n ON n.id = {}
+             WHERE e.kind = ?1 AND e.\"ref\" = ?2 AND n.state IN ('queued', 'sent')
+             ORDER BY e.id",
+            super::gate::EVENT_NOTICE
+        ))?
+        .query_map(params![TOLD, reference], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut told = BTreeSet::new();
+    for (detail, notice) in rows {
+        if notice == "queued" {
+            return Ok(None);
+        }
+        let state = detail
+            .strip_prefix("state=")
+            .and_then(|d| d.split_once(' '))
+            .map_or("", |(state, _)| state);
+        if state == IN_USE {
+            told.clear();
+        } else {
+            told.insert(state.to_string());
+        }
+    }
+    Ok(Some(told))
+}
+
+/// The admitted checks of kind `kind` that do not let approval `approval_id`'s draft through.
+pub(super) fn flags(
+    conn: &Connection,
+    checks: &Checks,
+    kind: &str,
+    approval_id: i64,
+) -> Result<Vec<Flag>, Error> {
+    let of_kind: Vec<_> = checks.iter().filter(|c| c.kind() == kind).collect();
+    if of_kind.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sent = sent(conn)?;
+    let past = past_of(conn, &sent, kind)?;
     let over = sent_over(conn)?;
     let (body, draft_id, thread): (String, i64, Thread) = conn.query_row(
         "SELECT a.body, a.draft_id, o.source, o.source_ref,
@@ -235,12 +351,8 @@ pub(super) fn flags(
     let mut out = Vec::new();
     for check in of_kind {
         let name = check.name();
-        let samples: Vec<Sample> = past
-            .iter()
-            .filter(|(number, _)| !over.contains(&(name.to_string(), *number)))
-            .map(|(_, s)| s.clone())
-            .collect();
-        let Ok(in_use) = admit(Box::new(Arc::clone(check)), &samples) else {
+        // One not in use stops nothing; `tell_unused` tells the person.
+        let Ok(in_use) = admitted(check, &past, &over) else {
             continue;
         };
         match &draft {
