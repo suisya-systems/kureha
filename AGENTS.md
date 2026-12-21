@@ -73,6 +73,9 @@
 - A failed read is a log line; once the folder has been unreadable for `KUREHA_UNREADABLE_MINUTES`
   one DM names the error (which names `KUREHA_MAIL_DIR`), and one more says it reads again. It
   goes through the same `health.rs` marks as makiba, under the source name `mail`.
+- A connector last read longer ago than `KUREHA_STALE_MINUTES` (default 60; `connector_read`,
+  `bot::connector`) is told once per stale spell: `Bot::tell_stale` (run by `mail_loop`) queues
+  the DM, and the outbox's sender calls `connector::told` only once Discord took it.
 
 ## Mail that needs a reply
 

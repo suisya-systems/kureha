@@ -137,6 +137,22 @@ pub fn unreadable_limit() -> Result<std::time::Duration, Error> {
     }
 }
 
+/// How long a connector may go unread before the person is told, from `KUREHA_STALE_MINUTES` (a
+/// whole number of minutes, at least 1; default 60).
+pub fn stale_limit() -> Result<std::time::Duration, Error> {
+    match var("KUREHA_STALE_MINUTES") {
+        None => Ok(super::connector::DEFAULT_LIMIT),
+        Some(raw) => match raw.to_string_lossy().trim().parse::<u64>() {
+            Ok(m) if m >= 1 && m.checked_mul(60).is_some() => {
+                Ok(std::time::Duration::from_secs(m * 60))
+            }
+            _ => Err(Error::Config(
+                "KUREHA_STALE_MINUTES is not a whole number of minutes, at least 1".into(),
+            )),
+        },
+    }
+}
+
 /// How often the mail folder is read, from `KUREHA_MAIL_MINUTES` (a whole number of minutes, at
 /// least 1; default 5).
 pub fn mail_interval() -> Result<std::time::Duration, Error> {

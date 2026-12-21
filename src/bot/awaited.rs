@@ -10,7 +10,7 @@
 //! is awaited, since the program does not guess who the person is) and `KUREHA_AWAITED_DAYS`
 //! (default 3).
 
-use super::{Bot, Discord, Model, mail};
+use super::{Bot, Discord, Model, connector, mail};
 use crate::Error;
 use crate::store::EventLog;
 use jiff::Timestamp;
@@ -299,6 +299,8 @@ pub(super) struct MailRead {
     every: Duration,
     /// The last read the timer made; `None` while no timer runs.
     timer_last: Option<tokio::time::Instant>,
+    /// How long a connector may go unread before the person is told (kureha#125).
+    stale_limit: Duration,
 }
 
 impl Default for MailRead {
@@ -306,11 +308,53 @@ impl Default for MailRead {
         MailRead {
             every: DEFAULT_INTERVAL,
             timer_last: None,
+            stale_limit: connector::DEFAULT_LIMIT,
         }
     }
 }
 
 impl<D: Discord, M: Model> Bot<D, M> {
+    /// Sets how long a connector may go unread before the person is told (default 60 minutes).
+    pub fn set_stale_limit(&self, limit: Duration) {
+        self.inner.mail_read.lock().unwrap().stale_limit = limit;
+    }
+
+    /// One look at the connectors: each one last read longer ago than the limit, whose stale
+    /// spell was not told yet, is queued as one DM. Queueing marks nothing: the outbox's sender
+    /// calls [`connector::told`] once Discord took the DM, so a DM that a stop cancelled, a closed
+    /// gate refused or Discord refused is told again at a later look (kureha#125).
+    pub async fn tell_stale(&self) {
+        let Some(events) = self.inner.events.clone() else {
+            return;
+        };
+        let limit = self.inner.mail_read.lock().unwrap().stale_limit;
+        let now = self.inner.now();
+        let due = tokio::task::spawn_blocking(move || {
+            events.with_conn(|conn| connector::stale(conn, 1, limit, now))
+        })
+        .await;
+        let due = match due {
+            Ok(Ok(due)) => due,
+            Ok(Err(e)) => {
+                self.inner
+                    .log
+                    .line(&format!("could not look for stale connectors: {e}"));
+                return;
+            }
+            Err(_) => return,
+        };
+        if due.is_empty() || !self.inner.children.is_open() {
+            return;
+        }
+        let Some(channel) = self.dm_channel().await else {
+            return;
+        };
+        for stale in due {
+            let msg = super::Outgoing::composed(connector::words(&stale));
+            self.inner.outbox.enqueue_stale(channel, msg, stale);
+        }
+    }
+
     /// Sets where the mail is read from and who the person is, for the morning list.
     pub fn set_awaited(&self, settings: Settings) {
         *self.inner.awaited.lock().unwrap() = settings;
@@ -343,6 +387,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 // Marked once the read is done, so a list never skips for a read in flight.
                 self.inner.mail_read.lock().unwrap().timer_last = Some(tokio::time::Instant::now());
             }
+            // kureha#125: a connector gone unread past its limit is told once per stale spell.
+            self.tell_stale().await;
             // kureha#139: the new mail is judged after the read, outside the read's lock, so a
             // morning list does not wait for the model.
             self.judge_mail(&events).await;

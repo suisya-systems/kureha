@@ -7,6 +7,7 @@
 //! outlives the work whatever the order of the send and the end: ended before it is sent, the
 //! note is never sent; ended while it is being sent, it is edited as soon as it is sent.
 
+use super::connector::{self, Stale};
 use super::health::{Health, HealthDm};
 use super::history::Delivery;
 use super::text::Text;
@@ -21,6 +22,9 @@ use tokio::time::Instant;
 /// How long a failed send of a notice or health DM waits before its first retry; each further
 /// failure doubles the wait, up to 64 times the first.
 pub const DEFAULT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The account whose connectors the stale DMs are about (the one mail is read for).
+const STALE_ACCOUNT: i64 = 1;
 
 /// What a queued send is, for [`Outbox::end_note`].
 pub type NoteToken = u64;
@@ -42,6 +46,8 @@ struct Item {
     notice: Option<Notice>,
     /// A health DM (see [`Outbox::enqueue_health`]).
     health: Option<HealthDm>,
+    /// A stale-connector DM (see [`Outbox::enqueue_stale`]).
+    stale: Option<Stale>,
     /// A part of a model's answer (see [`Outbox::enqueue_answer`]).
     answer: Option<Arc<Delivery>>,
     /// Failed sends of this item so far.
@@ -204,6 +210,9 @@ impl Outbox {
         {
             return;
         }
+        if item.stale.is_some() && queue.iter().any(|i| i.stale == item.stale) {
+            return;
+        }
         queue.push_front(item);
         drop(queue);
         self.ready.notify_one();
@@ -244,6 +253,38 @@ impl Outbox {
             note: None,
             notice: None,
             health: Some(dm),
+            stale: None,
+            answer: None,
+            attempts: 0,
+            due: None,
+        });
+        drop(queue);
+        self.ready.notify_one();
+        true
+    }
+
+    /// Queues a stale-connector DM; returns false, dropping it, when the gate is closed. One
+    /// already waiting for the same stale spell is not queued twice (one that waits for its retry
+    /// is made due now). Queueing marks nothing: the sender calls [`connector::told`] once
+    /// Discord took it.
+    pub(super) fn enqueue_stale(&self, channel: u64, msg: Outgoing, stale: Stale) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        if !self.gate.is_open() {
+            return false;
+        }
+        if let Some(waiting) = queue.iter_mut().find(|i| i.stale.as_ref() == Some(&stale)) {
+            waiting.due = None;
+            drop(queue);
+            self.ready.notify_one();
+            return true;
+        }
+        queue.push_back(Item {
+            channel,
+            msg,
+            note: None,
+            notice: None,
+            health: None,
+            stale: Some(stale),
             answer: None,
             attempts: 0,
             due: None,
@@ -268,6 +309,7 @@ impl Outbox {
             note: None,
             notice: None,
             health: None,
+            stale: None,
             answer: None,
             attempts: 0,
             due: None,
@@ -296,6 +338,7 @@ impl Outbox {
             note: None,
             notice: None,
             health: None,
+            stale: None,
             answer: Some(answer),
             attempts: 0,
             due: None,
@@ -327,6 +370,7 @@ impl Outbox {
             note: None,
             notice: Some(notice),
             health: None,
+            stale: None,
             answer: None,
             attempts: 0,
             due: None,
@@ -358,6 +402,7 @@ impl Outbox {
             note: Some(token),
             notice: None,
             health: None,
+            stale: None,
             answer: None,
             attempts: 0,
             due: None,
@@ -543,10 +588,19 @@ pub(super) fn spawn_sender<D: Discord>(
                 note,
                 notice,
                 health: dm,
+                stale,
                 answer,
                 attempts,
                 due,
             } = item;
+            // A stale-connector DM goes only while its spell is still untold: the one told mark is
+            // asked here, the last point before Discord.
+            if let (Some(stale), Some(events)) = (&stale, &events)
+                && events
+                    .with_conn(|c| connector::is_told(c, STALE_ACCOUNT, stale).unwrap_or(false))
+            {
+                continue;
+            }
             // A health DM goes only while its source is still where it would put it: the owner
             // of the mark decides here, the last point before Discord.
             if let Some(dm) = &dm
@@ -568,6 +622,7 @@ pub(super) fn spawn_sender<D: Discord>(
                     note: None,
                     notice: notice.clone(),
                     health: dm.clone(),
+                    stale: stale.clone(),
                     answer: None,
                     attempts,
                     due,
@@ -587,6 +642,16 @@ pub(super) fn spawn_sender<D: Discord>(
                     // source marked, or the answer recorded (when this was its last part). A
                     // kill before the mark leaves the row `queued`, so the person may get this
                     // DM twice; accepted.
+                    Ok(_) if stale.is_some() => {
+                        if let (Some(stale), Some(events)) = (&stale, &events) {
+                            let marked = events.with_conn(|c| {
+                                connector::told(c, STALE_ACCOUNT, stale, jiff::Timestamp::now())
+                            });
+                            if let Err(e) = marked {
+                                log.line(&format!("could not mark the stale DM as told: {e}"));
+                            }
+                        }
+                    }
                     Ok(message) => match (&notice, &events, &dm) {
                         (
                             Some(Notice {
@@ -621,7 +686,8 @@ pub(super) fn spawn_sender<D: Discord>(
                         // A notice or a health DM is not lost with its failed send: it is sent
                         // again until Discord takes it (a health DM only while its source is
                         // still where it would put it).
-                        if again.notice.is_some() || again.health.is_some() {
+                        if again.notice.is_some() || again.health.is_some() || again.stale.is_some()
+                        {
                             outbox.retry(again, generation);
                         }
                     }

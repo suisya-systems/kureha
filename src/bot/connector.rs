@@ -17,6 +17,10 @@ use std::time::Duration;
 /// The event kind of the mark that a stale spell was told; its ref is `<account>/<connector>`.
 const TOLD: &str = "connector_stale_told";
 
+/// How long a connector may go unread before the person is told, unless the setting says
+/// otherwise (`KUREHA_STALE_MINUTES`).
+pub const DEFAULT_LIMIT: Duration = Duration::from_secs(60 * 60);
+
 /// What the record holds of one connector.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Read {
@@ -117,19 +121,29 @@ pub fn stale(
         if age.is_negative() || age.unsigned_abs() < limit {
             continue;
         }
-        let was_told: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM event WHERE kind = ?1 AND \"ref\" = ?2 AND detail = ?3 AND account = ?4)",
-            params![TOLD, reference(account, &connector), at, account],
-            |r| r.get(0),
-        )?;
-        if !was_told {
-            out.push(Stale {
-                connector,
-                last_read_at,
-            });
+        let found = Stale {
+            connector,
+            last_read_at,
+        };
+        if !is_told(conn, account, &found)? {
+            out.push(found);
         }
     }
     Ok(out)
+}
+
+/// Whether the stale spell `stale` (the `last_read_at` it was found for) was told already.
+pub fn is_told(conn: &Connection, account: i64, stale: &Stale) -> Result<bool, Error> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM event WHERE kind = ?1 AND \"ref\" = ?2 AND detail = ?3 AND account = ?4)",
+        params![
+            TOLD,
+            reference(account, &stale.connector),
+            stale.last_read_at.to_string(),
+            account
+        ],
+        |r| r.get(0),
+    )?)
 }
 
 /// The person was told that `stale` is stale: the one write of the told mark.
