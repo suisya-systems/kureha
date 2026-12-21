@@ -189,6 +189,73 @@ fn each_named_check_is_admitted_only_against_its_broken_drafts() {
     assert_eq!(check.judge(&typed), Verdict::Pass);
 }
 
+#[test]
+fn an_amount_written_in_two_parts_is_compared_whole() {
+    // An amount written in parts is one amount, with the unit after the last part.
+    let keys = |t: &str| -> Vec<String> { amounts::found(t).into_iter().map(|a| a.key).collect() };
+    assert_eq!(keys("1万2000円です"), vec!["1万2000円"]);
+    assert_eq!(keys("¥1万2000です"), vec!["1万2000円"]);
+    assert_eq!(keys("1億 2000万円と3万円"), vec!["1億2000万円", "3万円"]);
+    // Parts with no currency behind them are no amount; a single part is read as before.
+    assert_eq!(keys("1万2000名"), Vec::<String>::new());
+    assert_eq!(keys("5千 7 名と 2000 円"), vec!["2000円"]);
+
+    let check = AmountsCheck::new();
+    let source = "料金は 1万2000円 です。";
+    let rows = vec![row("料金", "1万2000円", source)];
+    let draft = |body: &str| sample(body, source, rows.clone());
+
+    // The same amount passes.
+    assert_eq!(check.judge(&draft("1万2000円です。")), Verdict::Pass);
+    // A different first part does not pass, though 3 is no claim's numeral by luck of a date.
+    let other = sample(
+        "3万2000円です。",
+        source,
+        vec![
+            row("料金", "1万2000円", source),
+            row("人数", "3 名", source),
+        ],
+    );
+    assert!(matches!(check.judge(&other), Verdict::Refuse(_)));
+    assert!(matches!(
+        check.judge(&draft("3万2000円です。")),
+        Verdict::Refuse(_)
+    ));
+    // A different second part does not pass either.
+    assert!(matches!(
+        check.judge(&draft("1万3000円です。")),
+        Verdict::Refuse(_)
+    ));
+    // The refusal names the amount as it was written.
+    match check.judge(&draft("3万2000円です。")) {
+        Verdict::Refuse(why) => assert!(why.contains("3万2000"), "{why}"),
+        Verdict::Pass => panic!("passed"),
+    }
+    // Another way to write the same sum is refused, never passed for another sum.
+    assert!(matches!(
+        check.judge(&draft("12000円です。")),
+        Verdict::Refuse(_)
+    ));
+    // A claim that holds one part only does not back the whole.
+    let half = sample(
+        "1万2000円です。",
+        source,
+        vec![row("料金", "2000円", source)],
+    );
+    assert!(matches!(check.judge(&half), Verdict::Refuse(_)));
+    // A person who typed both parts answers for the whole; one part is not enough.
+    let mut typed = draft("5万2000円です。");
+    typed.claims.as_mut().unwrap().by_person = ["5", "2000"].map(String::from).into();
+    assert_eq!(check.judge(&typed), Verdict::Pass);
+    typed.claims.as_mut().unwrap().by_person = ["2000"].map(String::from).into();
+    assert!(matches!(check.judge(&typed), Verdict::Refuse(_)));
+
+    // Single-part amounts are judged as before.
+    let single = "料金は 5000 円 です。";
+    let one = sample("5000円です。", single, vec![row("料金", "5000 円", single)]);
+    assert_eq!(check.judge(&one), Verdict::Pass);
+}
+
 // The same, through the gate: the check is in the program's list and comes into use on the record.
 
 struct Scripted(String);

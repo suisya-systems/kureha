@@ -7,8 +7,11 @@
 //! come from kureha#177's `draft_claim`; this module names no source of its own.
 //!
 //! An amount is a numeral with a unit: `円`, `ドル`, `ユーロ`, `yen`, `JPY`, `USD`, `EUR` after it
-//! (with `万`, `千` or `億` between), or `¥`, `$`, `€` before it, one space allowed. `1万2000円` is
-//! read as `1万` and `2000円`, of which only the second is an amount: a limit.
+//! (with `万`, `千` or `億` between), or `¥`, `$`, `€` before it, one space allowed. An amount in
+//! parts (`1万2000円`, `¥1億2000万`) is one amount: its key is the parts as written with the unit,
+//! and it is backed only when every part is in the claim's value. Another way to write the same
+//! sum (`12000円` for `1万2000円`) has another key and is refused, never passed for a sum it is
+//! not; the check does not do the sum.
 //!
 //! The texts shown to the person are this module's own, in the person's language (Japanese).
 
@@ -28,7 +31,11 @@ pub const NAME: &str = "金額の出どころ";
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Amount {
     pub at: usize,
+    /// The numeral as written; for an amount in parts (`1万2000円`), the parts with their
+    /// multipliers (`1万2000`).
     pub numeral: String,
+    /// The numerals that stand in it, one for each part.
+    pub parts: Vec<String>,
     pub key: String,
 }
 
@@ -100,21 +107,54 @@ fn unit_before(text: &[char], from: usize) -> Option<String> {
 /// The amounts of `text`, in the order they stand.
 pub fn found(text: &str) -> Vec<Amount> {
     let (chars, numbers) = located(text);
-    numbers
-        .into_iter()
-        .filter_map(|n: Located| {
-            // `¥3万` is 3万円, not 3円.
-            let unit = unit_after(&chars, n.to).or_else(|| {
-                let sign = unit_before(&chars, n.from)?;
-                Some(format!("{}{sign}", multiplier(&chars, n.to).0))
-            })?;
-            Some(Amount {
-                at: n.at,
-                key: format!("{}{unit}", n.value),
-                numeral: n.value,
-            })
-        })
-        .collect()
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < numbers.len() {
+        // The longest run of numerals each joined to the next by a multiplier (`1万` `2000`).
+        let mut last = i;
+        while last + 1 < numbers.len() {
+            let (mult, after) = multiplier(&chars, numbers[last].to);
+            let next = after + usize::from(chars.get(after) == Some(&' '));
+            if mult.is_empty() || numbers[last + 1].from != next {
+                break;
+            }
+            last += 1;
+        }
+        // A run with no unit behind it is not one amount: its first numeral is read alone.
+        let (end, unit) = match amount_unit(&chars, &numbers[i], &numbers[last]) {
+            Some(unit) => (last, unit),
+            None => match amount_unit(&chars, &numbers[i], &numbers[i]) {
+                Some(unit) => (i, unit),
+                None => {
+                    i += 1;
+                    continue;
+                }
+            },
+        };
+        let mut numeral = String::new();
+        for n in &numbers[i..end] {
+            numeral.push_str(&n.value);
+            numeral.push_str(&multiplier(&chars, n.to).0);
+        }
+        numeral.push_str(&numbers[end].value);
+        out.push(Amount {
+            at: numbers[i].at,
+            key: format!("{numeral}{unit}"),
+            parts: numbers[i..=end].iter().map(|n| n.value.clone()).collect(),
+            numeral,
+        });
+        i = end + 1;
+    }
+    out
+}
+
+/// The unit of the amount that starts with `first` and ends with `last`: the currency after
+/// `last` (`1万2000円`), or the sign before `first`. `¥3万` is 3万円, not 3円.
+fn amount_unit(chars: &[char], first: &Located, last: &Located) -> Option<String> {
+    unit_after(chars, last.to).or_else(|| {
+        let sign = unit_before(chars, first.from)?;
+        Some(format!("{}{sign}", multiplier(chars, last.to).0))
+    })
 }
 
 /// Refuses a draft with an amount that no mail its claims name holds as an amount.
@@ -173,11 +213,11 @@ impl Check for AmountsCheck {
             .collect();
         for amount in found(&draft.body) {
             // An amount the person typed themself is theirs to answer for (kureha#177).
-            if claims.by_person.contains(&amount.numeral) {
+            if amount.parts.iter().all(|p| claims.by_person.contains(p)) {
                 continue;
             }
             let backed = rows.iter().any(|(keys, values)| {
-                keys.contains(&amount.key) && values.contains(&amount.numeral)
+                keys.contains(&amount.key) && amount.parts.iter().all(|p| values.contains(p))
             });
             if !backed {
                 return Verdict::Refuse(format!(
