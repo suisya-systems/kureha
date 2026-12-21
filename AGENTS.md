@@ -353,8 +353,9 @@
   message included (a stopped answer carries no text, so it has none), in one transaction before
   the prompt is used. On a failure the earlier turns are left out and only the new message's row is
   tried again. The page's delete of a row lists that row's `handover` rows and says kureha cannot
-  take back what a provider already received (the rows stay; about-you ids can be reused after a
-  delete, so an old row of the same id is listed too).
+  take back what a provider already received (the rows stay). `utterance` and `about_you` ids are
+  reused after a delete, so `forget::handed_of` counts a handover only when it is at or after the
+  `at` / `proposed_at` of the row it names, and is called before that row is deleted.
 
 ## Forgetting a source row
 

@@ -354,9 +354,21 @@ pub fn handed_of(
     ids: &[i64],
 ) -> Result<Vec<Handed>, Error> {
     let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+    // `utterance` and `about_you` ids are reused after a delete (no AUTOINCREMENT, and no
+    // migration here), so a handover counts only when it was written at or after the row it
+    // names was made; an older handover of the same id was of a row long gone. The rows must
+    // still be there: call this before deleting them.
+    let born = match table {
+        "utterance" => " AND at >= (SELECT at FROM utterance WHERE id = handover.source_id)",
+        "about_you" => {
+            " AND at >= (SELECT proposed_at FROM about_you
+                         WHERE id = handover.source_id AND account = handover.account)"
+        }
+        _ => "",
+    };
     let mut stmt = conn.prepare(&format!(
         "SELECT at, provider, model, count(*) FROM handover
-         WHERE account = ?1 AND source_table = ?2 AND source_id IN ({list})
+         WHERE account = ?1 AND source_table = ?2 AND source_id IN ({list}){born}
          GROUP BY at, provider, model ORDER BY at, provider"
     ))?;
     let rows = stmt.query_map(params![account, table], |r| {

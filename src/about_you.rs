@@ -197,12 +197,15 @@ fn delete(conn: &Connection, id: i64) -> Result<Option<Vec<super::forget::Handed
             )
             .ok()
             .flatten();
+    }
+    // Read while the rows are still there: it dates each handover against its row.
+    let handed = super::forget::handed_of(&tx, ACCOUNT, "about_you", &gone)?;
+    for cur in &gone {
         tx.execute(
             "DELETE FROM about_you WHERE id = ?1 AND account = ?2",
             params![cur, ACCOUNT],
         )?;
     }
-    let handed = super::forget::handed_of(&tx, ACCOUNT, "about_you", &gone)?;
     tx.commit()?;
     Ok(Some(handed))
 }
