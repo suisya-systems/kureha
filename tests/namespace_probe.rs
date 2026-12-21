@@ -45,6 +45,23 @@ fn a_namespace_that_could_be_made_runs_the_test() {
 }
 
 #[test]
+fn a_set_ci_variable_counts_even_when_empty() {
+    use std::ffi::OsStr;
+    assert!(!common::ci_set(None));
+    assert!(common::ci_set(Some(OsStr::new(""))));
+    assert!(common::ci_set(Some(OsStr::new("true"))));
+}
+
+#[test]
+fn the_real_probe_ends_in_a_known_outcome_and_its_refusal_is_the_unshare_call() {
+    // Whatever the host, the probe answers; a refusal is never a fault of anything but unshare.
+    match probe_with(false) {
+        Probe::Made | Probe::Refused(_) => {}
+        Probe::Other(why) => panic!("the probe itself failed: {why}"),
+    }
+}
+
+#[test]
 fn the_forcing_setting_makes_the_probe_report_a_refusal() {
     assert!(matches!(probe_with(true), Probe::Refused(_)));
 }

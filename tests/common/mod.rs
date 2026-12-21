@@ -10,8 +10,6 @@
 #![allow(dead_code)]
 
 use std::io::Write;
-use std::os::unix::process::CommandExt;
-use std::process::Command;
 use std::sync::OnceLock;
 
 /// Set to `1` to make the probe report a refusal, to see the not-run line on a host that can
@@ -48,28 +46,41 @@ pub fn classify(spawn: Result<(), std::io::Error>) -> Probe {
     }
 }
 
-/// The probe: a child that makes the same user and network namespace the bound does, then
-/// runs `true`. `forced` makes it report a refusal without trying.
+/// The probe: a forked child that makes the same user and network namespace the bound does and
+/// ends with the error number of that one call, so a fault of anything else (a missing program,
+/// a failed fork) is never read as a refusal. `forced` reports a refusal without trying.
 pub fn probe_with(forced: bool) -> Probe {
     if forced {
         return Probe::Refused(format!("forced by {FORCE_REFUSED}=1"));
     }
-    // A test fixture: a bounded child that runs `true`, not product code (kureha#63).
-    #[allow(clippy::disallowed_methods)]
-    let mut child = Command::new("true");
-    // SAFETY: the closure makes one system call and nothing else, between fork and exec.
-    unsafe {
-        child.pre_exec(|| {
-            if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    // `true` ends at once, or the spawn fails before it runs.
-    #[allow(clippy::disallowed_methods)]
-    let status = child.status();
-    classify(status.map(|_| ()))
+    // SAFETY: the child makes only async-signal-safe calls (`unshare`, `_exit`) after the fork;
+    // the parent waits for that child and nothing else.
+    let code = unsafe {
+        let pid = libc::fork();
+        if pid < 0 {
+            return Probe::Other(std::io::Error::last_os_error().to_string());
+        }
+        if pid == 0 {
+            let failed = libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) != 0;
+            let errno = *libc::__errno_location();
+            libc::_exit(if failed { errno.clamp(1, 255) } else { 0 });
+        }
+        let mut status = 0;
+        if libc::waitpid(pid, &mut status, 0) != pid || !libc::WIFEXITED(status) {
+            return Probe::Other("the probe child did not end normally".to_string());
+        }
+        libc::WEXITSTATUS(status)
+    };
+    classify(if code == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(code))
+    })
+}
+
+/// `CI` counts as set when it exists, even empty.
+pub fn ci_set(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some()
 }
 
 /// What the test does with the probe's answer.
@@ -88,7 +99,7 @@ fn probe_once() -> &'static Probe {
 
 /// `true` when the test goes on. `false` after it wrote its `NOT RUN` line; a panic in CI.
 pub fn namespace_gate(test: &str) -> bool {
-    let ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty());
+    let ci = ci_set(std::env::var_os("CI").as_deref());
     match decide(probe_once(), ci) {
         Gate::Run => true,
         Gate::NotRun(why) => {
