@@ -7,11 +7,18 @@
 //! come from kureha#177's `draft_claim`; this module names no source of its own.
 //!
 //! An amount is a numeral with a unit: `円`, `ドル`, `ユーロ`, `yen`, `JPY`, `USD`, `EUR` after it
-//! (with `万`, `千` or `億` between), or `¥`, `$`, `€` before it, one space allowed. An amount in
-//! parts (`1万2000円`, `¥1億2000万`) is one amount: its key is the parts as written with the unit,
-//! and it is backed only when every part is in the claim's value. Another way to write the same
-//! sum (`12000円` for `1万2000円`) has another key and is refused, never passed for a sum it is
-//! not; the check does not do the sum.
+//! (with `百`, `千`, `万` or `億` between, alone or stacked as `千万`), or `¥`, `$`, `€` before it,
+//! one space allowed. An amount in parts (`1万2000円`, `¥1億2000万`) is one amount: its key is the
+//! parts as written with the unit, and it is backed only when every part is in the claim's value.
+//! Another way to write the same sum (`12000円` for `1万2000円`) has another key and is refused,
+//! never passed for a sum it is not; the check does not do the sum.
+//!
+//! A numeral with a currency beside it that is not read whole is `unread`, and a draft with one is
+//! refused: multipliers that are no way to write one (`万千`), parts that do not fall (`1万2億`),
+//! or a sign before and another currency after (`$3万円`). `3千百万円`, a right way to write
+//! 31,000,000 yen, is refused as unread on purpose, also when the person typed it: `千` before `百`
+//! is no stacked form this reader knows, and the draft is never passed on a cut part. Written in
+//! digits (`31,000,000円`) it is read.
 //!
 //! The texts shown to the person are this module's own, in the person's language (Japanese).
 
@@ -37,6 +44,8 @@ pub struct Amount {
     /// The numerals that stand in it, one for each part.
     pub parts: Vec<String>,
     pub key: String,
+    /// Whether a currency stands with the numeral but the way it is written is not read whole.
+    pub unread: bool,
 }
 
 /// The ASCII words that stand for a currency, and the sign each stands for.
@@ -73,33 +82,73 @@ fn currency_after(text: &[char], at: usize) -> Option<(char, usize)> {
     None
 }
 
-/// The unit that follows the numeral ending at `to`, as the text it adds to the key.
-fn unit_after(text: &[char], to: usize) -> Option<String> {
-    let (mult, at) = multiplier(text, to);
-    let (sign, _) = currency_after(text, at)?;
-    Some(format!("{mult}{sign}"))
+/// The place after the one space that may stand at `at`.
+fn after_space(text: &[char], at: usize) -> usize {
+    at + usize::from(text.get(at) == Some(&' '))
 }
 
-/// The multiplier (`万`, `千`, `億`) after the numeral ending at `to`, one space allowed, as text
-/// (empty when there is none), and the place after it.
-fn multiplier(text: &[char], to: usize) -> (String, usize) {
-    let at = to + usize::from(text.get(to) == Some(&' '));
-    match text.get(at) {
-        Some(c) if matches!(c, '万' | '千' | '億') => (c.to_string(), at + 1),
-        _ => (String::new(), to + usize::from(text.get(to) == Some(&' '))),
+/// The multipliers written after one numeral: as text (empty when there are none), the place
+/// after them, and the power of ten they stand for (`None` when they are not a way to write one:
+/// `万千`, `万万`).
+struct Group {
+    mult: String,
+    end: usize,
+    power: Option<u32>,
+}
+
+/// The power of ten of one multiplier.
+fn power_of(c: char) -> Option<u32> {
+    match c {
+        '百' => Some(2),
+        '千' => Some(3),
+        '万' => Some(4),
+        '億' => Some(8),
+        _ => None,
     }
 }
 
-/// The unit that stands before the numeral starting at `from`.
-fn unit_before(text: &[char], from: usize) -> Option<String> {
-    let mut at = from;
-    if at > 0 && text[at - 1] == ' ' {
-        at -= 1;
+/// The multipliers (`百`, `千`, `万`, `億`, alone or `千万`) after the numeral ending at `to`, one
+/// space allowed before each.
+fn group(text: &[char], to: usize) -> Group {
+    let mut mult = Vec::new();
+    let mut end = to;
+    loop {
+        let at = after_space(text, end);
+        match text.get(at) {
+            Some(c) if power_of(*c).is_some() => {
+                mult.push(*c);
+                end = at + 1;
+            }
+            _ => break,
+        }
     }
+    // `百` or `千` before `万` or `億` is the one stacked way to write a multiplier.
+    let power = match mult.as_slice() {
+        [] => Some(0),
+        [c] => power_of(*c),
+        [a @ ('百' | '千'), b @ ('万' | '億')] => {
+            power_of(*a).zip(power_of(*b)).map(|(a, b)| a + b)
+        }
+        _ => None,
+    };
+    Group {
+        mult: mult.into_iter().collect(),
+        end,
+        power,
+    }
+}
+
+/// The sign of the currency that stands before the numeral starting at `from`.
+fn unit_before(text: &[char], from: usize) -> Option<char> {
+    let at = if from > 0 && text[from - 1] == ' ' {
+        from - 1
+    } else {
+        from
+    };
     match text.get(at.checked_sub(1)?)? {
-        '¥' | '￥' => Some("円".to_string()),
-        '$' => Some("$".to_string()),
-        '€' => Some("€".to_string()),
+        '¥' | '￥' => Some('円'),
+        '$' => Some('$'),
+        '€' => Some('€'),
         _ => None,
     }
 }
@@ -110,21 +159,21 @@ pub fn found(text: &str) -> Vec<Amount> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < numbers.len() {
-        // The longest run of numerals each joined to the next by a multiplier (`1万` `2000`).
-        let mut last = i;
-        while last + 1 < numbers.len() {
-            let (mult, after) = multiplier(&chars, numbers[last].to);
-            let next = after + usize::from(chars.get(after) == Some(&' '));
-            if mult.is_empty() || numbers[last + 1].from != next {
+        // The longest run of numerals each joined to the next by multipliers (`1万` `2000`).
+        let groups: Vec<Group> = numbers[i..].iter().map(|n| group(&chars, n.to)).collect();
+        let mut last = 0;
+        while last + 1 < groups.len() {
+            let next = after_space(&chars, groups[last].end);
+            if groups[last].mult.is_empty() || numbers[i + last + 1].from != next {
                 break;
             }
             last += 1;
         }
-        // A run with no unit behind it is not one amount: its first numeral is read alone.
-        let (end, unit) = match amount_unit(&chars, &numbers[i], &numbers[last]) {
+        // A run with no currency beside it is not one amount: its first numeral is read alone.
+        let (last, unit) = match amount_unit(&chars, &numbers[i..], &groups, last) {
             Some(unit) => (last, unit),
-            None => match amount_unit(&chars, &numbers[i], &numbers[i]) {
-                Some(unit) => (i, unit),
+            None => match amount_unit(&chars, &numbers[i..], &groups, 0) {
+                Some(unit) => (0, unit),
                 None => {
                     i += 1;
                     continue;
@@ -132,29 +181,41 @@ pub fn found(text: &str) -> Vec<Amount> {
             },
         };
         let mut numeral = String::new();
-        for n in &numbers[i..end] {
+        for (n, g) in numbers[i..=i + last].iter().zip(&groups) {
             numeral.push_str(&n.value);
-            numeral.push_str(&multiplier(&chars, n.to).0);
+            numeral.push_str(&g.mult);
         }
-        numeral.push_str(&numbers[end].value);
         out.push(Amount {
             at: numbers[i].at,
-            key: format!("{numeral}{unit}"),
-            parts: numbers[i..=end].iter().map(|n| n.value.clone()).collect(),
+            key: format!("{numeral}{}", unit.0),
+            parts: numbers[i..=i + last]
+                .iter()
+                .map(|n| n.value.clone())
+                .collect(),
             numeral,
+            unread: !unit.1,
         });
-        i = end + 1;
+        i += last + 1;
     }
     out
 }
 
-/// The unit of the amount that starts with `first` and ends with `last`: the currency after
-/// `last` (`1万2000円`), or the sign before `first`. `¥3万` is 3万円, not 3円.
-fn amount_unit(chars: &[char], first: &Located, last: &Located) -> Option<String> {
-    unit_after(chars, last.to).or_else(|| {
-        let sign = unit_before(chars, first.from)?;
-        Some(format!("{}{sign}", multiplier(chars, last.to).0))
-    })
+/// The currency of the amount that starts with `numbers[0]` and ends with `numbers[last]`: the
+/// one after its multipliers (`1万2000円`), or the sign before it (`¥3万` is 3万円, not 3円); and
+/// whether the way it is written is read whole: the multipliers are ways to write one and fall
+/// from part to part, and a sign before and a currency after are the same.
+fn amount_unit(
+    chars: &[char],
+    numbers: &[Located],
+    groups: &[Group],
+    last: usize,
+) -> Option<(char, bool)> {
+    let after = currency_after(chars, after_space(chars, groups[last].end)).map(|(sign, _)| sign);
+    let before = unit_before(chars, numbers[0].from);
+    let sign = after.or(before)?;
+    let ways = groups[..=last].iter().all(|g| g.power.is_some());
+    let falls = groups[..=last].windows(2).all(|w| w[0].power > w[1].power);
+    Some((sign, ways && falls && before.is_none_or(|b| b == sign)))
 }
 
 /// Refuses a draft with an amount that no mail its claims name holds as an amount.
@@ -207,11 +268,24 @@ impl Check for AmountsCheck {
             .iter()
             .filter_map(|row| {
                 let source = row.source.as_ref()?;
-                let keys = found(source).into_iter().map(|a| a.key).collect();
+                // An amount not read whole backs nothing.
+                let keys = found(source)
+                    .into_iter()
+                    .filter(|a| !a.unread)
+                    .map(|a| a.key)
+                    .collect();
                 Some((keys, numerals(&row.value)))
             })
             .collect();
         for amount in found(&draft.body) {
+            // An amount that is not read whole is never cut to the part that was read, nor
+            // passed over, not even when the person typed it.
+            if amount.unread {
+                return Verdict::Refuse(format!(
+                    "本文の金額「{}」は、書かれたとおりには読み取れませんでした（メールと合わないという意味ではありません）。3,100円のように数字で書くと、読み取れます。",
+                    amount.numeral
+                ));
+            }
             // An amount the person typed themself is theirs to answer for (kureha#177).
             if amount.parts.iter().all(|p| claims.by_person.contains(p)) {
                 continue;
