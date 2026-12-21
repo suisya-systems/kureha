@@ -287,7 +287,7 @@ impl Check for AmountsCheck {
             // passed over, not even when the person typed it.
             if amount.unread {
                 return Verdict::Refuse(format!(
-                    "本文の金額「{}」は、書かれたとおりには読み取れませんでした（メールと合わないという意味ではありません）。3,100円のように数字で書くと、読み取れます。",
+                    "本文の金額「{}」は、書かれたとおりには読み取れませんでした（メールと合わないという意味ではありません）。12,000円のように数字で書くと、読み取れます。",
                     amount.numeral
                 ));
             }
