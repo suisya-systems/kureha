@@ -68,19 +68,19 @@ fn currency_after(text: &[char], at: usize) -> Option<(char, usize)> {
 
 /// The unit that follows the numeral ending at `to`, as the text it adds to the key.
 fn unit_after(text: &[char], to: usize) -> Option<String> {
-    let mut at = to;
-    if text.get(at) == Some(&' ') {
-        at += 1;
-    }
-    let mult = text.get(at).filter(|c| matches!(c, '万' | '千' | '億'));
-    if mult.is_some() {
-        at += 1;
-    }
+    let (mult, at) = multiplier(text, to);
     let (sign, _) = currency_after(text, at)?;
-    Some(format!(
-        "{}{sign}",
-        mult.map(|c| c.to_string()).unwrap_or_default()
-    ))
+    Some(format!("{mult}{sign}"))
+}
+
+/// The multiplier (`万`, `千`, `億`) after the numeral ending at `to`, one space allowed, as text
+/// (empty when there is none), and the place after it.
+fn multiplier(text: &[char], to: usize) -> (String, usize) {
+    let at = to + usize::from(text.get(to) == Some(&' '));
+    match text.get(at) {
+        Some(c) if matches!(c, '万' | '千' | '億') => (c.to_string(), at + 1),
+        _ => (String::new(), to + usize::from(text.get(to) == Some(&' '))),
+    }
 }
 
 /// The unit that stands before the numeral starting at `from`.
@@ -106,11 +106,7 @@ pub fn found(text: &str) -> Vec<Amount> {
             // `¥3万` is 3万円, not 3円.
             let unit = unit_after(&chars, n.to).or_else(|| {
                 let sign = unit_before(&chars, n.from)?;
-                let mult = chars.get(n.to).filter(|c| matches!(c, '万' | '千' | '億'));
-                Some(format!(
-                    "{}{sign}",
-                    mult.map(|c| c.to_string()).unwrap_or_default()
-                ))
+                Some(format!("{}{sign}", multiplier(&chars, n.to).0))
             })?;
             Some(Amount {
                 at: n.at,
@@ -211,6 +207,37 @@ mod tests {
             Vec::<String>::new()
         );
         assert_eq!(keys("3 yenx"), Vec::<String>::new());
-        assert_eq!(keys("¥3万と¥3"), vec!["3万円", "3円"]);
+        assert_eq!(
+            keys("¥3万と¥3と¥3 万と¥3 千"),
+            vec!["3万円", "3円", "3万円", "3千円"]
+        );
+    }
+
+    #[test]
+    fn a_multiplier_is_not_dropped_from_an_amount() {
+        use crate::bot::checks::{Check, Sample, Verdict};
+        use crate::bot::claims::{Claim, Claims};
+        let source = "料金は ¥3 です。";
+        let sample = |body: &str| Sample {
+            body: body.to_string(),
+            source: source.to_string(),
+            previous: None,
+            claims: Some(Claims {
+                rows: vec![Claim {
+                    claim: "料金".to_string(),
+                    value: "¥3".to_string(),
+                    source: Some(source.to_string()),
+                }],
+                by_person: Default::default(),
+            }),
+        };
+        let check = super::AmountsCheck::new();
+        assert_eq!(check.judge(&sample("¥3 です。")), Verdict::Pass);
+        for body in ["¥3万です。", "¥3 万です。", "3 万円です。"] {
+            assert!(
+                matches!(check.judge(&sample(body)), Verdict::Refuse(_)),
+                "{body}"
+            );
+        }
     }
 }
