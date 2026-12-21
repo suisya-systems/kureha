@@ -460,3 +460,32 @@ fn forget_whose_event_cannot_be_written_gives_the_deleted_rows_back() {
     let kept: Vec<String> = utterances(&path).into_iter().map(|u| u.1).collect();
     assert_eq!(kept, ["one", "two"]);
 }
+
+/// kureha#181: the DM prompt writes one `handover` row (`source_table` `utterance`) per turn it
+/// carries: the earlier turns and the new message, each by its id.
+#[test]
+fn the_dm_prompt_writes_one_handover_row_per_turn_it_carries() {
+    let path = fresh_db("handover");
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let p = path.clone();
+    run_bot(&path, false, &prompts, |bot, _| async move {
+        bot.handle(message("one")).await.unwrap();
+        until("the first answer", || utterances(&p).len() >= 2).await;
+        bot.handle(message("two")).await.unwrap();
+        until("the second answer", || utterances(&p).len() >= 4).await;
+    });
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let rows: Vec<(String, i64)> = conn
+        .prepare(
+            "SELECT provider, source_id FROM handover WHERE source_table = 'utterance' ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let ids: Vec<i64> = rows.iter().map(|r| r.1).collect();
+    // First call: the message (1). Second: turns 1 and 2, then the new message (3).
+    assert_eq!(ids, [1, 1, 2, 3], "{rows:?}");
+    assert!(rows.iter().all(|r| r.0 == "model-command"), "{rows:?}");
+}
