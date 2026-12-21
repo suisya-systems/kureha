@@ -108,20 +108,26 @@ pub fn propose_all(
 /// The text a prompt may carry about the person: confirmed rows only, oldest first; empty when
 /// there are none.
 pub fn prompt_section(conn: &Connection) -> Result<String, Error> {
+    Ok(prompt_rows(conn)?.0)
+}
+
+/// The text of [`prompt_section`] and the ids of the rows in it, so a caller can record each row
+/// handed (`handover`). The only reader of rows for a prompt: confirmed rows alone.
+pub fn prompt_rows(conn: &Connection) -> Result<(String, Vec<i64>), Error> {
     let mut stmt = conn.prepare(
-        "SELECT body FROM about_you WHERE account = ?1 AND state = 'confirmed' ORDER BY id",
+        "SELECT id, body FROM about_you WHERE account = ?1 AND state = 'confirmed' ORDER BY id",
     )?;
-    let bodies: Vec<String> = stmt
-        .query_map(params![ACCOUNT], |r| r.get(0))?
+    let rows: Vec<(i64, String)> = stmt
+        .query_map(params![ACCOUNT], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    if bodies.is_empty() {
-        return Ok(String::new());
+    if rows.is_empty() {
+        return Ok((String::new(), Vec::new()));
     }
     let mut out = format!("{PROMPT_HEAD}\n");
-    for b in bodies {
+    for (_, b) in &rows {
         out.push_str(&format!("- {b}\n"));
     }
-    Ok(out)
+    Ok((out, rows.into_iter().map(|(id, _)| id).collect()))
 }
 
 /// Marks a proposed row confirmed, with the date. False when it is not a proposal.
@@ -622,6 +628,12 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
                 .line("the about-you link could not be sent: no DM channel"),
         }
     }
+    // kureha#142: the pass that asks the model for proposals hands out links to this page.
+    tokio::spawn(super::about_you_ask::run(
+        bot.clone(),
+        tokens.clone(),
+        addr.to_string(),
+    ));
     let zone = bot.inner.zone();
     loop {
         let Ok((stream, peer)) = listener.accept().await else {

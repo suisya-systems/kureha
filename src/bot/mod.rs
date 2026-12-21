@@ -9,6 +9,7 @@
 
 #[path = "../about_you.rs"]
 pub mod about_you;
+pub mod about_you_ask;
 pub mod approval;
 pub mod awaited;
 pub mod bound;
@@ -493,8 +494,17 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
     let (prompt, pending) = match &inner.events {
         Some(events) => {
             let limits = *inner.history.lock().unwrap();
+            let prompt = history::record_person(events, limits, &text, inner.log.as_ref());
+            // kureha#142: the rows the person confirmed go first; no other row reaches it.
+            let model = inner.handover_model.lock().unwrap().clone();
             (
-                history::record_person(events, limits, &text, inner.log.as_ref()),
+                about_you_ask::with_confirmed(
+                    events,
+                    model.as_deref(),
+                    inner.now(),
+                    prompt,
+                    inner.log.as_ref(),
+                ),
                 history::Pending::new(Some(events.clone())),
             )
         }
