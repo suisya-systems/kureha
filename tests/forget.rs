@@ -165,3 +165,92 @@ fn an_unknown_row_is_reported_not_forgotten() {
     assert!(matches!(err, Refused::NotFound));
     assert_eq!(count(&c, "source_observation"), 2);
 }
+
+/// kureha#181: `kureha forget --before` lists the handovers of the utterances it deletes, and
+/// says kureha cannot delete what a provider already received.
+// `kureha forget` only reads and writes the DB and exits at once, so waiting for it is bounded.
+#[allow(clippy::disallowed_methods)]
+#[test]
+fn forget_before_lists_the_handovers_of_the_utterances() {
+    let c = db("before");
+    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("forget-before")
+        .join("kureha.db");
+    for (at, who, body) in [
+        ("2026-12-01T10:00:00Z", "person", "old one"),
+        ("2026-12-01T10:05:00Z", "kureha", "old answer"),
+        ("2026-12-03T10:00:00Z", "person", "new one"),
+    ] {
+        c.execute(
+            "INSERT INTO utterance (at, who, body, stopped) VALUES (?1, ?2, ?3, 0)",
+            [at, who, body],
+        )
+        .unwrap();
+    }
+    // Utterances 1 and 2 went to provider-a together; 1 again to provider-b; 3 (kept) to
+    // provider-c; an about-you row with the same id as utterance 1 is not an utterance.
+    for (at, provider, model, table, id) in [
+        (
+            "2026-12-01T10:06:00Z",
+            "provider-a",
+            Some("model-x"),
+            "utterance",
+            1,
+        ),
+        (
+            "2026-12-01T10:06:00Z",
+            "provider-a",
+            Some("model-x"),
+            "utterance",
+            2,
+        ),
+        ("2026-12-02T08:00:00Z", "provider-b", None, "utterance", 1),
+        ("2026-12-03T10:01:00Z", "provider-c", None, "utterance", 3),
+        ("2026-12-02T09:00:00Z", "provider-d", None, "about_you", 1),
+    ] {
+        c.execute(
+            "INSERT INTO handover (account, at, provider, model, source_table, source_id)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![at, provider, model, table, id],
+        )
+        .unwrap();
+    }
+    let run = |before: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_kureha"))
+            .env("KUREHA_DB", &path)
+            .args(["forget", "--before", before])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let text = run("2026-12-02T00:00:00Z");
+
+    assert!(text.contains("forgot 2 utterance(s)"), "{text}");
+    for want in [
+        "provider-a",
+        "model-x",
+        "2026-12-01T10:06:00Z",
+        "2 件",
+        "provider-b",
+        "2026-12-02T08:00:00Z",
+        "1 件",
+        "削除できません",
+    ] {
+        assert!(text.contains(want), "{want} missing from: {text}");
+    }
+    for not in ["provider-c", "provider-d", "old one", "old answer"] {
+        assert!(!text.contains(not), "{not} in: {text}");
+    }
+    // The handover rows stay: that record is what the answer is made from.
+    assert_eq!(count(&c, "handover"), 5);
+
+    // The kept utterance was handed over too, and a forget of it lists it.
+    let text = run("2999-01-01T00:00:00Z");
+    assert!(text.contains("provider-c"), "{text}");
+    // Nothing left to forget, nothing handed: it says so.
+    let text = run("2999-01-01T00:00:00Z");
+    assert!(text.contains("forgot 0 utterance(s)"), "{text}");
+    assert!(text.contains("渡していません"), "{text}");
+}

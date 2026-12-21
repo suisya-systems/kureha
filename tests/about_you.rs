@@ -312,6 +312,55 @@ fn deleted_row_no_longer_reaches_a_prompt() {
     assert_eq!(respond(&path, &tokens, LOCAL, &req).status, 403, "used");
 }
 
+/// kureha#181: the delete of a row already handed to a model provider says it cannot be taken
+/// back; a row never handed says nothing of the kind.
+#[test]
+fn deleting_a_row_given_to_a_provider_says_it_cannot_be_taken_back() {
+    for handed in [true, false] {
+        let (path, tokens, a) = confirmed_row(if handed { "del-handed" } else { "del-not" }, "x");
+        let conn = Connection::open(&path).unwrap();
+        if handed {
+            for at in ["2026-05-02T03:30:00Z", "2026-05-03T03:30:00Z"] {
+                conn.execute(
+                    "INSERT INTO handover (account, at, provider, model, source_table, source_id)
+                     VALUES (1, ?1, 'provider-a', 'model-x', 'about_you', ?2)",
+                    rusqlite::params![at, a],
+                )
+                .unwrap();
+            }
+            // Not this row: another table with the same id.
+            conn.execute(
+                "INSERT INTO handover (account, at, provider, model, source_table, source_id)
+                 VALUES (1, '2026-05-03T03:30:00Z', 'provider-z', NULL, 'utterance', ?1)",
+                [a],
+            )
+            .unwrap();
+        }
+        let n = nonce_in(&page_of(&path, &tokens), "delete", a);
+        let req = post_to("/delete", &format!("id={a}&n={n}"));
+        let done = respond(&path, &tokens, LOCAL, &req);
+        assert_eq!(done.status, 200);
+        assert!(done.body.contains("削除しました"), "{}", done.body);
+        assert_eq!(
+            done.body.contains("取り戻せません"),
+            handed,
+            "{}",
+            done.body
+        );
+        if handed {
+            for want in [
+                "provider-a",
+                "model-x",
+                "2026-05-02T03:30:00Z",
+                "2026-05-03T03:30:00Z",
+            ] {
+                assert!(done.body.contains(want), "{want}: {}", done.body);
+            }
+            assert!(!done.body.contains("provider-z"), "{}", done.body);
+        }
+    }
+}
+
 /// A stand-in for Discord that keeps what the bot sent to the person.
 struct StandIn {
     sent: std::sync::Mutex<Vec<String>>,

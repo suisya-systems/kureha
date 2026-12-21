@@ -348,6 +348,14 @@
   the person):` and `- <body>` per confirmed row) and a blank line when a row is confirmed; with
   none it is as before. The rows are read and one `handover` row each written in one
   transaction; a failure leaves the section out. No other prompt carries the rows.
+- The DM prompt's turns (kureha#181): `history::record_person` writes one `handover` row
+  (`source_table` `utterance`, `source_id` the turn's id) for each turn the prompt carries, the new
+  message included (a stopped answer carries no text, so it has none), in one transaction before
+  the prompt is used. On a failure the earlier turns are left out and only the new message's row is
+  tried again. The page's delete of a row lists that row's `handover` rows and says kureha cannot
+  take back what a provider already received (the rows stay). `utterance` and `about_you` ids are
+  reused after a delete, so `forget::handed_of` counts a handover only when it is at or after the
+  `at` / `proposed_at` of the row it names, and is called before that row is deleted.
 
 ## Forgetting a source row
 
@@ -357,7 +365,8 @@
   version (so the connector does not read it in again), all in one transaction: a failure
   deletes nothing and the answer says so. `handover` rows stay, and the answer lists them (which
   provider, which model, when, how many rows) and says kureha cannot delete what a provider
-  already received. `send` rows (no mail content) stay. `forget --before` (utterances) is unchanged.
+  already received. `send` rows (no mail content) stay. `forget --before` (utterances) lists the
+  `utterance` handovers of the rows it deletes the same way (kureha#181).
   The handover rows are written by `bot::draft::hand_over`; any later code that sends rows to a
   model must write one per row the same way, or forget cannot list it.
 - The content a draft was shown and approved against (`approval_shown`) is deleted too, through

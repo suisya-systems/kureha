@@ -3,6 +3,7 @@
 //! the last turns, then the new message. The model child never sees the database.
 
 use crate::store::{EventLog, Utterance, Who};
+use jiff::Timestamp;
 use std::sync::Arc;
 
 /// How many turns a prompt may carry, and how many characters of them.
@@ -51,26 +52,132 @@ pub fn prompt(earlier: &[Utterance], message: &str) -> String {
 /// Records the person's message and returns the prompt for it, with the latest turns before it
 /// within `limits`. A record that cannot be written or read is a log line, and the prompt is the
 /// message alone: the record never stops an answer.
+///
+/// kureha#181: one `handover` row (`source_table` `utterance`) is written per turn the prompt
+/// carries, the new message included, in one transaction before the prompt is used (a stopped
+/// answer carries no text, so it has none). When they cannot be written the earlier turns are
+/// left out and only the new message's own row is tried again, so no turn goes unrecorded unless
+/// that fails too (a log line).
 pub fn record_person(
     events: &EventLog,
     limits: Limits,
+    handover: Option<&str>,
     message: &str,
     log: &dyn super::Log,
-) -> String {
+) -> Option<String> {
     let id = match events.say(Who::Person, message, false) {
         Ok(id) => id,
         Err(e) => {
             log.line(&format!("could not record the person's message: {e}"));
-            return message.to_string();
+            return Some(message.to_string());
         }
     };
-    match events.said_before(id, limits.turns, limits.chars) {
-        Ok(earlier) => prompt(&earlier, message),
+    // Taken after the utterance was made, so a handover is never dated before the turn it names
+    // (forget lists a turn's handovers by that order; the utterance's own time is the wall clock).
+    let now = Timestamp::now();
+    let model = handover;
+    // The turns are read and their handovers written in one transaction: a `forget --before`
+    // that runs meanwhile either deleted a turn first (it is not carried) or finds its row.
+    let carried = events.with_conn(|c| hand_over(c, limits, model, now, id, message));
+    match carried {
+        Ok(Some(earlier)) => Some(prompt(&earlier, message)),
+        // A `forget --before` deleted the message between its record and now: nothing of it is
+        // handed over, no row is written and no model is asked.
+        Ok(None) => {
+            log.line("the person's message was forgotten before it was handed over; not asked");
+            None
+        }
         Err(e) => {
-            log.line(&format!("could not read the earlier turns: {e}"));
-            message.to_string()
+            log.line(&format!("could not record the turns handed over: {e}"));
+            // The message's own row alone, with the same check that it is still there.
+            match events.with_conn(|c| write_row(c, model, now, id, message)) {
+                Ok(true) => {}
+                Ok(false) => {
+                    log.line(
+                        "the person's message was forgotten before it was handed over; not asked",
+                    );
+                    return None;
+                }
+                Err(e) => log.line(&format!("could not record the message handed over: {e}")),
+            }
+            Some(message.to_string())
         }
     }
+}
+
+/// Reads the turns before `id` for the prompt and writes one `handover` row for each of them and
+/// for `id`, in one transaction; returns the turns. `None`, with nothing written, when the
+/// person's message `id` (with this `message`) is no longer in the record.
+fn hand_over(
+    conn: &rusqlite::Connection,
+    limits: Limits,
+    model: Option<&str>,
+    now: Timestamp,
+    id: i64,
+    message: &str,
+) -> Result<Option<Vec<Utterance>>, crate::Error> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if !message_present(&tx, id, message)? {
+        return Ok(None);
+    }
+    let earlier = crate::store::utterances_before(&tx, id, limits.turns, limits.chars)?;
+    let mut ids: Vec<i64> = earlier
+        .iter()
+        .filter(|u| !u.stopped)
+        .map(|u| u.id)
+        .collect();
+    ids.push(id);
+    insert_rows(&tx, model, now, &ids)?;
+    tx.commit()?;
+    Ok(Some(earlier))
+}
+
+/// Whether the person's message `id` with this `message` is still in the record.
+fn message_present(
+    conn: &rusqlite::Connection,
+    id: i64,
+    message: &str,
+) -> Result<bool, crate::Error> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM utterance WHERE id = ?1 AND who = 'person' AND body = ?2)",
+        rusqlite::params![id, message],
+        |r| r.get(0),
+    )?)
+}
+
+/// The `handover` row of the message `id` alone, in a transaction of its own; false, with nothing
+/// written, when the message is no longer in the record.
+fn write_row(
+    conn: &rusqlite::Connection,
+    model: Option<&str>,
+    now: Timestamp,
+    id: i64,
+    message: &str,
+) -> Result<bool, crate::Error> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if !message_present(&tx, id, message)? {
+        return Ok(false);
+    }
+    insert_rows(&tx, model, now, &[id])?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// One `handover` row for each of the utterances `ids`.
+fn insert_rows(
+    tx: &rusqlite::Connection,
+    model: Option<&str>,
+    now: Timestamp,
+    ids: &[i64],
+) -> Result<(), crate::Error> {
+    for id in ids {
+        tx.execute(
+            "INSERT INTO handover (account, at, provider, model, source_table, source_id)
+             VALUES (1, ?1, ?2, ?3, 'utterance', ?4)",
+            rusqlite::params![now.to_string(), super::needs_reply::PROVIDER, model, id],
+        )?;
+    }
+    Ok(())
 }
 
 /// The answer to one DM, until it is given or given up. Dropped without either (a stop aborted
@@ -171,6 +278,49 @@ mod tests {
 
     fn say(conn: &rusqlite::Connection, who: Who, body: &str) -> i64 {
         store::utterance_add(conn, Timestamp::now(), who, body, false).unwrap()
+    }
+
+    #[test]
+    fn a_message_forgotten_before_its_handover_writes_no_row_and_is_not_carried() {
+        let conn = mem();
+        let now = Timestamp::now();
+        let earlier = say(&conn, Who::Person, "earlier");
+        let new = say(&conn, Who::Person, "new");
+        let rows = |c: &rusqlite::Connection| -> i64 {
+            c.query_row("SELECT count(*) FROM handover", [], |r| r.get(0))
+                .unwrap()
+        };
+        // Present: the earlier turn and the message are carried, one row each.
+        let carried = hand_over(&conn, Limits::default(), None, now, new, "new").unwrap();
+        assert_eq!(carried.unwrap().len(), 1);
+        assert_eq!(rows(&conn), 2);
+        // A `forget --before` that ran in the gap: the message is gone, so nothing is written.
+        let mut conn = conn;
+        let later = now + std::time::Duration::from_secs(60);
+        store::forget_before(&mut conn, later, later).unwrap();
+        assert_eq!(
+            hand_over(&conn, Limits::default(), None, now, new, "new").unwrap(),
+            None
+        );
+        assert_eq!(rows(&conn), 2);
+        let _ = earlier;
+    }
+
+    #[test]
+    fn the_fallback_row_is_written_only_while_the_message_is_in_the_record() {
+        let mut conn = mem();
+        let now = Timestamp::now();
+        let id = say(&conn, Who::Person, "msg");
+        let rows = |c: &rusqlite::Connection| -> i64 {
+            c.query_row("SELECT count(*) FROM handover", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert!(write_row(&conn, None, now, id, "msg").unwrap());
+        assert_eq!(rows(&conn), 1);
+        let later = now + std::time::Duration::from_secs(60);
+        store::forget_before(&mut conn, later, later).unwrap();
+        assert!(!write_row(&conn, None, now, id, "msg").unwrap());
+        assert_eq!(rows(&conn), 1);
     }
 
     #[test]

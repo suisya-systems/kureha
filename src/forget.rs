@@ -340,25 +340,96 @@ pub fn words(f: &Forgotten) -> String {
             f.unrecorded
         ));
     }
-    if f.handovers.is_empty() {
-        text.push_str("この内容は、モデル提供元には渡していません。");
-    } else {
-        text.push_str(
-            "次のモデル提供元には、すでに渡してあります。渡した分は kureha からは削除できません：\n",
-        );
-        for h in &f.handovers {
-            let model = h
-                .model
-                .as_deref()
-                .map(|m| format!("（{m}）"))
-                .unwrap_or_default();
-            text.push_str(&format!(
-                "- {}{model}、{}、{} 件\n",
-                h.provider, h.at, h.rows
-            ));
-        }
-    }
+    text.push_str(&handed_words(&f.handovers));
     text.push_str("削除前に取ったバックアップには、この内容がまだ残っています。");
+    text
+}
+
+/// The handovers of `ids` of one source table (`handover.source_table`), oldest first; one entry
+/// per provider, model and time (kureha#181: `forget --before` and the page's delete use it).
+pub fn handed_of(
+    conn: &Connection,
+    account: i64,
+    table: &str,
+    ids: &[i64],
+) -> Result<Vec<Handed>, Error> {
+    let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+    // `utterance` and `about_you` ids are reused after a delete (no AUTOINCREMENT, and no
+    // migration here), so a handover counts only when it was written at or after the row it
+    // names was made; an older handover of the same id was of a row long gone. The rows must
+    // still be there: call this before deleting them.
+    // The instants are compared parsed, not as text (a fractional second sorts wrongly as text).
+    let born = match table {
+        "utterance" => "(SELECT at FROM utterance WHERE id = h.source_id)",
+        "about_you" => {
+            "(SELECT proposed_at FROM about_you WHERE id = h.source_id AND account = h.account)"
+        }
+        _ => "NULL",
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT h.at, h.provider, h.model, {born} FROM handover h
+         WHERE h.account = ?1 AND h.source_table = ?2 AND h.source_id IN ({list})"
+    ))?;
+    let rows = stmt.query_map(params![account, table], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    let mut groups: std::collections::BTreeMap<(Timestamp, String, Option<String>), Handed> =
+        Default::default();
+    for row in rows {
+        let (at, provider, model, born) = row?;
+        let instant: Timestamp = at
+            .parse()
+            .map_err(|e: jiff::Error| Error::Command(format!("stored time {at:?}: {e}")))?;
+        if let Some(b) = born.and_then(|b| b.parse::<Timestamp>().ok())
+            && instant < b
+        {
+            continue;
+        }
+        groups
+            .entry((instant, provider.clone(), model.clone()))
+            .or_insert(Handed {
+                at,
+                provider,
+                model,
+                rows: 0,
+            })
+            .rows += 1;
+    }
+    Ok(groups.into_values().collect())
+}
+
+/// The lines that say which provider was handed the rows, and when, and that kureha cannot take
+/// it back; with none, that nothing was handed.
+pub fn handed_words(handed: &[Handed]) -> String {
+    if handed.is_empty() {
+        return "この内容は、モデル提供元には渡していません。".to_string();
+    }
+    let mut text = String::from(
+        "次のモデル提供元には、すでに渡してあります。渡した分は kureha からは削除できません：\n",
+    );
+    text.push_str(&handed_lines(handed));
+    text
+}
+
+/// One line per handover: provider, model, time, how many rows.
+pub fn handed_lines(handed: &[Handed]) -> String {
+    let mut text = String::new();
+    for h in handed {
+        let model = h
+            .model
+            .as_deref()
+            .map(|m| format!("（{m}）"))
+            .unwrap_or_default();
+        text.push_str(&format!(
+            "- {}{model}、{}、{} 件\n",
+            h.provider, h.at, h.rows
+        ));
+    }
     text
 }
 
