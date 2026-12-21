@@ -442,7 +442,12 @@ pub fn respond(
                 // can be dealt with without a second link.
                 Ok(true) => match list_page(db, tokens, &format!("<p>{receipt}</p>{handed}")) {
                     Ok(body) => Response { status: 200, body },
-                    Err(_) => text(200, receipt),
+                    // The list could not be drawn, but the change is made: the receipt still
+                    // carries what a provider already received.
+                    Err(_) => Response {
+                        status: 200,
+                        body: html(&format!("<p>{}</p>{handed}", escape(receipt))),
+                    },
                 },
                 Ok(false) => text(409, GONE),
                 Err(_) => text(500, NO_RECORD),

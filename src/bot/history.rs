@@ -89,8 +89,16 @@ pub fn record_person(
         }
         Err(e) => {
             log.line(&format!("could not record the turns handed over: {e}"));
-            if let Err(e) = events.with_conn(|c| write_rows(c, model, now, &[id])) {
-                log.line(&format!("could not record the message handed over: {e}"));
+            // The message's own row alone, with the same check that it is still there.
+            match events.with_conn(|c| write_row(c, model, now, id, message)) {
+                Ok(true) => {}
+                Ok(false) => {
+                    log.line(
+                        "the person's message was forgotten before it was handed over; not asked",
+                    );
+                    return None;
+                }
+                Err(e) => log.line(&format!("could not record the message handed over: {e}")),
             }
             Some(message.to_string())
         }
@@ -109,12 +117,7 @@ fn hand_over(
     message: &str,
 ) -> Result<Option<Vec<Utterance>>, crate::Error> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    let present: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM utterance WHERE id = ?1 AND who = 'person' AND body = ?2)",
-        rusqlite::params![id, message],
-        |r| r.get(0),
-    )?;
-    if !present {
+    if !message_present(&tx, id, message)? {
         return Ok(None);
     }
     let earlier = crate::store::utterances_before(&tx, id, limits.turns, limits.chars)?;
@@ -129,17 +132,35 @@ fn hand_over(
     Ok(Some(earlier))
 }
 
-/// [`insert_rows`] in a transaction of its own.
-fn write_rows(
+/// Whether the person's message `id` with this `message` is still in the record.
+fn message_present(
+    conn: &rusqlite::Connection,
+    id: i64,
+    message: &str,
+) -> Result<bool, crate::Error> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM utterance WHERE id = ?1 AND who = 'person' AND body = ?2)",
+        rusqlite::params![id, message],
+        |r| r.get(0),
+    )?)
+}
+
+/// The `handover` row of the message `id` alone, in a transaction of its own; false, with nothing
+/// written, when the message is no longer in the record.
+fn write_row(
     conn: &rusqlite::Connection,
     model: Option<&str>,
     now: Timestamp,
-    ids: &[i64],
-) -> Result<(), crate::Error> {
+    id: i64,
+    message: &str,
+) -> Result<bool, crate::Error> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    insert_rows(&tx, model, now, ids)?;
+    if !message_present(&tx, id, message)? {
+        return Ok(false);
+    }
+    insert_rows(&tx, model, now, &[id])?;
     tx.commit()?;
-    Ok(())
+    Ok(true)
 }
 
 /// One `handover` row for each of the utterances `ids`.
@@ -283,6 +304,23 @@ mod tests {
         );
         assert_eq!(rows(&conn), 2);
         let _ = earlier;
+    }
+
+    #[test]
+    fn the_fallback_row_is_written_only_while_the_message_is_in_the_record() {
+        let mut conn = mem();
+        let now = Timestamp::now();
+        let id = say(&conn, Who::Person, "msg");
+        let rows = |c: &rusqlite::Connection| -> i64 {
+            c.query_row("SELECT count(*) FROM handover", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert!(write_row(&conn, None, now, id, "msg").unwrap());
+        assert_eq!(rows(&conn), 1);
+        let later = now + std::time::Duration::from_secs(60);
+        store::forget_before(&mut conn, later, later).unwrap();
+        assert!(!write_row(&conn, None, now, id, "msg").unwrap());
+        assert_eq!(rows(&conn), 1);
     }
 
     #[test]
