@@ -515,8 +515,12 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
         Some(events) => {
             let limits = *inner.history.lock().unwrap();
             let model = inner.handover_model.lock().unwrap().clone();
-            let prompt =
-                history::record_person(events, limits, model.as_deref(), &text, inner.log.as_ref());
+            // None: the message was forgotten before it was handed over; nothing is asked or sent.
+            let Some(prompt) =
+                history::record_person(events, limits, model.as_deref(), &text, inner.log.as_ref())
+            else {
+                return;
+            };
             // kureha#142: the rows the person confirmed go first; no other row reaches it.
             (
                 about_you_ask::with_confirmed(

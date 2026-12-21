@@ -64,12 +64,12 @@ pub fn record_person(
     handover: Option<&str>,
     message: &str,
     log: &dyn super::Log,
-) -> String {
+) -> Option<String> {
     let id = match events.say(Who::Person, message, false) {
         Ok(id) => id,
         Err(e) => {
             log.line(&format!("could not record the person's message: {e}"));
-            return message.to_string();
+            return Some(message.to_string());
         }
     };
     // Taken after the utterance was made, so a handover is never dated before the turn it names
@@ -78,29 +78,45 @@ pub fn record_person(
     let model = handover;
     // The turns are read and their handovers written in one transaction: a `forget --before`
     // that runs meanwhile either deleted a turn first (it is not carried) or finds its row.
-    let carried = events.with_conn(|c| hand_over(c, limits, model, now, id));
+    let carried = events.with_conn(|c| hand_over(c, limits, model, now, id, message));
     match carried {
-        Ok(earlier) => prompt(&earlier, message),
+        Ok(Some(earlier)) => Some(prompt(&earlier, message)),
+        // A `forget --before` deleted the message between its record and now: nothing of it is
+        // handed over, no row is written and no model is asked.
+        Ok(None) => {
+            log.line("the person's message was forgotten before it was handed over; not asked");
+            None
+        }
         Err(e) => {
             log.line(&format!("could not record the turns handed over: {e}"));
             if let Err(e) = events.with_conn(|c| write_rows(c, model, now, &[id])) {
                 log.line(&format!("could not record the message handed over: {e}"));
             }
-            message.to_string()
+            Some(message.to_string())
         }
     }
 }
 
 /// Reads the turns before `id` for the prompt and writes one `handover` row for each of them and
-/// for `id`, in one transaction; returns the turns.
+/// for `id`, in one transaction; returns the turns. `None`, with nothing written, when the
+/// person's message `id` (with this `message`) is no longer in the record.
 fn hand_over(
     conn: &rusqlite::Connection,
     limits: Limits,
     model: Option<&str>,
     now: Timestamp,
     id: i64,
-) -> Result<Vec<Utterance>, crate::Error> {
+    message: &str,
+) -> Result<Option<Vec<Utterance>>, crate::Error> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let present: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM utterance WHERE id = ?1 AND who = 'person' AND body = ?2)",
+        rusqlite::params![id, message],
+        |r| r.get(0),
+    )?;
+    if !present {
+        return Ok(None);
+    }
     let earlier = crate::store::utterances_before(&tx, id, limits.turns, limits.chars)?;
     let mut ids: Vec<i64> = earlier
         .iter()
@@ -110,7 +126,7 @@ fn hand_over(
     ids.push(id);
     insert_rows(&tx, model, now, &ids)?;
     tx.commit()?;
-    Ok(earlier)
+    Ok(Some(earlier))
 }
 
 /// [`insert_rows`] in a transaction of its own.
@@ -241,6 +257,32 @@ mod tests {
 
     fn say(conn: &rusqlite::Connection, who: Who, body: &str) -> i64 {
         store::utterance_add(conn, Timestamp::now(), who, body, false).unwrap()
+    }
+
+    #[test]
+    fn a_message_forgotten_before_its_handover_writes_no_row_and_is_not_carried() {
+        let conn = mem();
+        let now = Timestamp::now();
+        let earlier = say(&conn, Who::Person, "earlier");
+        let new = say(&conn, Who::Person, "new");
+        let rows = |c: &rusqlite::Connection| -> i64 {
+            c.query_row("SELECT count(*) FROM handover", [], |r| r.get(0))
+                .unwrap()
+        };
+        // Present: the earlier turn and the message are carried, one row each.
+        let carried = hand_over(&conn, Limits::default(), None, now, new, "new").unwrap();
+        assert_eq!(carried.unwrap().len(), 1);
+        assert_eq!(rows(&conn), 2);
+        // A `forget --before` that ran in the gap: the message is gone, so nothing is written.
+        let mut conn = conn;
+        let later = now + std::time::Duration::from_secs(60);
+        store::forget_before(&mut conn, later, later).unwrap();
+        assert_eq!(
+            hand_over(&conn, Limits::default(), None, now, new, "new").unwrap(),
+            None
+        );
+        assert_eq!(rows(&conn), 2);
+        let _ = earlier;
     }
 
     #[test]
