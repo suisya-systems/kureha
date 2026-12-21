@@ -497,7 +497,7 @@ pub(super) fn lines(flags: &[Flag], room: usize) -> Option<String> {
         .into_iter()
         .zip(flags)
         .map(|(name, f)| {
-            if share < REASON_MIN {
+            if share < REASON_MIN || f.reason.is_empty() {
                 return name;
             }
             let reason = f.reason.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -506,6 +506,17 @@ pub(super) fn lines(flags: &[Flag], room: usize) -> Option<String> {
         })
         .collect();
     Some(out.join("\n"))
+}
+
+/// `flags` with the checks' names alone: what a `notice` row may keep (kureha#205).
+pub(super) fn without_reasons(flags: &[Flag]) -> Vec<Flag> {
+    flags
+        .iter()
+        .map(|f| Flag {
+            reason: String::new(),
+            ..f.clone()
+        })
+        .collect()
 }
 
 /// One check's numbers.

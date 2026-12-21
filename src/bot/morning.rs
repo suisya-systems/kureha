@@ -113,6 +113,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
             Ok(Err(e)) => return self.log_morning("read the list slot", &e.to_string()),
             Err(e) => return self.log_morning("read the list slot", &e.to_string()),
         }
+        // kureha#205: read before the mail is, and compared when the list is written down.
+        let forgets = match events.with_conn(crate::store::last_forget) {
+            Ok(id) => id,
+            Err(e) => return self.log_morning("read what was forgotten", &e.to_string()),
+        };
         // The mail is read, and what is awaited worked out, whether or not makiba can be read.
         self.read_mail_for_list(events, now).await;
         let settings = self.inner.awaited.lock().unwrap().clone();
@@ -236,7 +241,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             unread: unread.len(),
         };
         let queued = tokio::task::spawn_blocking(move || {
-            ev.queue_morning_with_awaited(&s, now, cap, &ids, mail, &body)
+            ev.queue_morning_with_awaited(&s, now, cap, &ids, mail, Some(forgets), &body)
         })
         .await
         .map_err(|e| e.to_string())
@@ -248,6 +253,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 .inner
                 .log
                 .line("the morning list is over the day's cap"),
+            // The slot stays open: the next wake makes the list from what is left.
+            Ok(Morning::Forgotten) => self
+                .inner
+                .log
+                .line("a mail was forgotten while the morning list was made; it is made again"),
             Ok(Morning::Empty | Morning::Done) => {}
             Err(e) => self.log_morning("write the morning list", &e),
         }

@@ -357,28 +357,58 @@ fn send_lines(conn: &Connection, id: i64) -> Result<String, Error> {
 
 /// `before`, one line per flag and `after`, within Discord's limit; `None` when the checks cannot
 /// all be named in it.
-fn with_flags(before: &str, flags: &[Flag], after: &str) -> Option<String> {
+fn with_flags(before: &str, flags: &[Flag], after: &str) -> Option<GateText> {
     let fixed = before.chars().count() + after.chars().count() + 2;
-    let lines = checked::lines(flags, MESSAGE_LIMIT.checked_sub(fixed)?)?;
-    Some(format!("{before}\n{lines}\n{after}"))
+    let room = MESSAGE_LIMIT.checked_sub(fixed)?;
+    let text = |flags: &[Flag]| {
+        Some(format!(
+            "{before}\n{}\n{after}",
+            checked::lines(flags, room)?
+        ))
+    };
+    Some(GateText {
+        shown: text(flags)?,
+        kept: text(&checked::without_reasons(flags))?,
+    })
+}
+
+/// The text of a gate DM, and what its `notice` row keeps of it: the same without the checks'
+/// reasons, which can quote any mail the draft was written from or the reply sent before it
+/// (kureha#205). So no forget has to find them again.
+struct GateText {
+    shown: String,
+    kept: String,
+}
+
+impl From<String> for GateText {
+    /// A text with no reason in it.
+    fn from(text: String) -> Self {
+        GateText {
+            shown: text.clone(),
+            kept: text,
+        }
+    }
 }
 
 /// The warning that the checks of `flags` refuse approval `id`'s draft, with the button that sends
 /// it anyway. The button names the event that holds the checks shown, so a warning that cannot
 /// name them all has none.
-fn warning(conn: &Connection, id: i64, flags: &[Flag], now: Timestamp) -> Result<Outgoing, Error> {
+fn warning(
+    conn: &Connection,
+    id: i64,
+    flags: &[Flag],
+    now: Timestamp,
+) -> Result<(GateText, Vec<Button>), Error> {
     let lines = send_lines(conn, id)?;
     let Some(text) = with_flags(WARNING, flags, &format!("{WARNING_HOW}\n{lines}")) else {
-        return Ok(Outgoing::composed(format!("{TOO_MANY}\n{lines}")));
+        return Ok((format!("{TOO_MANY}\n{lines}").into(), Vec::new()));
     };
     let event = checked::warned(conn, id, flags, now)?;
-    Ok(Outgoing {
-        text,
-        buttons: vec![Button {
-            custom_id: format!("{ANYWAY_PREFIX}{id}:{event}"),
-            label: ANYWAY_LABEL.to_string(),
-        }],
-    })
+    let anyway = Button {
+        custom_id: format!("{ANYWAY_PREFIX}{id}:{event}"),
+        label: ANYWAY_LABEL.to_string(),
+    };
+    Ok((text, vec![anyway]))
 }
 
 fn gate_open(conn: &Connection) -> Result<bool, Error> {
@@ -468,9 +498,12 @@ pub fn submit_with(
             return Ok(Submitted::Refused(r));
         }
         Ruling::Warn => {
-            let msg = warning(&tx, approval_id, &judged.flags, now)?;
+            let (text, buttons) = warning(&tx, approval_id, &judged.flags, now)?;
             tx.commit()?;
-            return Ok(Submitted::Warned(msg));
+            return Ok(Submitted::Warned(Outgoing {
+                text: text.shown,
+                buttons,
+            }));
         }
     }
     let kind = judged.kind;
@@ -884,28 +917,29 @@ fn to_offer(conn: &Connection) -> Result<Vec<(i64, bool)>, Error> {
     Ok(out)
 }
 
-/// The offer DM of approval `id`: the recipients, the subject and, when the gate would let it
-/// pass, the button that numbers it; what a check refused is written down in the same
-/// transaction as the warning.
-fn offer_message(
+/// Queues the offer DM of approval `id`: the recipients, the subject and, when the gate would let
+/// it pass, the button that numbers it. What a check refused, and the DM's `notice` row, are
+/// written in the transaction that reads the mail: a forget is either seen here, or finds the
+/// queued row and drops it (kureha#205). Returns the notice's id and the DM.
+fn queue_offer(
     conn: &Connection,
     checks: &Checks,
     id: i64,
     now: Timestamp,
-) -> Result<Option<Outgoing>, Error> {
+) -> Result<Option<(i64, Outgoing)>, Error> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let Some(judged) = judge(&tx, checks, id, now)? else {
         return Ok(None);
     };
     checked::record(&tx, id, &judged.flags, now)?;
-    let msg = match judged.ruling(&[]) {
-        Ruling::Pass => Outgoing {
-            text: format!("{OFFER}\n{}", send_lines(&tx, id)?),
-            buttons: vec![Button {
+    let (text, buttons) = match judged.ruling(&[]) {
+        Ruling::Pass => (
+            format!("{OFFER}\n{}", send_lines(&tx, id)?).into(),
+            vec![Button {
                 custom_id: format!("{SEND_PREFIX}{id}"),
                 label: SEND_LABEL.to_string(),
             }],
-        },
+        ),
         Ruling::Refuse(r) => {
             let why = format!("{OFFER_REFUSED}{}", r.words());
             let lines = send_lines(&tx, id)?;
@@ -913,35 +947,55 @@ fn offer_message(
                 true => None,
                 false => with_flags(&why, &judged.flags, &lines),
             };
-            Outgoing::composed(named.unwrap_or_else(|| format!("{why}\n{lines}")))
+            let text = named.unwrap_or_else(|| format!("{why}\n{lines}").into());
+            (text, Vec::new())
         }
         Ruling::Warn => warning(&tx, id, &judged.flags, now)?,
     };
+    let reference = format!("approval@{id}");
+    let notice = write_notice(&tx, OFFERED_EVENT, &reference, &text.kept, now)?;
     tx.commit()?;
-    Ok(Some(msg))
+    let msg = Outgoing {
+        text: text.shown,
+        buttons,
+    };
+    Ok(Some((notice, msg)))
 }
 
-/// Writes a queued `notice` row with `msg`'s text and the event `kind` on `reference` that names
-/// it, in one transaction, then hands the DM to the outbox, which sends it again until Discord
-/// takes it and then writes the row's `sent_at`. The DM channel is open before anything is
-/// written, so no row is left queued that no one hands over.
-async fn notice_dm<D: Discord, M: Model>(
+/// Writes a queued `notice` row with `body` and the event `kind` on `reference` that names it, in
+/// the caller's transaction; returns the row's id.
+fn write_notice(
+    tx: &Transaction,
+    kind: &str,
+    reference: &str,
+    body: &str,
+    now: Timestamp,
+) -> Result<i64, Error> {
+    tx.execute(
+        "INSERT INTO notice (state, body, created_at) VALUES ('queued', ?1, ?2)",
+        params![body, now.to_string()],
+    )?;
+    let notice = tx.last_insert_rowid();
+    store::append(tx, now, kind, reference, &format!("notice={notice}"))?;
+    Ok(notice)
+}
+
+/// Queues a control DM for send `number`: the DM with its cancel button, as a notice whose
+/// `sent_at` starts the window. The outbox sends it again until Discord takes it. The DM channel
+/// is open before anything is written, so no row is left queued that no one hands over.
+async fn control_dm<D: Discord, M: Model>(
     bot: &Bot<D, M>,
     events: &EventLog,
     channel: u64,
-    kind: &str,
-    reference: &str,
-    msg: Outgoing,
+    number: i64,
+    send_after: Timestamp,
 ) {
+    let msg = queued_text(&bot.inner, number, send_after);
     let now = bot.inner.now();
+    let reference = send_ref(number);
     let written = events.with_conn(|c| -> Result<i64, Error> {
         let tx = c.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO notice (state, body, created_at) VALUES ('queued', ?1, ?2)",
-            params![msg.text, now.to_string()],
-        )?;
-        let notice = tx.last_insert_rowid();
-        store::append(&tx, now, kind, reference, &format!("notice={notice}"))?;
+        let notice = write_notice(&tx, CONTROL_EVENT, &reference, &msg.text, now)?;
         tx.commit()?;
         Ok(notice)
     });
@@ -952,19 +1006,6 @@ async fn notice_dm<D: Discord, M: Model>(
             .log
             .line(&format!("{reference}: a gate DM could not be queued: {e}")),
     }
-}
-
-/// Queues a control DM for send `number`: the DM with its cancel button, as a notice whose
-/// `sent_at` starts the window.
-async fn control_dm<D: Discord, M: Model>(
-    bot: &Bot<D, M>,
-    events: &EventLog,
-    channel: u64,
-    number: i64,
-    send_after: Timestamp,
-) {
-    let msg = queued_text(&bot.inner, number, send_after);
-    notice_dm(bot, events, channel, CONTROL_EVENT, &send_ref(number), msg).await;
 }
 
 /// Hands a queued notice to the outbox; one a closed gate refuses is marked `dropped`.
@@ -1093,28 +1134,24 @@ pub async fn pass<D: Discord, M: Model>(bot: &Bot<D, M>, first: bool) -> bool {
     // Offers.
     let checks = inner.checks.lock().unwrap().clone();
     let now = inner.now();
-    let offers = events.with_conn(|c| -> Result<Vec<(i64, Outgoing)>, Error> {
-        let mut out = Vec::new();
+    // Filled as it goes: each offer written is handed over, also when a later one fails.
+    let mut offers = Vec::new();
+    let queued = events.with_conn(|c| -> Result<(), Error> {
         for (id, offered) in to_offer(c)? {
             if offered && !first {
                 continue;
             }
-            if let Some(msg) = offer_message(c, &checks, id, now)? {
-                out.push((id, msg));
-            }
+            offers.extend(queue_offer(c, &checks, id, now)?);
         }
-        Ok(out)
+        Ok(())
     });
-    match offers {
-        Ok(offers) => {
-            for (id, msg) in offers {
-                let reference = format!("approval@{id}");
-                notice_dm(bot, &events, channel, OFFERED_EVENT, &reference, msg).await;
-            }
-        }
-        Err(e) => inner
+    for (notice, msg) in offers {
+        enqueue_notice(bot, &events, channel, notice, msg, now);
+    }
+    if let Err(e) = queued {
+        inner
             .log
-            .line(&format!("the approved replies could not be read: {e}")),
+            .line(&format!("the approved replies could not be offered: {e}"));
     }
     // Sends due, then the cases the person is shown.
     if inner.children.is_open() {
