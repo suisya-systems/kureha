@@ -195,13 +195,44 @@ fn digit(c: char) -> Option<(u32, u32)> {
 fn change_number(body: &str, known: &BTreeSet<String>) -> Option<String> {
     // The first amount when the body has one (kureha#178), so that a check of amounts is tried on
     // a broken amount and not on a date; else the first run of digits.
-    let start = match amounts::found(body).first() {
-        Some(a) => a.at,
-        None => body.char_indices().find(|(_, c)| digit(*c).is_some())?.0,
-    };
-    (1..10)
-        .filter_map(|step| shift_number(body, start, step))
-        .find(|out| numerals(out).iter().any(|n| !known.contains(n)))
+    // When no step breaks that one (every changed numeral is a known one), the first run of digits,
+    // as before kureha#178, so that another check's admission never loses its broken draft.
+    let first_run = body.char_indices().find(|(_, c)| digit(*c).is_some())?.0;
+    let starts = amounts::found(body)
+        .first()
+        .map(|a| a.at)
+        .into_iter()
+        .chain([first_run]);
+    for start in starts {
+        let broken = (1..10)
+            .filter_map(|step| shift_number(body, start, step))
+            .find(|out| numerals(out).iter().any(|n| !known.contains(n)));
+        if broken.is_some() {
+            return broken;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::change_number;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn a_number_is_changed_to_an_unknown_one_even_when_the_amount_cannot_be() {
+        // Every shift of `1円` is a claimed digit, so the first run of digits is changed.
+        let known: BTreeSet<String> = ["123", "0", "2", "3", "4", "5", "6", "7", "8", "9", "1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let out = change_number("123番、1円", &known).expect("a broken draft");
+        assert_eq!(out, "234番、1円");
+        assert_eq!(
+            change_number("3月に12000円", &BTreeSet::new()).unwrap(),
+            "3月に23111円"
+        );
+    }
 }
 
 /// Each digit of the run of digits that starts at `start`, d to (d + step) mod 10.
