@@ -1,6 +1,8 @@
 //! kureha#161: `kureha doctor` says the declaration of KUREHA_MODEL_NO_TOOLS on its model line.
 //! Stand-in programs are only found and checked for being executable; none is run.
 
+mod common;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -50,6 +52,9 @@ fn model_line(out: &str) -> &str {
 
 #[test]
 fn a_declared_program_passes_and_the_declaration_is_said() {
+    if !common::namespace_gate("a_declared_program_passes_and_the_declaration_is_said") {
+        return;
+    }
     let out = doctor("declared", r#"["wrapper","-p"]"#, Some("wrapper"));
     let line = model_line(&out);
     assert!(line.starts_with("ok   KUREHA_MODEL"), "{out}");
@@ -60,6 +65,9 @@ fn a_declared_program_passes_and_the_declaration_is_said() {
 
 #[test]
 fn an_undeclared_program_warns_and_names_the_setting() {
+    if !common::namespace_gate("an_undeclared_program_warns_and_names_the_setting") {
+        return;
+    }
     let out = doctor("undeclared", r#"["wrapper","-p"]"#, None);
     let line = model_line(&out);
     assert!(line.starts_with("WARN KUREHA_MODEL"), "{out}");
@@ -69,6 +77,9 @@ fn an_undeclared_program_warns_and_names_the_setting() {
 
 #[test]
 fn claude_gets_no_declaration_advice() {
+    if !common::namespace_gate("claude_gets_no_declaration_advice") {
+        return;
+    }
     let out = doctor("claude", r#"["claude","-p","--tools",""]"#, Some("claude"));
     let line = model_line(&out);
     assert!(line.starts_with("WARN KUREHA_MODEL"), "{out}");

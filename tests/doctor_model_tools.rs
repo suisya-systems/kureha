@@ -2,6 +2,8 @@
 //! and shell tools off. A `claude` stand-in is only found and checked for being executable; it
 //! is never run (nor is any real model program).
 
+mod common;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -49,6 +51,9 @@ fn model_line(out: &str) -> &str {
 
 #[test]
 fn tools_left_on_fail_and_name_what_is_missing() {
+    if !common::namespace_gate("tools_left_on_fail_and_name_what_is_missing") {
+        return;
+    }
     let out = doctor("on", r#"["claude","-p"]"#);
     let line = model_line(&out);
     assert!(line.starts_with("FAIL KUREHA_MODEL"), "{out}");
@@ -58,6 +63,9 @@ fn tools_left_on_fail_and_name_what_is_missing() {
 
 #[test]
 fn a_deny_list_that_leaves_one_tool_is_still_on() {
+    if !common::namespace_gate("a_deny_list_that_leaves_one_tool_is_still_on") {
+        return;
+    }
     let out = doctor(
         "partial",
         r#"["claude","-p","--disallowedTools","Bash","WebFetch","--strict-mcp-config"]"#,
@@ -69,6 +77,9 @@ fn a_deny_list_that_leaves_one_tool_is_still_on() {
 
 #[test]
 fn tools_off_pass_and_name_the_setting() {
+    if !common::namespace_gate("tools_off_pass_and_name_the_setting") {
+        return;
+    }
     for (name, model, setting) in [
         (
             "off-tools",
@@ -92,6 +103,9 @@ fn tools_off_pass_and_name_the_setting() {
 
 #[test]
 fn what_it_cannot_read_is_never_reported_as_off() {
+    if !common::namespace_gate("what_it_cannot_read_is_never_reported_as_off") {
+        return;
+    }
     for (name, model, why) in [
         ("wrapper", r#"["wrapper","-p"]"#, "wrapper"),
         (

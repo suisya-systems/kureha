@@ -3,8 +3,11 @@
 //! made-up name (`api.test`) that the test's own dial maps to a stand-in server on the test's
 //! loopback, and the outside address is a never-routed one (192.0.2.1, 2001:db8::1).
 //!
-//! The tests that run the bound for real need unprivileged user namespaces; where they are
-//! missing they fail, never skip, so a pass in CI shows the bound ran.
+//! The tests that run the bound for real need unprivileged user namespaces. Where the host
+//! refuses to make one they report themselves as not run (`common::namespace_gate`); in CI
+//! (`CI` set) that refusal is a failure, so a pass in CI shows the bound ran.
+
+mod common;
 
 use kureha::bot::egress::{self, Dial, OnRefused};
 use kureha::bot::netns::Bound;
@@ -533,6 +536,9 @@ fn hex(bytes: &[u8]) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_model_child_reaches_only_the_relay() {
+    if !common::namespace_gate("the_model_child_reaches_only_the_relay") {
+        return;
+    }
     let (api, mut seen) = stand_in_api().await;
     let dir = scratch("child");
     // What the child must not reach, all on the test's own (host) side.
@@ -612,6 +618,9 @@ time.sleep(60)
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_relay_ends_with_its_child_on_deadline_and_on_stop() {
+    if !common::namespace_gate("a_relay_ends_with_its_child_on_deadline_and_on_stop") {
+        return;
+    }
     for by_stop in [false, true] {
         let (api, mut seen) = stand_in_api().await;
         let hello = client_hello(Some(API), false);
@@ -658,6 +667,9 @@ async fn a_relay_ends_with_its_child_on_deadline_and_on_stop() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_call_names_the_host_its_relay_refused() {
+    if !common::namespace_gate("a_failed_call_names_the_host_its_relay_refused") {
+        return;
+    }
     let (api, _seen) = stand_in_api().await;
     let script = r#"
 import os, socket, sys
@@ -691,6 +703,9 @@ sys.exit(1)
 
 #[test]
 fn doctor_names_the_hosts_of_the_bound() {
+    if !common::namespace_gate("doctor_names_the_hosts_of_the_bound") {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     let dir = scratch("doctor-ok");
     // A `claude` stand-in, only found and checked for being executable; never run. Its tools

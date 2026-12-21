@@ -1,6 +1,8 @@
 //! kureha#33: `kureha doctor` names everything missing in one run, prints no token, and exits
 //! non-zero when any check failed. makiba is a stand-in script; nothing calls Discord.
 
+mod common;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -71,6 +73,9 @@ fn two_missing_settings_are_both_named_in_one_run() {
 
 #[test]
 fn everything_in_place_passes_and_exits_zero() {
+    if !common::namespace_gate("everything_in_place_passes_and_exits_zero") {
+        return;
+    }
     let out = doctor(
         "all-ok",
         &[

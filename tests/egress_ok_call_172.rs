@@ -1,7 +1,10 @@
 //! kureha#172: a host the relay refused is told to the person by DM only when the model call
 //! that tried it failed. A call that still ended ok (the child tried a telemetry host on the
 //! side) asks nothing of the person. The bound runs for real, as in `tests/egress.rs`; where
-//! unprivileged user namespaces are missing these tests fail, never skip.
+//! the host refuses to make a namespace these tests report themselves as not run, and in CI
+//! (`CI` set) that refusal is a failure (`common::namespace_gate`).
+
+mod common;
 
 use kureha::bot::egress::Dial;
 use kureha::bot::netns::Bound;
@@ -98,6 +101,9 @@ fn bot() -> (
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_host_on_a_call_that_ended_ok_brings_no_dm() {
+    if !common::namespace_gate("a_refused_host_on_a_call_that_ended_ok_brings_no_dm") {
+        return;
+    }
     let (bot, mut rx) = bot();
     let model = ChildModel::new(tries_a_host_then_exits(0)).with_bound(bound());
     let answer = tokio::time::timeout(WATCHDOG, model.ask(bot.children(), String::new()))
@@ -120,6 +126,9 @@ async fn a_refused_host_on_a_call_that_ended_ok_brings_no_dm() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_host_on_a_call_that_failed_is_still_told_by_dm() {
+    if !common::namespace_gate("a_refused_host_on_a_call_that_failed_is_still_told_by_dm") {
+        return;
+    }
     let (bot, mut rx) = bot();
     let model = ChildModel::new(tries_a_host_then_exits(1)).with_bound(bound());
     let err = tokio::time::timeout(WATCHDOG, model.ask(bot.children(), String::new()))
