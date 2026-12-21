@@ -83,9 +83,58 @@ impl Stage {
     }
 }
 
-/// The step of a kind, from its row; "show only" where it has none.
+/// Whether a kind is an irreversible act (here: a deletion), which is never on the ladder: it is
+/// approved on the screen every time, by no DM button. A kind's key is
+/// `connector/operation/account/audience/attachment/link` (`gate::kind::Kind::key`). Payment and
+/// signature are not operations the program has yet; when it has them they are named here.
+pub fn is_irreversible(kind: &str) -> bool {
+    kind.split('/').nth(1) == Some("Delete")
+}
+
+/// The step a kind has earned, from its row; "show only" where it has none, and always for an
+/// irreversible kind. Absence is not looked at here: see [`effective_stage`].
 pub fn stage_of(conn: &Connection, kind: &str) -> Result<Stage, Error> {
+    if is_irreversible(kind) {
+        return Ok(Stage::ShowOnly);
+    }
     Ok(row(conn, kind)?.map_or(Stage::ShowOnly, |(s, _)| s))
+}
+
+/// Whether an absence row is current at `now`: it has started and has not ended.
+pub fn absent(conn: &Connection, now: Timestamp) -> Result<bool, Error> {
+    // Compared as instants, not as text: the stored times have no fixed width.
+    let rows: Vec<(String, Option<String>)> = conn
+        .prepare("SELECT starts_at, ends_at FROM absence WHERE account = ?1")?
+        .query_map(params![ACCOUNT], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(rows.iter().any(|(starts, ends)| {
+        // An unreadable start never counts; an unreadable end reads as no end, the safer side.
+        let started = starts.parse::<Timestamp>().is_ok_and(|s| s <= now);
+        let ended = ends
+            .as_ref()
+            .and_then(|e| e.parse::<Timestamp>().ok())
+            .is_some_and(|e| e <= now);
+        started && !ended
+    }))
+}
+
+/// The step a kind acts at now: "show only" while an absence is current, whatever its record;
+/// otherwise the step its record gives. The earned step is kept, so it returns when the
+/// absence ends.
+pub fn effective_stage(conn: &Connection, kind: &str, now: Timestamp) -> Result<Stage, Error> {
+    if absent(conn, now)? {
+        return Ok(Stage::ShowOnly);
+    }
+    stage_of(conn, kind)
+}
+
+/// [`pull_back_due`] at `now`: nothing is due while an absence is current, since every kind is
+/// shown then anyway.
+pub fn pull_back_due_at(conn: &Connection, kind: &str, now: Timestamp) -> Result<bool, Error> {
+    if absent(conn, now)? {
+        return Ok(false);
+    }
+    pull_back_due(conn, kind)
 }
 
 /// The step and the time it began.
@@ -118,6 +167,9 @@ fn drop_one(conn: &Connection, kind: &str, why: &str, now: Timestamp) -> Result<
 /// row, in the same transaction. Only the rows written at the kind's current step since it began
 /// count.
 pub fn settle(conn: &Connection, kind: &str, now: Timestamp) -> Result<(), Error> {
+    if is_irreversible(kind) {
+        return Ok(());
+    }
     baseline(conn, kind, now)?;
     let (stage, since) = row(conn, kind)?.unwrap_or((Stage::ShowOnly, String::new()));
     // A kind with no row yet has no start of its own to restart: the latest change of the model
@@ -177,6 +229,9 @@ pub fn pull_back_due(conn: &Connection, kind: &str) -> Result<bool, Error> {
     let Some((Stage::Delegated, since)) = row(conn, kind)? else {
         return Ok(false);
     };
+    if is_irreversible(kind) {
+        return Ok(false);
+    }
     let last: Option<String> = conn.query_row(
         "SELECT MAX(at) FROM track_record
          WHERE account = ?1 AND kind = ?2 AND stage = 'delegated' AND at >= ?3",

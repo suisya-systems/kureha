@@ -106,14 +106,19 @@ pub(super) fn record(
         attachments: 0,
     })
     .key();
-    let stage: String = conn
-        .query_row(
+    // The step the sample was shown at: "show only" while an absence is current, so that an edit
+    // made then is only the record and a delegated kind is not dropped by it.
+    let stage: String = if super::ladder::absent(conn, now)? {
+        SHOW_ONLY.to_string()
+    } else {
+        conn.query_row(
             "SELECT stage FROM kind_stage WHERE account = ?1 AND kind = ?2",
             params![ACCOUNT, kind],
             |r| r.get(0),
         )
         .optional()?
-        .unwrap_or_else(|| SHOW_ONLY.to_string());
+        .unwrap_or_else(|| SHOW_ONLY.to_string())
+    };
     let amount = edit_amount(draft, approved);
     conn.execute(
         "INSERT INTO track_record

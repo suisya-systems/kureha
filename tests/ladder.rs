@@ -190,3 +190,74 @@ fn only_the_ladder_module_writes_a_step() {
         assert_eq!(writes, f.ends_with("bot/ladder.rs"), "{}", f.display());
     }
 }
+
+// ---- kureha#110: absence and irreversible acts ----
+
+fn absence(c: &Connection, starts: i64, ends: Option<i64>) {
+    c.execute(
+        "INSERT INTO absence (account, starts_at, ends_at, written_by) VALUES (1, ?1, ?2, 'person')",
+        params![at(starts).to_string(), ends.map(|e| at(e).to_string())],
+    )
+    .unwrap();
+}
+
+#[test]
+fn absence_blocks_delegated() {
+    let c = open("absence");
+    put(&c, KIND, Stage::Delegated, 0);
+    put(&c, OTHER, Stage::Delayed, 0);
+    assert_eq!(
+        ladder::effective_stage(&c, KIND, at(1)).unwrap(),
+        Stage::Delegated
+    );
+    absence(&c, 5, Some(20));
+    // Before it starts, nothing changes.
+    assert_eq!(
+        ladder::effective_stage(&c, KIND, at(4)).unwrap(),
+        Stage::Delegated
+    );
+    // While it is current, every kind is "show only", whatever its record.
+    for k in [KIND, OTHER, "Mail/Reply/1/NewRecipient/no-attachment/link"] {
+        assert_eq!(
+            ladder::effective_stage(&c, k, at(10)).unwrap(),
+            Stage::ShowOnly
+        );
+    }
+    assert!(!ladder::pull_back_due_at(&c, KIND, at(10)).unwrap());
+    // The earned step is kept.
+    assert_eq!(ladder::stage_of(&c, KIND).unwrap(), Stage::Delegated);
+    // When it ends, the kinds return to the step their record gives.
+    assert_eq!(
+        ladder::effective_stage(&c, KIND, at(20)).unwrap(),
+        Stage::Delegated
+    );
+    assert_eq!(
+        ladder::effective_stage(&c, OTHER, at(21)).unwrap(),
+        Stage::Delayed
+    );
+    // An absence with no end is current until it is ended.
+    absence(&c, 30, None);
+    assert_eq!(
+        ladder::effective_stage(&c, KIND, at(500)).unwrap(),
+        Stage::ShowOnly
+    );
+}
+
+#[test]
+fn an_irreversible_kind_never_rises_and_needs_the_screen() {
+    let c = open("irreversible");
+    let del = "Document/Delete/1/OriginalParty/no-attachment/no-link";
+    assert!(ladder::is_irreversible(del));
+    assert!(!ladder::is_irreversible(KIND));
+    for n in 0..RISE_AFTER as i64 * 3 {
+        sample(&c, del, Stage::ShowOnly, false, n);
+    }
+    assert_eq!(ladder::stage_of(&c, del).unwrap(), Stage::ShowOnly);
+    // Even a stored step cannot lift it.
+    put(&c, del, Stage::Delegated, 0);
+    assert_eq!(
+        ladder::effective_stage(&c, del, at(100)).unwrap(),
+        Stage::ShowOnly
+    );
+    assert!(!ladder::pull_back_due_at(&c, del, at(100)).unwrap());
+}

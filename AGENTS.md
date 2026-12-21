@@ -371,7 +371,10 @@
   kind one step.
 - A changed `KUREHA_MODEL` command drops every delegated kind one step; a changed set of approved
   methods drops a delegated kind that uses them. What was last seen is kept as `ladder_*` events.
-  Absence rows are not read yet.
+  While an absence row is current (`ladder::absent`) every kind acts at "show only"
+  (`effective_stage`; the earned step is kept and returns when the absence ends, and samples shown
+  meanwhile are recorded at "show only"). An irreversible kind (`is_irreversible`: a deletion)
+  never rises and is approved on the screen every time.
 
 ## Every row carries its account
 
