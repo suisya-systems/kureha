@@ -61,7 +61,7 @@ pub fn prompt(earlier: &[Utterance], message: &str) -> String {
 pub fn record_person(
     events: &EventLog,
     limits: Limits,
-    handover: (Option<&str>, Timestamp),
+    handover: Option<&str>,
     message: &str,
     log: &dyn super::Log,
 ) -> String {
@@ -85,7 +85,10 @@ pub fn record_person(
         .map(|u| u.id)
         .collect();
     ids.push(id);
-    let (model, now) = handover;
+    // Taken after the utterance was made, so a handover is never dated before the turn it names
+    // (forget lists a turn's handovers by that order; the utterance's own time is the wall clock).
+    let now = Timestamp::now();
+    let model = handover;
     let written = events.with_conn(|c| hand_over(c, model, now, &ids));
     if let Err(e) = written {
         log.line(&format!("could not record the turns handed over: {e}"));

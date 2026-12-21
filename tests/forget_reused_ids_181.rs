@@ -44,3 +44,34 @@ fn a_forget_does_not_list_the_handovers_of_an_earlier_row_with_the_same_id() {
     let providers: Vec<&str> = handed.iter().map(|h| h.provider.as_str()).collect();
     assert_eq!(providers, ["new-provider"]);
 }
+
+/// Instants are compared as instants: a handover a fraction of a second after its row counts,
+/// though its text sorts before the row's.
+#[test]
+fn a_handover_a_fraction_of_a_second_after_its_row_is_listed() {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("forget-fraction-181");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let c = store::open(&dir.join("kureha.db")).unwrap();
+    c.execute(
+        "INSERT INTO utterance (at, who, body, stopped) VALUES ('2026-12-01T10:00:00Z', 'person', 'x', 0)",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO about_you (account, body, state, proposed_by, proposed_at)
+         VALUES (1, 'x', 'proposed', 'ai', '2026-12-01T10:00:00Z')",
+        [],
+    )
+    .unwrap();
+    for table in ["utterance", "about_you"] {
+        c.execute(
+            "INSERT INTO handover (account, at, provider, model, source_table, source_id)
+             VALUES (1, '2026-12-01T10:00:00.5Z', 'p', NULL, ?1, 1)",
+            [table],
+        )
+        .unwrap();
+        let handed = kureha::bot::forget::handed_of(&c, 1, table, &[1]).unwrap();
+        assert_eq!(handed.len(), 1, "{table}: {handed:?}");
+    }
+}

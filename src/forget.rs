@@ -358,28 +358,49 @@ pub fn handed_of(
     // migration here), so a handover counts only when it was written at or after the row it
     // names was made; an older handover of the same id was of a row long gone. The rows must
     // still be there: call this before deleting them.
+    // The instants are compared parsed, not as text (a fractional second sorts wrongly as text).
     let born = match table {
-        "utterance" => " AND at >= (SELECT at FROM utterance WHERE id = handover.source_id)",
+        "utterance" => "(SELECT at FROM utterance WHERE id = h.source_id)",
         "about_you" => {
-            " AND at >= (SELECT proposed_at FROM about_you
-                         WHERE id = handover.source_id AND account = handover.account)"
+            "(SELECT proposed_at FROM about_you WHERE id = h.source_id AND account = h.account)"
         }
-        _ => "",
+        _ => "NULL",
     };
     let mut stmt = conn.prepare(&format!(
-        "SELECT at, provider, model, count(*) FROM handover
-         WHERE account = ?1 AND source_table = ?2 AND source_id IN ({list}){born}
-         GROUP BY at, provider, model ORDER BY at, provider"
+        "SELECT h.at, h.provider, h.model, {born} FROM handover h
+         WHERE h.account = ?1 AND h.source_table = ?2 AND h.source_id IN ({list})"
     ))?;
     let rows = stmt.query_map(params![account, table], |r| {
-        Ok(Handed {
-            at: r.get(0)?,
-            provider: r.get(1)?,
-            model: r.get(2)?,
-            rows: r.get::<_, i64>(3)? as usize,
-        })
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+        ))
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut groups: std::collections::BTreeMap<(Timestamp, String, Option<String>), Handed> =
+        Default::default();
+    for row in rows {
+        let (at, provider, model, born) = row?;
+        let instant: Timestamp = at
+            .parse()
+            .map_err(|e: jiff::Error| Error::Command(format!("stored time {at:?}: {e}")))?;
+        if let Some(b) = born.and_then(|b| b.parse::<Timestamp>().ok())
+            && instant < b
+        {
+            continue;
+        }
+        groups
+            .entry((instant, provider.clone(), model.clone()))
+            .or_insert(Handed {
+                at,
+                provider,
+                model,
+                rows: 0,
+            })
+            .rows += 1;
+    }
+    Ok(groups.into_values().collect())
 }
 
 /// The lines that say which provider was handed the rows, and when, and that kureha cannot take
