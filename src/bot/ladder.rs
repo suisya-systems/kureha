@@ -102,14 +102,20 @@ pub fn stage_of(conn: &Connection, kind: &str) -> Result<Stage, Error> {
 
 /// Whether an absence row is current at `now`: it has started and has not ended.
 pub fn absent(conn: &Connection, now: Timestamp) -> Result<bool, Error> {
-    let now = now.to_string();
-    Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM absence
-                        WHERE account = ?1 AND starts_at <= ?2
-                          AND (ends_at IS NULL OR ends_at > ?2))",
-        params![ACCOUNT, now],
-        |r| r.get::<_, i64>(0),
-    )? != 0)
+    // Compared as instants, not as text: the stored times have no fixed width.
+    let rows: Vec<(String, Option<String>)> = conn
+        .prepare("SELECT starts_at, ends_at FROM absence WHERE account = ?1")?
+        .query_map(params![ACCOUNT], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(rows.iter().any(|(starts, ends)| {
+        // An unreadable start never counts; an unreadable end reads as no end, the safer side.
+        let started = starts.parse::<Timestamp>().is_ok_and(|s| s <= now);
+        let ended = ends
+            .as_ref()
+            .and_then(|e| e.parse::<Timestamp>().ok())
+            .is_some_and(|e| e <= now);
+        started && !ended
+    }))
 }
 
 /// The step a kind acts at now: "show only" while an absence is current, whatever its record;
