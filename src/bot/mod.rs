@@ -18,6 +18,8 @@ mod cap;
 pub mod checked;
 #[path = "../gate/checks.rs"]
 pub mod checks;
+#[path = "../gate/claims.rs"]
+pub mod claims;
 pub mod config;
 pub mod connector;
 pub mod discord;
