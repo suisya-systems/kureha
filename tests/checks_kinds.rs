@@ -256,6 +256,132 @@ fn an_amount_written_in_two_parts_is_compared_whole() {
     assert_eq!(check.judge(&one), Verdict::Pass);
 }
 
+#[test]
+fn every_written_form_of_an_amount_is_compared_whole_or_refused() {
+    let check = AmountsCheck::new();
+    let judge = |body: &str, mail: &str, value: &str| {
+        let source = format!("料金は {mail} です。");
+        let s = sample(
+            &format!("{body}です。"),
+            &source,
+            vec![row("料金", value, &source)],
+        );
+        check.judge(&s)
+    };
+
+    // Each form: the amount as written, the same with one multiplier changed, and the same with
+    // one part changed.
+    let forms = [
+        // Currency after, with the multipliers alone and stacked.
+        ("5000円", "5000万円", "5001円"),
+        ("5百円", "5千円", "6百円"),
+        ("3千円", "3万円", "4千円"),
+        ("3万円", "3億円", "4万円"),
+        ("3億円", "3万円", "4億円"),
+        ("3千万円", "3百万円", "4千万円"),
+        ("3百万円", "3千万円", "4百万円"),
+        ("3百億円", "3千億円", "4百億円"),
+        // With the one space, and full-width digits, and separators of thousands.
+        ("12,000 円", "12,000 万円", "12,001 円"),
+        ("3 千万 円", "3 百万 円", "4 千万 円"),
+        ("３千万円", "３百万円", "４千万円"),
+        ("１２，０００円", "１２，０００万円", "１２，００１円"),
+        // Currency before.
+        ("¥3百万", "¥3千万", "¥4百万"),
+        ("¥3万", "¥3億", "¥4万"),
+        ("¥ 3 千万", "¥ 3 百万", "¥ 4 千万"),
+        ("$ 5百", "$ 5千", "$ 6百"),
+        ("€3千万", "€3百万", "€4千万"),
+        ("¥12,000", "¥12,000万", "¥12,001"),
+        // Words for a currency.
+        ("3千万 yen", "3百万 yen", "4千万 yen"),
+        ("5 USD", "5万 USD", "6 USD"),
+        // An amount in parts.
+        ("1万2000円", "1億2000円", "1万2001円"),
+        ("1億2000万3000円", "1億2000万3千円", "1億2000万3001円"),
+        ("1千万2000円", "1百万2000円", "1千万2001円"),
+        ("¥1万2000", "¥1億2000", "¥1万2001"),
+        ("¥ 1万 2000", "¥ 1億 2000", "¥ 1万 2001"),
+        ("1万 2000 円", "1億 2000 円", "1万 2001 円"),
+    ];
+    for (form, multiplier, part) in forms {
+        let kinds = amounts::found(form);
+        assert_eq!(kinds.len(), 1, "{form}: {kinds:?}");
+        assert!(!kinds[0].unread, "{form}");
+        // The same text in the mail and in the draft passes.
+        assert_eq!(judge(form, form, form), Verdict::Pass, "{form}");
+        // A draft that differs in a multiplier or in one part is refused, though a claim holds
+        // every numeral of the draft.
+        for changed in [multiplier, part] {
+            let value = format!("{form} {changed}");
+            assert!(
+                matches!(judge(changed, form, &value), Verdict::Refuse(_)),
+                "{form} -> {changed}"
+            );
+            assert!(
+                matches!(judge(changed, form, form), Verdict::Refuse(_)),
+                "{form} -> {changed}"
+            );
+        }
+    }
+
+    // A sign before the numeral does not drop the rest: it is not 3 yen.
+    assert!(matches!(judge("¥3百万", "¥3", "¥3"), Verdict::Refuse(_)));
+    assert!(matches!(
+        judge("3千万円", "3万円", "3万円"),
+        Verdict::Refuse(_)
+    ));
+    assert!(matches!(judge("5百円", "5円", "5円"), Verdict::Refuse(_)));
+
+    // Another way to write the same sum stays refused, not equal.
+    assert!(matches!(
+        judge("3000万円", "3千万円", "3千万円"),
+        Verdict::Refuse(_)
+    ));
+    assert!(matches!(
+        judge("12000円", "1万2000円", "1万2000円"),
+        Verdict::Refuse(_)
+    ));
+
+    // A numeral with a currency before it or behind its multipliers that is not read whole is
+    // refused as unread, whatever the mail and the claims hold, and the person's typing.
+    for odd in [
+        "3万千円",
+        "1万2億円",
+        "3万万円",
+        "$3万円",
+        "¥3千百円",
+        "3千百万円",
+    ] {
+        let found = amounts::found(odd);
+        assert!(found.iter().any(|a| a.unread), "{odd}: {found:?}");
+        match judge(odd, odd, odd) {
+            Verdict::Refuse(why) => assert!(why.contains("読み取れ"), "{odd}: {why}"),
+            Verdict::Pass => panic!("{odd} passed"),
+        }
+        let source = format!("料金は {odd} です。");
+        let mut typed = sample(&format!("{odd}です。"), &source, vec![]);
+        typed.claims.as_mut().unwrap().by_person = ["1", "2", "3"].map(String::from).into();
+        assert!(matches!(check.judge(&typed), Verdict::Refuse(_)), "{odd}");
+    }
+
+    // A number that is no amount is judged as before: it is no amount, and a numeral outside
+    // every claim is the check of numerals' to refuse.
+    for plain in [
+        "3百人",
+        "5千万人",
+        "12,000 番の部屋",
+        "3 月 5 日",
+        "3千 7 名",
+        "1万2000名",
+        "3 yenx",
+    ] {
+        assert!(amounts::found(plain).is_empty(), "{plain}");
+        let s = sample(&format!("{plain}です。"), "承知しました。", vec![]);
+        assert_eq!(check.judge(&s), Verdict::Pass, "{plain}");
+    }
+}
+
 // The same, through the gate: the check is in the program's list and comes into use on the record.
 
 struct Scripted(String);
