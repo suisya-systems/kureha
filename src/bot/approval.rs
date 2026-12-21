@@ -32,7 +32,9 @@ use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, Outgoi
 use crate::Error;
 use crate::store::{self, EventLog};
 use jiff::Timestamp;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -470,9 +472,12 @@ pub async fn offer<D: Discord, M: Model>(bot: &Bot<D, M>, draft_id: i64) -> Resu
         return Ok(false);
     };
     let now = bot.inner.now();
-    // What the DM shows is written down before it is queued; the button names that record.
+    // What the DM shows is written down before it is queued; the button names that record. One
+    // transaction with the write lock from the start: a forget either finds the shown copy of
+    // the draft and deletes it, or is seen here and nothing is copied (kureha#190).
     let built = events.with_conn(|c| -> Result<Option<Outgoing>, Error> {
-        let Some(cur) = current(c, draft_id)? else {
+        let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+        let Some(cur) = current(&tx, draft_id)? else {
             return Ok(None);
         };
         if !cur.open_and_newest || !cur.current_version() {
@@ -482,7 +487,7 @@ pub async fn offer<D: Discord, M: Model>(bot: &Bot<D, M>, draft_id: i64) -> Resu
         let mut buttons = Vec::new();
         if button {
             let row = write_shown(
-                c,
+                &tx,
                 draft_id,
                 SHOWN_OFFERED,
                 &cur.body,
@@ -490,8 +495,8 @@ pub async fn offer<D: Discord, M: Model>(bot: &Bot<D, M>, draft_id: i64) -> Resu
                 cur.source_version.as_deref(),
                 now,
             )?;
-            store::append(c, now, OFFERED, &draft_id.to_string(), &shown_detail(row))?;
-            let event = c.last_insert_rowid();
+            store::append(&tx, now, OFFERED, &draft_id.to_string(), &shown_detail(row))?;
+            let event = tx.last_insert_rowid();
             buttons.push(Button {
                 custom_id: format!("{APPROVE_PREFIX}{draft_id}:{event}"),
                 label: APPROVE_LABEL.to_string(),
@@ -501,6 +506,7 @@ pub async fn offer<D: Discord, M: Model>(bot: &Bot<D, M>, draft_id: i64) -> Resu
             custom_id: PAGE_ID.to_string(),
             label: PAGE_LABEL.to_string(),
         });
+        tx.commit()?;
         Ok(Some(Outgoing { text, buttons }))
     })?;
     let Some(msg) = built else {

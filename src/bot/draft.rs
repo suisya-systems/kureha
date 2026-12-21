@@ -68,6 +68,9 @@ pub enum Refused {
     /// The method the draft was written with was emptied by a forget meanwhile (kureha#109).
     /// Nothing is kept or told; the matter still has no draft, so the next pass writes it.
     MethodForgotten,
+    /// The matter, or a mail handed for it, was forgotten meanwhile (kureha#190). Nothing is kept
+    /// or told; a matter that is still there has no draft, so the next pass writes it.
+    SourceForgotten,
     /// The record failed.
     Store(crate::Error),
 }
@@ -92,6 +95,9 @@ pub fn words(r: &Refused) -> String {
         Refused::MethodForgotten => {
             "使った書き方が削除されたため、この下書きは使いませんでした。もう一度書き直します。"
                 .to_string()
+        }
+        Refused::SourceForgotten => {
+            "もとのメールが削除されたため、この下書きは使いませんでした。".to_string()
         }
         Refused::Store(_) => "下書きを記録に書けませんでした。".to_string(),
     }
@@ -296,9 +302,23 @@ pub fn read(answer: &str) -> Result<Draft, Refused> {
     serde_json::from_value(value).map_err(|e| Refused::Unreadable(e.to_string()))
 }
 
+/// Whether what was handed was forgotten since: the matter is gone, or one of the rows is.
+fn forgotten(conn: &Connection, account: i64, handed: &Handed) -> rusqlite::Result<bool> {
+    Ok(!matter_exists(conn, account, handed.matter_id)?
+        || super::forget::any_forgotten(conn, account, &handed.row_ids)?)
+}
+
+fn matter_exists(conn: &Connection, account: i64, matter_id: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM matter WHERE account = ?1 AND id = ?2)",
+        params![account, matter_id],
+        |r| r.get(0),
+    )
+}
+
 /// Stores `draft` for the matter, bound to the source version it was written from. Returns the
-/// draft's id. Refused, in the same transaction, when a forget emptied the method it was written
-/// with while the model was asked.
+/// draft's id. Refused, in the same transaction, when a forget deleted the matter or a row handed
+/// for it, or emptied the method it was written with, while the model was asked.
 pub fn store(
     conn: &Connection,
     account: i64,
@@ -307,6 +327,9 @@ pub fn store(
     now: Timestamp,
 ) -> Result<i64, Refused> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if forgotten(&tx, account, handed)? {
+        return Err(Refused::SourceForgotten);
+    }
     if let Some(m) = handed.method_id
         && !super::methods::has_text(&tx, account, m).map_err(Refused::Store)?
     {
@@ -364,8 +387,14 @@ where
 {
     let handed = log.with_conn(|c| hand_over(c, account, matter_id, provider, now))?;
     let answer = ask(handed.prompt.clone()).await.map_err(Refused::Model)?;
-    let draft = read(&answer)?;
-    log.with_conn(|c| store(c, account, &handed, &draft, now))
+    match read(&answer) {
+        Ok(draft) => log.with_conn(|c| store(c, account, &handed, &draft, now)),
+        // An answer about a forgotten mail is no refusal of the matter, whatever it holds.
+        Err(_) if log.with_conn(|c| forgotten(c, account, &handed))? => {
+            Err(Refused::SourceForgotten)
+        }
+        Err(r) => Err(r),
+    }
 }
 
 // ---- kureha#140: the running bot's draft pass ----
@@ -410,6 +439,7 @@ fn outcome(r: &Refused) -> &'static str {
         Refused::Model(_) => "model",
         Refused::Unreadable(_) => "unreadable",
         Refused::MethodForgotten => "method_forgotten",
+        Refused::SourceForgotten => "source_forgotten",
         Refused::Store(_) => "store",
     }
 }
@@ -445,7 +475,8 @@ fn to_draft(conn: &Connection) -> Result<Vec<i64>, crate::Error> {
 
 /// Records the refusal of matter `m` (`kind` is [`FAILED`] or [`REFUSED`]) and, when that matter
 /// was not yet told this outcome, queues the person's DM as a `notice` row with a [`TOLD`] event,
-/// all in one transaction. Returns the notice's id and text when one was queued.
+/// all in one transaction. Returns the notice's id and text when one was queued. A matter that a
+/// forget deleted meanwhile is neither recorded nor told (kureha#190).
 fn record_refusal(
     conn: &Connection,
     m: i64,
@@ -454,7 +485,10 @@ fn record_refusal(
     detail: &str,
     now: Timestamp,
 ) -> Result<Option<(i64, String)>, crate::Error> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if !matter_exists(&tx, ACCOUNT, m)? {
+        return Ok(None);
+    }
     let reference = matter_ref(m);
     store_event(&tx, now, kind, &reference, detail)?;
     let o = outcome(r);
@@ -559,8 +593,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     continue;
                 }
                 Err(Refused::Model(ModelError::GateClosed | ModelError::Stopped)) => break,
-                // Not a refusal of the matter: the next pass writes it, without that method.
-                Err(Refused::MethodForgotten) => continue,
+                // Not a refusal of the matter: the next pass writes it, without what was forgotten.
+                Err(Refused::MethodForgotten | Refused::SourceForgotten) => continue,
                 Err(r) => r,
             };
             let (kind, detail) = match &refusal {
