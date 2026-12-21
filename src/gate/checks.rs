@@ -8,10 +8,12 @@
 //!
 //! The mutators are this file's fixed code: no task and no check gives them an argument.
 //!
-//! Nothing runs the admitted checks in the gate yet (kureha#176). The texts shown to the person
-//! are this module's own, in the person's language (Japanese).
+//! The checks the program knows are one list ([`Checks::program`]); the gate admits and runs those
+//! of a send's kind at each of its judgements (`checked.rs`, kureha#176). The texts shown to the
+//! person are this module's own, in the person's language (Japanese).
 
 use std::fmt;
+use std::sync::Arc;
 
 /// One real past draft as it was sent: its body, the text of the source it answered (the thread
 /// as the executor was handed it), and the draft sent before it in the same thread, if any.
@@ -31,14 +33,52 @@ pub enum Verdict {
 }
 
 /// A gate check of one kind of send (`Kind::key`).
-pub trait Check {
-    /// A short name, shown to the person.
+pub trait Check: Send + Sync {
+    /// A short name, shown to the person and kept in the event log: fixed, never mail text. A
+    /// check whose rule changes takes a new name, since its false rejects are kept by name.
     fn name(&self) -> &'static str;
     /// The kind of send it judges.
     fn kind(&self) -> &str;
     /// The fixed mutators whose broken drafts it must reject.
     fn catches(&self) -> &'static [Mutator];
     fn judge(&self, draft: &Sample) -> Verdict;
+}
+
+impl Check for Arc<dyn Check> {
+    fn name(&self) -> &'static str {
+        (**self).name()
+    }
+
+    fn kind(&self) -> &str {
+        (**self).kind()
+    }
+
+    fn catches(&self) -> &'static [Mutator] {
+        (**self).catches()
+    }
+
+    fn judge(&self, draft: &Sample) -> Verdict {
+        (**self).judge(draft)
+    }
+}
+
+/// The checks a gate knows, in use or not: each is admitted again at each judgement.
+#[derive(Clone, Default)]
+pub struct Checks(Vec<Arc<dyn Check>>);
+
+impl Checks {
+    pub fn new(checks: Vec<Arc<dyn Check>>) -> Self {
+        Checks(checks)
+    }
+
+    /// The program's own checks. None yet: the per-kind checks come here (kureha#178).
+    pub fn program() -> Self {
+        Checks::default()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<dyn Check>> {
+        self.0.iter()
+    }
 }
 
 /// A fixed way to break a draft.
