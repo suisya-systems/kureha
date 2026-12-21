@@ -409,7 +409,7 @@ fn a_newest_message_with_nothing_decodable_is_not_asked() {
         judged(&log),
         vec![(
             format!("mail-row@{newest}"),
-            "thread=t1 outcome=undecodable handed=".to_string()
+            "outcome=undecodable handed=".to_string()
         )]
     );
     // Not asked again.
