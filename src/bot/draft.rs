@@ -302,12 +302,6 @@ pub fn read(answer: &str) -> Result<Draft, Refused> {
     serde_json::from_value(value).map_err(|e| Refused::Unreadable(e.to_string()))
 }
 
-/// Whether what was handed was forgotten since: the matter is gone, or one of the rows is.
-fn forgotten(conn: &Connection, account: i64, handed: &Handed) -> rusqlite::Result<bool> {
-    Ok(!matter_exists(conn, account, handed.matter_id)?
-        || super::forget::any_forgotten(conn, account, &handed.row_ids)?)
-}
-
 fn matter_exists(conn: &Connection, account: i64, matter_id: i64) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM matter WHERE account = ?1 AND id = ?2)",
@@ -327,7 +321,9 @@ pub fn store(
     now: Timestamp,
 ) -> Result<i64, Refused> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    if forgotten(&tx, account, handed)? {
+    if !matter_exists(&tx, account, handed.matter_id)?
+        || super::forget::any_forgotten(&tx, account, &handed.row_ids)?
+    {
         return Err(Refused::SourceForgotten);
     }
     if let Some(m) = handed.method_id
@@ -385,16 +381,28 @@ where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = Result<String, ModelError>>,
 {
+    write_handing(log, account, matter_id, provider, now, &mut Vec::new(), ask).await
+}
+
+/// [`write_with`]; `rows` gets the ids of the source rows handed, also when no draft is stored.
+async fn write_handing<F, Fut>(
+    log: &EventLog,
+    account: i64,
+    matter_id: i64,
+    provider: Provider<'_>,
+    now: Timestamp,
+    rows: &mut Vec<i64>,
+    ask: F,
+) -> Result<i64, Refused>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<String, ModelError>>,
+{
     let handed = log.with_conn(|c| hand_over(c, account, matter_id, provider, now))?;
+    rows.clone_from(&handed.row_ids);
     let answer = ask(handed.prompt.clone()).await.map_err(Refused::Model)?;
-    match read(&answer) {
-        Ok(draft) => log.with_conn(|c| store(c, account, &handed, &draft, now)),
-        // An answer about a forgotten mail is no refusal of the matter, whatever it holds.
-        Err(_) if log.with_conn(|c| forgotten(c, account, &handed))? => {
-            Err(Refused::SourceForgotten)
-        }
-        Err(r) => Err(r),
-    }
+    let draft = read(&answer)?;
+    log.with_conn(|c| store(c, account, &handed, &draft, now))
 }
 
 // ---- kureha#140: the running bot's draft pass ----
@@ -475,18 +483,23 @@ fn to_draft(conn: &Connection) -> Result<Vec<i64>, crate::Error> {
 
 /// Records the refusal of matter `m` (`kind` is [`FAILED`] or [`REFUSED`]) and, when that matter
 /// was not yet told this outcome, queues the person's DM as a `notice` row with a [`TOLD`] event,
-/// all in one transaction. Returns the notice's id and text when one was queued. A matter that a
-/// forget deleted meanwhile is neither recorded nor told (kureha#190).
+/// all in one transaction. Returns the notice's id and text when one was queued. Nothing is
+/// recorded or told when a forget deleted the matter meanwhile, nor is a [`REFUSED`], which ends
+/// the tries, when it deleted one of the `rows` handed: the next pass tries again without it
+/// (kureha#190).
 fn record_refusal(
     conn: &Connection,
     m: i64,
+    rows: &[i64],
     kind: &str,
     r: &Refused,
     detail: &str,
     now: Timestamp,
 ) -> Result<Option<(i64, String)>, crate::Error> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    if !matter_exists(&tx, ACCOUNT, m)? {
+    if !matter_exists(&tx, ACCOUNT, m)?
+        || (kind == REFUSED && super::forget::any_forgotten(&tx, ACCOUNT, rows)?)
+    {
         return Ok(None);
     }
     let reference = matter_ref(m);
@@ -576,7 +589,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
             let now = self.inner.now();
             let mut asked = false;
             let inner = self.inner.clone();
-            let result = write_with(&events, ACCOUNT, m, provider, now, |prompt| {
+            let mut rows = Vec::new();
+            let result = write_handing(&events, ACCOUNT, m, provider, now, &mut rows, |prompt| {
                 asked = true;
                 async move { inner.ask_model("draft", prompt, Some(LIMIT)).await }
             })
@@ -602,7 +616,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 r => (REFUSED, format!("outcome={}", outcome(r))),
             };
             if let Some((notice, text)) =
-                events.with_conn(|c| record_refusal(c, m, kind, &refusal, &detail, now))?
+                events.with_conn(|c| record_refusal(c, m, &rows, kind, &refusal, &detail, now))?
             {
                 pass.told += 1;
                 self.tell(&events, notice, text, now).await;
