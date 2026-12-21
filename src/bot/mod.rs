@@ -205,6 +205,9 @@ struct Inner<D, M> {
     handover_model: Mutex<Option<String>>,
     /// Where the localhost page listens and the tokens it hands out, once it runs (kureha#133).
     page: Mutex<Option<page::Link>>,
+    /// Where the about-you page listens, once it runs, so a page word can issue a link to it
+    /// (kureha#180).
+    about_you: Mutex<Option<about_you::Link>>,
 }
 
 impl<D, M> Inner<D, M> {
@@ -369,6 +372,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 mail_gate: tokio::sync::Mutex::new(()),
                 handover_model: Mutex::new(None),
                 page: Mutex::new(None),
+                about_you: Mutex::new(None),
             }),
         }
     }
@@ -436,7 +440,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 tokio::spawn(resume::run(inner, channel))
             }
             Incoming::Message { channel, text, .. } if text::is_page_word(&text) => {
-                tokio::spawn(page::send_link(inner, channel))
+                tokio::spawn(async move {
+                    page::send_link(inner.clone(), channel).await;
+                    about_you::send_link(&inner, channel).await;
+                })
             }
             Incoming::Button {
                 interaction,
