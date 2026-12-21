@@ -171,7 +171,7 @@ async fn a_queued_notice_over_the_limit_is_cut_where_it_leaves() {
     let path = fresh_db("queued");
     let mut conn = store::open(&path).unwrap();
     let entries = kureha::screen::parse(
-        r#"{"interface": 2, "model": {"answers": {"entries": [{"id": 7, "task_id": "r1-7", "project": "a", "age_s": 60}]}}}"#,
+        r#"{"interface": 3, "model": {"answers": {"entries": [{"id": 7, "version": "v7", "task_id": "r1-7", "project": "a", "age_s": 60}]}}}"#,
     )
     .unwrap();
     let body = "長い".repeat(3000);

@@ -97,9 +97,103 @@ fn the_database_is_versioned_and_reopens_without_loss() {
 fn an_output_of_another_interface_version_is_refused() {
     let path = fresh_db("other_interface");
     let mut conn = store::open(&path).unwrap();
-    let other = V1.replacen("\"interface\": 2", "\"interface\": 4", 1);
+    let other = V1.replacen("\"interface\": 3", "\"interface\": 4", 1);
     assert!(store::import(&mut conn, &other, at("2026-12-17T09:00:00Z")).is_err());
     assert!(store::observations(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn the_version_and_the_asked_time_recorded_are_the_ones_makiba_states() {
+    let path = fresh_db("makiba_version");
+    let mut conn = store::open(&path).unwrap();
+    store::import(&mut conn, V1, at("2026-12-17T09:00:00Z")).unwrap();
+    let rows = store::observations(&conn).unwrap();
+    assert_eq!(rows[0].version, "c101c101c101c101");
+    // Read ten minutes later, 102's asked time is still the one makiba states.
+    assert_eq!(rows[1].asked_at, Some(at("2026-12-17T08:58:00Z")));
+}
+
+#[test]
+fn a_kept_field_changed_under_the_same_version_is_updated_in_place() {
+    let path = fresh_db("in_place");
+    let mut conn = store::open(&path).unwrap();
+    store::import(&mut conn, V1, at("2026-12-17T09:00:00Z")).unwrap();
+    let before = store::events(&conn, None).unwrap().len();
+
+    // makiba changed 101's recommendation without changing its version.
+    let mut v: serde_json::Value = serde_json::from_str(V1).unwrap();
+    v["model"]["answers"]["entries"][0]["recommended_answer"] = serde_json::json!("no");
+    let added = store::import(&mut conn, &v.to_string(), at("2026-12-17T09:05:00Z")).unwrap();
+    assert_eq!(added, 0);
+
+    let rows = store::observations(&conn).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].recommended_answer.as_deref(), Some("no"));
+    // Nothing was recorded for it: no new observation, no event.
+    assert_eq!(store::events(&conn, None).unwrap().len(), before);
+}
+
+/// Sets every present observation back to the version kureha computed before makiba stated one.
+fn as_recorded_before_makiba_stated_versions(conn: &rusqlite::Connection, text: &str) {
+    for p in kureha::screen::parse(text).unwrap() {
+        conn.execute(
+            "UPDATE observation SET version = ?2 WHERE source_id = ?1",
+            rusqlite::params![p.id, p.legacy_version()],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn an_observation_recorded_under_the_old_version_takes_makibas_without_a_new_one() {
+    let path = fresh_db("legacy_adopted");
+    let mut conn = store::open(&path).unwrap();
+    store::import(&mut conn, V1, at("2026-12-17T09:00:00Z")).unwrap();
+    as_recorded_before_makiba_stated_versions(&conn, V1);
+    let ids_before: Vec<i64> = {
+        let mut s = conn
+            .prepare("SELECT observation_id FROM present ORDER BY source_id")
+            .unwrap();
+        s.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    let events_before = store::events(&conn, None).unwrap().len();
+
+    assert_eq!(
+        store::import(&mut conn, V1, at("2026-12-17T09:05:00Z")).unwrap(),
+        0
+    );
+    let rows = store::observations(&conn).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].version, "c101c101c101c101");
+    assert_eq!(store::events(&conn, None).unwrap().len(), events_before);
+    let ids_after: Vec<i64> = {
+        let mut s = conn
+            .prepare("SELECT observation_id FROM present ORDER BY source_id")
+            .unwrap();
+        s.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert_eq!(ids_before, ids_after);
+}
+
+#[test]
+fn an_entry_changed_between_the_old_read_and_the_first_new_one_is_a_new_observation() {
+    let path = fresh_db("legacy_changed");
+    let mut conn = store::open(&path).unwrap();
+    store::import(&mut conn, V1, at("2026-12-17T09:00:00Z")).unwrap();
+    as_recorded_before_makiba_stated_versions(&conn, V1);
+
+    let mut v: serde_json::Value = serde_json::from_str(V1).unwrap();
+    v["model"]["answers"]["entries"][0]["recommended_answer"] = serde_json::json!("no");
+    assert_eq!(
+        store::import(&mut conn, &v.to_string(), at("2026-12-17T09:05:00Z")).unwrap(),
+        1
+    );
 }
 
 /// `V1` without entry 102.
@@ -150,7 +244,7 @@ fn entry_absent_from_a_good_read_is_gone_once() {
 
     // A read that failed or returned another interface writes nothing, and concludes nothing.
     let before = store::events(&conn, None).unwrap().len();
-    let other = V1.replacen("\"interface\": 2", "\"interface\": 4", 1);
+    let other = V1.replacen("\"interface\": 3", "\"interface\": 4", 1);
     assert!(store::import(&mut conn, "not json", at("2026-12-17T09:12:00Z")).is_err());
     assert!(store::import(&mut conn, &other, at("2026-12-17T09:13:00Z")).is_err());
     assert_eq!(store::events(&conn, None).unwrap().len(), before);

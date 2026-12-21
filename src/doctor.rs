@@ -186,18 +186,16 @@ fn makiba() -> Check {
         Ok(_) => pass(
             WHAT,
             format!(
-                "`makiba screen model` gives an interface kureha reads ({} or {})",
-                screen::INTERFACES[0],
-                screen::INTERFACES[1]
+                "`makiba screen model` gives an interface kureha reads ({})",
+                screen::INTERFACE
             ),
         ),
         Err(e) => fail(
             WHAT,
             e.to_string(),
             format!(
-                "use a makiba whose screen is interface {} or {}",
-                screen::INTERFACES[0],
-                screen::INTERFACES[1]
+                "use a makiba whose screen is interface {}",
+                screen::INTERFACE
             ),
         ),
     }

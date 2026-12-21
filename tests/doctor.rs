@@ -44,7 +44,7 @@ fn doctor(name: &str, envs: &[(&str, &str)], token_mode: u32, makiba_out: &str) 
     out
 }
 
-const GOOD_MAKIBA: &str = r#"{"interface": 2, "model": {}}"#;
+const GOOD_MAKIBA: &str = r#"{"interface": 3, "model": {}}"#;
 
 fn text(out: &Output) -> String {
     format!(
@@ -103,6 +103,6 @@ fn an_open_token_file_a_wrong_interface_and_a_missing_model_program_all_fail() {
     assert_eq!(fails.len(), 3, "{all}");
     assert!(all.contains("no-such-program-kureha"), "{all}");
     assert!(all.contains("interface 4"), "{all}");
-    assert!(all.contains("interfaces 2 and 3"), "{all}");
+    assert!(all.contains("reads interface 3"), "{all}");
     assert!(!all.contains(TOKEN), "{all}");
 }

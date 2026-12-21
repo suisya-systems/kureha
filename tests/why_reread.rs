@@ -49,8 +49,8 @@ impl Source for Stalls {
         if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
             std::thread::sleep(Duration::from_secs(5));
         }
-        Ok(r#"{"interface": 2, "model": {"answers": {"entries": [
-            {"id": 1, "task_id": "r1-11", "project": "a", "age_s": 60, "recommended_answer": "yes"}
+        Ok(r#"{"interface": 3, "model": {"answers": {"entries": [
+            {"id": 1, "version": "v1", "task_id": "r1-11", "project": "a", "age_s": 60, "recommended_answer": "yes"}
         ]}}}"#
             .to_string())
     }
@@ -60,11 +60,12 @@ impl Source for Stalls {
 struct Swaps(AtomicUsize);
 impl Source for Swaps {
     fn read(&self) -> Result<String, Error> {
-        let entry = r#"{"id": 1, "task_id": "r1-11", "project": "a", "age_s": 60}"#;
+        let entry =
+            r#"{"id": 1, "version": "v1", "task_id": "r1-11", "project": "a", "age_s": 60}"#;
         Ok(if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-            format!(r#"{{"interface": 2, "model": {{"answers": {{"entries": [{entry}]}}}}}}"#)
+            format!(r#"{{"interface": 3, "model": {{"answers": {{"entries": [{entry}]}}}}}}"#)
         } else {
-            format!(r#"{{"interface": 2, "model": {{"merges": [{entry}]}}}}"#)
+            format!(r#"{{"interface": 3, "model": {{"merges": [{entry}]}}}}"#)
         })
     }
 }

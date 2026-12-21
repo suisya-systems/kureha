@@ -107,12 +107,12 @@ impl Source for Screen {
         let entries: Vec<String> = (1..=*n)
             .map(|id| {
                 format!(
-                    r#"{{"id": {id}, "task_id": "r1", "project": "p", "age_s": 60, "recommended_answer": "yes"}}"#
+                    r#"{{"id": {id}, "version": "v{id}", "task_id": "r1", "project": "p", "age_s": 60, "recommended_answer": "yes"}}"#
                 )
             })
             .collect();
         Ok(format!(
-            r#"{{"interface": 2, "model": {{"answers": {{"entries": [{}]}}}}}}"#,
+            r#"{{"interface": 3, "model": {{"answers": {{"entries": [{}]}}}}}}"#,
             entries.join(",")
         ))
     }

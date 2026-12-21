@@ -17,7 +17,7 @@ fn doctor(name: &str, model: &str) -> String {
     };
     exec(
         bin.join("makiba"),
-        "#!/bin/sh\necho '{\"interface\": 2, \"model\": {}}'\n",
+        "#!/bin/sh\necho '{\"interface\": 3, \"model\": {}}'\n",
     );
     exec(bin.join("claude"), "#!/bin/sh\nexit 1\n");
     exec(bin.join("wrapper"), "#!/bin/sh\nexit 1\n");

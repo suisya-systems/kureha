@@ -38,16 +38,14 @@ impl fmt::Display for Error {
             Error::Json(e) => write!(f, "screen output is not the expected JSON: {e}"),
             Error::Interface(Some(v)) => write!(
                 f,
-                "screen output has interface {v}; kureha reads interfaces {} and {}",
-                crate::screen::INTERFACES[0],
-                crate::screen::INTERFACES[1]
+                "screen output has interface {v}; kureha reads interface {}",
+                crate::screen::INTERFACE
             ),
             Error::Interface(None) => write!(f, "screen output has no interface version"),
             Error::NoModel => write!(
                 f,
-                "screen output has interface {a} or {b} but no \"model\" part; kureha reads {{\"interface\": {a} or {b}, \"model\": {{...}}}}",
-                a = crate::screen::INTERFACES[0],
-                b = crate::screen::INTERFACES[1]
+                "screen output has interface {a} but no \"model\" part; kureha reads {{\"interface\": {a}, \"model\": {{...}}}}",
+                a = crate::screen::INTERFACE
             ),
             Error::Command(e) => write!(f, "makiba screen model failed: {e}"),
             Error::Io(e) => write!(f, "{e}"),

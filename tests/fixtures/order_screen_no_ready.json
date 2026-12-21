@@ -1,6 +1,6 @@
 {
-  "_captured": "makiba 0.6.0 shape, makiba screen model, 2026-12-18; values set by hand for this test",
-  "interface": 2,
+  "_captured": "makiba 0.7.0 shape, makiba screen model --sample, 2026-12-21; values set by hand for this test",
+  "interface": 3,
   "model": {
     "answers": {
       "entries": [
@@ -8,9 +8,12 @@
           "id": 301,
           "task_id": "r5-11",
           "project": "alpha",
+          "issue": {"repo": "example/alpha", "number": 11},
           "recommended_answer": "yes",
           "stop_kind": null,
-          "age_s": 600
+          "age_s": 600,
+          "asked_at": "2026-12-18T08:50:00.000Z",
+          "version": "a301a301a301a301"
         }
       ]
     },
@@ -19,7 +22,9 @@
         "id": 302,
         "task_id": "r6-13",
         "project": "alpha",
-        "age_s": 60
+        "age_s": 60,
+        "asked_at": "2026-12-18T08:59:00.000Z",
+        "version": "a302a302a302a302"
       }
     ]
   }

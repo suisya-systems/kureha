@@ -132,12 +132,12 @@ impl Screen {
             .iter()
             .map(|(id, project, task)| {
                 format!(
-                    r#"{{"id": {id}, "task_id": "{task}", "project": "{project}", "age_s": 60, "recommended_answer": "yes"}}"#
+                    r#"{{"id": {id}, "version": "v{id}", "task_id": "{task}", "project": "{project}", "age_s": 60, "recommended_answer": "yes"}}"#
                 )
             })
             .collect();
         Arc::new(Screen(Mutex::new(format!(
-            r#"{{"interface": 2, "model": {{"answers": {{"entries": [{}]}}}}}}"#,
+            r#"{{"interface": 3, "model": {{"answers": {{"entries": [{}]}}}}}}"#,
             list.join(",")
         ))))
     }

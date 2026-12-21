@@ -1,6 +1,6 @@
 {
-  "_captured": "makiba 0.6.0 shape, makiba screen model, 2026-12-18; values set by hand for this test",
-  "interface": 2,
+  "_captured": "makiba 0.7.0 shape, makiba screen model --sample, 2026-12-21; values set by hand for this test",
+  "interface": 3,
   "model": {
     "answers": {
       "entries": [
@@ -8,17 +8,23 @@
           "id": 201,
           "task_id": "r5-11",
           "project": "alpha",
+          "issue": {"repo": "example/alpha", "number": 11},
           "recommended_answer": "yes",
           "stop_kind": null,
-          "age_s": 600
+          "age_s": 600,
+          "asked_at": "2026-12-18T08:50:00.000Z",
+          "version": "a201a201a201a201"
         },
         {
           "id": 202,
           "task_id": "r5-12",
           "project": "alpha",
+          "issue": {"repo": "example/alpha", "number": 12},
           "recommended_answer": "no",
           "stop_kind": "gate",
           "age_s": 3000,
+          "asked_at": "2026-12-18T08:10:00.000Z",
+          "version": "a202a202a202a202",
           "deadline": "2026-12-18T09:00:00Z"
         },
         {
@@ -27,17 +33,43 @@
           "project": "beta",
           "recommended_answer": "yes",
           "stop_kind": null,
-          "age_s": 5000
+          "age_s": 5000,
+          "asked_at": "2026-12-18T07:46:40.000Z",
+          "version": "a203a203a203a203"
         },
         {
           "id": 204,
           "task_id": "kureha-ci",
           "project": "alpha",
-          "issue": "alpha#20",
+          "issue": {"repo": "example/alpha", "number": 20},
           "recommended_answer": "yes",
           "stop_kind": null,
           "age_s": 100,
+          "asked_at": "2026-12-18T08:58:20.000Z",
+          "version": "a204a204a204a204",
           "deadline": "next week"
+        },
+        {
+          "id": 207,
+          "task_id": "r5-13",
+          "project": "alpha",
+          "issue": {"repo": "example/alpha", "number": 13},
+          "recommended_answer": "yes",
+          "stop_kind": null,
+          "age_s": 3500,
+          "asked_at": "2026-12-18T08:01:40.000Z",
+          "version": "a207a207a207a207"
+        },
+        {
+          "id": 208,
+          "task_id": "r7-14",
+          "project": "gamma",
+          "issue": {"repo": "example/gamma", "number": 14},
+          "recommended_answer": "yes",
+          "stop_kind": null,
+          "age_s": 40,
+          "asked_at": "2026-12-18T08:59:20.000Z",
+          "version": "a208a208a208a208"
         }
       ]
     },
@@ -49,6 +81,8 @@
         "repo": "example/alpha",
         "pr": 13,
         "age_s": 4000,
+        "asked_at": "2026-12-18T07:53:20.000Z",
+        "version": "a205a205a205a205",
         "deadline": 42
       }
     ],
@@ -57,20 +91,22 @@
         "id": 206,
         "task_id": "r7-14b",
         "project": "gamma",
-        "age_s": 50
+        "age_s": 50,
+        "asked_at": "2026-12-18T08:59:10.000Z",
+        "version": "a206a206a206a206"
       }
     ],
     "ready": {
       "state": "listed",
       "rows": [],
       "not_ready": [
-        {"ref": "alpha#30", "kind": "held", "reason": "held by alpha#11 still open"},
-        {"ref": "alpha#31", "kind": "held", "reason": "held by alpha#11 still open; held by alpha#13 still open"},
-        {"ref": "alpha#32", "kind": "held", "reason": "held by alpha#20 still open"},
-        {"ref": "alpha#33", "kind": "held", "reason": "held by alpha#20 still open"},
-        {"ref": "alpha#34", "kind": "not_approved", "reason": "not approved"},
-        {"ref": "alpha#35", "kind": "held", "reason": "held by alpha#11 still open"},
-        {"ref": "gamma#40", "kind": "held", "reason": "held by gamma#14 still open"}
+        {"ref": "alpha#30", "kind": "held", "blocked_by": [{"repo": "example/alpha", "issue": 11, "open": true, "alone": true}]},
+        {"ref": "alpha#31", "kind": "held", "blocked_by": [{"repo": "example/alpha", "issue": 11, "open": true, "alone": false}, {"repo": "example/alpha", "issue": 13, "open": true, "alone": false}]},
+        {"ref": "alpha#32", "kind": "held", "blocked_by": [{"repo": "example/alpha", "issue": 20, "open": true, "alone": true}]},
+        {"ref": "alpha#33", "kind": "held", "blocked_by": [{"repo": "example/alpha", "issue": 20, "open": true, "alone": true}]},
+        {"ref": "alpha#34", "kind": "not_approved", "blocked_by": []},
+        {"ref": "alpha#35", "kind": "held", "blocked_by": [{"repo": "example/alpha", "issue": 11, "open": true, "alone": true}, {"repo": "example/alpha", "issue": 9, "open": false, "alone": false}]},
+        {"ref": "gamma#40", "kind": "held", "blocked_by": [{"repo": "example/gamma", "issue": 14, "open": true, "alone": true}]}
       ]
     }
   }

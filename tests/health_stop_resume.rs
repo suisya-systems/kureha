@@ -129,8 +129,8 @@ impl Source for Screen {
         if self.failing.load(Ordering::SeqCst) {
             return Err(Error::Command(ERROR.into()));
         }
-        Ok(r#"{"interface": 2, "model": {"answers": {"entries": [
-            {"id": 1, "task_id": "r1-11", "project": "a", "age_s": 5}]}}}"#
+        Ok(r#"{"interface": 3, "model": {"answers": {"entries": [
+            {"id": 1, "version": "v1", "task_id": "r1-11", "project": "a", "age_s": 5}]}}}"#
             .to_string())
     }
 }

@@ -1,6 +1,6 @@
 {
-  "_captured": "makiba 0.6.0 shape, makiba screen model, 2026-12-18; values set by hand for this test",
-  "interface": 2,
+  "_captured": "makiba 0.7.0 shape, makiba screen model --sample, 2026-12-21; values set by hand for this test: entry 102 has another version than in screen_model_v1.json",
+  "interface": 3,
   "model": {
     "answers": {
       "entries": [
@@ -10,7 +10,9 @@
           "project": "alpha",
           "recommended_answer": "yes",
           "stop_kind": null,
-          "age_s": 3900
+          "age_s": 3900,
+          "asked_at": "2026-12-17T08:00:00.000Z",
+          "version": "c101c101c101c101"
         },
         {
           "id": 102,
@@ -18,7 +20,9 @@
           "project": "beta",
           "recommended_answer": "no",
           "stop_kind": "gate",
-          "age_s": 420
+          "age_s": 420,
+          "asked_at": "2026-12-17T08:58:00.000Z",
+          "version": "c102c102c102c1d2"
         }
       ]
     },
@@ -27,7 +31,9 @@
         "id": 103,
         "task_id": "r10-2",
         "project": "alpha",
-        "age_s": 360
+        "age_s": 360,
+        "asked_at": "2026-12-17T08:59:00.000Z",
+        "version": "c103c103c103c103"
       }
     ],
     "hand_merges": [
@@ -35,7 +41,9 @@
         "id": 104,
         "task_id": "r10-3",
         "project": "alpha",
-        "age_s": 30
+        "age_s": 30,
+        "asked_at": "2026-12-17T09:04:30.000Z",
+        "version": "c104c104c104c104"
       }
     ]
   }

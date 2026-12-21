@@ -98,12 +98,12 @@ impl Screen {
             .iter()
             .map(|id| {
                 format!(
-                    r#"{{"id": {id}, "task_id": "t{id}", "project": "p", "age_s": 60, "recommended_answer": "yes"}}"#
+                    r#"{{"id": {id}, "version": "v{id}", "task_id": "t{id}", "project": "p", "age_s": 60, "recommended_answer": "yes"}}"#
                 )
             })
             .collect();
         *self.0.lock().unwrap() = format!(
-            r#"{{"interface": 2, "model": {{"answers": {{"entries": [{}]}}}}}}"#,
+            r#"{{"interface": 3, "model": {{"answers": {{"entries": [{}]}}}}}}"#,
             list.join(",")
         );
     }

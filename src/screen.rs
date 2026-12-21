@@ -17,9 +17,10 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// The interface versions of `makiba screen` output this reader accepts. Interface 3 only adds
-/// `blocked_by` to the `ready` rows; nothing kureha reads changed, so both are read the same.
-pub const INTERFACES: [i64; 2] = [2, 3];
+/// The interface version of `makiba screen` output this reader accepts. Interface 3 states
+/// `blocked_by` on the `ready` rows and `version` and `asked_at` on the entries; any other number
+/// is refused.
+pub const INTERFACE: i64 = 3;
 
 /// One pending entry as the screen showed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +33,13 @@ pub struct Pending {
     pub project: Option<String>,
     /// Seconds since makiba asked, at the time of the read.
     pub age_s: Option<i64>,
+    /// The version makiba states for the entry; a change of it makes a new observation.
+    pub version: String,
+    /// When makiba asked, as it states it; `None` when it is absent or not a time.
+    pub asked_at: Option<jiff::Timestamp>,
+    /// The repository (`owner/name`) and number of the entry's issue, when the screen states
+    /// them; what `blocked_by` names an entry by.
+    pub issue_at: Option<(String, i64)>,
     pub recommended_answer: Option<String>,
     pub stop_kind: Option<String>,
     /// The kind and the question in the person's words, as `answers.entries[].heading` states it
@@ -48,8 +56,20 @@ pub struct NotReady {
     pub r#ref: Option<String>,
     /// The screen's kind of the item, such as `held`; `None` when it is not text.
     pub kind: Option<String>,
-    /// `None` when the item is not an object or its reason is not text.
-    pub reason: Option<String>,
+    /// The open or closed Issues that block the item, as makiba states them; `None` when makiba
+    /// did not read them (null) or the field is absent or not in the stated shape. An empty list
+    /// is known.
+    pub blocked_by: Option<Vec<Blocker>>,
+}
+
+/// One blocker of a not-ready item: an Issue, whether it is still open, and whether it alone
+/// holds the item back (it is the one open blocker and nothing else read holds the item).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blocker {
+    pub repo: String,
+    pub issue: i64,
+    pub open: bool,
+    pub alone: bool,
 }
 
 /// What the ranking reads of one `makiba screen model` output.
@@ -62,10 +82,10 @@ pub struct View {
 }
 
 impl Pending {
-    /// The version of this entry: a fingerprint of what is kept of it, apart from its age, which
-    /// changes at every read. The screen gives entries no version of their own, so a change of
-    /// any kept field is what makes a new version.
-    pub fn version(&self) -> String {
+    /// The version kureha computed before makiba stated one (a fingerprint of the kept fields,
+    /// apart from the age). Used only by the store, to recognise an observation recorded under
+    /// it and keep it as the same observation under makiba's version.
+    pub fn legacy_version(&self) -> String {
         let fields = [
             Some(self.part),
             self.task_id.as_deref(),
@@ -129,9 +149,36 @@ struct Entry {
     age_s: Option<i64>,
     recommended_answer: Option<String>,
     stop_kind: Option<String>,
-    /// Read leniently: a value that is not text reads as absent.
+    /// Read leniently: a value that is not text reads as absent. An entry without a text
+    /// `version` is not read: nothing says when it is a new one.
+    version: Option<Value>,
+    asked_at: Option<Value>,
     heading: Option<Value>,
     issue: Option<Value>,
+}
+
+/// The repository and number of an entry's `issue` object.
+fn issue_at(issue: Option<&Value>) -> Option<(String, i64)> {
+    let o = issue?.as_object()?;
+    Some((
+        o.get("repo")?.as_str()?.to_string(),
+        o.get("number")?.as_i64()?,
+    ))
+}
+
+fn blockers_of(value: Option<&Value>) -> Option<Vec<Blocker>> {
+    value?
+        .as_array()?
+        .iter()
+        .map(|b| {
+            Some(Blocker {
+                repo: b.get("repo")?.as_str()?.to_string(),
+                issue: b.get("issue")?.as_i64()?,
+                open: b.get("open")?.as_bool()?,
+                alone: b.get("alone")?.as_bool()?,
+            })
+        })
+        .collect()
 }
 
 /// The ref (`project#n`) of an entry's `issue`. The screen states it as an object with the issue's
@@ -153,7 +200,7 @@ pub fn parse(text: &str) -> Result<Vec<Pending>, Error> {
 /// `ready.not_ready` list.
 pub fn read(text: &str) -> Result<View, Error> {
     let output: Output = serde_json::from_str(text)?;
-    if !output.interface.is_some_and(|n| INTERFACES.contains(&n)) {
+    if output.interface != Some(INTERFACE) {
         return Err(Error::Interface(output.interface));
     }
     let model: Model = serde_json::from_value(output.model.ok_or(Error::NoModel)?)?;
@@ -166,6 +213,13 @@ pub fn read(text: &str) -> Result<View, Error> {
         .into_iter()
         .flat_map(|(part, entries)| {
             entries.into_iter().filter_map(move |e| {
+                let version = e.version.as_ref().and_then(Value::as_str)?.to_string();
+                let asked_at = e
+                    .asked_at
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse().ok());
+                let issue_at = issue_at(e.issue.as_ref());
                 let issue = issue_ref(e.issue, e.project.as_deref());
                 Some(Pending {
                     part,
@@ -173,6 +227,9 @@ pub fn read(text: &str) -> Result<View, Error> {
                     task_id: e.task_id,
                     project: e.project,
                     age_s: e.age_s,
+                    version,
+                    asked_at,
+                    issue_at,
                     recommended_answer: e.recommended_answer,
                     stop_kind: e.stop_kind,
                     heading: if part == "answer" {
@@ -196,7 +253,7 @@ pub fn read(text: &str) -> Result<View, Error> {
                 .map(|item| NotReady {
                     r#ref: text_of(item.get("ref")),
                     kind: text_of(item.get("kind")),
-                    reason: text_of(item.get("reason")),
+                    blocked_by: blockers_of(item.get("blocked_by")),
                 })
                 .collect()
         });

@@ -102,7 +102,7 @@ impl Clock for TestClock {
 struct Screen;
 impl Source for Screen {
     fn read(&self) -> Result<String, Error> {
-        Ok(r#"{"interface": 2, "model": {"answers": {"entries": [{"id": 7, "task_id": "r1-7", "project": "a", "age_s": 60, "recommended_answer": "yes"}]}}}"#.to_string())
+        Ok(r#"{"interface": 3, "model": {"answers": {"entries": [{"id": 7, "version": "v7", "task_id": "r1-7", "project": "a", "age_s": 60, "recommended_answer": "yes"}]}}}"#.to_string())
     }
 }
 
