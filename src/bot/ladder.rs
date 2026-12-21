@@ -1,0 +1,271 @@
+//! The delegation ladder (kureha#108): the step of each kind of send, computed by the program
+//! from the kind's track record (`track_record`, written by the approval act, kureha#106).
+//!
+//! Every kind starts at "show only" (a kind with no `kind_stage` row is there). The only thing
+//! that raises a kind is [`RISE_AFTER`] samples in a row, shown to the person at the kind's
+//! current step, that came back with no edit. Under "show only" and "delayed send" an edit is
+//! the evaluation record and demotes nothing; it only ends the run. Under "delegated" every
+//! [`PULL_BACK_EVERY`] sends one is pulled back to "show only" ([`pull_back_due`]); the approval
+//! of such a sample is a track row whose stage is `delegated`, and an edit on it drops the kind
+//! one step. A change of the model command ([`model_changed`]) drops every delegated kind one
+//! step, and a change of the approved methods of a kind ([`methods_changed`]) drops that kind.
+//!
+//! This file is the only writer of `kind_stage` (`tests/ladder.rs` holds it). What it reads is
+//! the program's own record: no model output, executor answer or proposal reaches a step. What
+//! it remembers of the last model command and method set is `ladder_*` events, which only this
+//! file writes. It shows the person nothing: the step is not part of any text.
+
+use crate::Error;
+use crate::store;
+use jiff::Timestamp;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::BTreeSet;
+
+/// The one account there is (`account` table).
+const ACCOUNT: i64 = 1;
+
+/// How many samples in a row, unedited, raise a kind one step. A first value: neither the Issue
+/// nor the design concept fixes it and the person has not decided it.
+pub const RISE_AFTER: usize = 5;
+
+/// Under "delegated", one send in this many is pulled back to "show only". A first value, as
+/// [`RISE_AFTER`] is.
+pub const PULL_BACK_EVERY: usize = 5;
+
+/// The event kind that holds the model command last seen (its ref is the command's fingerprint).
+const MODEL_SEEN: &str = "ladder_model_seen";
+/// The event kind that holds the approved methods last seen for a kind (ref: the kind; detail:
+/// the fingerprint).
+const METHODS_SEEN: &str = "ladder_methods_seen";
+/// The event kind that says a kind was dropped; its detail names the cause.
+const DROPPED: &str = "ladder_dropped";
+
+/// A step of the ladder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    ShowOnly,
+    Delayed,
+    Delegated,
+}
+
+impl Stage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stage::ShowOnly => "show_only",
+            Stage::Delayed => "delayed",
+            Stage::Delegated => "delegated",
+        }
+    }
+
+    /// An unknown name reads as the lowest step.
+    fn parse(s: &str) -> Stage {
+        match s {
+            "delayed" => Stage::Delayed,
+            "delegated" => Stage::Delegated,
+            _ => Stage::ShowOnly,
+        }
+    }
+
+    fn up(self) -> Stage {
+        match self {
+            Stage::ShowOnly => Stage::Delayed,
+            _ => Stage::Delegated,
+        }
+    }
+
+    fn down(self) -> Stage {
+        match self {
+            Stage::Delegated => Stage::Delayed,
+            _ => Stage::ShowOnly,
+        }
+    }
+}
+
+/// The step of a kind, from its row; "show only" where it has none.
+pub fn stage_of(conn: &Connection, kind: &str) -> Result<Stage, Error> {
+    Ok(row(conn, kind)?.map_or(Stage::ShowOnly, |(s, _)| s))
+}
+
+/// The step and the time it began.
+fn row(conn: &Connection, kind: &str) -> Result<Option<(Stage, String)>, Error> {
+    Ok(conn
+        .query_row(
+            "SELECT stage, since FROM kind_stage WHERE account = ?1 AND kind = ?2",
+            params![ACCOUNT, kind],
+            |r| Ok((Stage::parse(&r.get::<_, String>(0)?), r.get(1)?)),
+        )
+        .optional()?)
+}
+
+fn set(conn: &Connection, kind: &str, stage: Stage, now: Timestamp) -> Result<(), Error> {
+    conn.execute(
+        "INSERT INTO kind_stage (account, kind, stage, since) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (account, kind) DO UPDATE SET stage = ?3, since = ?4",
+        params![ACCOUNT, kind, stage.as_str(), now.to_string()],
+    )?;
+    Ok(())
+}
+
+fn drop_one(conn: &Connection, kind: &str, why: &str, now: Timestamp) -> Result<(), Error> {
+    let from = stage_of(conn, kind)?;
+    set(conn, kind, from.down(), now)?;
+    store::append(conn, now, DROPPED, kind, why)
+}
+
+/// Moves a kind by its track record: called by the approval act right after it wrote a track
+/// row, in the same transaction. Only the rows written at the kind's current step since it began
+/// count.
+pub fn settle(conn: &Connection, kind: &str, now: Timestamp) -> Result<(), Error> {
+    let (stage, since) = row(conn, kind)?.unwrap_or((Stage::ShowOnly, String::new()));
+    // Newest first: (edited) of the samples shown at this step since the kind came to it.
+    let edits: Vec<bool> = conn
+        .prepare(
+            "SELECT edited FROM track_record
+             WHERE account = ?1 AND kind = ?2 AND stage = ?3 AND at >= ?4
+             ORDER BY id DESC",
+        )?
+        .query_map(params![ACCOUNT, kind, stage.as_str(), since], |r| {
+            Ok(r.get::<_, i64>(0)? != 0)
+        })?
+        .collect::<Result<_, _>>()?;
+    match stage {
+        Stage::Delegated => {
+            // Every row at this step is a sample pulled back from it; an edit drops the kind.
+            if edits.first() == Some(&true) {
+                drop_one(conn, kind, "edit on a pulled-back sample", now)?;
+            }
+        }
+        _ => {
+            let run = edits.iter().take_while(|e| !**e).count();
+            if run >= RISE_AFTER {
+                set(conn, kind, stage.up(), now)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the next send of a delegated kind is to be pulled back to "show only": at least
+/// [`PULL_BACK_EVERY`] sends since the last pulled-back sample (or since the kind came to
+/// "delegated"). A kind at another step has none due.
+pub fn pull_back_due(conn: &Connection, kind: &str) -> Result<bool, Error> {
+    let Some((Stage::Delegated, since)) = row(conn, kind)? else {
+        return Ok(false);
+    };
+    let last: Option<String> = conn.query_row(
+        "SELECT MAX(at) FROM track_record
+         WHERE account = ?1 AND kind = ?2 AND stage = 'delegated' AND at >= ?3",
+        params![ACCOUNT, kind, since],
+        |r| r.get(0),
+    )?;
+    let from = last.unwrap_or(since);
+    let sends: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM send
+         WHERE account = ?1 AND kind = ?2 AND state IN ('waiting', 'sent') AND queued_at >= ?3",
+        params![ACCOUNT, kind, from],
+        |r| r.get(0),
+    )?;
+    Ok(sends as usize >= PULL_BACK_EVERY)
+}
+
+/// The last value an event of `kind` and `reference` carries, newest first.
+fn last_seen(conn: &Connection, kind: &str, reference: &str) -> Result<Option<String>, Error> {
+    Ok(conn
+        .query_row(
+            "SELECT detail FROM event WHERE kind = ?1 AND \"ref\" = ?2 ORDER BY id DESC LIMIT 1",
+            params![kind, reference],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+fn delegated(conn: &Connection) -> Result<Vec<String>, Error> {
+    Ok(conn
+        .prepare("SELECT kind FROM kind_stage WHERE account = ?1 AND stage = 'delegated'")?
+        .query_map(params![ACCOUNT], |r| r.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
+/// Sets the model command in use (`argv` as the program started it). When it differs from the
+/// one last seen, every delegated kind drops one step; the first command seen only is kept.
+/// Returns how many kinds dropped.
+pub fn model_changed(conn: &Connection, argv: &[String], now: Timestamp) -> Result<usize, Error> {
+    let print = serde_json::to_string(argv)?;
+    let before = last_seen(conn, MODEL_SEEN, "model")?;
+    if before.as_deref() == Some(print.as_str()) {
+        return Ok(0);
+    }
+    let mut dropped = 0;
+    if before.is_some() {
+        let mut kinds: BTreeSet<String> = conn
+            .prepare("SELECT kind FROM kind_stage WHERE account = ?1 UNION SELECT kind FROM track_record WHERE account = ?1")?
+            .query_map(params![ACCOUNT], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        kinds.extend(delegated(conn)?);
+        for kind in kinds {
+            changed(conn, &kind, "model changed", now, &mut dropped)?;
+        }
+    }
+    store::append(conn, now, MODEL_SEEN, "model", &print)?;
+    Ok(dropped)
+}
+
+/// What a change of what writes the drafts does to one kind: a delegated kind drops one step;
+/// any other kind keeps its step but its run of unedited samples starts again, since samples
+/// made under the old model or methods do not show what the new one writes.
+fn changed(
+    conn: &Connection,
+    kind: &str,
+    why: &str,
+    now: Timestamp,
+    dropped: &mut usize,
+) -> Result<(), Error> {
+    let stage = stage_of(conn, kind)?;
+    if stage == Stage::Delegated {
+        drop_one(conn, kind, why, now)?;
+        *dropped += 1;
+        Ok(())
+    } else {
+        set(conn, kind, stage, now)
+    }
+}
+
+/// Compares each kind's approved methods (name and version) with those last seen; a kind whose
+/// set changed drops one step if it is delegated. Returns how many kinds dropped.
+pub fn methods_changed(conn: &Connection, now: Timestamp) -> Result<usize, Error> {
+    let rows: Vec<(String, String, i64)> = conn
+        .prepare(
+            "SELECT kind, name, version FROM method WHERE account = ?1 AND state = 'approved'",
+        )?
+        .query_map(params![ACCOUNT], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut kinds: BTreeSet<String> = rows.iter().map(|r| r.0.clone()).collect();
+    // A kind whose methods all went away changed too.
+    kinds.extend(delegated(conn)?);
+    let mut dropped = 0;
+    for kind in kinds {
+        let set: BTreeSet<String> = rows
+            .iter()
+            .filter(|r| r.0 == kind)
+            .map(|r| format!("{}@{}", r.1, r.2))
+            .collect();
+        let print = serde_json::to_string(&set)?;
+        match last_seen(conn, METHODS_SEEN, &kind)? {
+            Some(b) if b == print => continue,
+            // The first set seen of a kind is a baseline, not a change (a known limit: a first
+            // method of a delegated kind drops nothing; `tests/ladder.rs` holds this).
+            None if set.is_empty() => continue,
+            None => {}
+            Some(_) => changed(conn, &kind, "method changed", now, &mut dropped)?,
+        }
+        store::append(conn, now, METHODS_SEEN, &kind, &print)?;
+    }
+    Ok(dropped)
+}
+
+/// What the program does at its start: takes the model command and the methods in.
+pub fn on_start(conn: &Connection, argv: &[String], now: Timestamp) -> Result<(), Error> {
+    model_changed(conn, argv, now)?;
+    methods_changed(conn, now)?;
+    Ok(())
+}

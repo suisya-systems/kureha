@@ -33,6 +33,7 @@ mod history;
 pub mod isolate;
 #[path = "../gate/kind.rs"]
 pub mod kind;
+pub mod ladder;
 mod later;
 pub mod mail;
 pub mod mail_text;

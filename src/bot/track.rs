@@ -130,7 +130,7 @@ pub(super) fn record(
             now.to_string()
         ],
     )?;
-    Ok(())
+    super::ladder::settle(conn, &kind, now)
 }
 
 /// One kind's numbers of the week.
