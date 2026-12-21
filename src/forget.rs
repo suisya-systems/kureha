@@ -230,12 +230,19 @@ pub fn forget(
         deleted: from_rows.len() - thread_kept,
     });
     // Drafts of other mails of the same thread with no record of what they were written from.
+    // (not one the forgotten method already sends away: that one is deleted, not kept)
+    let deleted_by_method = others
+        .iter()
+        .filter(|(_, approved)| !approved)
+        .map(|(id, _)| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
     let unrecorded: i64 = tx.query_row(
         &format!(
             "SELECT count(*) FROM draft d
              JOIN matter m ON m.id = d.matter_id AND m.account = d.account
              JOIN source_observation o ON o.id = m.source_observation_id
-             WHERE d.account = ?1 AND o.id NOT IN ({ids})
+             WHERE d.account = ?1 AND o.id NOT IN ({ids}) AND d.id NOT IN ({deleted_by_method})
                AND json_extract(o.detail, '$.thread') IN
                    (SELECT json_extract(f.detail, '$.thread') FROM source_observation f
                     WHERE f.id IN ({ids}) AND json_extract(f.detail, '$.thread') IS NOT NULL)
