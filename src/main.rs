@@ -233,6 +233,7 @@ fn run_bot() -> Result<(), Error> {
     bot::expire::spawn(db.clone(), bot::expire::days()?);
     let events = Arc::new(store::EventLog::open(&db)?);
     events.record(store::kind::START, "bot", "");
+    bot::ladder::on_start(&conn, &argv, Timestamp::now())?;
     let events_for_backup = Arc::clone(&events);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

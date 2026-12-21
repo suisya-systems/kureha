@@ -358,6 +358,21 @@
   morning list, an awaited line) and is not scrubbed; a DM already sent stays in the chat. The
   usage line of `kureha` does not name `forget --source`.
 
+## The delegation ladder (kureha#108)
+
+- `src/bot/ladder.rs` computes each kind's step (`show_only`, `delayed`, `delegated`; no
+  `kind_stage` row means `show_only`) and is the only file that writes `kind_stage`
+  (`tests/ladder.rs` holds it). `track::record` calls `ladder::settle` in the approval's
+  transaction; the bot calls `ladder::on_start` once at its start.
+- A kind rises one step after `RISE_AFTER` unedited samples in a row at its current step. Edits
+  under `show_only` and `delayed` only end the run. Under `delegated`, one send in
+  `PULL_BACK_EVERY` is to be pulled back (`pull_back_due`; nothing sends by the ladder yet, so
+  nothing calls it), and an edit on such a sample (a track row with stage `delegated`) drops the
+  kind one step.
+- A changed `KUREHA_MODEL` command drops every delegated kind one step; a changed set of approved
+  methods drops a delegated kind that uses them. What was last seen is kept as `ladder_*` events.
+  Absence rows are not read yet.
+
 ## Every row carries its account
 
 - Every table of the database has an `account` column (`tests/schema.rs` holds it). The tables
