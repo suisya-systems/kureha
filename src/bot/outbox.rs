@@ -596,8 +596,8 @@ pub(super) fn spawn_sender<D: Discord>(
             // A stale-connector DM goes only while its spell is still untold: the one told mark is
             // asked here, the last point before Discord.
             if let (Some(stale), Some(events)) = (&stale, &events)
-                && events
-                    .with_conn(|c| connector::is_told(c, STALE_ACCOUNT, stale).unwrap_or(false))
+                && !events
+                    .with_conn(|c| connector::still_due(c, STALE_ACCOUNT, stale).unwrap_or(true))
             {
                 continue;
             }

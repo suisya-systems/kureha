@@ -132,6 +132,13 @@ pub fn stale(
     Ok(out)
 }
 
+/// Whether `stale` is still to be told: not told yet, and the connector was not read since (a
+/// read since ends the spell, and its warning would be false).
+pub fn still_due(conn: &Connection, account: i64, stale: &Stale) -> Result<bool, Error> {
+    let current = read_back(conn, account, &stale.connector)?.and_then(|r| r.last_read_at);
+    Ok(current == Some(stale.last_read_at) && !is_told(conn, account, stale)?)
+}
+
 /// Whether the stale spell `stale` (the `last_read_at` it was found for) was told already.
 pub fn is_told(conn: &Connection, account: i64, stale: &Stale) -> Result<bool, Error> {
     Ok(conn.query_row(
