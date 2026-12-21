@@ -378,6 +378,13 @@
   such a row for the forgotten mail while it has no approval, and keeps an approved one; the
   answer shows both counts. A draft stored before the table has no row, so it stays, and the answer
   counts those of the same thread. Later code that stores a draft writes its rows the same way.
+- The claims a draft makes (kureha#195): the table `draft_claim` (`account`, `draft_id`, `claim`,
+  `value`, `source_observation_id`; `account` in no key or index). Nothing writes it yet: kureha#177
+  will, in the transaction of the draft's insert (`bot::draft::store`). Only `forget::forget`
+  deletes rows, in the one loop that deletes a draft, so every path does (`forget --source`, the
+  drafts of a forgotten method, the drafts of another mail written from the forgotten one); an
+  approved draft stays with its claims. `value` can hold what a mail said. Later code that deletes
+  a draft deletes its claims too.
 - Known limits: a backup made before the forget still holds the row (the answer says so); a `notice` row already queued or sent can hold the mail's subject (a refused-draft DM, the
   morning list, an awaited line) and is not scrubbed; a DM already sent stays in the chat. The
   usage line of `kureha` does not name `forget --source`.
