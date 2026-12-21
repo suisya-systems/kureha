@@ -1,7 +1,6 @@
 //! The shape of makiba's `makiba screen model` output (kureha#20): `{"interface": N, "model":
-//! {...}}`, everything kureha reads under `"model"`. The fixture is a real capture of makiba 0.6.0
-//! with one pending entry, its prose replaced by `<text>` and its account and project names by
-//! stand-ins.
+//! {...}}`, everything kureha reads under `"model"`. The fixture is the output of `makiba screen
+//! model --sample` of makiba 0.7.0 (interface 3), its prose replaced by `<text>`.
 
 use kureha::{Error, order, screen};
 use std::path::Path;
@@ -9,48 +8,67 @@ use std::path::Path;
 const REAL: &str = include_str!("fixtures/screen_model_real.json");
 
 #[test]
-fn a_real_output_with_one_pending_entry_yields_one_pending_entry() {
+fn a_real_output_yields_its_pending_entries_of_every_list() {
     let pending = screen::parse(REAL).unwrap();
-    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending.len(), 5, "{pending:?}");
     let p = &pending[0];
     assert_eq!(p.part, "answer");
-    assert_eq!(p.id, 1424);
-    assert_eq!(p.task_id.as_deref(), Some("r228-2327"));
-    assert_eq!(p.project.as_deref(), Some("makiba"));
+    assert_eq!(p.id, 21);
+    assert_eq!(p.task_id.as_deref(), Some("r1-14"));
+    assert_eq!(p.project.as_deref(), Some("sample-a"));
     assert_eq!(p.recommended_answer.as_deref(), Some("yes"));
     assert_eq!(p.stop_kind.as_deref(), Some("design"));
-    assert_eq!(p.age_s, Some(17));
+    assert_eq!(p.age_s, Some(1800));
+    let parts: Vec<&str> = pending.iter().map(|p| p.part).collect();
+    assert_eq!(
+        parts,
+        vec!["answer", "answer", "answer", "merge", "hand_merge"]
+    );
 }
 
 #[test]
-fn the_entrys_issue_is_its_ref_though_the_real_output_states_it_as_an_object() {
+fn the_version_and_the_asked_time_are_the_ones_makiba_states() {
     let pending = screen::parse(REAL).unwrap();
-    assert_eq!(pending[0].issue.as_deref(), Some("makiba#2327"));
+    assert_eq!(pending[0].version, "16c185de134d083e");
+    assert_eq!(
+        pending[0].asked_at,
+        Some("2026-11-24T09:30:00Z".parse().unwrap())
+    );
+    assert_eq!(pending[3].version, "8334144af6501ebd");
 }
 
 #[test]
-fn a_real_output_gives_its_not_ready_list() {
+fn a_real_output_gives_its_not_ready_list_with_the_blockers_makiba_states() {
     let view = screen::read(REAL).unwrap();
     let not_ready = view.not_ready.expect("ready.not_ready is read");
-    assert_eq!(not_ready.len(), 5);
-    assert_eq!(not_ready[0].r#ref.as_deref(), Some("makiba#2292"));
+    assert_eq!(not_ready.len(), 1);
+    assert_eq!(not_ready[0].r#ref.as_deref(), Some("sample-a#41"));
     assert_eq!(not_ready[0].kind.as_deref(), Some("blocked"));
+    assert_eq!(
+        not_ready[0].blocked_by,
+        Some(vec![screen::Blocker {
+            repo: "sample-org/sample-a".to_string(),
+            issue: 9,
+            open: true,
+            alone: true,
+        }])
+    );
 }
 
 #[test]
-fn kureha_order_lists_the_pending_entry_of_a_real_output() {
+fn kureha_order_lists_the_pending_entries_of_a_real_output() {
     let text = order::render(&screen::read(REAL).unwrap());
     assert!(!text.contains("(nothing pending)"), "{text}");
-    assert!(text.contains("#1424"), "{text}");
+    assert!(text.contains("#21"), "{text}");
 }
 
 #[test]
 fn an_output_without_a_model_part_is_refused_not_read_as_empty() {
-    let flat = r#"{"interface": 2, "answers": {"entries": [{"id": 1}]}}"#;
+    let flat = r#"{"interface": 3, "answers": {"entries": [{"id": 1}]}}"#;
     let err = screen::read(flat).expect_err("refused");
     let said = err.to_string();
     assert!(said.contains("model"), "{said}");
-    assert!(said.contains("interface 2"), "{said}");
+    assert!(said.contains("interface 3"), "{said}");
 }
 
 #[test]
@@ -60,7 +78,7 @@ fn an_output_of_another_interface_says_which_one_it_got_and_which_it_reads() {
     assert!(matches!(err, Error::Interface(Some(4))));
     let said = err.to_string();
     assert!(said.contains("interface 4"), "{said}");
-    assert!(said.contains("reads interfaces 2 and 3"), "{said}");
+    assert!(said.contains("reads interface 3"), "{said}");
 }
 
 #[test]
@@ -96,10 +114,10 @@ fn every_screen_fixture_carries_its_capture_line_and_the_wrapper() {
 /// Fields `src/screen.rs` reads that no real capture carries yet: they exist only in fixtures
 /// whose `_captured` line says "set by hand". Each names the work that will make it real.
 const ONLY_IN_HAND_SET_FIXTURES: &[(&str, &str)] = &[(
-    "hand_merges",
-    // makiba sends it only when it has something to say. The Issue is the follow-up "Capture a
-    // real `makiba screen model` with a hand merge pending"; its number goes here once filed.
-    "follow-up: capture a real output with a hand merge pending",
+    "number",
+    // The sample of `makiba screen model --sample` states no issue on its answer entries, so the
+    // `number` of an entry's `issue` object is in the fixtures set by hand only.
+    "follow-up: capture a real output with an answer entry that names its issue",
 )];
 
 /// Every field name `src/screen.rs` reads: the fields of its serde structs and each literal key
@@ -168,7 +186,7 @@ fn every_field_read_is_in_a_real_capture() {
     let read = fields_read();
     // The reader must be seen to find fields at all.
     assert!(
-        read.contains("task_id") && read.contains("reason"),
+        read.contains("task_id") && read.contains("blocked_by"),
         "{read:?}"
     );
     let missing: Vec<&String> = read

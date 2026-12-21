@@ -70,7 +70,7 @@ fn a_hung_makiba_is_killed_with_its_group_at_the_deadline_and_the_caller_gets_an
 #[test]
 fn an_answer_that_comes_after_the_deadline_is_not_used() {
     let dir = scratch("late");
-    let prog = stand_in(&dir, "sleep 2\necho '{\"interface\": 2, \"model\": {}}'");
+    let prog = stand_in(&dir, "sleep 2\necho '{\"interface\": 3, \"model\": {}}'");
     let result = read_command(prog.to_str().unwrap(), Duration::from_millis(300));
     assert!(matches!(result, Err(Error::Command(_))), "{result:?}");
 }
@@ -78,7 +78,7 @@ fn an_answer_that_comes_after_the_deadline_is_not_used() {
 #[test]
 fn a_prompt_answer_is_returned() {
     let dir = scratch("ok");
-    let prog = stand_in(&dir, "echo '{\"interface\": 2, \"model\": {}}'");
+    let prog = stand_in(&dir, "echo '{\"interface\": 3, \"model\": {}}'");
     let text = read_command(prog.to_str().unwrap(), Duration::from_secs(10)).unwrap();
     assert!(text.contains("\"interface\""));
 }

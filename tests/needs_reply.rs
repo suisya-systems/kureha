@@ -887,13 +887,13 @@ impl Source for Screen {
     fn read(&self) -> Result<String, Error> {
         let entries = match self {
             Screen::One => {
-                r#"{"id": 7, "task_id": "r1", "project": "p", "age_s": 60, "recommended_answer": "yes"}"#
+                r#"{"id": 7, "version": "v7", "task_id": "r1", "project": "p", "age_s": 60, "recommended_answer": "yes"}"#
             }
             Screen::Empty => "",
             Screen::Down => return Err(Error::Command("makiba is down".into())),
         };
         Ok(format!(
-            r#"{{"interface": 2, "model": {{"answers": {{"entries": [{entries}]}}}}}}"#
+            r#"{{"interface": 3, "model": {{"answers": {{"entries": [{entries}]}}}}}}"#
         ))
     }
 }

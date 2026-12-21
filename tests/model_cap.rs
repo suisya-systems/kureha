@@ -55,8 +55,8 @@ impl Source for Pending {
     }
 }
 
-const SCREEN: &str = r#"{"interface": 2, "model": {"answers": {"entries": [
-    {"id": 1, "task_id": "r1-11", "project": "a", "age_s": 60, "recommended_answer": "yes"}]}}}"#;
+const SCREEN: &str = r#"{"interface": 3, "model": {"answers": {"entries": [
+    {"id": 1, "version": "v1", "task_id": "r1-11", "project": "a", "age_s": 60, "recommended_answer": "yes"}]}}}"#;
 
 fn config() -> Config {
     Config {

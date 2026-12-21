@@ -45,7 +45,7 @@ fn doctor(dir: &Path, model: &str, db: &Path, makiba_body: &str) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-const GOOD: &str = r#"echo '{"interface": 2, "model": {}}'"#;
+const GOOD: &str = r#"echo '{"interface": 3, "model": {}}'"#;
 
 #[test]
 fn a_program_executable_only_by_others_is_not_executable() {

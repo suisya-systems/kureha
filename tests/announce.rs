@@ -60,15 +60,16 @@ fn screen(entries: &[(i64, &str)]) -> String {
     let list: Vec<String> = entries
         .iter()
         .map(|(id, task)| {
+            let n: i64 = task.rsplit('-').next().unwrap().parse().unwrap();
             format!(
-                r#"{{"id": {id}, "task_id": "{task}", "project": "a", "age_s": 60, "recommended_answer": "yes"}}"#
+                r#"{{"id": {id}, "version": "v{id}", "task_id": "{task}", "project": "a", "age_s": 60, "recommended_answer": "yes", "issue": {{"repo": "o/a", "number": {n}}}}}"#
             )
         })
         .collect();
     format!(
-        r#"{{"interface": 2, "model": {{"answers": {{"entries": [{}]}},
+        r#"{{"interface": 3, "model": {{"answers": {{"entries": [{}]}},
             "ready": {{"not_ready": [
-              {{"ref": "a#30", "kind": "held", "reason": "held by a#11 still open"}}
+              {{"ref": "a#30", "kind": "held", "blocked_by": [{{"repo": "o/a", "issue": 11, "open": true, "alone": true}}]}}
             ]}}}}}}"#,
         list.join(",")
     )

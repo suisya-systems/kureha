@@ -25,7 +25,7 @@ fn a_descendant_left_by_an_exited_leader_is_killed_and_the_read_returns_at_once(
     std::fs::write(
         &prog,
         format!(
-            "#!/bin/sh\nsleep 600 &\necho $! > {}\necho '{{\"interface\": 2}}'\nexit 0\n",
+            "#!/bin/sh\nsleep 600 &\necho $! > {}\necho '{{\"interface\": 3}}'\nexit 0\n",
             pidfile.display()
         ),
     )

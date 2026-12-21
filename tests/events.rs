@@ -58,8 +58,8 @@ impl Source for Pending {
 }
 
 fn screen() -> String {
-    r#"{"interface": 2, "model": {"answers": {"entries": [
-        {"id": 7, "task_id": "r1-11", "project": "a", "age_s": 60, "recommended_answer": "yes"}
+    r#"{"interface": 3, "model": {"answers": {"entries": [
+        {"id": 7, "version": "v7", "task_id": "r1-11", "project": "a", "age_s": 60, "recommended_answer": "yes"}
     ]}}}"#
         .to_string()
 }

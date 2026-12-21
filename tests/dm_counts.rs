@@ -9,12 +9,12 @@ fn screen_of(ids: &[i64]) -> String {
         .iter()
         .map(|id| {
             format!(
-                r#"{{"id": {id}, "task_id": "r1-{id}", "project": "a", "age_s": 60, "recommended_answer": "yes"}}"#
+                r#"{{"id": {id}, "version": "v{id}", "task_id": "r1-{id}", "project": "a", "age_s": 60, "recommended_answer": "yes"}}"#
             )
         })
         .collect();
     format!(
-        r#"{{"interface": 2, "model": {{"answers": {{"entries": [{}]}}}}}}"#,
+        r#"{{"interface": 3, "model": {{"answers": {{"entries": [{}]}}}}}}"#,
         list.join(",")
     )
 }
