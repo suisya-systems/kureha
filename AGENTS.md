@@ -354,6 +354,12 @@
 - `matter`, `draft` and `approval` have AUTOINCREMENT ids (the migration after #149's, rebuilt
   by `store::add_autoincrement`), because a send names its approval and the draft events name
   `matter@<id>`: an id of a forgotten row is never given to a later row.
+- An answer that arrives after a forget (kureha#190): the transaction that stores it asks
+  `forget::any_forgotten` about every `source_observation` row handed to the call, and stores
+  nothing when one was forgotten. So a draft (`Refused::SourceForgotten`; also when its matter is
+  gone) and a needs-reply judgement are neither stored nor recorded as a refusal, the person is
+  told nothing, and the next pass asks again about what is left. Later code that stores a model's
+  answer about such rows does the same.
 - Known limits: a backup made before the forget still holds the row (the answer says so); a `notice` row already queued or sent can hold the mail's subject (a refused-draft DM, the
   morning list, an awaited line) and is not scrubbed; a DM already sent stays in the chat. The
   usage line of `kureha` does not name `forget --source`.

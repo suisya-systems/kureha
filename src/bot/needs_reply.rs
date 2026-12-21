@@ -22,6 +22,8 @@
 //!    that the row is still the thread's newest message with a kept body and that the thread has
 //!    no open `needs_reply` matter. The row, the thread, the summary (the row's subject) and,
 //!    later, the recipients come from the record, never from the model's words.
+//! 6. When a row handed to the call was forgotten meanwhile, nothing of the answer is written,
+//!    whatever it is; the next pass asks again about what is left of the thread (kureha#190).
 //!
 //! One rule picks the messages that take part everywhere: the latest version of each mail message
 //! whose `detail` has `thread`, `from` and a valid `date`. They are ordered by the key
@@ -452,7 +454,7 @@ fn hand_over(
 
 /// Writes what the model answered for the thread, after checking again that the thread is still
 /// what was judged. Returns whether a matter was written; writes nothing at all when the thread
-/// changed since.
+/// changed, or a row handed was forgotten, since.
 fn write_answer(
     conn: &Connection,
     account: i64,
@@ -468,7 +470,10 @@ fn write_answer(
         .get(&c.thread)
         .and_then(|l| l.last())
         .is_some_and(|m| m.id == c.newest && m.kept);
-    if !still || open_by_thread(&tx, account)?.contains_key(&c.thread) {
+    if !still
+        || super::forget::any_forgotten(&tx, account, handed)?
+        || open_by_thread(&tx, account)?.contains_key(&c.thread)
+    {
         return Ok(false);
     }
     if needs_reply {
@@ -492,6 +497,24 @@ fn write_answer(
     judged(&tx, c, handed, outcome, now)?;
     tx.commit()?;
     Ok(needs_reply)
+}
+
+/// Writes that the answer did not read, so that the row is not asked again; nothing when a row
+/// handed was forgotten since.
+fn write_unreadable(
+    conn: &Connection,
+    account: i64,
+    c: &Candidate,
+    handed: &[i64],
+    now: Timestamp,
+) -> Result<(), Error> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if super::forget::any_forgotten(&tx, account, handed)? {
+        return Ok(());
+    }
+    judged(&tx, c, handed, "unreadable", now)?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn judged(
@@ -571,7 +594,9 @@ where
                 })?;
                 report.matters += usize::from(written);
             }
-            Err(_) => log.with_conn(|conn| judged(conn, &c, &handed.rows, "unreadable", now))?,
+            Err(_) => {
+                log.with_conn(|conn| write_unreadable(conn, ACCOUNT, &c, &handed.rows, now))?
+            }
         }
     }
     Ok(report)

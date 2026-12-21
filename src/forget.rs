@@ -78,6 +78,25 @@ impl From<rusqlite::Error> for Refused {
     }
 }
 
+/// Whether any of the `source_observation` rows `ids` of `account` was forgotten: the row is gone
+/// (only [`forget`] deletes one, and an id is never used again) or has its `deleted` row. Asked
+/// in the transaction that stores what a model answered about those rows (kureha#190).
+pub fn any_forgotten(conn: &Connection, account: i64, ids: &[i64]) -> rusqlite::Result<bool> {
+    let mut kept = conn.prepare(
+        "SELECT EXISTS (SELECT 1 FROM source_observation s
+                        WHERE s.account = ?1 AND s.id = ?2
+                          AND NOT EXISTS (SELECT 1 FROM deleted d
+                              WHERE d.account = s.account AND d.source = s.source
+                                AND d.source_ref = s.source_ref AND d.version = s.version))",
+    )?;
+    for id in ids {
+        if !kept.query_row(params![account, id], |r| r.get::<_, bool>(0))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Forgets the source row `source`/`source_ref` of `account`, all in one transaction.
 pub fn forget(
     conn: &mut Connection,
