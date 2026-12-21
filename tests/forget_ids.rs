@@ -91,8 +91,7 @@ fn the_migration_keeps_every_row_and_id_and_stops_reuse() {
         }
         seed_one(&c, "m1");
         seed_one(&c, "m2");
-        c.pragma_update(None, "user_version", store::SCHEMA_VERSION - 1)
-            .unwrap();
+        c.pragma_update(None, "user_version", 13).unwrap();
     }
 
     let mut c = store::open(&p).unwrap();
