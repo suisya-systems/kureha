@@ -599,7 +599,7 @@ fn proposals_waiting(db: &Path) -> bool {
 /// Where the about-you page listens, the tokens it hands out and its record, kept by the bot so
 /// that a page word in the DM can issue a fresh link to it (kureha#180).
 pub(super) struct Link {
-    addr: std::net::SocketAddr,
+    addr: String,
     tokens: Arc<Tokens>,
     db: PathBuf,
 }
@@ -644,7 +644,7 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
     };
     let tokens = Arc::new(Tokens::new());
     *bot.inner.about_you.lock().unwrap() = Some(Link {
-        addr,
+        addr: addr.to_string(),
         tokens: tokens.clone(),
         db: db.clone(),
     });
