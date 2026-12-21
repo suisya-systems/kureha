@@ -727,7 +727,7 @@ pub struct Tokens {
     nonces: Mutex<HashMap<String, Seen>>,
 }
 
-fn random_hex() -> String {
+pub(super) fn random_hex() -> String {
     let mut raw = [0u8; 16];
     let filled = std::fs::File::open("/dev/urandom")
         .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut raw));
@@ -769,7 +769,7 @@ impl Tokens {
 }
 
 /// Every value from the record that goes into the page goes through here.
-fn escape(s: &str) -> String {
+pub(super) fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -792,7 +792,7 @@ fn text(status: u16, t: &str) -> Response {
     }
 }
 
-fn header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+pub(super) fn header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
     request
         .lines()
         .skip(1)
@@ -804,7 +804,7 @@ fn header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// Whether `h` (`host`, `host:port` or `[::1]:port`) names the loopback itself.
-fn names_loopback(h: &str) -> bool {
+pub(super) fn names_loopback(h: &str) -> bool {
     let name = if let Some(rest) = h.strip_prefix('[') {
         rest.split(']').next().unwrap_or("")
     } else {
@@ -814,7 +814,7 @@ fn names_loopback(h: &str) -> bool {
 }
 
 /// A request that carries an `Origin` must carry this page's own: the `Host` it was sent to.
-fn origin_is_own(request: &str) -> bool {
+pub(super) fn origin_is_own(request: &str) -> bool {
     header(request, "origin").is_none_or(|o| {
         o.strip_prefix("http://")
             .is_some_and(|rest| Some(rest) == header(request, "host"))
@@ -822,7 +822,7 @@ fn origin_is_own(request: &str) -> bool {
 }
 
 /// Decodes one `application/x-www-form-urlencoded` value; `None` when it is not UTF-8.
-fn decode(v: &str) -> Option<String> {
+pub(super) fn decode(v: &str) -> Option<String> {
     let bytes = v.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -841,7 +841,7 @@ fn decode(v: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn form_value(body: &str, key: &str) -> Option<String> {
+pub(super) fn form_value(body: &str, key: &str) -> Option<String> {
     body.split('&')
         .find_map(|kv| kv.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
         .and_then(decode)
@@ -890,7 +890,7 @@ pub fn respond(
 /// head and announced body together pass [`REQUEST_MAX`], 400 when no length is announced or the
 /// body is shorter than announced. Bytes past the announced length are not part of the request
 /// (HTTP framing; the connection is closed after the answer), whether or not they were read.
-fn framed_body(request: &str) -> Result<&str, u16> {
+pub(super) fn framed_body(request: &str) -> Result<&str, u16> {
     let Some((head, body)) = request.split_once("\r\n\r\n") else {
         return Err(400);
     };
@@ -1017,7 +1017,7 @@ fn list_page(db: &Path, tokens: &Tokens, lead: &str) -> Result<String, Error> {
     Ok(html(&out))
 }
 
-fn to_bytes(r: &Response) -> Vec<u8> {
+pub(super) fn to_bytes(r: &Response) -> Vec<u8> {
     let reason = match r.status {
         200 => "OK",
         400 => "Bad Request",
@@ -1038,18 +1038,13 @@ fn to_bytes(r: &Response) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Reads one request whole: the head, then as much body as it announces, and no more. A request
-/// whose head and announced body pass [`REQUEST_MAX`] is answered 413 unread; one cut short is
-/// answered by [`respond`] (400); bytes past the announced body are not part of the request.
-async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: S,
-    loopback: bool,
-    db: &Path,
-    tokens: &Tokens,
-) {
+/// Reads one request whole: the head, then as much body as it announces, and no more. `None`
+/// when head and announced body pass [`REQUEST_MAX`] (to be answered 413); one cut short is
+/// given as it came (refused by [`framed_body`]); bytes past the announced body are not part of
+/// the request.
+pub(super) async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Option<String> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
-    let mut too_large = false;
     loop {
         if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
@@ -1059,32 +1054,33 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .unwrap_or(0);
             if want.saturating_add(end + 4) > REQUEST_MAX {
-                too_large = true;
-                break;
+                return None;
             }
             if buf.len() >= end + 4 + want {
                 break;
             }
         }
         if buf.len() > REQUEST_MAX {
-            too_large = true;
-            break;
+            return None;
         }
         match stream.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     }
-    let response = if too_large {
-        text(413, BAD_REQUEST)
-    } else {
-        respond(
-            db,
-            tokens,
-            loopback,
-            &String::from_utf8_lossy(&buf),
-            Timestamp::now(),
-        )
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Answers one request of `stream`.
+async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    loopback: bool,
+    db: &Path,
+    tokens: &Tokens,
+) {
+    let response = match read_request(&mut stream).await {
+        Some(request) => respond(db, tokens, loopback, &request, Timestamp::now()),
+        None => text(413, BAD_REQUEST),
     };
     let _ = stream.write_all(&to_bytes(&response)).await;
     let _ = stream.shutdown().await;

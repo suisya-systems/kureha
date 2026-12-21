@@ -37,6 +37,7 @@ pub mod ladder;
 mod later;
 pub mod mail;
 pub mod mail_text;
+pub mod methods;
 mod model;
 pub mod money;
 mod morning;
@@ -444,6 +445,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 tokio::spawn(async move {
                     page::send_link(inner.clone(), channel).await;
                     about_you::send_link(&inner, channel).await;
+                    methods::send_link(&inner, channel).await;
                 })
             }
             Incoming::Button {
