@@ -627,6 +627,20 @@ pub(super) fn spawn_sender<D: Discord>(
                     attempts,
                     due,
                 };
+                // A notice with a row goes only while the row is `queued`: a forget, in another
+                // process, drops the row of a DM that can hold text of the forgotten mail
+                // (kureha#205). When the row cannot be read the DM waits like a failed send.
+                if let (Some(Notice { id: Some(id), .. }), Some(events)) = (&notice, &events) {
+                    match events.with_conn(|c| crate::store::notice_queued(c, *id)) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(e) => {
+                            log.line(&format!("notice {id} could not be read, not sent yet: {e}"));
+                            outbox.retry(again, generation);
+                            continue;
+                        }
+                    }
+                }
                 // A notice with a row that carries buttons keeps the id of its message, so that
                 // the buttons can be taken off when nothing is left for them to act on.
                 let keeps_id = !msg.buttons.is_empty()

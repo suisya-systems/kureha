@@ -293,8 +293,12 @@ fn read_page(db: &Path, now: Timestamp, zone: &TimeZone) -> Result<String, Error
         })?
         .collect::<Result<_, _>>()?;
     let day = zone.to_datetime(now).date();
+    // A body a forget emptied (kureha#205) has nothing left to show.
     let told: Vec<String> = conn
-        .prepare("SELECT body, sent_at FROM notice WHERE state = 'sent' ORDER BY sent_at, id")?
+        .prepare(
+            "SELECT body, sent_at FROM notice WHERE state = 'sent' AND body <> ''
+             ORDER BY sent_at, id",
+        )?
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
