@@ -214,6 +214,30 @@ fn owners(bot: &Bot<StandIn, Mixed>, path: &Path) -> Owners {
     Owners(tasks)
 }
 
+/// Only the loop that owns `kind`'s queued rows (a kind a start sends). Its own open of the DM is
+/// then the one that closes the gate in the closed-gate test, between its check and its hand-over,
+/// whatever order the other loops would run in. No default arm: a new kind stops the build.
+fn owner_of(kind: NoticeKind, bot: &Bot<StandIn, Mixed>, path: &Path) -> Owners {
+    let empty = Arc::new(Screen(false));
+    let b = bot.clone();
+    let task = match kind {
+        NoticeKind::PendingList | NoticeKind::DraftRefusal => {
+            let (s, conn) = (empty, store::open(path).unwrap());
+            tokio::spawn(async move { b.announce_loop(s, conn, Duration::from_secs(1)).await })
+        }
+        NoticeKind::MorningList => tokio::spawn(async move { b.morning_loop(empty).await }),
+        NoticeKind::Return => tokio::spawn(async move { b.promise_loop().await }),
+        NoticeKind::MoneyCap => {
+            let db = path.to_path_buf();
+            tokio::spawn(async move { b.money_loop(db).await })
+        }
+        NoticeKind::Partner | NoticeKind::Gate | NoticeKind::RefusedHost => {
+            unreachable!("{kind:?} is not sent at a start")
+        }
+    };
+    Owners(vec![task])
+}
+
 fn dm(text: &str) -> Incoming {
     Incoming::Message {
         channel: DM,
@@ -359,6 +383,8 @@ fn live_pending<'a>(
         let mut conn = store::open(path).unwrap();
         let source = Arc::new(Screen(true));
         assert_eq!(bot.announce_pending(&source, &mut conn).await.unwrap(), 1);
+        // The sender is a task of its own: the send comes after the call returns.
+        settle(5).await;
         "r1-7"
     })
 }
@@ -721,6 +747,11 @@ fn a_notice_the_closed_gate_refused_is_dropped_for_each_kind_a_loop_hands_over()
         runtime().block_on(async {
             let bot = make_bot(&path, &discord);
             *discord.close_on_open.lock().unwrap() = Some(bot.children().clone());
+            // The owner alone first: its own open of the DM closes the gate between its check
+            // and its hand-over. Then every loop, under the closed gate.
+            let _owner = owner_of(kind, &bot, &path);
+            settle(5).await;
+            assert!(!bot.children().is_open());
             let _loops = owners(&bot, &path);
             settle(200).await;
             assert!(!bot.children().is_open());
