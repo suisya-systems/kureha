@@ -83,13 +83,17 @@ pub fn handed(view: &View) -> Option<Handed> {
 
 fn entry(view: &View, item: &Item) -> serde_json::Value {
     let p = &item.pending;
-    let blockers: Vec<&str> = match order::own_ref(p) {
+    // What holds this entry's own work back, as makiba states it: the open blockers of its row.
+    let blockers: Vec<String> = match p.issue.as_deref() {
         Some(own) => view
             .not_ready
             .iter()
             .flatten()
-            .filter(|n| n.r#ref.as_deref() == Some(own.as_str()))
-            .filter_map(|n| n.reason.as_deref())
+            .filter(|n| n.r#ref.as_deref() == Some(own))
+            .filter_map(|n| n.blocked_by.as_ref())
+            .flatten()
+            .filter(|b| b.open)
+            .map(|b| format!("{}#{}", b.repo, b.issue))
             .collect(),
         None => Vec::new(),
     };

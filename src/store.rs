@@ -2,7 +2,7 @@
 
 use crate::Error;
 use crate::screen::{self, Pending};
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use rusqlite::{Connection, params};
 use std::path::{Path, PathBuf};
 
@@ -1751,9 +1751,40 @@ fn record_in(
         let mut seen = std::collections::HashSet::new();
         for e in entries {
             seen.insert(e.id);
-            let version = e.version();
-            if shown.get(&e.id).is_some_and(|(_, v)| *v == version) {
+            let version = e.version.clone();
+            if let Some((obs, _)) = shown.get(&e.id).filter(|(_, v)| *v == version) {
+                // makiba's version follows the question, not the kept fields: a field makiba
+                // changed under the same version is updated in the observation, which stays the
+                // one observation (nothing new is recorded or announced).
+                tx.execute(
+                    "UPDATE observation SET task_id = ?2, project = ?3, recommended_answer = ?4,
+                            stop_kind = ?5
+                     WHERE id = ?1 AND (task_id IS NOT ?2 OR project IS NOT ?3
+                                        OR recommended_answer IS NOT ?4 OR stop_kind IS NOT ?5)",
+                    params![obs, e.task_id, e.project, e.recommended_answer, e.stop_kind],
+                )?;
                 continue;
+            }
+            // An observation recorded before makiba stated versions carries kureha's own
+            // fingerprint of the entry. While the entry is still what that fingerprint says, it
+            // is the same observation: it takes makiba's version, and nothing is recorded or
+            // announced again. Its promises, notices and drafts name the row, which stays.
+            if let Some((obs, old)) = shown.get(&e.id).cloned()
+                && old == e.legacy_version()
+            {
+                let taken: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM observation WHERE source_id = ?1 AND version = ?2",
+                    params![e.id, version],
+                    |r| r.get(0),
+                )?;
+                if taken == 0 {
+                    tx.execute(
+                        "UPDATE observation SET version = ?2 WHERE id = ?1",
+                        params![obs, version],
+                    )?;
+                    shown.insert(e.id, (obs, version));
+                    continue;
+                }
             }
             // An entry still present that goes back to a version it had is not a new
             // observation: only a return after `gone` is.
@@ -1772,10 +1803,7 @@ fn record_in(
                     continue;
                 }
             }
-            let asked_at = e
-                .age_s
-                .and_then(|s| observed_at.checked_sub(SignedDuration::from_secs(s)).ok())
-                .map(|t| t.to_string());
+            let asked_at = e.asked_at.map(|t| t.to_string());
             insert.execute(params![
                 e.id,
                 version,
