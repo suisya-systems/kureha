@@ -117,16 +117,38 @@ fn drop_one(conn: &Connection, kind: &str, why: &str, now: Timestamp) -> Result<
 /// count.
 pub fn settle(conn: &Connection, kind: &str, now: Timestamp) -> Result<(), Error> {
     let (stage, since) = row(conn, kind)?.unwrap_or((Stage::ShowOnly, String::new()));
+    // A kind with no row yet has no start of its own to restart: the latest change of the model
+    // or of its methods is.
+    let changed_at: Option<String> = conn.query_row(
+        "SELECT MAX(at) FROM event
+         WHERE (kind = ?1 AND \"ref\" = 'model') OR (kind = ?2 AND \"ref\" = ?3)",
+        params![MODEL_SEEN, METHODS_SEEN, kind],
+        |r| r.get(0),
+    )?;
+    let since = changed_at.map_or(since.clone(), |c| c.max(since));
     // Newest first: (edited) of the samples shown at this step since the kind came to it.
     let edits: Vec<bool> = conn
         .prepare(
-            "SELECT edited FROM track_record
-             WHERE account = ?1 AND kind = ?2 AND stage = ?3 AND at >= ?4
-             ORDER BY id DESC",
+            // A sample counts toward a rise only when its draft was written at or after the
+            // kind came to this step, or after a change of model or methods restarted the run:
+            // an old draft approved later shows nothing of what writes drafts now. An edit on
+            // a pulled-back sample drops the kind whatever the draft's age.
+            "SELECT t.edited FROM track_record t
+             LEFT JOIN draft d ON d.id = t.draft_id AND d.account = t.account
+             WHERE t.account = ?1 AND t.kind = ?2 AND t.stage = ?3 AND t.at >= ?4
+               AND (d.id IS NULL OR ?5 OR d.written_at >= ?4)
+             ORDER BY t.id DESC",
         )?
-        .query_map(params![ACCOUNT, kind, stage.as_str(), since], |r| {
-            Ok(r.get::<_, i64>(0)? != 0)
-        })?
+        .query_map(
+            params![
+                ACCOUNT,
+                kind,
+                stage.as_str(),
+                since,
+                stage == Stage::Delegated
+            ],
+            |r| Ok(r.get::<_, i64>(0)? != 0),
+        )?
         .collect::<Result<_, _>>()?;
     match stage {
         Stage::Delegated => {
@@ -240,8 +262,17 @@ pub fn methods_changed(conn: &Connection, now: Timestamp) -> Result<usize, Error
         .query_map(params![ACCOUNT], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
     let mut kinds: BTreeSet<String> = rows.iter().map(|r| r.0.clone()).collect();
-    // A kind whose methods all went away changed too.
-    kinds.extend(delegated(conn)?);
+    // A kind whose methods all went away changed too: so are examined the kinds the ladder
+    // knows and those whose methods were seen before, with an empty set as their baseline.
+    let known: Vec<String> = conn
+        .prepare(
+            "SELECT kind FROM kind_stage WHERE account = ?1
+             UNION SELECT kind FROM track_record WHERE account = ?1
+             UNION SELECT \"ref\" FROM event WHERE kind = ?2",
+        )?
+        .query_map(params![ACCOUNT, METHODS_SEEN], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    kinds.extend(known);
     let mut dropped = 0;
     for kind in kinds {
         let set: BTreeSet<String> = rows
@@ -252,9 +283,8 @@ pub fn methods_changed(conn: &Connection, now: Timestamp) -> Result<usize, Error
         let print = serde_json::to_string(&set)?;
         match last_seen(conn, METHODS_SEEN, &kind)? {
             Some(b) if b == print => continue,
-            // The first set seen of a kind is a baseline, not a change (a known limit: a first
-            // method of a delegated kind drops nothing; `tests/ladder.rs` holds this).
-            None if set.is_empty() => continue,
+            // The first set seen of a kind (empty or not) is a baseline, not a change. Once a
+            // kind's empty set has been seen, its first method is a change.
             None => {}
             Some(_) => changed(conn, &kind, "method changed", now, &mut dropped)?,
         }
