@@ -376,6 +376,35 @@
   meanwhile are recorded at "show only"). An irreversible kind (`is_irreversible`: a deletion)
   never rises and is approved on the screen every time.
 
+## Methods (kureha#109)
+
+- `src/bot/methods.rs` holds the whole life of a `method` row (`name` is the kind's key, one
+  version after another). The draft executor writes a reply with `methods::select`: the newest
+  `approved` version of the kind computed before the draft exists (a reply to the thread's own
+  party, no attachment, no link). It goes into the prompt, `draft.method_id` names it and a
+  `handover` row (`method`) records it; with none the prompt is as before.
+- `Bot::method_pass` (at start and every 30 minutes, gate open) asks the model for the next
+  version when at least `MIN_EDITS` (3, the person's first value) drafts of that
+  kind were edited by the person at their latest approval and no kept version was learned from
+  them. At most one call a local day; none while a candidate waits. Handed: up to 10 drafts with
+  the approved text, the edit amount and the send's state, and the version in use; one `handover`
+  row each (`draft`, `approval`, `method`). The answer has two fields (`summary`, `steps`);
+  another field refuses it whole. The row is stored `proposed`; the `method_proposed` event names
+  the drafts and the version it was made from, by id only.
+- A row becomes `approved` only by `POST /decide` of the methods page (loopback peer, host and
+  origin, one-time page token, one-time nonce of the form that showed it), for the ticked
+  candidates, all or none. The program counts each one's edits again there and approves none
+  below `MIN_EDITS`. The version in use before is `retired`, and `ladder::methods_changed` runs
+  in the same transaction. The page also declines. The link comes by DM when a candidate is
+  stored, and, while one waits, at start and on the page word (`画面`).
+- `forget --source` empties (body and summary) and retires every version learned from a draft of
+  the mail, or made from such a version; the rows stay, so no id is used again. Drafts of other
+  mails written with such a version (`draft.method_id`): one with an approval row (held or
+  revoked) stays with it; one with none is deleted and the next draft pass writes it again. The
+  answer shows both counts. An answer that arrives after such a forget is not kept: a candidate,
+  or a draft written with an emptied version (`Refused::MethodForgotten`, neither recorded nor
+  told).
+
 ## Every row carries its account
 
 - Every table of the database has an `account` column (`tests/schema.rs` holds it). The tables

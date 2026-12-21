@@ -2,7 +2,10 @@
 //!
 //! [`forget`] deletes every version of one source row (`source`, `source_ref`) of an account, and
 //! what was derived from it in the record: the matters that name it, their drafts and approvals,
-//! and the track-record rows of those drafts. It keeps one `deleted` row per source row, which
+//! and the track-record rows of those drafts. The methods learned from those drafts are emptied
+//! (`methods::forget`; their rows stay, with no text). A draft of another mail written with such
+//! a method is deleted too while it has no approval, and the draft pass writes it again; one the
+//! person approved stays. It keeps one `deleted` row per source row, which
 //! also stops the connector from reading the same version in again. It leaves the `handover`
 //! rows alone: they are what the answer is made from. The whole of it is one transaction, so a
 //! failure part way deletes nothing.
@@ -14,7 +17,7 @@
 
 use crate::Error;
 use jiff::Timestamp;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use std::path::Path;
 
 /// The one account there is (`account` table).
@@ -40,6 +43,18 @@ pub struct Forgotten {
     pub derived: usize,
     /// Every handover of the deleted rows to a model provider, oldest first.
     pub handovers: Vec<Handed>,
+    /// What became of the drafts of other mails written with a method learned from the deleted
+    /// rows; `None` when no method was learned from them.
+    pub with_method: Option<WithMethod>,
+}
+
+/// The drafts of other mails written with a method that a forget emptied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WithMethod {
+    /// Those the person approved: they stay, with their approvals.
+    pub kept: usize,
+    /// Those with no approval: deleted, and written again by the draft pass.
+    pub deleted: usize,
 }
 
 /// Why nothing was forgotten.
@@ -71,7 +86,9 @@ pub fn forget(
     source_ref: &str,
     now: Timestamp,
 ) -> Result<Forgotten, Refused> {
-    let tx = conn.transaction()?;
+    // The write lock from the start: an approval is either in before this reads, or finds its
+    // draft gone.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let rows: Vec<(i64, String)> = {
         let mut stmt = tx.prepare(
             "SELECT id, version FROM source_observation
@@ -92,10 +109,31 @@ pub fn forget(
         .collect::<Vec<_>>()
         .join(",");
 
+    // What was derived from the rows, the last-made kind first.
+    let matters =
+        format!("SELECT id FROM matter WHERE account = ?1 AND source_observation_id IN ({ids})");
+    let draft_ids: Vec<i64> = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT id FROM draft WHERE account = ?1 AND matter_id IN ({matters})"
+        ))?;
+        stmt.query_map(params![account], |r| r.get(0))?
+            .collect::<Result<_, _>>()?
+    };
+    // The methods learned from the edits of those drafts (kureha#109).
+    let method_ids = super::methods::learned_from(&tx, &draft_ids)?;
+
+    // The rows themselves, and what was derived from them, as a provider was handed them.
     let handovers: Vec<Handed> = {
+        let list = |ids: &[i64]| ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        let (drafts, methods) = (list(&draft_ids), list(&method_ids));
         let mut stmt = tx.prepare(&format!(
             "SELECT at, provider, model, count(*) FROM handover
-             WHERE account = ?1 AND source_table = 'source_observation' AND source_id IN ({ids})
+             WHERE account = ?1
+               AND ((source_table = 'source_observation' AND source_id IN ({ids}))
+                    OR (source_table = 'draft' AND source_id IN ({drafts}))
+                    OR (source_table = 'approval' AND source_id IN
+                        (SELECT id FROM approval WHERE account = ?1 AND draft_id IN ({drafts})))
+                    OR (source_table = 'method' AND source_id IN ({methods})))
              GROUP BY at, provider, model ORDER BY at, provider"
         ))?;
         stmt.query_map(params![account], |r| {
@@ -109,18 +147,33 @@ pub fn forget(
         .collect::<Result<_, _>>()?
     };
 
-    // What was derived from the rows, the last-made kind first.
-    let matters =
-        format!("SELECT id FROM matter WHERE account = ?1 AND source_observation_id IN ({ids})");
-    let draft_ids: Vec<i64> = {
+    // The drafts of other mails written with those methods: one with an approval row, held or
+    // revoked, is the person's act and stays; the others go with the methods.
+    let others: Vec<(i64, bool)> = {
+        let list = |ids: &[i64]| ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        let (drafts, methods) = (list(&draft_ids), list(&method_ids));
         let mut stmt = tx.prepare(&format!(
-            "SELECT id FROM draft WHERE account = ?1 AND matter_id IN ({matters})"
+            "SELECT d.id, EXISTS (SELECT 1 FROM approval a
+                                  WHERE a.account = d.account AND a.draft_id = d.id)
+             FROM draft d
+             WHERE d.account = ?1 AND d.method_id IN ({methods}) AND d.id NOT IN ({drafts})
+             ORDER BY d.id"
         ))?;
-        stmt.query_map(params![account], |r| r.get(0))?
+        stmt.query_map(params![account], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?
     };
-    let mut derived = 0;
-    for id in &draft_ids {
+    let kept = others.iter().filter(|(_, approved)| *approved).count();
+    let with_method = (!method_ids.is_empty()).then_some(WithMethod {
+        kept,
+        deleted: others.len() - kept,
+    });
+    let gone: Vec<i64> = draft_ids
+        .into_iter()
+        .chain(others.iter().filter(|(_, a)| !a).map(|(id, _)| *id))
+        .collect();
+
+    let mut derived = super::methods::forget(&tx, account, &method_ids, now)?;
+    for id in &gone {
         derived += tx.execute(
             "DELETE FROM track_record WHERE account = ?1 AND draft_id = ?2",
             params![account, id],
@@ -129,16 +182,18 @@ pub fn forget(
     // Approvals and the content they were shown and bound against (`approval_shown`) are written
     // by the approval module alone, so it deletes them. The events that name those rows hold
     // ids only and stay: the event log is never changed.
-    derived += super::approval::delete_for_drafts(&tx, account, &draft_ids)?;
-    for id in &draft_ids {
+    derived += super::approval::delete_for_drafts(&tx, account, &gone)?;
+    for id in &gone {
         derived += super::approval::forget_shown(&tx, *id)?;
+        derived += tx.execute(
+            "DELETE FROM draft WHERE account = ?1 AND id = ?2",
+            params![account, id],
+        )?;
     }
-    for sql in [
-        format!("DELETE FROM draft WHERE account = ?1 AND matter_id IN ({matters})"),
-        format!("DELETE FROM matter WHERE account = ?1 AND source_observation_id IN ({ids})"),
-    ] {
-        derived += tx.execute(&sql, params![account])?;
-    }
+    derived += tx.execute(
+        &format!("DELETE FROM matter WHERE account = ?1 AND source_observation_id IN ({ids})"),
+        params![account],
+    )?;
 
     for (id, version) in &rows {
         tx.execute(
@@ -167,6 +222,7 @@ pub fn forget(
         rows: rows.len(),
         derived,
         handovers,
+        with_method,
     })
 }
 
@@ -176,6 +232,12 @@ pub fn words(f: &Forgotten) -> String {
         "「{}」を削除しました（{} 件、関連する記録 {} 件を含む）。「削除済み」の印、モデル提供元に渡した記録、送信の記録、操作の履歴は残ります。\n",
         f.source_ref, f.rows, f.derived
     );
+    if let Some(w) = &f.with_method {
+        text.push_str(&format!(
+            "ここから学んだ書き方も空にしました。その書き方で書いた、ほかのメールの下書きのうち、承認済みの {} 件は残し、まだ承認していない {} 件は削除しました（その書き方を使わずに書き直します）。\n",
+            w.kept, w.deleted
+        ));
+    }
     if f.handovers.is_empty() {
         text.push_str("この内容は、モデル提供元には渡していません。");
     } else {

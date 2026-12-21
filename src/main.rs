@@ -277,6 +277,7 @@ fn run_bot() -> Result<(), Error> {
         tokio::spawn(bot::page::run(bot.clone(), db.clone()));
         tokio::spawn(bot::about_you::run(bot.clone(), db.clone()));
         tokio::spawn(bot::approval::run(bot.clone(), db.clone()));
+        tokio::spawn(bot::methods::run(bot.clone(), db.clone()));
         tokio::spawn(bot::gate::run(bot.clone()));
         let promiser = bot.clone();
         let promises = tokio::spawn(async move { promiser.promise_loop().await });

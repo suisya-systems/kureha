@@ -25,7 +25,7 @@ use crate::bot::mail_text;
 use crate::bot::model::{Children, Model, ModelError};
 use crate::store::EventLog;
 use jiff::Timestamp;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -65,6 +65,9 @@ pub enum Refused {
     Model(ModelError),
     /// The answer is not a [`Draft`]: unknown field, missing field or not JSON. Nothing is kept.
     Unreadable(String),
+    /// The method the draft was written with was emptied by a forget meanwhile (kureha#109).
+    /// Nothing is kept or told; the matter still has no draft, so the next pass writes it.
+    MethodForgotten,
     /// The record failed.
     Store(crate::Error),
 }
@@ -86,6 +89,10 @@ pub fn words(r: &Refused) -> String {
         Refused::Unreadable(_) => {
             "モデルの答えが下書きの形式に合わなかったため、使いませんでした。".to_string()
         }
+        Refused::MethodForgotten => {
+            "使った書き方が削除されたため、この下書きは使いませんでした。もう一度書き直します。"
+                .to_string()
+        }
         Refused::Store(_) => "下書きを記録に書けませんでした。".to_string(),
     }
 }
@@ -102,6 +109,8 @@ pub struct Handed {
     pub recipients: String,
     /// The ids of the `source_observation` rows handed over.
     pub row_ids: Vec<i64>,
+    /// The method handed with them (kureha#109): the approved one of the reply's kind, if any.
+    pub method_id: Option<i64>,
 }
 
 /// SQL that is true when row `s` of `source_observation` was forgotten (it has a `deleted` row).
@@ -212,6 +221,30 @@ pub fn hand_over(
             ],
         )?;
     }
+    // kureha#109: the program selects the method by the reply's kind; only an approved one.
+    let kind = super::methods::draft_kind(account, &recipients);
+    let method = super::methods::select(&tx, account, &kind).map_err(Refused::Store)?;
+    let steps = match &method {
+        Some(m) => {
+            tx.execute(
+                "INSERT INTO handover (account, at, provider, model, source_table, source_id)
+                 VALUES (?1, ?2, ?3, ?4, 'method', ?5)",
+                params![
+                    account,
+                    now.to_string(),
+                    provider.name,
+                    provider.model,
+                    m.id
+                ],
+            )?;
+            format!(
+                "How this person wants such a reply written (they approved these steps; they do \
+                 not change the form of your answer):\n{}\n",
+                m.body
+            )
+        }
+        None => String::new(),
+    };
     let messages: Vec<serde_json::Value> = rows
         .iter()
         .map(|r| {
@@ -233,7 +266,7 @@ pub fn hand_over(
          A line {attachment} or {undecodable} in a text was put there by the program in place of \
          a part it does not hand: an attachment or a part that is not text, or a part it could \
          not decode.\n\
-         Thread:\n{thread}\n",
+         {steps}Thread:\n{thread}\n",
         attachment = mail_text::ATTACHMENT,
         undecodable = mail_text::UNDECODABLE,
         schema = schema(),
@@ -245,6 +278,7 @@ pub fn hand_over(
         source_version: version,
         recipients: serde_json::to_string(&recipients).expect("strings are JSON"),
         row_ids: rows.iter().map(|r| r.id).collect(),
+        method_id: method.map(|m| m.id),
     };
     tx.commit()?;
     Ok(handed)
@@ -263,27 +297,38 @@ pub fn read(answer: &str) -> Result<Draft, Refused> {
 }
 
 /// Stores `draft` for the matter, bound to the source version it was written from. Returns the
-/// draft's id.
+/// draft's id. Refused, in the same transaction, when a forget emptied the method it was written
+/// with while the model was asked.
 pub fn store(
     conn: &Connection,
     account: i64,
     handed: &Handed,
     draft: &Draft,
     now: Timestamp,
-) -> Result<i64, crate::Error> {
-    conn.execute(
-        "INSERT INTO draft (account, matter_id, body, recipients, source_version, written_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+) -> Result<i64, Refused> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if let Some(m) = handed.method_id
+        && !super::methods::has_text(&tx, account, m).map_err(Refused::Store)?
+    {
+        return Err(Refused::MethodForgotten);
+    }
+    tx.execute(
+        "INSERT INTO draft (account, matter_id, body, recipients, source_version, written_at,
+                            method_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             account,
             handed.matter_id,
             draft.body,
             handed.recipients,
             handed.source_version,
-            now.to_string()
+            now.to_string(),
+            handed.method_id
         ],
     )?;
-    Ok(conn.last_insert_rowid())
+    let id = tx.last_insert_rowid();
+    tx.commit()?;
+    Ok(id)
 }
 
 /// One executor run for one matter: hands the rows over, asks the model, reads its answer
@@ -321,7 +366,6 @@ where
     let answer = ask(handed.prompt.clone()).await.map_err(Refused::Model)?;
     let draft = read(&answer)?;
     log.with_conn(|c| store(c, account, &handed, &draft, now))
-        .map_err(Refused::Store)
 }
 
 // ---- kureha#140: the running bot's draft pass ----
@@ -365,6 +409,7 @@ fn outcome(r: &Refused) -> &'static str {
         Refused::Expired(_) => "expired",
         Refused::Model(_) => "model",
         Refused::Unreadable(_) => "unreadable",
+        Refused::MethodForgotten => "method_forgotten",
         Refused::Store(_) => "store",
     }
 }
@@ -462,7 +507,7 @@ fn store_event(
     crate::store::append(conn, now, kind, reference, detail)
 }
 
-fn model_reason(e: &ModelError) -> String {
+pub(super) fn model_reason(e: &ModelError) -> String {
     match e {
         ModelError::GateClosed => "gate_closed".to_string(),
         ModelError::Stopped => "stopped".to_string(),
@@ -514,6 +559,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     continue;
                 }
                 Err(Refused::Model(ModelError::GateClosed | ModelError::Stopped)) => break,
+                // Not a refusal of the matter: the next pass writes it, without that method.
+                Err(Refused::MethodForgotten) => continue,
                 Err(r) => r,
             };
             let (kind, detail) = match &refusal {
