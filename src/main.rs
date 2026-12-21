@@ -178,6 +178,10 @@ fn run_forget(before: &str) -> Result<(), Error> {
     let (count, handed) = store::forget_before_listing(&mut conn, before, Timestamp::now())?;
     println!("forgot {count} utterance(s) said before {before}");
     println!("{}", kureha::bot::forget::handed_words(&handed));
+    // The DM conversation was handed to the model before it was recorded as such (kureha#181).
+    println!(
+        "この記録ができる前に渡した分は、記録がないため、ここには出ません。モデル提供元に渡した会話は、これより前のものも含め、kureha からは削除できません。"
+    );
     Ok(())
 }
 
