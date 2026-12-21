@@ -96,6 +96,9 @@ struct Group {
     power: Option<u32>,
 }
 
+/// Written multipliers of a number that are read as no multiplier, but are not dropped either.
+const OTHER_MULTIPLIERS: [char; 6] = ['十', '拾', '兆', '京', '萬', '陌'];
+
 /// The power of ten of one multiplier.
 fn power_of(c: char) -> Option<u32> {
     match c {
@@ -115,7 +118,9 @@ fn group(text: &[char], to: usize) -> Group {
     loop {
         let at = after_space(text, end);
         match text.get(at) {
-            Some(c) if power_of(*c).is_some() => {
+            // A multiplier this reader cannot do the sum of (`十`, `兆`) is taken into the group
+            // too, so that the amount is unread and not cut short before it.
+            Some(c) if power_of(*c).is_some() || OTHER_MULTIPLIERS.contains(c) => {
                 mult.push(*c);
                 end = at + 1;
             }
@@ -325,6 +330,15 @@ mod tests {
             keys("¥3万と¥3と¥3 万と¥3 千"),
             vec!["3万円", "3円", "3万円", "3千円"]
         );
+    }
+
+    #[test]
+    fn a_multiplier_this_reader_cannot_sum_makes_the_amount_unread() {
+        for odd in ["¥3百十万円", "3百十万円", "¥3兆円", "3千兆円", "3 十万 円"] {
+            let found = found(odd);
+            assert_eq!(found.len(), 1, "{odd}: {found:?}");
+            assert!(found[0].unread, "{odd}: {found:?}");
+        }
     }
 
     #[test]
