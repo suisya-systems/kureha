@@ -388,8 +388,8 @@
   answer shows both counts. A draft stored before the table has no row, so it stays, and the answer
   counts those of the same thread. Later code that stores a draft writes its rows the same way.
 - The claims a draft makes (kureha#195): the table `draft_claim` (`account`, `draft_id`, `claim`,
-  `value`, `source_observation_id`; `account` in no key or index). Nothing writes it yet: kureha#177
-  will, in the transaction of the draft's insert (`bot::draft::store`). Only `forget::forget`
+  `value`, `source_observation_id`; `account` in no key or index). Only `bot::draft::store` writes
+  it, in the transaction of the draft's insert (kureha#177). Only `forget::forget`
   deletes rows, in the one loop that deletes a draft, so every path does (`forget --source`, the
   drafts of a forgotten method, the drafts of another mail written from the forgotten one); an
   approved draft stays with its claims. `value` can hold what a mail said. Later code that deletes
@@ -495,8 +495,8 @@
   the sender's success makes it `sent`. An `unknown` row is never handed over again, and the
   person is told by a notice that names the send's number only (`send_told`).
 - The checks (kureha#176, `src/gate/checked.rs`): `gate::judge` is the one judgement, asked by the
-  offer, `submit` and the claim, and it runs the checks of the kind in `Checks::program()` (none
-  yet) that are admitted on the record's own past drafts, worked out again each time. Under "show
+  offer, `submit` and the claim, and it runs the checks of the kind in `Checks::program()`
+  that are admitted on the record's own past drafts, worked out again each time. Under "show
   only" a refused draft carries a warning and the button "警告を承知で送る", which sends over the
   checks that warning named (`check_warned` event) and no other; at a higher step the refusal is
   hard. A send a check cancels at the claim (`refused:check`) may be offered and numbered again.
@@ -504,6 +504,15 @@
   `kureha checks` prints: refusals, and false rejects (refused, then sent unchanged). A draft sent
   over a check's own refusal is not among the past drafts that check is tried on. A new path that
   decides on a send asks `judge`; a check whose rule changes takes a new name.
+- The first check, `数字の出どころ` (kureha#177, `src/gate/claims.rs`), judges by the claims table the
+  executor writes with the body: `claims`, one row per claim (`claim`, `value`, `message`), kept in
+  `draft_claim`; a claim that names no mail handed is kept with `source_observation_id` 0. It
+  refuses a claim whose value does not stand in the text of the mail it names, and any numeral of
+  the body that is in no claim's value and that the person did not add to the draft themself. A
+  number in kanji is not seen. It is tried only on past drafts that have a claims table
+  (`Check::needs_claims`), so it comes into use once a draft with a claimed number was sent.
+  `Mutator::ChangeNumber` changes a number to one that neither the claims nor the person's own
+  numerals hold.
 - A check of the list that is not admitted stops nothing, so the person is told (kureha#198,
   `checked::tell_unused`): `gate::run` looks after its first pass and then every 5 minutes, and a
   DM goes once per check and reason (`NotAdmitted::code`), and once when the check is in use again,

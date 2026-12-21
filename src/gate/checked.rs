@@ -6,7 +6,9 @@
 //! handed and the body sent before it in the thread. A past draft whose mails are no longer whole
 //! (forgotten, expired, or stored before `draft_source`) is not tried, and a check with none left
 //! is not admitted. The draft being judged is not let through that way: when its own mails are
-//! not whole, every admitted check flags it.
+//! not whole, every admitted check flags it. Each draft comes with the claims table its executor
+//! wrote ([`claims_of`], kureha#177); a check that judges by it is tried only on past drafts that
+//! have one.
 //!
 //! The record is three events, which hold ids and the check's fixed name, never a reason or any
 //! mail text:
@@ -27,6 +29,7 @@
 //! The texts shown to the person are this module's own, in the person's language (Japanese).
 
 use super::checks::{Check, Checks, InUse, NotAdmitted, Sample, Verdict, admit};
+use super::claims::{Claim, Claims, numerals};
 use super::mail_text;
 use crate::Error;
 use crate::store;
@@ -171,6 +174,42 @@ fn source_text(conn: &Connection, draft_id: i64) -> Result<Option<String>, Error
     Ok(texts.map(|t| t.join("\n\n")))
 }
 
+/// The claims table of draft `draft_id`, whose body to send is `body` (kureha#177); `None` when the
+/// record holds no row of it. A claim's mail counts only when the executor was handed it.
+fn claims_of(conn: &Connection, draft_id: i64, body: &str) -> Result<Option<Claims>, Error> {
+    let rows: Vec<Claim> = conn
+        .prepare(
+            "SELECT c.claim, c.value, CASE WHEN o.body_expired_at IS NULL THEN o.body END
+             FROM draft_claim c
+             LEFT JOIN draft_source d
+                    ON d.account = c.account AND d.draft_id = c.draft_id
+                   AND d.source_observation_id = c.source_observation_id
+             LEFT JOIN source_observation o
+                    ON o.id = d.source_observation_id AND o.account = d.account
+             WHERE c.account = ?1 AND c.draft_id = ?2
+             ORDER BY c.rowid",
+        )?
+        .query_map(params![ACCOUNT, draft_id], |r| {
+            let mail: Option<String> = r.get(2)?;
+            Ok(Claim {
+                claim: r.get(0)?,
+                value: r.get(1)?,
+                source: mail.map(|m| mail_text::read(&m).text),
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let written: String = conn.query_row(
+        "SELECT body FROM draft WHERE account = ?1 AND id = ?2",
+        params![ACCOUNT, draft_id],
+        |r| r.get(0),
+    )?;
+    let by_person = &numerals(body) - &numerals(&written);
+    Ok(Some(Claims { rows, by_person }))
+}
+
 /// The sends that went over a refusal, per check.
 fn sent_over(conn: &Connection) -> Result<BTreeSet<(String, i64)>, Error> {
     let rows: Vec<(String, i64)> = conn
@@ -201,6 +240,7 @@ fn past_of(conn: &Connection, sent: &[Sent], kind: &str) -> Result<Vec<(i64, Sam
                     body: s.body.clone(),
                     source,
                     previous: before.map(|p| p.body.clone()),
+                    claims: claims_of(conn, s.draft_id, &s.body)?,
                 },
             ));
         }
@@ -339,7 +379,9 @@ pub(super) fn flags(
             ))
         },
     )?;
+    let claims = claims_of(conn, draft_id, &body)?;
     let draft = source_text(conn, draft_id)?.map(|source| Sample {
+        claims,
         body,
         source,
         previous: sent

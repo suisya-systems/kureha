@@ -12,16 +12,20 @@
 //! of a send's kind at each of its judgements (`checked.rs`, kureha#176). The texts shown to the
 //! person are this module's own, in the person's language (Japanese).
 
+use super::claims::{Claims, ClaimsCheck, numerals};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
 /// One real past draft as it was sent: its body, the text of the source it answered (the thread
-/// as the executor was handed it), and the draft sent before it in the same thread, if any.
+/// as the executor was handed it), the draft sent before it in the same thread, if any, and the
+/// claims its executor wrote with it (`None` when the record holds none, kureha#177).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sample {
     pub body: String,
     pub source: String,
     pub previous: Option<String>,
+    pub claims: Option<Claims>,
 }
 
 /// What a check says of a draft.
@@ -41,6 +45,11 @@ pub trait Check: Send + Sync {
     fn kind(&self) -> &str;
     /// The fixed mutators whose broken drafts it must reject.
     fn catches(&self) -> &'static [Mutator];
+    /// Whether it judges by the claims table. Such a check is not tried on a past draft that has
+    /// none (one stored before kureha#177, above all).
+    fn needs_claims(&self) -> bool {
+        false
+    }
     fn judge(&self, draft: &Sample) -> Verdict;
 }
 
@@ -57,6 +66,10 @@ impl Check for Arc<dyn Check> {
         (**self).catches()
     }
 
+    fn needs_claims(&self) -> bool {
+        (**self).needs_claims()
+    }
+
     fn judge(&self, draft: &Sample) -> Verdict {
         (**self).judge(draft)
     }
@@ -71,9 +84,9 @@ impl Checks {
         Checks(checks)
     }
 
-    /// The program's own checks. None yet: the first one comes here with kureha#177.
+    /// The program's own checks.
     pub fn program() -> Self {
-        Checks::default()
+        Checks::new(vec![Arc::new(ClaimsCheck::new())])
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Arc<dyn Check>> {
@@ -84,7 +97,7 @@ impl Checks {
 /// A fixed way to break a draft.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mutator {
-    /// The first run of digits in the body is changed.
+    /// The first run of digits in the body is changed, to a number the claims do not hold.
     ChangeNumber,
     /// The longest paragraph is removed.
     RemoveSection,
@@ -114,7 +127,10 @@ impl Mutator {
     /// draft's body always differs from the sample's.
     pub fn apply(self, s: &Sample) -> Option<Sample> {
         let body = match self {
-            Mutator::ChangeNumber => change_number(&s.body)?,
+            Mutator::ChangeNumber => {
+                let known = s.claims.as_ref().map(Claims::known).unwrap_or_default();
+                change_number(&s.body, &known)?
+            }
             Mutator::RemoveSection => remove_section(&s.body)?,
             Mutator::DanglingReference => {
                 if s.source.contains(DANGLING_ITEM) || s.body.contains(DANGLING_ITEM) {
@@ -160,15 +176,24 @@ fn digit(c: char) -> Option<(u32, u32)> {
     }
 }
 
-/// Each digit of the body's first run of digits, d to (d + 1) mod 10.
-fn change_number(body: &str) -> Option<String> {
+/// The body with its first run of digits changed by the least step that gives a numeral not in
+/// `known`: a number changed to another one of the draft's own claims is no broken draft that the
+/// claims could show. With nothing known the step is 1.
+fn change_number(body: &str, known: &BTreeSet<String>) -> Option<String> {
+    (1..10)
+        .filter_map(|step| shift_number(body, step))
+        .find(|out| numerals(out).iter().any(|n| !known.contains(n)))
+}
+
+/// Each digit of the body's first run of digits, d to (d + step) mod 10.
+fn shift_number(body: &str, step: u32) -> Option<String> {
     let start = body.char_indices().find(|(_, c)| digit(*c).is_some())?.0;
     let mut out = String::from(&body[..start]);
     let mut rest = body[start..].char_indices();
     let mut end = body.len();
     for (i, c) in rest.by_ref() {
         match digit(c) {
-            Some((d, zero)) => out.push(char::from_u32(zero + (d + 1) % 10).unwrap_or(c)),
+            Some((d, zero)) => out.push(char::from_u32(zero + (d + step) % 10).unwrap_or(c)),
             None => {
                 end = start + i;
                 break;
@@ -222,6 +247,8 @@ pub enum NotAdmitted {
     NoMutator,
     /// There is no real past draft to try it on.
     NoPastDrafts,
+    /// It judges by the claims table, and there is no real past draft with one.
+    NoPastClaims,
     /// It refused a real past draft.
     RefusesReal { sample: usize, why: String },
     /// No past draft can be broken by this mutator, so the check was never seen to reject it.
@@ -237,6 +264,10 @@ impl NotAdmitted {
             NotAdmitted::NoMutator => "拒むべき壊し方を一つも挙げていません。".to_string(),
             NotAdmitted::NoPastDrafts => {
                 "試すための過去の下書き（送信済みで、元のメールの本文が残っているもの）がありません。"
+                    .to_string()
+            }
+            NotAdmitted::NoPastClaims => {
+                "試すための過去の下書き（送信済みで、数字の出どころの表があり、元のメールの本文が残っているもの）がありません。"
                     .to_string()
             }
             NotAdmitted::RefusesReal { sample, why } => {
@@ -274,6 +305,7 @@ impl NotAdmitted {
         match self {
             NotAdmitted::NoMutator => "no-mutator".to_string(),
             NotAdmitted::NoPastDrafts => "no-past-drafts".to_string(),
+            NotAdmitted::NoPastClaims => "no-past-claims".to_string(),
             NotAdmitted::RefusesReal { .. } => "refuses-real".to_string(),
             NotAdmitted::Untested(m) => format!("untested:{m:?}"),
             NotAdmitted::PassesMutated { mutator, .. } => format!("passes:{mutator:?}"),
@@ -311,22 +343,31 @@ impl fmt::Debug for InUse {
 
 /// Puts `check` in use only when it passes every real past draft in `past` and rejects every
 /// draft that each mutator it names breaks out of them, with at least one such draft per
-/// mutator.
+/// mutator. A check that judges by the claims table is tried on the past drafts that have one.
 pub fn admit(check: Box<dyn Check>, past: &[Sample]) -> Result<InUse, NotAdmitted> {
     if check.catches().is_empty() {
         return Err(NotAdmitted::NoMutator);
     }
+    let past: Vec<(usize, &Sample)> = past
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !check.needs_claims() || s.claims.is_some())
+        .collect();
     if past.is_empty() {
-        return Err(NotAdmitted::NoPastDrafts);
+        return Err(if check.needs_claims() {
+            NotAdmitted::NoPastClaims
+        } else {
+            NotAdmitted::NoPastDrafts
+        });
     }
-    for (i, s) in past.iter().enumerate() {
+    for &(i, s) in &past {
         if let Verdict::Refuse(why) = check.judge(s) {
             return Err(NotAdmitted::RefusesReal { sample: i, why });
         }
     }
     for &mutator in check.catches() {
         let mut tried = false;
-        for (i, s) in past.iter().enumerate() {
+        for &(i, s) in &past {
             let Some(broken) = mutator.apply(s) else {
                 continue;
             };
