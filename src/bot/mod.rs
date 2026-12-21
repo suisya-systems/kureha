@@ -10,6 +10,8 @@
 #[path = "../about_you.rs"]
 pub mod about_you;
 pub mod about_you_ask;
+#[path = "../gate/amounts.rs"]
+pub mod amounts;
 pub mod approval;
 pub mod awaited;
 pub mod bound;
