@@ -485,5 +485,12 @@
   `kureha checks` prints: refusals, and false rejects (refused, then sent unchanged). A draft sent
   over a check's own refusal is not among the past drafts that check is tried on. A new path that
   decides on a send asks `judge`; a check whose rule changes takes a new name.
+- A check of the list that is not admitted stops nothing, so the person is told (kureha#198,
+  `checked::tell_unused`): `gate::run` looks after its first pass and then every 5 minutes, and a
+  DM goes once per check and reason (`NotAdmitted::code`), and once when the check is in use again,
+  which starts over. A check that lands in use is not told. What was told is the `check_told` events
+  (ref `check@<name>`, detail `state=<in-use|code> notice=<id>`) whose notice is `queued` or `sent`;
+  one a stop or a restart dropped is told again if it is still due, and while one is queued nothing
+  more is written for that check. The DM never holds the check's own text, which can quote a mail.
 - The limit: these protections stop data being carried out through new channels (new recipients,
   attachments, links); they do not stop text in a mail from steering what the AI writes.

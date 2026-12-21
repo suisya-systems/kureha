@@ -71,7 +71,7 @@ impl Checks {
         Checks(checks)
     }
 
-    /// The program's own checks. None yet: the per-kind checks come here (kureha#178).
+    /// The program's own checks. None yet: the first one comes here with kureha#177.
     pub fn program() -> Self {
         Checks::default()
     }
@@ -235,7 +235,10 @@ impl NotAdmitted {
     pub fn words(&self, check: &str) -> String {
         let why = match self {
             NotAdmitted::NoMutator => "拒むべき壊し方を一つも挙げていません。".to_string(),
-            NotAdmitted::NoPastDrafts => "試すための実際の過去の下書きがありません。".to_string(),
+            NotAdmitted::NoPastDrafts => {
+                "試すための過去の下書き（送信済みで、元のメールの本文が残っているもの）がありません。"
+                    .to_string()
+            }
             NotAdmitted::RefusesReal { sample, why } => {
                 format!(
                     "実際の過去の下書き（{}件目）を拒みました: {why}",
@@ -252,6 +255,29 @@ impl NotAdmitted {
             ),
         };
         format!("検査「{check}」は使いません: {why}")
+    }
+
+    /// [`NotAdmitted::words`] without the check's own text, which can quote a mail: a DM's row
+    /// is out of forget's reach.
+    pub fn words_without_mail(&self, check: &str) -> String {
+        match self {
+            NotAdmitted::RefusesReal { .. } => {
+                format!("検査「{check}」は使いません: 実際の過去の下書きを拒みました。")
+            }
+            other => other.words(check),
+        }
+    }
+
+    /// The reason without what changes as more drafts are sent (a sample's index) and without the
+    /// check's own text: the event log keeps it, to tell the person each reason once.
+    pub fn code(&self) -> String {
+        match self {
+            NotAdmitted::NoMutator => "no-mutator".to_string(),
+            NotAdmitted::NoPastDrafts => "no-past-drafts".to_string(),
+            NotAdmitted::RefusesReal { .. } => "refuses-real".to_string(),
+            NotAdmitted::Untested(m) => format!("untested:{m:?}"),
+            NotAdmitted::PassesMutated { mutator, .. } => format!("passes:{mutator:?}"),
+        }
     }
 }
 

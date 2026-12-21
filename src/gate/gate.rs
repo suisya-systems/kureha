@@ -845,7 +845,8 @@ fn queued_text<D: Discord, M: Model>(
 }
 
 /// The notice an event's detail names (`notice=<id>`), as SQL over the event `e`.
-const EVENT_NOTICE: &str = "CAST(substr(e.detail, instr(e.detail, 'notice=') + 7) AS INTEGER)";
+pub(super) const EVENT_NOTICE: &str =
+    "CAST(substr(e.detail, instr(e.detail, 'notice=') + 7) AS INTEGER)";
 
 /// The live approvals with no send, and whether each was offered already: an offer whose notice
 /// is still queued or was accepted by Discord (one dropped by a stop is offered again). A send a
@@ -992,17 +993,18 @@ fn enqueue_notice<D: Discord, M: Model>(
     }
 }
 
-/// The gate's DMs of an earlier run still queued (offers, cancel buttons, outcome notices): at
-/// a start they are dropped, and made again. `store::queued_notices` leaves them out, so the
-/// gate alone recovers them.
+/// The gate's DMs of an earlier run still queued (offers, cancel buttons, outcome notices, checks
+/// not in use): at a start they are dropped, and made again. `store::queued_notices` leaves them
+/// out, so the gate alone recovers them.
 fn old_queued(c: &Connection) -> Result<Vec<(i64, String)>, Error> {
     Ok(c.prepare(&format!(
         "SELECT n.id, e.\"ref\" FROM event e JOIN notice n ON n.id = {EVENT_NOTICE}
-         WHERE e.kind IN (?1, ?2, ?3) AND n.state = 'queued'"
+         WHERE e.kind IN (?1, ?2, ?3, ?4) AND n.state = 'queued'"
     ))?
-    .query_map([CONTROL_EVENT, OFFERED_EVENT, TOLD_EVENT], |r| {
-        Ok((r.get(0)?, r.get(1)?))
-    })?
+    .query_map(
+        [CONTROL_EVENT, OFFERED_EVENT, TOLD_EVENT, checked::TOLD],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?
     .collect::<Result<_, _>>()?)
 }
 
@@ -1137,13 +1139,47 @@ pub async fn pass<D: Discord, M: Model>(bot: &Bot<D, M>, first: bool) -> bool {
     true
 }
 
+/// How many passes that did their work go by between two looks at which checks are in use: every 5
+/// minutes. Not at each pass, since a look reads every sent draft of the checks' kinds.
+const PASSES_PER_LOOK: u32 = 20;
+
+/// Tells the person which checks are not in use, and which are again (`checked::tell_unused`,
+/// kureha#198).
+async fn tell_checks<D: Discord, M: Model>(bot: &Bot<D, M>) {
+    let inner = &bot.inner;
+    let Some(events) = inner.events.clone() else {
+        return;
+    };
+    let Some(channel) = bot.dm_channel().await else {
+        return;
+    };
+    let checks = inner.checks.lock().unwrap().clone();
+    let now = inner.now();
+    match events.with_conn(|c| checked::tell_unused(c, &checks, now)) {
+        Ok(told) => {
+            for (notice, text) in told {
+                enqueue_notice(bot, &events, channel, notice, Outgoing::composed(text), now);
+            }
+        }
+        Err(e) => inner
+            .log
+            .line(&format!("the checks not in use could not be told: {e}")),
+    }
+}
+
 /// Runs the gate for a bot: a pass every 15 seconds while the gate is open. A run's first pass
-/// stays first until one does its work.
+/// stays first until one does its work. After it, and every [`PASSES_PER_LOOK`] passes, the
+/// person is told which checks are not in use.
 pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>) {
     let mut first = true;
+    let mut passes: u32 = 0;
     loop {
         if bot.inner.children.is_open() && pass(&bot, first).await {
             first = false;
+            if passes.is_multiple_of(PASSES_PER_LOOK) {
+                tell_checks(&bot).await;
+            }
+            passes = passes.wrapping_add(1);
         }
         tokio::time::sleep(TICK).await;
     }
