@@ -311,3 +311,168 @@ fn deleted_row_no_longer_reaches_a_prompt() {
     );
     assert_eq!(respond(&path, &tokens, LOCAL, &req).status, 403, "used");
 }
+
+/// A stand-in for Discord that keeps what the bot sent to the person.
+struct StandIn {
+    sent: std::sync::Mutex<Vec<String>>,
+}
+
+impl kureha::bot::Discord for StandIn {
+    async fn send(&self, _: u64, msg: kureha::bot::Outgoing) -> Result<(), String> {
+        self.sent.lock().unwrap().push(msg.text);
+        Ok(())
+    }
+    async fn open_dm(&self, user: u64) -> Result<u64, String> {
+        Ok(1000 + user)
+    }
+    async fn respond(
+        &self,
+        _: &kureha::bot::InteractionRef,
+        _: kureha::bot::Outgoing,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    async fn defer(&self, _: &kureha::bot::InteractionRef) -> Result<(), String> {
+        Ok(())
+    }
+    async fn followup(
+        &self,
+        _: &kureha::bot::InteractionRef,
+        _: kureha::bot::Outgoing,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct NoModel;
+
+impl kureha::bot::Model for NoModel {
+    async fn ask(
+        &self,
+        _: &std::sync::Arc<kureha::bot::Children>,
+        _: String,
+    ) -> Result<String, kureha::bot::ModelError> {
+        Ok("[]".to_string())
+    }
+}
+
+struct Quiet;
+
+impl kureha::bot::Log for Quiet {
+    fn line(&self, _: &str) {}
+}
+
+const LINK_HEAD: &str = "「あなたについて」の確認ページです";
+
+/// The `host:port` and the token of an about-you link.
+fn parts(link: &str) -> (String, String) {
+    let rest = &link[link.find("http://").unwrap() + "http://".len()..];
+    let (addr, token) = rest.split_once("/?t=").unwrap();
+    (addr.to_string(), token.trim().to_string())
+}
+
+/// Sends `word` to a bot that runs the about-you page over `path`; with `start` the start link
+/// is waited for first. Returns everything the bot sent to the person.
+async fn say_page_word(path: &Path, word: &str, start: bool) -> Vec<String> {
+    use kureha::bot::{Bot, Config, Incoming};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    let discord = Arc::new(StandIn {
+        sent: Default::default(),
+    });
+    let config = Config {
+        person: 1,
+        defer_after: Duration::from_secs(30),
+        stop_limit: Duration::from_secs(5),
+    };
+    let bot = Bot::new(config, discord.clone(), NoModel, Arc::new(Quiet));
+    tokio::spawn(about_you::run(bot.clone(), path.to_path_buf()));
+    let wait = |n: usize| {
+        let d = discord.clone();
+        async move {
+            let began = Instant::now();
+            while d.sent.lock().unwrap().len() < n {
+                assert!(began.elapsed() < Duration::from_secs(10), "timed out");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+    let before = usize::from(start);
+    wait(before).await;
+    bot.handle(Incoming::Message {
+        channel: 1001,
+        guild: None,
+        author: 1,
+        text: word.into(),
+    })
+    .await
+    .unwrap();
+    // The read-only page does not run here: the word has a text of its own.
+    wait(before + 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    discord.sent.lock().unwrap().clone()
+}
+
+/// One GET to `addr` with the given Host; the status.
+async fn get_status(addr: &str, token: &str, host: &str) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!("GET /?t={token} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    out.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+#[test]
+fn the_page_word_sends_an_about_you_link_when_a_row_is_held() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    for (n, word) in ["screen", "SCREEN", "画面"].into_iter().enumerate() {
+        // A proposed row, then a confirmed one: each is held.
+        for (kind, path) in [
+            ("proposed", {
+                let path = db(&format!("word-proposed-{n}"));
+                let conn = Connection::open(&path).unwrap();
+                about_you::propose(&conn, "Works Tuesday to Saturday", now()).unwrap();
+                path
+            }),
+            (
+                "confirmed",
+                confirmed_row(&format!("word-confirmed-{n}"), "Works Tuesday").0,
+            ),
+        ] {
+            let all = rt.block_on(say_page_word(&path, word, true));
+            let links: Vec<&String> = all.iter().filter(|t| t.contains(LINK_HEAD)).collect();
+            assert_eq!(
+                links.len(),
+                2,
+                "{word} {kind}: the start link and the word's: {all:?}"
+            );
+            let (start_addr, start_token) = parts(links[0]);
+            let (addr, token) = parts(links[1]);
+            assert_eq!(start_addr, addr);
+            assert_ne!(start_token, token, "a fresh link");
+            // The same checks as today: a foreign Host is refused, the link opens once.
+            assert_eq!(
+                rt.block_on(get_status(&addr, &start_token, "evil.example")),
+                403
+            );
+            assert_eq!(
+                rt.block_on(get_status(&addr, &token, &addr)),
+                200,
+                "{word} {kind}"
+            );
+            assert_eq!(rt.block_on(get_status(&addr, &token, &addr)), 403, "once");
+        }
+
+        // No row held: no about-you link, only the word's own text.
+        let path = db(&format!("word-none-{n}"));
+        let all = rt.block_on(say_page_word(&path, word, false));
+        assert_eq!(all.len(), 1, "{word}: {all:?}");
+        assert!(!all[0].contains(LINK_HEAD), "{all:?}");
+    }
+}
