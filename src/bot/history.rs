@@ -72,42 +72,67 @@ pub fn record_person(
             return message.to_string();
         }
     };
-    let earlier = match events.said_before(id, limits.turns, limits.chars) {
-        Ok(earlier) => earlier,
+    // Taken after the utterance was made, so a handover is never dated before the turn it names
+    // (forget lists a turn's handovers by that order; the utterance's own time is the wall clock).
+    let now = Timestamp::now();
+    let model = handover;
+    // The turns are read and their handovers written in one transaction: a `forget --before`
+    // that runs meanwhile either deleted a turn first (it is not carried) or finds its row.
+    let carried = events.with_conn(|c| hand_over(c, limits, model, now, id));
+    match carried {
+        Ok(earlier) => prompt(&earlier, message),
         Err(e) => {
-            log.line(&format!("could not read the earlier turns: {e}"));
-            Vec::new()
+            log.line(&format!("could not record the turns handed over: {e}"));
+            if let Err(e) = events.with_conn(|c| write_rows(c, model, now, &[id])) {
+                log.line(&format!("could not record the message handed over: {e}"));
+            }
+            message.to_string()
         }
-    };
+    }
+}
+
+/// Reads the turns before `id` for the prompt and writes one `handover` row for each of them and
+/// for `id`, in one transaction; returns the turns.
+fn hand_over(
+    conn: &rusqlite::Connection,
+    limits: Limits,
+    model: Option<&str>,
+    now: Timestamp,
+    id: i64,
+) -> Result<Vec<Utterance>, crate::Error> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let earlier = crate::store::utterances_before(&tx, id, limits.turns, limits.chars)?;
     let mut ids: Vec<i64> = earlier
         .iter()
         .filter(|u| !u.stopped)
         .map(|u| u.id)
         .collect();
     ids.push(id);
-    // Taken after the utterance was made, so a handover is never dated before the turn it names
-    // (forget lists a turn's handovers by that order; the utterance's own time is the wall clock).
-    let now = Timestamp::now();
-    let model = handover;
-    let written = events.with_conn(|c| hand_over(c, model, now, &ids));
-    if let Err(e) = written {
-        log.line(&format!("could not record the turns handed over: {e}"));
-        if let Err(e) = events.with_conn(|c| hand_over(c, model, now, &[id])) {
-            log.line(&format!("could not record the message handed over: {e}"));
-        }
-        return message.to_string();
-    }
-    prompt(&earlier, message)
+    insert_rows(&tx, model, now, &ids)?;
+    tx.commit()?;
+    Ok(earlier)
 }
 
-/// Writes one `handover` row for each of the utterances `ids`, in one transaction.
-fn hand_over(
+/// [`insert_rows`] in a transaction of its own.
+fn write_rows(
     conn: &rusqlite::Connection,
     model: Option<&str>,
     now: Timestamp,
     ids: &[i64],
 ) -> Result<(), crate::Error> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    insert_rows(&tx, model, now, ids)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// One `handover` row for each of the utterances `ids`.
+fn insert_rows(
+    tx: &rusqlite::Connection,
+    model: Option<&str>,
+    now: Timestamp,
+    ids: &[i64],
+) -> Result<(), crate::Error> {
     for id in ids {
         tx.execute(
             "INSERT INTO handover (account, at, provider, model, source_table, source_id)
@@ -115,7 +140,6 @@ fn hand_over(
             rusqlite::params![now.to_string(), super::needs_reply::PROVIDER, model, id],
         )?;
     }
-    tx.commit()?;
     Ok(())
 }
 
