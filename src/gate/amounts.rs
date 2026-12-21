@@ -103,7 +103,15 @@ pub fn found(text: &str) -> Vec<Amount> {
     numbers
         .into_iter()
         .filter_map(|n: Located| {
-            let unit = unit_after(&chars, n.to).or_else(|| unit_before(&chars, n.from))?;
+            // `¥3万` is 3万円, not 3円.
+            let unit = unit_after(&chars, n.to).or_else(|| {
+                let sign = unit_before(&chars, n.from)?;
+                let mult = chars.get(n.to).filter(|c| matches!(c, '万' | '千' | '億'));
+                Some(format!(
+                    "{}{sign}",
+                    mult.map(|c| c.to_string()).unwrap_or_default()
+                ))
+            })?;
             Some(Amount {
                 at: n.at,
                 key: format!("{}{unit}", n.value),
@@ -203,5 +211,6 @@ mod tests {
             Vec::<String>::new()
         );
         assert_eq!(keys("3 yenx"), Vec::<String>::new());
+        assert_eq!(keys("¥3万と¥3"), vec!["3万円", "3円"]);
     }
 }
