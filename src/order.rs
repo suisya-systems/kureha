@@ -26,11 +26,19 @@ pub fn items(view: &View) -> Vec<Item> {
     // Every row's blockers are read first; one that is not stated makes the whole list not known.
     // Then an item listed twice under the same ref is one piece of work, counted once.
     let held: Option<Vec<&[Blocker]>> = view.not_ready.as_ref().and_then(|list| {
+        // Every row is read before any is left out, whatever its place in the list.
+        let read: Option<Vec<(&Option<String>, &[Blocker])>> = list
+            .iter()
+            .map(|item| item.blocked_by.as_deref().map(|b| (&item.r#ref, b)))
+            .collect();
         let mut seen = std::collections::BTreeSet::new();
-        list.iter()
-            .filter(|item| item.r#ref.as_ref().is_none_or(|r| seen.insert(r.clone())))
-            .map(|item| item.blocked_by.as_deref())
-            .collect()
+        Some(
+            read?
+                .into_iter()
+                .filter(|(r, _)| r.as_ref().is_none_or(|r| seen.insert(r.clone())))
+                .map(|(_, b)| b)
+                .collect(),
+        )
     });
     view.entries
         .iter()
