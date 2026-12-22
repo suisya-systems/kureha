@@ -183,8 +183,9 @@ Methods are only writing samples and step drafts. The protections live in the ga
 
 Added after research:
 - Stop-all without AI.
-- The first week is useful without sending: a morning list of awaited replies and stalled items;
-  seed writing samples; seed "about you".
+- The first week is useful without sending: a morning list of awaited replies and stalled items.
+- Seed writing samples and seed "about you". The concept had them in the first week; they are in no
+  phase yet (see "Phases"), so the first week starts without them.
 - Connection lapses (Google OAuth testing tokens expire in 7 days): write a last-read time per
   connection; send a DM with a reconnect button when it is stale.
 - Money caps per day and per month, held by the program.
