@@ -4,12 +4,28 @@ This document is the target kureha is meant to reach. It is NOT a description of
 read the code and README.md for that. A proposal beyond what is built is checked against this
 document first.
 
-Phases: the concept itself names phases only in two places, and this document keeps to them.
-- The delegation ladder (below) is the staged path for every kind of send: every kind starts at
-  "show only" and moves up by track record.
-- The first week is meant to be useful without sending anything (see "Living with it for a year").
+## Phases
 
-The concept does not assign the other parts to phases. Which part comes in which phase is open.
+The concept itself named phases in two places only: the delegation ladder (below), where every kind
+of send starts at "show only" and moves up by track record, and a first week that is useful without
+sending anything (see "What was added for living with it for a year"). The person decided the
+phases below on 2026-12-23 (kureha#227). A phase says when a part comes, not that it is built.
+
+1. **makiba**: watching its pending entries, the DMs, putting an entry off, the morning list,
+   "stop".
+2. **One real mailbox, "show only"**: mail read from a folder on disk, awaited replies, "needs
+   reply" matters, drafts, approvals, the gate with a sender that only records, methods, "about
+   you", the weekly numbers. The first week of use is in this phase. After that week: a calendar
+   read from a file, with the free slots handed to the executor and checked by the gate.
+3. **A real sender**: the key store in the gate, and every send approved by the person. Before it,
+   the gate check for a reply that quotes a mail the original party did not write (kureha#215).
+4. **Delegation**: sending by the step a kind has earned, absence rows, the disclosure line. First
+   the fallback to "show only" of a kind with a check that is not in use (kureha#208), then the
+   sends (kureha#187) and the person's own absence (kureha#189).
+
+In no phase yet: documents as a source, a second account, full-text search for the front agent, the
+narrow port as MCP tools, irreversible acts, seed writing samples and seed "about you", the audit
+of methods, the reconnect button, undo and "forget" on the screen.
 
 ## Headline
 
@@ -167,8 +183,9 @@ Methods are only writing samples and step drafts. The protections live in the ga
 
 Added after research:
 - Stop-all without AI.
-- The first week is useful without sending: a morning list of awaited replies and stalled items;
-  seed writing samples; seed "about you".
+- The first week is useful without sending: a morning list of awaited replies and stalled items.
+- Seed writing samples and seed "about you". The concept had them in the first week; they are in no
+  phase yet (see "Phases"), so the first week starts without them.
 - Connection lapses (Google OAuth testing tokens expire in 7 days): write a last-read time per
   connection; send a DM with a reconnect button when it is stale.
 - Money caps per day and per month, held by the program.
@@ -192,13 +209,28 @@ Added after research:
 - 2026-12-10: Conversation entry is Discord through a small own bot, the person's DM only;
   revocable approvals by Discord buttons. Not Hermes, not the Claude Code Discord plugin.
 - 2026-12-10: "Delegated" sends carry an AI-drafted disclosure; human-edited approved ones do not.
+- 2026-12-23 (kureha#227): The phases at the top of this document.
+- 2026-12-23 (kureha#227): The first use is makiba and one real mailbox. A program of the person's
+  choice copies the mailbox into a folder, fetching only, and kureha reads the folder; in phase 2
+  kureha holds no mail credential.
+- 2026-12-23 (kureha#227): In phase 2 every kind acts at "show only", whatever step its track record
+  has earned, and nothing is sent to a real recipient.
+- 2026-12-23 (kureha#227): In the weekly numbers, "missed" is a thread the person answered themself
+  that kureha had not named as needing a reply before that answer, and an "unused day" is a day on
+  which the person neither pressed a button, nor wrote a DM, nor opened a page.
 
 ## Open
 
+Still to be decided by the person before the first week of phase 2 starts:
+- Which mailbox, and which program copies it into the folder.
+- When kureha may read real mail; its text then goes to the model provider. Until the person says
+  so, only made-up mail is read.
+- The amounts of the money caps, and the price of a model call they are counted with.
+
+Later:
 - Merge "delayed send" and "delegated" into one step? (One proposal: delegated = send with an undo
-  window.)
+  window.) To be decided with kureha#187, in phase 4.
 - The unit: "task" or "promise"?
-- The first use: a candidate is what is done now for makiba (watching, explaining state).
 - A separate path for urgent items: add it after "missed" shows up.
 - Where the executors run, how the screen authenticates, and the daily observation volume.
-- Which phase each part belongs to (see the top of this document).
+- The phase of each part listed as "in no phase yet" (see "Phases").
