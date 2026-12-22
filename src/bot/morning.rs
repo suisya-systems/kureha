@@ -176,6 +176,31 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 Vec::new()
             }
         };
+        // kureha#228: the mail not judged yet, when that is for want of a model call.
+        let unjudged = if settings.mail_dir.is_some() && !self.inner.mail_calls_left() {
+            let addrs = self.inner.awaited.lock().unwrap().self_addrs.clone();
+            let ev = events.clone();
+            let n = tokio::task::spawn_blocking(move || {
+                ev.with_conn(|conn| needs_reply::unjudged(conn, 1, &addrs, now))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()));
+            n.unwrap_or_else(|e| {
+                self.log_morning("count the mail not judged yet", &e);
+                0
+            })
+        } else {
+            0
+        };
+        let part = AwaitedPart {
+            list: &list,
+            days,
+            zone,
+            replies: &replies,
+            unread: &unread,
+            unjudged,
+        };
         let src = source.clone();
         let read = tokio::task::spawn_blocking(move || src.read())
             .await
@@ -185,7 +210,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let view = match read {
             Ok(view) => Some(view),
             // The mail sections are still listed (alone); with neither, the slot stays open.
-            Err(e) if !list.is_empty() || !replies.is_empty() || !unread.is_empty() => {
+            Err(e) if !part.is_empty() => {
                 self.log_morning("read makiba", &e.to_string());
                 None
             }
@@ -216,13 +241,6 @@ impl<D: Discord, M: Model> Bot<D, M> {
             );
             marks = super::stalled::marks(view, &counts);
         }
-        let part = AwaitedPart {
-            list: &list,
-            days,
-            zone,
-            replies: &replies,
-            unread: &unread,
-        };
         let listed = morning_message(view.as_ref(), &left_out, &marks, &part);
         // The DM is opened before anything is written: when it cannot be, the slot stays open.
         if listed.is_some() && self.dm_channel().await.is_none() {
@@ -239,6 +257,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             awaited: list.len(),
             replies: replies.len(),
             unread: unread.len(),
+            unjudged,
         };
         let queued = tokio::task::spawn_blocking(move || {
             ev.queue_morning_with_awaited(&s, now, cap, &ids, mail, Some(forgets), &body)

@@ -665,13 +665,19 @@ impl<D: Discord, M: Model> Bot<D, M> {
             if pass.asked >= PER_PASS {
                 break;
             }
+            // kureha#228: the call is taken before anything is handed over (one not used is given
+            // back). With none left for mail today the matters wait for the next day; nothing is
+            // handed over or written as failed.
+            let Some(call) = self.inner.take_mail_call() else {
+                break;
+            };
             let now = self.inner.now();
             let mut asked = false;
             let inner = self.inner.clone();
             let mut rows = Vec::new();
             let result = write_handing(&events, ACCOUNT, m, provider, now, &mut rows, |prompt| {
                 asked = true;
-                async move { inner.ask_model("draft", prompt, Some(LIMIT)).await }
+                async move { inner.ask_about_mail("draft", call, prompt, LIMIT).await }
             })
             .await;
             pass.asked += usize::from(asked);

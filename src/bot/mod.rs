@@ -191,7 +191,7 @@ struct Inner<D, M> {
     /// Where the notice sends, failures and stops are written down, when kureha keeps a log.
     events: Option<Arc<EventLog>>,
     /// The day's cap of model calls and how many were taken today.
-    cap: Mutex<cap::DailyCap>,
+    cap: Arc<Mutex<cap::DailyCap>>,
     /// Held by a stop and by a resume while they write the gate (a stop also while it kills,
     /// cancels and takes its notes), never across a Discord call, so that one never writes the
     /// gate between the other's writes.
@@ -242,8 +242,37 @@ impl<D, M> Inner<D, M> {
 }
 
 impl<D: Discord, M: Model> Inner<D, M> {
-    /// Every model call goes through here: past the day's cap no child is started, and each
-    /// call is written to the event log with its duration. `what` says what it is for.
+    /// Whether a call about mail can start now: neither mail's share of the day's calls nor the
+    /// day's cap is used up (kureha#228).
+    fn mail_calls_left(&self) -> bool {
+        self.cap.lock().unwrap().mail_left(cap::today())
+    }
+
+    /// Takes a call about mail before the mail is handed over; `None` when none is left for mail
+    /// today (kureha#228).
+    fn take_mail_call(&self) -> Option<cap::MailCall> {
+        cap::MailCall::take(&self.cap)
+    }
+
+    /// A model call about mail, with the call taken for it by [`Inner::take_mail_call`]; else as
+    /// [`Inner::ask_model`].
+    async fn ask_about_mail(
+        &self,
+        what: &'static str,
+        call: cap::MailCall,
+        prompt: String,
+        deadline: Duration,
+    ) -> Result<String, ModelError> {
+        if !self.children.is_open() {
+            return Err(ModelError::GateClosed);
+        }
+        call.start(self.events.as_deref(), jiff::Timestamp::now())?;
+        self.run_call(what, prompt, Some(deadline)).await
+    }
+
+    /// Every model call goes through here, or [`Inner::ask_about_mail`] when it is about mail:
+    /// past the day's cap no child is started, and each call is written to the event log with
+    /// its duration. `what` says what it is for.
     async fn ask_model(
         &self,
         what: &'static str,
@@ -278,6 +307,16 @@ impl<D: Discord, M: Model> Inner<D, M> {
         {
             return Err(ModelError::Failed(format!("could not count the call: {e}")));
         }
+        self.run_call(what, prompt, deadline).await
+    }
+
+    /// Runs a call already taken from the day's cap and written down.
+    async fn run_call(
+        &self,
+        what: &'static str,
+        prompt: String,
+        deadline: Option<Duration>,
+    ) -> Result<String, ModelError> {
         let mut record = cap::CallRecord::start(self.events.clone(), what);
         let result = match deadline {
             Some(d) => self.model.ask_within(&self.children, prompt, d).await,
@@ -298,6 +337,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
     /// Sets the day's cap of model calls (default [`cap::DEFAULT_DAILY_CAP`]).
     pub fn set_daily_cap(&self, cap: u32) {
         self.inner.cap.lock().unwrap().set_limit(cap);
+    }
+
+    /// Sets how many of the day's calls judging mail and writing drafts may take together;
+    /// `None` is the default ([`cap::DEFAULT_MAIL_SHARE`], at most three fifths of the day's cap).
+    pub fn set_mail_share(&self, share: Option<u32>) {
+        self.inner.cap.lock().unwrap().set_mail_share(share);
     }
 
     /// Sets how many earlier turns, and how many characters of them at most, a DM's prompt
@@ -343,6 +388,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let mut daily = cap::DailyCap::new(cap::DEFAULT_DAILY_CAP);
         if let Some(events) = &events {
             daily.seed(cap::today(), cap::calls_today(events));
+            daily.seed_mail(cap::mail_calls_today(events));
         }
         let children = Arc::new(Children::new());
         // The gate a stop closed stays closed across a restart, until the person's resume word.
@@ -383,7 +429,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 work: Mutex::new(Vec::new()),
                 dm: Mutex::new(None),
                 events,
-                cap: Mutex::new(daily),
+                cap: Arc::new(Mutex::new(daily)),
                 gate_op: tokio::sync::Mutex::new(()),
                 dropped: Mutex::new(store::Dropped::default()),
                 health,

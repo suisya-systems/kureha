@@ -8,7 +8,9 @@
 //!    with a kept body, not forgotten, dated within [`RECENT_DAYS`], with no open `needs_reply`
 //!    matter and whose newest row was not judged before. At most [`PER_PASS`] a pass; threads
 //!    never tried come first (newest first), then those whose last try failed (oldest failure
-//!    first). A pass ends at its first failed call.
+//!    first). A pass ends at its first failed call. With no model call left for mail today
+//!    (kureha#228) nothing is asked, handed or written as failed: the threads wait for the next
+//!    day, and the morning list says how many ([`unjudged`]).
 //! 3. For each, the newest [`MESSAGES`] messages with a kept body are handed to the model: per
 //!    message only its place, whether the person wrote it, its date and its text as
 //!    [`mail_text::read`] decodes it (kureha#144: text parts only, a marker in place of an
@@ -305,8 +307,33 @@ fn row_ref(id: i64) -> String {
     format!("mail-row@{id}")
 }
 
-/// The threads to ask about now, in the order they are asked.
+/// The threads to ask about in one pass: the first [`PER_PASS`] of [`waiting`].
 fn candidates(
+    conn: &Connection,
+    account: i64,
+    self_addrs: &[String],
+    now: Timestamp,
+) -> Result<Vec<Candidate>, Error> {
+    let mut picked = waiting(conn, account, self_addrs, now)?;
+    picked.truncate(PER_PASS);
+    Ok(picked)
+}
+
+/// How many threads of `account` wait to be judged. With no address of the person's own none is.
+pub fn unjudged(
+    conn: &Connection,
+    account: i64,
+    self_addrs: &[String],
+    now: Timestamp,
+) -> Result<usize, Error> {
+    if self_addrs.is_empty() {
+        return Ok(0);
+    }
+    Ok(waiting(conn, account, self_addrs, now)?.len())
+}
+
+/// Every thread not judged yet, in the order they are asked about.
+fn waiting(
     conn: &Connection,
     account: i64,
     self_addrs: &[String],
@@ -343,7 +370,6 @@ fn candidates(
     Ok(fresh
         .into_iter()
         .chain(retried.into_iter().map(|(_, m)| m))
-        .take(PER_PASS)
         .map(|m| Candidate {
             thread: m.thread,
             newest: m.id,
@@ -551,6 +577,24 @@ where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = Result<String, ModelError>>,
 {
+    judge_with(log, settings, now, || Some(()), |(), prompt| ask(prompt)).await
+}
+
+/// [`judge_new_mail`], where `take` takes the call about mail (kureha#228) before a thread is
+/// handed over, and `ask` starts it; a call taken and not started is dropped. When `take` gives
+/// none, nothing is handed over and no failure is written; the pass then only sets aside the mail
+/// that cannot be decoded, which needs no call.
+async fn judge_with<C, F, Fut>(
+    log: &EventLog,
+    settings: &Settings,
+    now: Timestamp,
+    take: impl Fn() -> Option<C>,
+    mut ask: F,
+) -> Result<Report, Error>
+where
+    F: FnMut(C, String) -> Fut,
+    Fut: Future<Output = Result<String, ModelError>>,
+{
     let mut report = Report {
         closed: log.with_conn(|c| close_answered(c, ACCOUNT, &settings.self_addrs, now))?,
         ..Report::default()
@@ -558,17 +602,25 @@ where
     if settings.self_addrs.is_empty() {
         return Ok(report);
     }
-    let picked = log.with_conn(|c| candidates(c, ACCOUNT, &settings.self_addrs, now))?;
+    let pick = if take().is_some() {
+        candidates
+    } else {
+        waiting
+    };
+    let picked = log.with_conn(|c| pick(c, ACCOUNT, &settings.self_addrs, now))?;
     for c in picked {
         if log.with_conn(|conn| set_aside_undecodable(conn, &c, now))? {
             continue;
         }
+        let Some(call) = take() else {
+            continue;
+        };
         let Some(handed) = log.with_conn(|conn| hand_over(conn, ACCOUNT, settings, &c, now))?
         else {
             continue;
         };
         report.asked += 1;
-        let answer = match ask(handed.prompt).await {
+        let answer = match ask(call, handed.prompt).await {
             Ok(answer) => answer,
             Err(e) => {
                 let why = match e {
@@ -843,9 +895,14 @@ impl<D: Discord, M: Model> Bot<D, M> {
             model: self.inner.handover_model.lock().unwrap().clone(),
         };
         let inner = self.inner.clone();
-        let result = judge_new_mail(events, &settings, self.inner.now(), |prompt| {
+        let take = || self.inner.take_mail_call();
+        let result = judge_with(events, &settings, self.inner.now(), take, |call, prompt| {
             let inner = inner.clone();
-            async move { inner.ask_model("needs_reply", prompt, Some(LIMIT)).await }
+            async move {
+                inner
+                    .ask_about_mail("needs_reply", call, prompt, LIMIT)
+                    .await
+            }
         })
         .await;
         if let Err(e) = result {
@@ -927,6 +984,66 @@ mod tests {
             "z",
         );
         assert!(open_matters(&c, 1).unwrap().is_empty());
+    }
+
+    /// kureha#228: other calls use the day's cap up while a pass runs. No thread is handed over
+    /// for a call that cannot start, and the mail that cannot be decoded is still set aside.
+    #[tokio::test]
+    async fn no_thread_is_handed_over_without_a_call_taken_for_it() {
+        use crate::bot::cap::{DailyCap, MailCall, today};
+        use std::sync::Mutex;
+
+        let c = record("no-call");
+        let put_mail = |n: u32, charset: &str| {
+            put(
+                &c,
+                &format!("m{n}"),
+                "v",
+                serde_json::json!({"thread": format!("t{n}"), "from": "bob@example.com",
+                                   "date": format!("2026-12-19T0{n}:00:00Z")}),
+                &format!("Content-Type: text/plain; charset={charset}\n\nhello"),
+            )
+        };
+        let unreadable = put_mail(1, "x-unknown-charset");
+        put_mail(2, "utf-8");
+        let newest = put_mail(3, "utf-8");
+        let log = EventLog::open(std::path::Path::new(c.path().unwrap())).unwrap();
+        let settings = Settings {
+            self_addrs: vec!["me@example.com".to_string()],
+            model: None,
+        };
+        let cap = Arc::new(Mutex::new(DailyCap::new(10)));
+        let report = judge_with(
+            &log,
+            &settings,
+            "2026-12-20T00:00:00Z".parse().unwrap(),
+            || MailCall::take(&cap),
+            |call, _| {
+                call.start(None, Timestamp::now()).unwrap();
+                // The person's own calls take the rest of the day's cap meanwhile.
+                while cap.lock().unwrap().take(today()) {}
+                std::future::ready(Ok(r#"{"needs_reply": false}"#.to_string()))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.asked, 1);
+        let ids = |sql: &str| -> Vec<String> {
+            let mut s = c.prepare(sql).unwrap();
+            s.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            ids("SELECT CAST(source_id AS TEXT) FROM handover"),
+            [newest.to_string()]
+        );
+        assert_eq!(
+            ids("SELECT \"ref\" FROM event WHERE kind = 'needs_reply_judged' ORDER BY id"),
+            [row_ref(newest), row_ref(unreadable)]
+        );
+        assert!(ids("SELECT \"ref\" FROM event WHERE kind = 'needs_reply_failed'").is_empty());
     }
 
     #[test]

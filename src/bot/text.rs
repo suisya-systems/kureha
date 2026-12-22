@@ -93,6 +93,10 @@ const TABLE: &[Entry] = &[
         "メールフォルダをまた読めるようになりました。",
     ),
     e(
+        "mail_unjudged",
+        "まだ判断できていないメールのスレッド {n}件：メールに使うモデル呼び出しの今日の分を使い切ったため、返信が必要か確認していません。明日の0時（この端末のローカル時刻）を過ぎると、順に確認します。",
+    ),
+    e(
         "pending_head",
         "makiba に新しい保留が{new}件あります。現在の保留を、決めると進められる作業の多さの順に並べました：",
     ),
@@ -333,6 +337,11 @@ pub enum Text {
     },
     /// Sent once when the mail folder that was reported unreadable reads again.
     MailRecovered,
+    /// The line of the morning list saying how many threads are not judged because no model call
+    /// is left for mail today (kureha#228).
+    MailUnjudged {
+        n: usize,
+    },
     PendingHead {
         new: usize,
     },
@@ -431,6 +440,7 @@ impl Text {
             Text::SourceRecovered { .. } => "source_recovered",
             Text::MailUnreadable { .. } => "mail_unreadable",
             Text::MailRecovered => "mail_recovered",
+            Text::MailUnjudged { .. } => "mail_unjudged",
             Text::PendingHead { .. } => "pending_head",
             Text::PendingHeadUnordered { .. } => "pending_head_unordered",
             Text::PendingHeadCounted { .. } => "pending_head_counted",
@@ -509,7 +519,9 @@ impl Text {
             Text::MorningHead { total } | Text::MorningHeadUnordered { total } => {
                 vec![("total", total.to_string())]
             }
-            Text::PendingMore { n } | Text::StopDropUnsaved { n } => vec![("n", n.to_string())],
+            Text::PendingMore { n } | Text::StopDropUnsaved { n } | Text::MailUnjudged { n } => {
+                vec![("n", n.to_string())]
+            }
             Text::CapReached { cap } => vec![("cap", cap.to_string())],
             Text::SourceUnreadable { minutes, error } | Text::MailUnreadable { minutes, error } => {
                 vec![("minutes", minutes.to_string()), ("error", error.clone())]

@@ -121,6 +121,19 @@ pub fn daily_cap() -> Result<u32, Error> {
     }
 }
 
+/// The most of the day's model calls that judging mail and writing drafts take together, from
+/// `KUREHA_MAIL_DAILY_CAP` (a whole number); unset, the default of `cap.rs`.
+pub fn mail_daily_cap() -> Result<Option<u32>, Error> {
+    var("KUREHA_MAIL_DAILY_CAP")
+        .map(|raw| {
+            raw.to_string_lossy()
+                .trim()
+                .parse()
+                .map_err(|_| Error::Config("KUREHA_MAIL_DAILY_CAP is not a whole number".into()))
+        })
+        .transpose()
+}
+
 /// How long makiba may stay unreadable before the person is told, from
 /// `KUREHA_UNREADABLE_MINUTES` (a whole number of minutes, at least 1; default 10).
 pub fn unreadable_limit() -> Result<std::time::Duration, Error> {
