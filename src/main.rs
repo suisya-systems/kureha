@@ -36,6 +36,8 @@
 //! unset, the system's), `KUREHA_MAIL_DIR` (the Maildir folder the mail connector reads on a timer and at each morning-list time;
 //! several, such as the inbox and the sent mail, as full paths separated by commas),
 //! `KUREHA_MAIL_MINUTES` (minutes between reads of it, default 5),
+//! `KUREHA_MAIL_WINDOW_DAYS` (default 30: mail whose `Date` is older is not stored when first read,
+//! and a thread whose newest message is older is not listed as awaited),
 //! `KUREHA_STALE_MINUTES` (how long a connector may go unread before the person is told, default 60),
 //! `KUREHA_MAIL_SELF` (the person's own addresses, separated by commas; with none, no reply is
 //! awaited and no thread is judged as needing a reply), `KUREHA_AWAITED_DAYS` (default 3: days without an answer before a thread is listed
@@ -339,6 +341,7 @@ fn run_bot() -> Result<(), Error> {
     let non_urgent_cap = bot::config::non_urgent_cap()?;
     let awaited = bot::awaited::Settings::from_env()?;
     let mail_interval = bot::config::mail_interval()?;
+    let mail_window = bot::config::mail_window()?;
     let stale_limit = bot::config::stale_limit()?;
     let db = db_path()?;
     if let Some(dir) = db.parent() {
@@ -382,6 +385,7 @@ fn run_bot() -> Result<(), Error> {
         bot.set_non_urgent_cap(non_urgent_cap);
         bot.set_awaited(awaited);
         bot.set_mail_interval(mail_interval);
+        bot.set_mail_window(mail_window);
         bot.set_stale_limit(stale_limit);
         bot.set_handover_model(
             std::env::var("KUREHA_MODEL_NAME")

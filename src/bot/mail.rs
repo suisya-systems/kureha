@@ -25,11 +25,15 @@
 //! out when the message gives none or its charset is not UTF-8, US-ASCII or ISO-8859-1). A key the
 //! message does not give is left out. A row stored before this, with `detail` `{}` or without
 //! `subject`, is filled when its message is read again; nothing else of the row changes.
+//!
+//! A message whose `date` is older than the window (kureha#232, [`DEFAULT_WINDOW_DAYS`] unless
+//! set otherwise) is not stored when it is first read; one without a readable date is stored. A
+//! message the record holds is left as it is, whatever its age.
 
 use crate::Error;
 use crate::bot::connector;
 use crate::store;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -44,13 +48,23 @@ pub const SETTING: &str = "KUREHA_MAIL_DIR";
 pub const SOURCE: &str = "mail";
 /// The connector's name in `connector_read`.
 pub const CONNECTOR: &str = "mail";
+/// The setting for the window in days (kureha#232).
+pub const WINDOW_SETTING: &str = "KUREHA_MAIL_WINDOW_DAYS";
+/// The window unless the setting says otherwise.
+pub const DEFAULT_WINDOW_DAYS: i64 = 30;
+
+/// Whether a message written at `date` is older than a window of `days` days at `now`.
+pub fn older_than_window(date: Timestamp, now: Timestamp, days: i64) -> bool {
+    let window = SignedDuration::from_secs(days.saturating_mul(86_400));
+    now.checked_sub(window).is_ok_and(|since| date < since)
+}
 
 /// What one read did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Report {
     /// Rows written: messages or versions not in the record before.
     pub new: usize,
-    /// Messages seen that needed no row (already read, or forgotten).
+    /// Messages seen that needed no row (already read, forgotten, or older than the window).
     pub skipped: usize,
     /// Rows that had no `detail` and were given it from their message's headers.
     pub filled: usize,
@@ -257,6 +271,15 @@ pub fn detail_of(bytes: &[u8]) -> serde_json::Value {
     serde_json::Value::Object(out)
 }
 
+fn detail_date(detail: &str) -> Option<Timestamp> {
+    serde_json::from_str::<serde_json::Value>(detail)
+        .ok()?
+        .get("date")?
+        .as_str()?
+        .parse()
+        .ok()
+}
+
 fn detail_subject(detail: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(detail)
         .ok()?
@@ -372,12 +395,24 @@ pub fn folder_of(name: &str) -> Option<&str> {
 
 /// Reads each folder of `dirs`, in order, into the record. A folder that cannot be read writes
 /// nothing and leaves its own "last read at" where it was; the others are still read, and theirs
-/// becomes `now`. An error of the record itself is returned, and then nothing was written.
+/// becomes `now`. An error of the record itself is returned, and then nothing was written. The
+/// window is [`DEFAULT_WINDOW_DAYS`].
 pub fn read_all(
     conn: &Connection,
     account: i64,
     dirs: &[PathBuf],
     now: Timestamp,
+) -> Result<Vec<FolderRead>, Error> {
+    read_all_within(conn, account, dirs, now, DEFAULT_WINDOW_DAYS)
+}
+
+/// [`read_all`] with a window of `window` days.
+pub fn read_all_within(
+    conn: &Connection,
+    account: i64,
+    dirs: &[PathBuf],
+    now: Timestamp,
+    window: i64,
 ) -> Result<Vec<FolderRead>, Error> {
     let listing = (dirs.len() > 1).then(|| Listing::new(dirs));
     let mut tx = conn.unchecked_transaction()?;
@@ -389,7 +424,7 @@ pub fn read_all(
         };
         // What a failed folder wrote before its failure is rolled back when `part` is dropped.
         let part = tx.savepoint()?;
-        let result = match read_folder(&part, account, dir, dirs, listing.as_ref(), now) {
+        let result = match read_folder(&part, account, dir, dirs, listing.as_ref(), now, window) {
             Ok(report) => {
                 connector::record_read(&part, account, &name, None, now)?;
                 mark_first_read(&part, now)?;
@@ -642,6 +677,7 @@ fn read_folder(
     dirs: &[PathBuf],
     listing: Option<&Listing>,
     now: Timestamp,
+    window: i64,
 ) -> Result<Report, Error> {
     let several = listing.map(|l| (dir.display().to_string(), l));
     let folder = several.as_ref().map(|(folder, _)| folder.clone());
@@ -699,7 +735,10 @@ fn read_folder(
             report.skipped += 1;
             continue;
         };
-        let written = if forgotten {
+        // Older than the window when first read: not stored (kureha#232).
+        let too_old = !known.refs.contains_key(&source_ref)
+            && detail_date(&detail).is_some_and(|d| older_than_window(d, now, window));
+        let written = if forgotten || too_old {
             0
         } else {
             tx.execute(

@@ -8,7 +8,8 @@
 //!
 //! Settings: `KUREHA_MAIL_SELF` (the person's addresses, separated by commas; with none, nothing
 //! is awaited, since the program does not guess who the person is) and `KUREHA_AWAITED_DAYS`
-//! (default 3).
+//! (default 3). A thread whose newest message is older than the window
+//! (`KUREHA_MAIL_WINDOW_DAYS`, see `mail.rs`) is not listed.
 
 use super::{Bot, Discord, Model, connector, mail};
 use crate::Error;
@@ -132,13 +133,33 @@ pub(super) fn plain_subject(subject: &str) -> Option<String> {
 }
 
 /// The threads of `account`'s mail that `self_addrs` wrote last and that nobody answered for
-/// `days` days at `now`, longest waiting first.
+/// `days` days at `now`, longest waiting first; a thread older than
+/// [`mail::DEFAULT_WINDOW_DAYS`] is left out.
 pub fn awaited(
     conn: &Connection,
     account: i64,
     now: Timestamp,
     days: i64,
     self_addrs: &[String],
+) -> Result<Vec<Awaited>, Error> {
+    awaited_within(
+        conn,
+        account,
+        now,
+        days,
+        self_addrs,
+        mail::DEFAULT_WINDOW_DAYS,
+    )
+}
+
+/// [`awaited`] with a window of `window` days.
+pub fn awaited_within(
+    conn: &Connection,
+    account: i64,
+    now: Timestamp,
+    days: i64,
+    self_addrs: &[String],
+    window: i64,
 ) -> Result<Vec<Awaited>, Error> {
     // The latest version of each message; the body is not selected.
     let mut stmt = conn.prepare(
@@ -187,7 +208,7 @@ pub fn awaited(
     }
     let mut out: Vec<Awaited> = threads
         .into_iter()
-        .filter(|(_, t)| t.mine)
+        .filter(|(_, t)| t.mine && !mail::older_than_window(t.last, now, window))
         .filter_map(|(thread, t)| {
             let waited = now.duration_since(t.last).as_hours() / 24;
             (waited >= days).then_some(Awaited {
@@ -306,6 +327,15 @@ pub(super) struct MailRead {
     timer_last: Option<tokio::time::Instant>,
     /// How long a connector may go unread before the person is told (kureha#125).
     stale_limit: Duration,
+    /// The window in days (kureha#232).
+    window: i64,
+}
+
+impl MailRead {
+    /// The window in days.
+    pub(super) fn window(&self) -> i64 {
+        self.window
+    }
 }
 
 impl Default for MailRead {
@@ -314,6 +344,7 @@ impl Default for MailRead {
             every: DEFAULT_INTERVAL,
             timer_last: None,
             stale_limit: connector::DEFAULT_LIMIT,
+            window: mail::DEFAULT_WINDOW_DAYS,
         }
     }
 }
@@ -363,6 +394,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
     /// Sets where the mail is read from and who the person is, for the morning list.
     pub fn set_awaited(&self, settings: Settings) {
         *self.inner.awaited.lock().unwrap() = settings;
+    }
+
+    /// Sets the window in days: older mail is neither stored nor listed as awaited (default
+    /// [`mail::DEFAULT_WINDOW_DAYS`]).
+    pub fn set_mail_window(&self, days: i64) {
+        self.inner.mail_read.lock().unwrap().window = days;
     }
 
     /// Sets how often the mail folder is read by [`Bot::mail_loop`] (default 5 minutes).
@@ -430,9 +467,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let Some(setting) = self.inner.awaited.lock().unwrap().mail_dir.clone() else {
             return;
         };
+        let window = self.inner.mail_read.lock().unwrap().window;
         let ev = events.clone();
         let result = tokio::task::spawn_blocking(move || {
-            ev.with_conn(|conn| mail::read_all(conn, 1, &mail::folders(&setting), now))
+            ev.with_conn(|conn| {
+                mail::read_all_within(conn, 1, &mail::folders(&setting), now, window)
+            })
         })
         .await;
         match result {

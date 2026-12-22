@@ -182,6 +182,20 @@ pub fn mail_interval() -> Result<std::time::Duration, Error> {
     }
 }
 
+/// The mail window in days, from `KUREHA_MAIL_WINDOW_DAYS` (a whole number of days, at least 1;
+/// default 30).
+pub fn mail_window() -> Result<i64, Error> {
+    match var("KUREHA_MAIL_WINDOW_DAYS") {
+        None => Ok(super::mail::DEFAULT_WINDOW_DAYS),
+        Some(raw) => match raw.to_string_lossy().trim().parse::<i64>() {
+            Ok(d) if d >= 1 => Ok(d),
+            _ => Err(Error::Config(
+                "KUREHA_MAIL_WINDOW_DAYS is not a whole number of days, at least 1".into(),
+            )),
+        },
+    }
+}
+
 /// The person's time zone, in which a put-off to "tomorrow 9:00" is read, from
 /// `KUREHA_TIME_ZONE` (an IANA name such as `Asia/Tokyo`); unset, the system's.
 pub fn time_zone() -> Result<jiff::tz::TimeZone, Error> {
