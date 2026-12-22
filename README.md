@@ -195,8 +195,9 @@ records a send and delivers it to nobody. Two parties do receive text of your ma
   characters), its date and whether you wrote it.
 - To write a draft: the text of the mail to answer and of the other messages of its thread, whole,
   with the time kureha read each one. A way of writing you approved on the page goes along.
-- To propose a new way of writing, after you edited several drafts: up to 10 drafts as you
-  approved them, with how much you edited each, and the way of writing in use.
+- To propose a new way of writing, after you edited several drafts: up to 10 of them, each both
+  as kureha wrote it and as you approved it, with how much you changed and what became of its
+  send, and the way of writing in use.
 
 No header is handed, so no subject or address unless the text itself quotes it. Attachments are
 not handed. Outside mail, the provider also gets your DMs to kureha with the recent turns before
@@ -241,9 +242,17 @@ kureha forget --source mail --ref '<the mail file name, without the ":" and what
 kureha forget --before 2026-01-31T00:00:00Z
 ```
 
-The first deletes a mail and what was made from it, and keeps it from being read in again. The
-second deletes your DM conversation said before that time. Neither reaches the daily copies, DMs
-already in Discord, or what the model provider received; the answer lists what was handed over.
+The first deletes a mail, its drafts and approvals, and keeps it from being read in again. A draft
+of another mail that was written from it, or in a way of writing learned from it, is deleted only
+while you have not approved it: an approved one stays. So does one older than kureha's record of
+what a draft was written from. The answer counts what stayed.
+
+If two of your mail folders hold different mails under one file name, kureha stores the second one
+under that name with a suffix. No command shows it, so the bare name deletes the first one.
+
+The second command deletes your DM conversation said before that time. Neither command reaches the
+daily copies, DMs already in Discord, or what the model provider received; the answer lists what
+was handed over.
 
 ## The week's numbers and other commands
 
