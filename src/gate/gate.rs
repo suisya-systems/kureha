@@ -598,6 +598,39 @@ pub fn cancel(conn: &Connection, number: i64, now: Timestamp) -> Result<Cancelle
     })
 }
 
+/// Cancels every waiting send of the drafts of matter `matter`, recorded as the person's own cancel
+/// ([`cancel`]): the person dismissed the mail (kureha#229), and this runs in that transaction.
+/// Returns the numbers cancelled, and those already handed over (`sent` or `unknown`), which stay
+/// as they are.
+pub(super) fn cancel_matter(
+    tx: &Transaction,
+    matter: i64,
+    now: Timestamp,
+) -> Result<(Vec<i64>, Vec<i64>), Error> {
+    let rows: Vec<(i64, bool)> = tx
+        .prepare(
+            "SELECT s.number, s.state = 'waiting' FROM send s
+             JOIN approval a ON a.id = s.approval_id AND a.account = s.account
+             JOIN draft d ON d.id = a.draft_id AND d.account = a.account
+             WHERE s.account = ?1 AND d.matter_id = ?2
+               AND s.state IN ('waiting', 'sent', 'unknown')
+             ORDER BY s.number",
+        )?
+        .query_map(params![ACCOUNT, matter], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let (waiting, left): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(_, waiting)| *waiting);
+    for (number, _) in &waiting {
+        tx.execute(
+            "UPDATE send SET state = 'cancelled', done_at = ?2, result = 'person'
+             WHERE number = ?1 AND state = 'waiting'",
+            params![number, now.to_string()],
+        )?;
+        store::append(tx, now, CANCELLED_EVENT, &send_ref(*number), "by=person")?;
+    }
+    let ids = |rows: Vec<(i64, bool)>| rows.into_iter().map(|(n, _)| n).collect();
+    Ok((ids(waiting), ids(left)))
+}
+
 /// Cancels every waiting send; returns how many. `EventLog::gate_closed` calls it in the
 /// transaction that writes the gate closed, so that no send waits behind a closed gate.
 pub fn cancel_waiting(conn: &Connection, now: Timestamp) -> Result<usize, Error> {

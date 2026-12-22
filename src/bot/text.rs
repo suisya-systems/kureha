@@ -146,6 +146,31 @@ const TABLE: &[Entry] = &[
         "later_failed",
         "後回しを記録できませんでした。詳細は kureha のログにあります。",
     ),
+    e("no_reply_label", "返信不要にする"),
+    e(
+        "no_reply_done",
+        "返信不要にしました。このメールを一覧から外し、下書きももう出しません。同じやり取りに新しいメールが来たら、改めて判断します。",
+    ),
+    e(
+        "no_reply_cancelled",
+        "送信 {sends} を取り消しました。記録も送信もしていません。",
+    ),
+    e(
+        "no_reply_send_left",
+        "送信 {sends} はもう取り消せません（今の kureha は記録するだけで、実際には誰にも送っていません）。",
+    ),
+    e(
+        "no_reply_already",
+        "このメールは、もう返信不要にしてあります。",
+    ),
+    e(
+        "no_reply_gone",
+        "このメールは、もう返信待ちの一覧にありません。",
+    ),
+    e(
+        "no_reply_failed",
+        "記録に書けなかったため、返信不要にしていません。詳細は kureha のログにあります。",
+    ),
     e("returned_head", "後回しにした保留の時間になりました："),
     e(
         "page_link",
@@ -352,6 +377,24 @@ pub enum Text {
     LaterGone,
     /// The answer when the put-off could not be written down; the reason goes to the log.
     LaterFailed,
+    /// The label of the button that takes a mail off the needs-reply list (kureha#229).
+    NoReplyLabel,
+    /// The answer to its press.
+    NoReplyDone,
+    /// A further line of that answer: the sends it cancelled.
+    NoReplyCancelled {
+        sends: String,
+    },
+    /// A further line of that answer: the sends already handed over.
+    NoReplySendLeft {
+        sends: String,
+    },
+    /// The answer to a press on a mail dismissed before.
+    NoReplyAlready,
+    /// The answer to a press on a mail that was answered or forgotten.
+    NoReplyGone,
+    /// The answer when the press could not be written down; the reason goes to the log.
+    NoReplyFailed,
     /// The first line of the DM that returns a put-off entry.
     ReturnedHead,
     /// The link that opens the localhost page, once; the page words ask for a new one.
@@ -401,6 +444,13 @@ impl Text {
             Text::LaterMade { .. } => "later_made",
             Text::LaterGone => "later_gone",
             Text::LaterFailed => "later_failed",
+            Text::NoReplyLabel => "no_reply_label",
+            Text::NoReplyDone => "no_reply_done",
+            Text::NoReplyCancelled { .. } => "no_reply_cancelled",
+            Text::NoReplySendLeft { .. } => "no_reply_send_left",
+            Text::NoReplyAlready => "no_reply_already",
+            Text::NoReplyGone => "no_reply_gone",
+            Text::NoReplyFailed => "no_reply_failed",
             Text::ReturnedHead => "returned_head",
             Text::PageLink { .. } => "page_link",
             Text::PageUnavailable => "page_unavailable",
@@ -467,6 +517,9 @@ impl Text {
             Text::SourceRecovered { pending } => vec![("pending", pending.to_string())],
             Text::Working => vec![("stop_words", stop_words_quoted())],
             Text::LaterMade { n, at } => vec![("n", n.to_string()), ("at", at.clone())],
+            Text::NoReplyCancelled { sends } | Text::NoReplySendLeft { sends } => {
+                vec![("sends", sends.clone())]
+            }
             _ => Vec::new(),
         }
     }

@@ -530,9 +530,9 @@ fn to_draft(conn: &Connection) -> Result<Vec<i64>, crate::Error> {
 /// Records the refusal of matter `m` (`kind` is [`FAILED`] or [`REFUSED`]) and, when that matter
 /// was not yet told this outcome, queues the person's DM as a `notice` row with a [`TOLD`] event,
 /// all in one transaction. Returns the notice's id and text when one was queued. Nothing is
-/// recorded or told when a forget deleted the matter meanwhile, nor is a [`REFUSED`], which ends
-/// the tries, when it deleted one of the `rows` handed: the next pass tries again without it
-/// (kureha#190).
+/// recorded or told when the matter is no longer open (the person dismissed or answered it,
+/// kureha#229) or a forget deleted it meanwhile, nor is a [`REFUSED`], which ends the tries, when
+/// a forget deleted one of the `rows` handed: the next pass tries again without it (kureha#190).
 fn record_refusal(
     conn: &Connection,
     m: i64,
@@ -543,9 +543,12 @@ fn record_refusal(
     now: Timestamp,
 ) -> Result<Option<(i64, String)>, crate::Error> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    if !matter_exists(&tx, ACCOUNT, m)?
-        || (kind == REFUSED && super::forget::any_forgotten(&tx, ACCOUNT, rows)?)
-    {
+    let open: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM matter WHERE account = ?1 AND id = ?2 AND state = 'open')",
+        params![ACCOUNT, m],
+        |row| row.get(0),
+    )?;
+    if !open || (kind == REFUSED && super::forget::any_forgotten(&tx, ACCOUNT, rows)?) {
         return Ok(None);
     }
     let reference = matter_ref(m);
@@ -588,6 +591,36 @@ fn record_refusal(
     )?;
     tx.commit()?;
     Ok(Some((notice, text)))
+}
+
+/// The DM of the refusal told for matter `matter`: its text, and the button that says the mail
+/// needs no reply (kureha#229).
+fn told_message(text: String, matter: i64) -> super::Outgoing {
+    let mut msg = super::Outgoing::composed(text);
+    msg.buttons.push(super::dismiss::button(matter));
+    msg
+}
+
+/// Notice `notice` with the text `text` as it was first queued, when it is a refusal's; `None`
+/// for any other. For the replay of the queued notices at a start.
+pub(super) fn replayed(
+    conn: &Connection,
+    notice: i64,
+    text: &str,
+) -> Result<Option<super::Outgoing>, crate::Error> {
+    let reference: Option<String> = conn
+        .query_row(
+            &format!(
+                "SELECT e.\"ref\" FROM event e WHERE e.kind = ?1 AND {} = ?2",
+                super::gate::EVENT_NOTICE
+            ),
+            params![TOLD, notice],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(reference
+        .and_then(|r| r.strip_prefix("matter@")?.parse().ok())
+        .map(|matter| told_message(text.to_string(), matter)))
 }
 
 fn store_event(
@@ -665,7 +698,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 events.with_conn(|c| record_refusal(c, m, &rows, kind, &refusal, &detail, now))?
             {
                 pass.told += 1;
-                self.tell(&events, notice, text, now).await;
+                self.tell(&events, notice, told_message(text, m), now).await;
             }
             if kind == FAILED {
                 break;
@@ -677,14 +710,14 @@ impl<D: Discord, M: Model> Bot<D, M> {
     /// Hands a queued refusal notice to the outbox. With no DM channel it stays `queued` for the
     /// replay at the next start; refused by a closed gate (a stop), it is `dropped` as a stop
     /// drops the notices it finds queued.
-    async fn tell(&self, events: &EventLog, notice: i64, text: String, now: Timestamp) {
+    async fn tell(&self, events: &EventLog, notice: i64, msg: super::Outgoing, now: Timestamp) {
         let Some(channel) = self.dm_channel().await else {
             return;
         };
         let reference = crate::store::notice_ref(now);
         let queued = self.inner.outbox.enqueue_notice(
             channel,
-            super::Outgoing::composed(text),
+            msg,
             super::outbox::Notice {
                 kind: super::NoticeKind::DraftRefusal,
                 id: Some(notice),

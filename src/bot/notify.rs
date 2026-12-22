@@ -406,9 +406,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 id: Some(q.id),
                 reference: store::notice_ref(q.created_at),
             };
-            // Its put-off buttons come back with it.
+            // Its buttons come back with it: put-off, or "no reply needed" on a draft's refusal.
             let msg = if store::notice_has_entries(conn, q.id)? {
                 later::with_buttons(q.body, q.id)
+            } else if let Some(msg) = super::draft::replayed(conn, q.id, &q.body)? {
+                msg
             } else {
                 Outgoing::composed(q.body)
             };
