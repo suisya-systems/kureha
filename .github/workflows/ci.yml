@@ -71,3 +71,44 @@ jobs:
       - name: Test
         if: hashFiles('Cargo.toml') != ''
         run: cargo test --locked
+
+  # The model child's isolation on macOS (kureha#111). Until tests/isolate_macos.rs exists every
+  # cargo step is skipped and the job is green, so it can land before the change it checks. It is
+  # not to be made a required check until the whole suite was seen to pass on macOS.
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install clippy
+        if: hashFiles('tests/isolate_macos.rs') != ''
+        run: rustup component add clippy
+
+      - name: Cache cargo
+        if: hashFiles('tests/isolate_macos.rs') != ''
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      # The library, the program and every test target build on macOS.
+      - name: Clippy
+        if: hashFiles('tests/isolate_macos.rs') != ''
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      # The isolation for real, under this machine's own sandbox-exec.
+      - name: Test the isolation
+        if: hashFiles('tests/isolate_macos.rs') != ''
+        run: cargo test --locked --test isolate_macos --test model_writes --test bot
