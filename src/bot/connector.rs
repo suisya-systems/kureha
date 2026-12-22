@@ -283,17 +283,16 @@ pub fn silence_due(
     }
 }
 
-/// Whether a queued `dm` is still to be sent.
-pub fn silence_still_due(conn: &Connection, account: i64, dm: Silence) -> Result<bool, Error> {
-    Ok(match dm {
-        Silence::Silent { since } => {
-            last_arrival(conn, account)? == Some(since)
-                && silent_told(conn, account)? != Some(since)
-        }
-        Silence::Back { since } => {
-            silent_told(conn, account)? == Some(since) && !back_told(conn, account, since)?
-        }
-    })
+/// Whether a queued `dm` is still to be sent: it is the one [`silence_due`] gives at `now`, so
+/// an end that waits for its retry is withheld once the next silence has passed the limit.
+pub fn silence_still_due(
+    conn: &Connection,
+    account: i64,
+    limit: Duration,
+    now: Timestamp,
+    dm: Silence,
+) -> Result<bool, Error> {
+    Ok(silence_due(conn, account, limit, now)? == Some(dm))
 }
 
 /// Discord took `dm`: the one write of its told mark.
@@ -327,4 +326,29 @@ pub fn told(conn: &Connection, account: i64, stale: &Stale, now: Timestamp) -> R
         ],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store;
+    use jiff::SignedDuration;
+
+    /// The end of a silent spell that still waits to be sent is withheld once the next silence has
+    /// passed the limit: "mail arrives again" would be false.
+    #[test]
+    fn a_waiting_end_of_a_silence_is_not_sent_in_the_next_silence() -> Result<(), Error> {
+        let conn = store::open(std::path::Path::new(":memory:"))?;
+        let t0: Timestamp = "2026-12-20T09:00:00Z".parse().unwrap();
+        let after = |hours| t0 + SignedDuration::from_hours(hours);
+        let limit = DEFAULT_SILENT_LIMIT;
+        store::append(&conn, t0, ARRIVED, "mail", "")?;
+        silence_told(&conn, 1, Silence::Silent { since: t0 }, after(25))?;
+        store::append(&conn, after(30), ARRIVED, "mail", "")?;
+        let back = Silence::Back { since: t0 };
+        assert_eq!(silence_due(&conn, 1, limit, after(31))?, Some(back));
+        assert!(silence_still_due(&conn, 1, limit, after(31), back)?);
+        assert!(!silence_still_due(&conn, 1, limit, after(55), back)?);
+        Ok(())
+    }
 }

@@ -428,7 +428,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
             return;
         };
         let msg = super::Outgoing::composed(dm.words(&self.inner.zone()));
-        self.inner.outbox.enqueue_silence(channel, msg, dm);
+        let clock = self.inner.clock.lock().unwrap().clone();
+        self.inner
+            .outbox
+            .enqueue_silence(channel, msg, dm, limit, clock);
     }
 
     /// Sets where the mail is read from and who the person is, for the morning list.

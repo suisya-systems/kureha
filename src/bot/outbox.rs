@@ -12,11 +12,12 @@ use super::connector::{self, Silence, Stale};
 use super::health::{Health, HealthDm};
 use super::history::Delivery;
 use super::text::Text;
-use super::{Children, Discord, Log, Outgoing};
+use super::{Children, Clock, Discord, Log, Outgoing};
 use crate::store::{EventLog, kind};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
@@ -31,19 +32,33 @@ const UNOPENED: u64 = 0;
 const STALE_ACCOUNT: i64 = 1;
 
 /// What a DM about a connector says; its told mark is in the record (`connector.rs`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 enum Watch {
     /// The connector has not been read for too long.
     Unread(Stale),
-    /// No new mail arrives, or it arrives again (kureha#233).
-    Mail(Silence),
+    /// No new mail arrives, or it arrives again (kureha#233), judged again before each send by
+    /// the limit and clock it was queued with.
+    Mail(Silence, Duration, Arc<dyn Clock>),
+}
+
+/// The same DM, whenever it was queued.
+impl PartialEq for Watch {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Watch::Unread(a), Watch::Unread(b)) => a == b,
+            (Watch::Mail(a, ..), Watch::Mail(b, ..)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 impl Watch {
     fn still_due(&self, conn: &rusqlite::Connection) -> bool {
         match self {
             Watch::Unread(stale) => connector::still_due(conn, STALE_ACCOUNT, stale),
-            Watch::Mail(dm) => connector::silence_still_due(conn, STALE_ACCOUNT, *dm),
+            Watch::Mail(dm, limit, clock) => {
+                connector::silence_still_due(conn, STALE_ACCOUNT, *limit, clock.now(), *dm)
+            }
         }
         .unwrap_or(true)
     }
@@ -52,7 +67,7 @@ impl Watch {
         let now = jiff::Timestamp::now();
         match self {
             Watch::Unread(stale) => connector::told(conn, STALE_ACCOUNT, stale, now),
-            Watch::Mail(dm) => connector::silence_told(conn, STALE_ACCOUNT, *dm, now),
+            Watch::Mail(dm, ..) => connector::silence_told(conn, STALE_ACCOUNT, *dm, now),
         }
     }
 }
@@ -319,8 +334,15 @@ impl Outbox {
 
     /// Queues a DM about arriving mail, as [`Outbox::enqueue_stale`] does; the sender calls
     /// [`connector::silence_told`] once Discord took it.
-    pub(super) fn enqueue_silence(&self, channel: u64, msg: Outgoing, dm: Silence) -> bool {
-        self.enqueue_watch(channel, msg, Watch::Mail(dm))
+    pub(super) fn enqueue_silence(
+        &self,
+        channel: u64,
+        msg: Outgoing,
+        dm: Silence,
+        limit: Duration,
+        clock: Arc<dyn Clock>,
+    ) -> bool {
+        self.enqueue_watch(channel, msg, Watch::Mail(dm, limit, clock))
     }
 
     fn enqueue_watch(&self, channel: u64, msg: Outgoing, watch: Watch) -> bool {
