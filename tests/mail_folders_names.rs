@@ -110,6 +110,38 @@ fn messages_with_one_file_name_and_no_message_id_are_both_kept() {
 }
 
 #[test]
+fn a_copy_of_a_message_told_apart_by_its_id_does_not_replace_it() {
+    let (a, b, c) = world("three");
+    let third = b.with_extension("third");
+    fs::create_dir_all(third.join("cur")).unwrap();
+    let other = "From: a@example.com\nMessage-ID: <x@example.com>\n\nfirst\n";
+    put(&a, other);
+    put(&b, MINE);
+    put(&third, LISTS);
+    assert_eq!(read(&c, &[&a, &b, &third]), 0);
+    assert_eq!(read(&c, &[&a, &b, &third]), 0);
+    assert_eq!(latest(&c), [other, MINE]);
+    assert_eq!(rows(&c), 2);
+}
+
+#[test]
+fn a_message_changed_just_before_a_second_folder_is_set_is_a_new_version() {
+    let (a, b, c) = world("changed-upgrade");
+    // The one folder was elsewhere before: where a row was read from follows the setting.
+    let old = a.with_extension("old");
+    fs::create_dir_all(old.join("cur")).unwrap();
+    put(&old, MINE);
+    assert_eq!(read(&c, &[&old]), 0);
+    put(&a, MINE);
+    assert_eq!(read(&c, &[&a]), 0);
+    let changed = MINE.replace("yes", "no");
+    put(&a, &changed);
+    assert_eq!(read(&c, &[&a, &b]), 0);
+    assert_eq!(latest(&c), [changed]);
+    assert_eq!(rows(&c), 2);
+}
+
+#[test]
 fn a_changed_message_is_still_a_new_version_and_a_moved_one_no_new_row() {
     let (a, b, c) = world("changed");
     put(&a, "From: a@example.com\n\nfirst\n");
