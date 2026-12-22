@@ -378,6 +378,7 @@ pub fn read_all(
     dirs: &[PathBuf],
     now: Timestamp,
 ) -> Result<Vec<FolderRead>, Error> {
+    let listing = (dirs.len() > 1).then(|| Listing::new(dirs));
     let mut tx = conn.unchecked_transaction()?;
     let mut out = Vec::new();
     for dir in dirs {
@@ -387,7 +388,7 @@ pub fn read_all(
         };
         // What a failed folder wrote before its failure is rolled back when `part` is dropped.
         let part = tx.savepoint()?;
-        let result = match read_folder(&part, account, dir, dirs, now) {
+        let result = match read_folder(&part, account, dir, dirs, listing.as_ref(), now) {
             Ok(report) => {
                 connector::record_read(&part, account, &name, None, now)?;
                 part.commit()?;
@@ -423,8 +424,52 @@ struct Known {
     refs: HashMap<String, Held>,
     /// Each file name with each content it had, and the `source_ref` that holds it.
     contents: HashMap<(String, String), String>,
+    /// Each file name, with every `source_ref` it gave.
+    names: HashMap<String, Vec<String>>,
     /// Every `Message-ID`.
     ids: HashSet<String>,
+}
+
+/// The message files of each of several folders, by file name; `None` for one that cannot be
+/// listed.
+struct Listing(HashMap<String, Option<HashMap<String, Vec<PathBuf>>>>);
+
+impl Listing {
+    fn new(dirs: &[PathBuf]) -> Self {
+        let list = |dir: &PathBuf| {
+            let mut out: HashMap<String, Vec<PathBuf>> = HashMap::new();
+            for path in message_files(dir).ok()? {
+                let file = path.file_name().unwrap_or_default().to_string_lossy();
+                let name = stable_name(&file).to_string();
+                out.entry(name).or_default().push(path);
+            }
+            Some(out)
+        };
+        Listing(
+            dirs.iter()
+                .map(|d| (d.display().to_string(), list(d)))
+                .collect(),
+        )
+    }
+
+    /// Whether `folder` was listed and has no file named `name`.
+    fn lacks(&self, folder: &str, name: &str) -> bool {
+        matches!(self.0.get(folder), Some(Some(files)) if !files.contains_key(name))
+    }
+
+    /// Whether a file named `name` of any folder has a content that `is` accepts; also when a
+    /// folder or such a file cannot be read, since then nothing says that none has.
+    fn may_hold(&self, name: &str, is: impl Fn(&str) -> bool) -> bool {
+        self.0.values().any(|files| match files {
+            None => true,
+            Some(files) => files.get(name).is_some_and(|paths| {
+                paths.iter().any(|p| match fs::read(p) {
+                    Ok(b) => is(&content_hash(&b)),
+                    Err(_) => true,
+                })
+            }),
+        })
+    }
 }
 
 impl Known {
@@ -434,6 +479,7 @@ impl Known {
         let mut known = Known {
             refs: HashMap::new(),
             contents: HashMap::new(),
+            names: HashMap::new(),
             ids: HashSet::new(),
         };
         let mut stmt = conn.prepare(
@@ -465,6 +511,10 @@ impl Known {
         };
         self.contents
             .insert((name.to_string(), version), source_ref.clone());
+        if !self.refs.contains_key(&source_ref) {
+            let refs = self.names.entry(name.to_string()).or_default();
+            refs.push(source_ref.clone());
+        }
         let held = self.refs.entry(source_ref).or_default();
         held.id = id;
         if folder.is_some() {
@@ -486,14 +536,23 @@ impl Known {
         if let Some(source_ref) = self.holding(name, version) {
             return Some(source_ref.to_string());
         }
+        // The same file of the same folder with new content is a new version.
+        let own = |source_ref: &&String| {
+            self.refs.get(*source_ref).is_some_and(|h| {
+                h.folder.as_deref() == folder
+                    && (h.id.is_none() || id.is_none() || h.id.as_deref() == id)
+            })
+        };
+        if folder.is_some()
+            && let Some(source_ref) = self.names.get(name).and_then(|r| r.iter().find(own))
+        {
+            return Some(source_ref.clone());
+        }
         let source_ref = self.by_id(name, id);
         let (Some(held), Some(folder)) = (self.refs.get(&source_ref), folder) else {
             return Some(source_ref);
         };
-        if held.folder.as_deref() == Some(folder) {
-            // The same file with new content is a new version.
-            Some(source_ref)
-        } else if held.id.is_some() && id.is_some() {
+        if held.id.is_some() && id.is_some() {
             None
         } else {
             // One of the two gives no `Message-ID`, so nothing says they are one message.
@@ -525,7 +584,7 @@ impl Known {
         version: &str,
         id: Option<&str>,
         folder: &str,
-        dirs: &[PathBuf],
+        listing: &Listing,
     ) {
         let source_ref = self.by_id(name, id);
         let unowned = self
@@ -535,21 +594,7 @@ impl Known {
         if !unowned || self.holding(name, version).is_some() {
             return;
         }
-        let still_held = dirs.iter().any(|dir| {
-            let Ok(files) = message_files(dir) else {
-                return true;
-            };
-            files
-                .iter()
-                .filter(|f| {
-                    f.file_name()
-                        .is_some_and(|f| stable_name(&f.to_string_lossy()) == name)
-                })
-                .any(|f| match fs::read(f) {
-                    Ok(b) => self.holding(name, &content_hash(&b)) == Some(&source_ref),
-                    Err(_) => true,
-                })
-        });
+        let still_held = listing.may_hold(name, |v| self.holding(name, v) == Some(&source_ref));
         if !still_held && let Some(held) = self.refs.get_mut(&source_ref) {
             held.folder = Some(folder.to_string());
         }
@@ -570,15 +615,18 @@ pub fn message_key(message_id: &str) -> String {
     content_hash(message_id.as_bytes())
 }
 
-/// Reads the messages of `dir`, one of the folders `dirs`, into the record.
+/// Reads the messages of `dir`, one of the folders `dirs`, into the record; `listing` is there
+/// when they are several.
 fn read_folder(
     tx: &Connection,
     account: i64,
     dir: &Path,
     dirs: &[PathBuf],
+    listing: Option<&Listing>,
     now: Timestamp,
 ) -> Result<Report, Error> {
-    let folder = (dirs.len() > 1).then(|| dir.display().to_string());
+    let several = listing.map(|l| (dir.display().to_string(), l));
+    let folder = several.as_ref().map(|(folder, _)| folder.clone());
     let files = message_files(dir)?;
     let mut known = Known::load(tx, account, dirs)?;
     let mut report = Report {
@@ -598,9 +646,9 @@ fn read_folder(
         let version = content_hash(&bytes);
         let mut detail = detail_of(&bytes);
         let id = detail["message_id"].as_str().map(str::to_string);
-        if let Some(folder) = &folder {
+        if let Some((folder, listing)) = &several {
             detail["folder"] = folder.as_str().into();
-            known.settle(stable_name(&file), &version, id.as_deref(), folder, dirs);
+            known.settle(stable_name(&file), &version, id.as_deref(), folder, listing);
         }
         let detail = detail.to_string();
         let source_ref = known.source_ref(
@@ -674,19 +722,20 @@ fn read_folder(
                         params![account, SOURCE, source_ref, version, subject],
                     )?;
                 }
-                // A row stored while one folder was read gets its folder.
-                if let Some(folder) = &folder
-                    && known
-                        .refs
-                        .get(&source_ref)
-                        .is_some_and(|h| h.folder.is_none())
+                // A message stored while one folder was read, or moved here since, gets its folder.
+                if let Some((folder, listing)) = &several
+                    && let Some(held) = known.refs.get_mut(&source_ref)
+                    && held
+                        .folder
+                        .as_ref()
+                        .is_none_or(|f| f != folder && listing.lacks(f, stable_name(&file)))
                 {
+                    held.folder = Some(folder.clone());
                     tx.execute(
-                        "UPDATE source_observation SET detail = json_set(detail, '$.folder', ?5)
-                         WHERE account = ?1 AND source = ?2 AND source_ref = ?3 AND version = ?4",
-                        params![account, SOURCE, source_ref, version, folder],
+                        "UPDATE source_observation SET detail = json_set(detail, '$.folder', ?4)
+                         WHERE account = ?1 AND source = ?2 AND source_ref = ?3",
+                        params![account, SOURCE, source_ref, folder],
                     )?;
-                    known.add(source_ref, version, id, Some(folder.clone()));
                 }
             }
         }

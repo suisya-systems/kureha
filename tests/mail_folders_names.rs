@@ -142,6 +142,46 @@ fn a_message_changed_just_before_a_second_folder_is_set_is_a_new_version() {
 }
 
 #[test]
+fn a_message_moved_and_then_changed_is_a_new_version_of_itself() {
+    let no_id = "From: b@example.com\n\nyes\n";
+    for (name, text) in [("moved-id", MINE), ("moved-no-id", no_id)] {
+        // With another message under the file name in a third folder, read first, and without.
+        for other in [None, Some("From: c@example.com\n\nother\n")] {
+            let (a, b, c) = world(name);
+            let first = a.with_extension("first");
+            fs::create_dir_all(first.join("cur")).unwrap();
+            if let Some(other) = other {
+                put(&first, other);
+            }
+            put(&a, text);
+            assert_eq!(read(&c, &[&first, &a, &b]), 0);
+            fs::rename(a.join("cur/1.host:2,S"), b.join("cur/1.host:2,S")).unwrap();
+            assert_eq!(read(&c, &[&first, &a, &b]), 0);
+            let changed = text.replace("yes", "no");
+            put(&b, &changed);
+            assert_eq!(read(&c, &[&first, &a, &b]), 0);
+            let mut want: Vec<&str> = other.into_iter().chain([changed.as_str()]).collect();
+            want.sort();
+            assert_eq!(latest(&c), want, "{name}");
+            assert_eq!(rows(&c), want.len() as i64 + 1, "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_copy_does_not_take_over_when_the_first_one_is_deleted() {
+    let (sent, inbox, c) = world("first-deleted");
+    put(&sent, MINE);
+    put(&inbox, LISTS);
+    assert_eq!(read(&c, &[&sent, &inbox]), 0);
+    fs::remove_file(sent.join("cur/1.host:2,S")).unwrap();
+    assert_eq!(read(&c, &[&sent, &inbox]), 0);
+    assert_eq!(read(&c, &[&sent, &inbox]), 0);
+    assert_eq!(latest(&c), [MINE]);
+    assert_eq!(rows(&c), 1);
+}
+
+#[test]
 fn a_changed_message_is_still_a_new_version_and_a_moved_one_no_new_row() {
     let (a, b, c) = world("changed");
     put(&a, "From: a@example.com\n\nfirst\n");
