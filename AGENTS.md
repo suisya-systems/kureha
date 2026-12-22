@@ -510,6 +510,11 @@
   (`effective_stage`; the earned step is kept and returns when the absence ends, and samples shown
   meanwhile are recorded at "show only"). An irreversible kind (`is_irreversible`: a deletion)
   never rises and is approved on the screen every time.
+- Until something sends by a step (kureha#187), every kind acts at "show only" (kureha#230):
+  `ladder::on_start` writes one `ladder_held` event, and while it is there `ladder::shown_only`
+  says so, as in an absence. The step is still computed and kept, up to "delayed": samples are
+  recorded at "show only", which count for no higher step. A database on which the bot never
+  started has no hold. Only the change that sends by a step lifts it.
 
 ## Methods (kureha#109)
 
