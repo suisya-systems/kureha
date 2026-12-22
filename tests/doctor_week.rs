@@ -11,6 +11,14 @@ use std::process::Command;
 const PRICES: &str = r#"{"m1":{"currency":"USD","per_call":"0.02"}}"#;
 const SECRET: &str = "value-that-is-never-printed";
 
+/// How a line begins that lacks only what the shell was not given. macOS always has a `service`
+/// line, which decides there (kureha#251); these homes have none elsewhere.
+const UNSET: &str = if cfg!(target_os = "macos") {
+    "WARN "
+} else {
+    "FAIL "
+};
+
 /// A scratch folder with `makiba` and a model stand-in (which leaves a mark when run), a token
 /// and a Maildir folder whose one message nobody may read.
 struct World(PathBuf);
@@ -133,10 +141,10 @@ fn line<'a>(out: &'a str, what: &str) -> &'a str {
 #[test]
 fn a_missing_money_setting_is_named_as_refusing_every_model_call() {
     let w = World::new("money");
-    let refused = |changes: &[(&str, Option<&str>)], says: &[&str]| {
+    let refused = |begins: &str, changes: &[(&str, Option<&str>)], says: &[&str]| {
         let (out, ok) = w.doctor(changes);
         let money = line(&out, "money settings");
-        assert!(money.starts_with("FAIL "), "{out}");
+        assert!(money.starts_with(begins), "{out}");
         assert!(money.contains("モデルは一度も呼ばれません"), "{out}");
         for word in says {
             assert!(money.contains(word), "{word}: {out}");
@@ -150,20 +158,27 @@ fn a_missing_money_setting_is_named_as_refusing_every_model_call() {
         "KUREHA_MODEL_NAME",
         "KUREHA_MODEL_PRICES",
     ] {
-        refused(&[(name, None)], &[name, &format!("{name}=")]);
+        refused(UNSET, &[(name, None)], &[name, &format!("{name}=")]);
     }
     refused(
+        "FAIL ",
         &[("KUREHA_MONEY_CAP_DAY", Some("five"))],
         &["KUREHA_MONEY_CAP_DAY"],
     );
     refused(
+        "FAIL ",
         &[("KUREHA_MODEL_PRICES", Some("{"))],
         &["KUREHA_MODEL_PRICES"],
     );
-    refused(&[("KUREHA_MODEL_NAME", Some("m2"))], &["m2"]);
-    refused(&[("KUREHA_MONEY_CURRENCY", Some("JPY"))], &["USD", "JPY"]);
+    refused("FAIL ", &[("KUREHA_MODEL_NAME", Some("m2"))], &["m2"]);
+    refused(
+        "FAIL ",
+        &[("KUREHA_MONEY_CURRENCY", Some("JPY"))],
+        &["USD", "JPY"],
+    );
     // All that is missing is named in one run.
     refused(
+        UNSET,
         &[("KUREHA_MONEY_CURRENCY", None), ("KUREHA_MODEL_NAME", None)],
         &["KUREHA_MONEY_CURRENCY", "KUREHA_MODEL_NAME"],
     );
@@ -187,10 +202,10 @@ fn a_mail_setting_under_which_nothing_is_read_or_judged_is_named() {
     assert!(mail.starts_with("FAIL ") && mail.contains(&gone), "{out}");
     assert!(!ok, "{out}");
 
-    for own in [None, Some(" , ")] {
+    for (begins, own) in [(UNSET, None), ("FAIL ", Some(" , "))] {
         let (out, ok) = w.doctor(&[("KUREHA_MAIL_SELF", own)]);
         let mail = line(&out, "mail");
-        assert!(mail.starts_with("FAIL "), "{out}");
+        assert!(mail.starts_with(begins), "{out}");
         assert!(mail.contains("KUREHA_MAIL_SELF"), "{out}");
         assert!(!ok, "{out}");
     }
@@ -210,7 +225,7 @@ fn a_variable_the_model_is_to_be_given_and_is_not_set_is_named() {
     let set = ("KUREHA_TEST_SET", Some(SECRET));
     let (out, ok) = w.doctor(&[names, set]);
     let env = line(&out, "KUREHA_MODEL_ENV");
-    assert!(env.starts_with("FAIL "), "{out}");
+    assert!(env.starts_with(UNSET), "{out}");
     assert!(env.contains("KUREHA_TEST_UNSET"), "{out}");
     assert!(!env.contains("KUREHA_TEST_SET"), "{out}");
     assert!(!out.contains(SECRET), "{out}");
