@@ -224,10 +224,16 @@ impl Outbox {
         self.ready.notify_one();
     }
 
-    /// Whether a send taken at `generation` must not go: a stop cancelled since, or the gate is
-    /// closed.
-    fn withheld(&self, generation: u64) -> bool {
-        !self.gate.is_open() || self.generation.load(Ordering::SeqCst) != generation
+    /// Puts an item taken at `generation` back at the head of the queue; one that a stop
+    /// cancelled since is dropped.
+    fn requeue(&self, item: Item, generation: u64) {
+        let mut queue = self.queue.lock().unwrap();
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        queue.push_front(item);
+        drop(queue);
+        self.ready.notify_one();
     }
 
     /// When the earliest waiting retry is due, if any.
@@ -687,25 +693,24 @@ pub(super) fn spawn_sender<D: Discord>(
                         }
                     }
                 }
-                let channel = match offer {
-                    Some(offer) if channel == UNOPENED => {
-                        match discord.open_dm(offer.person).await {
-                            Ok(c) => c,
-                            Err(e) => {
-                                log.line(&format!("could not open the DM: {e}"));
-                                event(kind::SEND_FAILED, &reference, &e);
-                                outbox.retry(again, generation);
-                                continue;
-                            }
+                if let Some(offer) = offer
+                    && channel == UNOPENED
+                {
+                    match discord.open_dm(offer.person).await {
+                        // Opening took time: it is queued again with its channel, so that all
+                        // that is asked before a send is asked again.
+                        Ok(c) => {
+                            again.channel = c;
+                            outbox.requeue(again, generation);
+                        }
+                        Err(e) => {
+                            log.line(&format!("could not open the DM: {e}"));
+                            event(kind::SEND_FAILED, &reference, &e);
+                            outbox.retry(again, generation);
                         }
                     }
-                    _ => channel,
-                };
-                // A stop that came while the channel was opened withholds the DM.
-                if offer.is_some() && outbox.withheld(generation) {
                     continue;
                 }
-                again.channel = channel;
                 // A notice with a row goes only while the row is `queued`: a forget, in another
                 // process, drops the row of a DM that can hold text of the forgotten mail
                 // (kureha#205). When the row cannot be read the DM waits like a failed send.
