@@ -4,6 +4,8 @@
 //! open until the test releases it. Models are in-process stand-ins, except in the stop tests,
 //! where the model is a real child process (`sleep 600`) that stop must kill.
 
+mod common;
+
 use kureha::bot::text::Text;
 use kureha::bot::{
     Bot, ChildModel, Children, Config, Discord, Incoming, InteractionRef, Log, Model, ModelError,
@@ -191,17 +193,9 @@ fn has_stop_button(msg: &Outgoing) -> bool {
     msg.buttons.iter().any(|b| b.custom_id == STOP_ID)
 }
 
-/// Whether a process is ended: no /proc entry, or a zombie (Z) or dead (X) one.
+/// Whether a process is ended.
 fn gone(pid: i32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Err(_) => true,
-        Ok(stat) => {
-            let state = stat
-                .rfind(')')
-                .and_then(|i| stat[i + 1..].trim_start().chars().next());
-            matches!(state, Some('Z') | Some('X'))
-        }
-    }
+    common::process_ended(pid)
 }
 
 async fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
@@ -699,6 +693,7 @@ fn isolation_that_cannot_be_built_is_said_in_japanese() {
 // person's language. This test's thread stacks Landlock layers (each refusing only the making
 // of block devices) until the kernel takes no more, so the throwaway child the startup check
 // forks from it cannot add the isolation's own.
+#[cfg(target_os = "linux")]
 #[test]
 fn isolation_the_kernel_will_not_apply_is_refused_at_startup() {
     let dir = isolation_dir("layers");

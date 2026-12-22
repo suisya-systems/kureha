@@ -1,18 +1,14 @@
 //! kureha#66: a leader that exits while a descendant of its group holds the output pipe does
 //! not leave that descendant running, and the read does not wait for it.
 
+mod common;
+
 use kureha::screen::read_command;
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 fn ended(pid: i32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Err(_) => true,
-        Ok(s) => {
-            let after = s.rsplit(')').next().unwrap_or("").trim_start();
-            matches!(after.chars().next(), Some('Z') | Some('X'))
-        }
-    }
+    common::process_ended(pid)
 }
 
 #[test]

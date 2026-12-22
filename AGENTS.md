@@ -243,6 +243,30 @@
   `--strict-mcp-config` (MCP servers of the child's own home can add tools). The bot does not
   check it at start.
 
+## The model child on macOS (kureha#111)
+
+- `src/bot/mod.rs` picks the modules by system: `isolate.rs` and `netns.rs` on Linux,
+  `isolate_macos.rs` and `netns_macos.rs` on macOS, with the same names inside. What both share is
+  in `workroot.rs`. A test that needs one system says so with `cfg(target_os)`.
+- On macOS the child's command line starts with `/usr/bin/sandbox-exec` and a profile
+  (`src/bot/seatbelt.rs`, built on every system so that Linux CI holds its text). It reads
+  everything but the DB, the files whose names begin with the DB's, and the token; it writes its own
+  folder and `/dev/null`; it has no network.
+- The deny of the protected files names the same operations as the allows (`file-read*`,
+  `file-write*`) and stands last. `(deny file* ...)` beside `(allow file-read*)` refused nothing
+  (macOS 26.7.5, Intel, 2026-12-22). `job-creation` is not granted: with it, launchd copied the DB for
+  a sandboxed program.
+- The network's rules (kureha#221) go in the profile's one marked place: a sandbox inside a sandbox
+  is refused there. **Until then the bot starts no model child on macOS**: `Bound::for_bot` always
+  fails, with a Japanese line.
+- At start a protected file with a second hard link stops the bot (the profile goes by path), and a
+  throwaway child must be refused each protected file with the system's own words. What is not
+  covered is listed at the head of `src/bot/isolate_macos.rs`.
+- `tests/isolate_macos.rs` holds the profile's text everywhere and runs real children on macOS. A
+  refusal there counts only with its control outside the sandbox and the words `Operation not
+  permitted`; `tests/bot.rs` and `tests/model_writes.rs` take any failure for a refusal, so on macOS
+  they are no evidence for the protection.
+
 ## Putting an entry off
 
 - A pending DM of a bot with an event log carries two buttons, "1時間後" and "明日9:00"

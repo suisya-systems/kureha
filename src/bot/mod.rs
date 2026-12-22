@@ -36,6 +36,10 @@ pub mod forget;
 pub mod gate;
 mod health;
 mod history;
+#[cfg(target_os = "linux")]
+pub mod isolate;
+#[cfg(target_os = "macos")]
+#[path = "isolate_macos.rs"]
 pub mod isolate;
 #[path = "../gate/kind.rs"]
 pub mod kind;
@@ -48,6 +52,10 @@ mod model;
 pub mod money;
 mod morning;
 pub mod needs_reply;
+#[cfg(target_os = "linux")]
+pub mod netns;
+#[cfg(target_os = "macos")]
+#[path = "netns_macos.rs"]
 pub mod netns;
 mod notice;
 mod notify;
@@ -56,6 +64,7 @@ mod outbox;
 pub mod page;
 pub mod readiness;
 mod resume;
+pub mod seatbelt;
 pub mod sender;
 pub mod slots;
 mod stalled;
@@ -63,6 +72,7 @@ mod stop;
 pub mod text;
 pub mod track;
 pub mod why;
+mod workroot;
 
 pub use event::{Button, Incoming, InteractionRef, Outgoing};
 pub use filter::{Ignored, filter};

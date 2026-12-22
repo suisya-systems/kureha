@@ -107,7 +107,11 @@ fn model() -> Check {
             return fail(
                 WHAT,
                 e.to_string(),
-                "run kureha where unprivileged user namespaces are allowed (`unshare -rn true` must work)",
+                if cfg!(target_os = "linux") {
+                    "run kureha where unprivileged user namespaces are allowed (`unshare -rn true` must work)"
+                } else {
+                    "run `kureha bot` on Linux: this system has no network bound for the model yet"
+                },
             );
         }
     };
