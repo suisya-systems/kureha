@@ -118,6 +118,14 @@
 - A connector last read longer ago than `KUREHA_STALE_MINUTES` (default 60; `connector_read`,
   `bot::connector`) is told once per stale spell: `Bot::tell_stale` (run by `mail_loop`) queues
   the DM, and the outbox's sender calls `connector::told` only once Discord took it.
+- A folder another program fills reads well after that program stopped, so `Bot::tell_silent`
+  (also run by `mail_loop`, after the read) tells once per silent spell that no new message was
+  read in for `KUREHA_MAIL_SILENT_HOURS` (default 24), over all folders together, and once more
+  when mail arrives again (kureha#233, `connector::silence_due`). The last arrival is the latest of
+  the `mail_arrived` events (one per folder read that brought a `source_ref` the record did not
+  hold, so forget cannot move it back), the rows' first versions, and `mail_first_read` (so a
+  folder that never held a message is told too). The marks `mail_silent_told` and
+  `mail_back_told` are written once Discord took the DM.
 
 ## Mail that needs a reply
 

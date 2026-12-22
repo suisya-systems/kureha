@@ -688,6 +688,8 @@ fn read_folder(
         skipped: 0,
         filled: 0,
     };
+    // Whether this read brought in a message the record did not hold (kureha#233).
+    let mut arrived = false;
     // One message in memory at a time.
     for path in files {
         let bytes = match fs::read(&path) {
@@ -758,6 +760,7 @@ fn read_folder(
         };
         if written == 1 {
             report.new += 1;
+            arrived |= !known.refs.contains_key(&source_ref);
             known.add(source_ref, version, id, folder.clone());
         } else {
             report.skipped += 1;
@@ -796,6 +799,9 @@ fn read_folder(
                 }
             }
         }
+    }
+    if arrived {
+        store::append(tx, now, connector::ARRIVED, CONNECTOR, "")?;
     }
     Ok(report)
 }

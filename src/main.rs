@@ -39,6 +39,8 @@
 //! `KUREHA_MAIL_WINDOW_DAYS` (default 30: mail whose `Date` is older is not stored when first read,
 //! and a thread whose newest message is older is not listed as awaited),
 //! `KUREHA_STALE_MINUTES` (how long a connector may go unread before the person is told, default 60),
+//! `KUREHA_MAIL_SILENT_HOURS` (how long no new mail may arrive in any mail folder before the person
+//! is told to check the program that fetches it, default 24),
 //! `KUREHA_MAIL_SELF` (the person's own addresses, separated by commas; with none, no reply is
 //! awaited and no thread is judged as needing a reply), `KUREHA_AWAITED_DAYS` (default 3: days without an answer before a thread is listed
 //! as awaited), `KUREHA_BODY_DAYS` (default 30: days after which a mail body is emptied), `KUREHA_PERSON_ID`,
@@ -343,6 +345,7 @@ fn run_bot() -> Result<(), Error> {
     let mail_interval = bot::config::mail_interval()?;
     let mail_window = bot::config::mail_window()?;
     let stale_limit = bot::config::stale_limit()?;
+    let mail_silent_limit = bot::config::mail_silent_limit()?;
     let db = db_path()?;
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir)?;
@@ -387,6 +390,7 @@ fn run_bot() -> Result<(), Error> {
         bot.set_mail_interval(mail_interval);
         bot.set_mail_window(mail_window);
         bot.set_stale_limit(stale_limit);
+        bot.set_mail_silent_limit(mail_silent_limit);
         bot.set_handover_model(
             std::env::var("KUREHA_MODEL_NAME")
                 .ok()
