@@ -103,11 +103,12 @@ pub fn service(home: Option<OsString>, env_file: &Path) -> Check {
     // A LaunchAgent runs in `/`: a relative path is read from there.
     let root = Path::new("/");
     let path = get("PATH").unwrap_or_default();
+    let at = |p: PathBuf| find_executable(&root.join(p).to_string_lossy(), &path).is_some();
     let found = |word: &str| {
         if word.contains('/') {
-            find_executable(&root.join(word).to_string_lossy(), &path).is_some()
+            at(PathBuf::from(word))
         } else {
-            find_executable(word, &path).is_some()
+            std::env::split_paths(&path).any(|dir| at(root.join(dir).join(word)))
         }
     };
     if !found("makiba") {
@@ -116,15 +117,38 @@ pub fn service(home: Option<OsString>, env_file: &Path) -> Check {
     let argv = get("KUREHA_MODEL")
         .and_then(|v| serde_json::from_str::<Vec<String>>(&v.to_string_lossy()).ok())
         .filter(|argv| !argv.is_empty());
+    // The bot's own refusal of a model command not read as tools-off (kureha#161). One read as
+    // "cannot tell" is a warning, as on the `KUREHA_MODEL` line.
+    let mut unsure = None;
     match argv {
         None => lacks.push("KUREHA_MODEL（文字列の JSON 配列）".to_string()),
-        Some(argv) if !found(&argv[0]) => {
-            lacks.push(format!(
-                "サービスの PATH にあるモデルのコマンド {}",
-                argv[0]
-            ));
+        Some(argv) => {
+            if !found(&argv[0]) {
+                lacks.push(format!(
+                    "サービスの PATH にあるモデルのコマンド {}",
+                    argv[0]
+                ));
+            }
+            let declared: Vec<String> = get("KUREHA_MODEL_NO_TOOLS")
+                .map(|v| {
+                    v.to_string_lossy()
+                        .split(',')
+                        .map(|name| name.trim().to_string())
+                        .filter(|name| !name.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(line) = model_tools::refusal(&argv, &declared) {
+                if matches!(
+                    model_tools::classify_with(&argv, &declared),
+                    Verdict::On { .. }
+                ) {
+                    lacks.push(line);
+                } else {
+                    unsure = Some(line);
+                }
+            }
         }
-        Some(_) => {}
     }
     let token = get("KUREHA_DISCORD_TOKEN_FILE")
         .map(PathBuf::from)
@@ -148,6 +172,14 @@ pub fn service(home: Option<OsString>, env_file: &Path) -> Check {
         });
     }
     if lacks.is_empty() {
+        if let Some(line) = unsure {
+            return Check {
+                what: WHAT,
+                found: line,
+                todo: None,
+                warn: true,
+            };
+        }
         pass(
             WHAT,
             format!(
@@ -156,6 +188,7 @@ pub fn service(home: Option<OsString>, env_file: &Path) -> Check {
             ),
         )
     } else {
+        lacks.extend(unsure);
         fail(
             WHAT,
             format!("サービスに足りないもの：{}", lacks.join("、")),
