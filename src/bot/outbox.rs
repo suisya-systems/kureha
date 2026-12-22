@@ -8,15 +8,16 @@
 //! note is never sent; ended while it is being sent, it is edited as soon as it is sent.
 
 use super::approval::{self, Offer};
-use super::connector::{self, Stale};
+use super::connector::{self, Silence, Stale};
 use super::health::{Health, HealthDm};
 use super::history::Delivery;
 use super::text::Text;
-use super::{Children, Discord, Log, Outgoing};
+use super::{Children, Clock, Discord, Log, Outgoing};
 use crate::store::{EventLog, kind};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
@@ -29,6 +30,47 @@ const UNOPENED: u64 = 0;
 
 /// The account whose connectors the stale DMs are about (the one mail is read for).
 const STALE_ACCOUNT: i64 = 1;
+
+/// What a DM about a connector says; its told mark is in the record (`connector.rs`).
+#[derive(Clone)]
+enum Watch {
+    /// The connector has not been read for too long.
+    Unread(Stale),
+    /// No new mail arrives, or it arrives again (kureha#233), judged again before each send by
+    /// the limit and clock it was queued with.
+    Mail(Silence, Duration, Arc<dyn Clock>),
+}
+
+/// The same DM, whenever it was queued.
+impl PartialEq for Watch {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Watch::Unread(a), Watch::Unread(b)) => a == b,
+            (Watch::Mail(a, ..), Watch::Mail(b, ..)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Watch {
+    fn still_due(&self, conn: &rusqlite::Connection) -> bool {
+        match self {
+            Watch::Unread(stale) => connector::still_due(conn, STALE_ACCOUNT, stale),
+            Watch::Mail(dm, limit, clock) => {
+                connector::silence_still_due(conn, STALE_ACCOUNT, *limit, clock.now(), *dm)
+            }
+        }
+        .unwrap_or(true)
+    }
+
+    fn told(&self, conn: &rusqlite::Connection) -> Result<(), crate::Error> {
+        let now = jiff::Timestamp::now();
+        match self {
+            Watch::Unread(stale) => connector::told(conn, STALE_ACCOUNT, stale, now),
+            Watch::Mail(dm, ..) => connector::silence_told(conn, STALE_ACCOUNT, *dm, now),
+        }
+    }
+}
 
 /// What a queued send is, for [`Outbox::end_note`].
 pub type NoteToken = u64;
@@ -50,8 +92,8 @@ struct Item {
     notice: Option<Notice>,
     /// A health DM (see [`Outbox::enqueue_health`]).
     health: Option<HealthDm>,
-    /// A stale-connector DM (see [`Outbox::enqueue_stale`]).
-    stale: Option<Stale>,
+    /// A DM about a connector (see [`Outbox::enqueue_stale`] and [`Outbox::enqueue_silence`]).
+    stale: Option<Watch>,
     /// A part of a model's answer (see [`Outbox::enqueue_answer`]).
     answer: Option<Arc<Delivery>>,
     /// A draft's approval DM (see [`Outbox::enqueue_offer`]).
@@ -287,11 +329,28 @@ impl Outbox {
     /// is made due now). Queueing marks nothing: the sender calls [`connector::told`] once
     /// Discord took it.
     pub(super) fn enqueue_stale(&self, channel: u64, msg: Outgoing, stale: Stale) -> bool {
+        self.enqueue_watch(channel, msg, Watch::Unread(stale))
+    }
+
+    /// Queues a DM about arriving mail, as [`Outbox::enqueue_stale`] does; the sender calls
+    /// [`connector::silence_told`] once Discord took it.
+    pub(super) fn enqueue_silence(
+        &self,
+        channel: u64,
+        msg: Outgoing,
+        dm: Silence,
+        limit: Duration,
+        clock: Arc<dyn Clock>,
+    ) -> bool {
+        self.enqueue_watch(channel, msg, Watch::Mail(dm, limit, clock))
+    }
+
+    fn enqueue_watch(&self, channel: u64, msg: Outgoing, watch: Watch) -> bool {
         let mut queue = self.queue.lock().unwrap();
         if !self.gate.is_open() {
             return false;
         }
-        if let Some(waiting) = queue.iter_mut().find(|i| i.stale.as_ref() == Some(&stale)) {
+        if let Some(waiting) = queue.iter_mut().find(|i| i.stale.as_ref() == Some(&watch)) {
             waiting.due = None;
             drop(queue);
             self.ready.notify_one();
@@ -303,7 +362,7 @@ impl Outbox {
             note: None,
             notice: None,
             health: None,
-            stale: Some(stale),
+            stale: Some(watch),
             answer: None,
             offer: None,
             attempts: 0,
@@ -644,11 +703,10 @@ pub(super) fn spawn_sender<D: Discord>(
                 attempts,
                 due,
             } = item;
-            // A stale-connector DM goes only while its spell is still untold: the one told mark is
-            // asked here, the last point before Discord.
+            // A DM about a connector goes only while it is still due: the told mark is asked
+            // here, the last point before Discord.
             if let (Some(stale), Some(events)) = (&stale, &events)
-                && !events
-                    .with_conn(|c| connector::still_due(c, STALE_ACCOUNT, stale).unwrap_or(true))
+                && !events.with_conn(|c| stale.still_due(c))
             {
                 continue;
             }
@@ -742,9 +800,7 @@ pub(super) fn spawn_sender<D: Discord>(
                     // DM twice; accepted.
                     Ok(_) if stale.is_some() => {
                         if let (Some(stale), Some(events)) = (&stale, &events) {
-                            let marked = events.with_conn(|c| {
-                                connector::told(c, STALE_ACCOUNT, stale, jiff::Timestamp::now())
-                            });
+                            let marked = events.with_conn(|c| stale.told(c));
                             if let Err(e) = marked {
                                 log.line(&format!("could not mark the stale DM as told: {e}"));
                             }

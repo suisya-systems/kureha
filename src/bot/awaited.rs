@@ -81,9 +81,12 @@ impl Settings {
 
 /// The person's own addresses from [`SELF_SETTING`], in lower case; none when it is not set.
 pub fn self_addrs() -> Vec<String> {
-    std::env::var(SELF_SETTING)
-        .unwrap_or_default()
-        .split(',')
+    addresses(&std::env::var(SELF_SETTING).unwrap_or_default())
+}
+
+/// The addresses a value of [`SELF_SETTING`] names.
+pub fn addresses(raw: &str) -> Vec<String> {
+    raw.split(',')
         .map(|a| a.trim().to_lowercase())
         .filter(|a| !a.is_empty())
         .collect()
@@ -329,6 +332,8 @@ pub(super) struct MailRead {
     stale_limit: Duration,
     /// The window in days (kureha#232).
     window: i64,
+    /// How long no new mail may arrive before the person is told (kureha#233).
+    silent_limit: Duration,
 }
 
 impl MailRead {
@@ -345,6 +350,7 @@ impl Default for MailRead {
             timer_last: None,
             stale_limit: connector::DEFAULT_LIMIT,
             window: mail::DEFAULT_WINDOW_DAYS,
+            silent_limit: connector::DEFAULT_SILENT_LIMIT,
         }
     }
 }
@@ -391,6 +397,46 @@ impl<D: Discord, M: Model> Bot<D, M> {
         }
     }
 
+    /// Sets how long no new mail may arrive before the person is told (default 24 hours).
+    pub fn set_mail_silent_limit(&self, limit: Duration) {
+        self.inner.mail_read.lock().unwrap().silent_limit = limit;
+    }
+
+    /// One look at whether mail still arrives (kureha#233): the DM that is due, if any, is
+    /// queued. As with [`Bot::tell_stale`], the sender marks it once Discord took it.
+    pub async fn tell_silent(&self) {
+        let Some(events) = self.inner.events.clone() else {
+            return;
+        };
+        let limit = self.inner.mail_read.lock().unwrap().silent_limit;
+        let now = self.inner.now();
+        let due = tokio::task::spawn_blocking(move || {
+            events.with_conn(|conn| connector::silence_due(conn, 1, limit, now))
+        })
+        .await;
+        let dm = match due {
+            Ok(Ok(Some(dm))) => dm,
+            Ok(Ok(None)) | Err(_) => return,
+            Ok(Err(e)) => {
+                self.inner
+                    .log
+                    .line(&format!("could not look for new mail: {e}"));
+                return;
+            }
+        };
+        if !self.inner.children.is_open() {
+            return;
+        }
+        let Some(channel) = self.dm_channel().await else {
+            return;
+        };
+        let msg = super::Outgoing::composed(dm.words(&self.inner.zone()));
+        let clock = self.inner.clock.lock().unwrap().clone();
+        self.inner
+            .outbox
+            .enqueue_silence(channel, msg, dm, limit, clock);
+    }
+
     /// Sets where the mail is read from and who the person is, for the morning list.
     pub fn set_awaited(&self, settings: Settings) {
         *self.inner.awaited.lock().unwrap() = settings;
@@ -431,6 +477,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
             }
             // kureha#125: a connector gone unread past its limit is told once per stale spell.
             self.tell_stale().await;
+            // kureha#233: after the read, so mail that waited out a stop of the bot counts.
+            self.tell_silent().await;
             // kureha#139: the new mail is judged after the read, outside the read's lock, so a
             // morning list does not wait for the model.
             self.judge_mail(&events).await;

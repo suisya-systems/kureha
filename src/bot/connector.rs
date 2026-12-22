@@ -8,9 +8,14 @@
 //! the `last_read_at` it was told for. A new read changes `last_read_at`, so the next stale spell
 //! has no such event and is told again; the same spell is told only once, also across a restart.
 //! The writer of the mark is [`told`], called once Discord took the DM.
+//!
+//! A folder that another program fills reads well when that program stops, so a silence is told
+//! too (kureha#233, [`silence_due`]): no new message read in for a set time. Its marks, written by
+//! [`silence_told`], name when the silence began.
 
 use crate::Error;
 use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::time::Duration;
 
@@ -171,6 +176,143 @@ pub fn is_told(conn: &Connection, account: i64, stale: &Stale) -> Result<bool, E
     )?)
 }
 
+/// The event of a read that brought in a message the record did not hold (kureha#233), written by
+/// `mail::read_all`; ref `mail`, no detail. The rows alone do not say it: they can be forgotten.
+pub const ARRIVED: &str = "mail_arrived";
+/// The told marks of a silent spell and of its end; ref `mail`, detail: when the spell began.
+const SILENT_TOLD: &str = "mail_silent_told";
+const BACK_TOLD: &str = "mail_back_told";
+
+/// How long no new mail may arrive before the person is told, unless the setting says otherwise
+/// (`KUREHA_MAIL_SILENT_HOURS`).
+pub const DEFAULT_SILENT_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A DM about mail that stopped arriving, or arrives again. `since` is when a new message was last
+/// read in before the silence; with none ever, when mail was first read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Silence {
+    Silent { since: Timestamp },
+    Back { since: Timestamp },
+}
+
+impl Silence {
+    /// The fixed text, in the person's language, the time in `zone`.
+    pub fn words(&self, zone: &TimeZone) -> String {
+        match self {
+            Silence::Silent { since } => format!(
+                "{} から、新しいメールがメールフォルダに届いていません。メールを取ってくるプログラムを確認してください。",
+                zone.to_datetime(*since).strftime("%-m月%-d日 %H:%M")
+            ),
+            Silence::Back { .. } => "メールフォルダに新しいメールがまた届きました。".to_string(),
+        }
+    }
+}
+
+/// When a new message was last read in, over all folders together; else when mail was first
+/// read. `None` before any good read.
+fn last_arrival(conn: &Connection, account: i64) -> Result<Option<Timestamp>, Error> {
+    // A row's first version alone: a changed file is not a new message. The rows count too, for a
+    // record written before `ARRIVED` was.
+    let mut stmt = conn.prepare(
+        "SELECT at FROM (SELECT at FROM event WHERE kind = ?1 ORDER BY id DESC LIMIT 1)
+         UNION ALL
+         SELECT at FROM (SELECT at FROM event WHERE kind = ?2 ORDER BY id LIMIT 1)
+         UNION ALL
+         SELECT max(first) FROM (
+             SELECT min(observed_at) AS first FROM source_observation
+             WHERE account = ?3 AND source = ?4 GROUP BY source_ref)",
+    )?;
+    let mut rows = stmt.query(params![
+        ARRIVED,
+        crate::bot::mail::FIRST_READ,
+        account,
+        crate::bot::mail::SOURCE
+    ])?;
+    let mut last = None;
+    while let Some(row) = rows.next()? {
+        if let Some(at) = row.get::<_, Option<String>>(0)? {
+            last = last.max(Some(parse(&at)?));
+        }
+    }
+    Ok(last)
+}
+
+/// When the silent spell of the latest warning Discord took began.
+fn silent_told(conn: &Connection, account: i64) -> Result<Option<Timestamp>, Error> {
+    let detail = conn
+        .query_row(
+            "SELECT detail FROM event WHERE kind = ?1 AND account = ?2 ORDER BY id DESC LIMIT 1",
+            params![SILENT_TOLD, account],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    detail.map(|d| parse(&d)).transpose()
+}
+
+fn back_told(conn: &Connection, account: i64, since: Timestamp) -> Result<bool, Error> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM event WHERE kind = ?1 AND detail = ?2 AND account = ?3)",
+        params![BACK_TOLD, since.to_string(), account],
+        |r| r.get(0),
+    )?)
+}
+
+/// The DM due about arriving mail: a warning once nothing new arrived for `limit` and this spell
+/// was not told; else, where the latest told spell ended, its end. A spell that begins before
+/// that end was told takes its place.
+pub fn silence_due(
+    conn: &Connection,
+    account: i64,
+    limit: Duration,
+    now: Timestamp,
+) -> Result<Option<Silence>, Error> {
+    let Some(last) = last_arrival(conn, account)? else {
+        return Ok(None);
+    };
+    let told = silent_told(conn, account)?;
+    if told == Some(last) {
+        return Ok(None);
+    }
+    let age = now.duration_since(last);
+    if !age.is_negative() && age.unsigned_abs() >= limit {
+        return Ok(Some(Silence::Silent { since: last }));
+    }
+    match told {
+        Some(since) if !back_told(conn, account, since)? => Ok(Some(Silence::Back { since })),
+        _ => Ok(None),
+    }
+}
+
+/// Whether a queued `dm` is still to be sent: it is the one [`silence_due`] gives at `now`, so
+/// an end that waits for its retry is withheld once the next silence has passed the limit.
+pub fn silence_still_due(
+    conn: &Connection,
+    account: i64,
+    limit: Duration,
+    now: Timestamp,
+    dm: Silence,
+) -> Result<bool, Error> {
+    Ok(silence_due(conn, account, limit, now)? == Some(dm))
+}
+
+/// Discord took `dm`: the one write of its told mark.
+pub fn silence_told(
+    conn: &Connection,
+    account: i64,
+    dm: Silence,
+    now: Timestamp,
+) -> Result<(), Error> {
+    let (kind, since) = match dm {
+        Silence::Silent { since } => (SILENT_TOLD, since),
+        Silence::Back { since } => (BACK_TOLD, since),
+    };
+    conn.execute(
+        "INSERT INTO event (at, kind, \"ref\", detail, account) VALUES (?1, ?2, 'mail', ?3, ?4)",
+        params![now.to_string(), kind, since.to_string(), account],
+    )?;
+    Ok(())
+}
+
 /// The person was told that `stale` is stale: the one write of the told mark.
 pub fn told(conn: &Connection, account: i64, stale: &Stale, now: Timestamp) -> Result<(), Error> {
     conn.execute(
@@ -184,4 +326,29 @@ pub fn told(conn: &Connection, account: i64, stale: &Stale, now: Timestamp) -> R
         ],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store;
+    use jiff::SignedDuration;
+
+    /// The end of a silent spell that still waits to be sent is withheld once the next silence has
+    /// passed the limit: "mail arrives again" would be false.
+    #[test]
+    fn a_waiting_end_of_a_silence_is_not_sent_in_the_next_silence() -> Result<(), Error> {
+        let conn = store::open(std::path::Path::new(":memory:"))?;
+        let t0: Timestamp = "2026-12-20T09:00:00Z".parse().unwrap();
+        let after = |hours| t0 + SignedDuration::from_hours(hours);
+        let limit = DEFAULT_SILENT_LIMIT;
+        store::append(&conn, t0, ARRIVED, "mail", "")?;
+        silence_told(&conn, 1, Silence::Silent { since: t0 }, after(25))?;
+        store::append(&conn, after(30), ARRIVED, "mail", "")?;
+        let back = Silence::Back { since: t0 };
+        assert_eq!(silence_due(&conn, 1, limit, after(31))?, Some(back));
+        assert!(silence_still_due(&conn, 1, limit, after(31), back)?);
+        assert!(!silence_still_due(&conn, 1, limit, after(55), back)?);
+        Ok(())
+    }
 }

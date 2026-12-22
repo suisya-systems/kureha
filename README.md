@@ -81,7 +81,8 @@ bot picked for it.
 
 Optional: `KUREHA_DAILY_CAP` (model calls a day, default 200), `KUREHA_MAIL_DAILY_CAP` (how many of
 those calls judging mail and writing drafts may take together; default 120, or three fifths of
-`KUREHA_DAILY_CAP` when that is less), `KUREHA_UNREADABLE_MINUTES` (default 10), `KUREHA_LIST_TIMES` (morning list times, `HH:MM` separated by commas, default
+`KUREHA_DAILY_CAP` when that is less), `KUREHA_UNREADABLE_MINUTES` (default 10), `KUREHA_MAIL_SILENT_HOURS` (default 24: hours with no new
+mail in the mail folders before a DM asks you to check the program that fetches it), `KUREHA_LIST_TIMES` (morning list times, `HH:MM` separated by commas, default
 `09:00`), `KUREHA_NON_URGENT_CAP` (morning lists and returns a day, default 3), `KUREHA_DB`. The Discord bot token is not in this file: put it alone in
 `$XDG_CONFIG_HOME/kureha/discord-token`, readable by you only (`chmod 600`), or name another file
 with `KUREHA_DISCORD_TOKEN_FILE`.
@@ -94,6 +95,15 @@ never prints the token and never calls Discord. On the model line it also says, 
 whether the model command runs with its web fetch, web search and shell tools off (for
 `claude -p`: `--tools ""` or `--disallowedTools Bash WebFetch WebSearch`, with
 `--strict-mcp-config`); where it cannot tell, the line starts with `WARN` and says so.
+
+It also names, in Japanese, the settings without which the bot starts and then does nothing:
+
+- `money settings`: `KUREHA_MONEY_CURRENCY`, `KUREHA_MONEY_CAP_DAY`, `KUREHA_MONEY_CAP_MONTH`,
+  `KUREHA_MODEL_NAME` and `KUREHA_MODEL_PRICES` (with a price for that model in the caps'
+  currency). Without any one of them no model is ever called.
+- `KUREHA_MODEL_ENV`: a variable it names that is not set.
+- `mail`: `WARN` with no `KUREHA_MAIL_DIR`; `FAIL` when a folder of it cannot be read, or
+  `KUREHA_MAIL_SELF` holds no address. No mail is opened.
 
 `kureha bot` refuses to start (a Japanese line names what is missing) unless `KUREHA_MODEL` is read
 that way as tools-off, whether it says "tools on" or "cannot tell". For `claude -p` the read was

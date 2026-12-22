@@ -370,6 +370,11 @@ fn message_files(dir: &Path) -> Result<Vec<PathBuf>, Error> {
     Ok(out)
 }
 
+/// Whether `dir` can be read as a mail folder: its directories are listed, no message is opened.
+pub fn readable(dir: &Path) -> Result<(), Error> {
+    message_files(dir).map(|_| ())
+}
+
 /// Reads one folder into the record and notes "last read at" as `now`. A failed read writes
 /// nothing, and does not move "last read at".
 pub fn read(conn: &Connection, account: i64, dir: &Path, now: Timestamp) -> Result<Report, Error> {
@@ -688,6 +693,8 @@ fn read_folder(
         skipped: 0,
         filled: 0,
     };
+    // Whether this read brought in a message the record did not hold (kureha#233).
+    let mut arrived = false;
     // One message in memory at a time.
     for path in files {
         let bytes = match fs::read(&path) {
@@ -758,6 +765,7 @@ fn read_folder(
         };
         if written == 1 {
             report.new += 1;
+            arrived |= !known.refs.contains_key(&source_ref);
             known.add(source_ref, version, id, folder.clone());
         } else {
             report.skipped += 1;
@@ -796,6 +804,9 @@ fn read_folder(
                 }
             }
         }
+    }
+    if arrived {
+        store::append(tx, now, connector::ARRIVED, CONNECTOR, "")?;
     }
     Ok(report)
 }

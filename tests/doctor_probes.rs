@@ -96,7 +96,7 @@ fn a_multiline_failure_stays_on_one_line() {
     );
     let _ = std::fs::remove_dir_all(&dir);
     let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines.len(), 5, "{out}");
+    assert_eq!(lines.len(), 8, "{out}");
     assert!(
         lines
             .iter()
