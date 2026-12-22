@@ -2,7 +2,8 @@
 //!
 //! It never prints the token, never calls Discord and never runs the model (the model check is
 //! only "the first word is an executable"). The database check opens (and so creates) the
-//! database, as `kureha bot` would at start. The last three lines are what the bot starts without
+//! database, as `kureha bot` would at start; the `service` line does so with a `KUREHA_DB` of the
+//! settings file (kureha#256). The last three lines are what the bot starts without
 //! and then calls no model or reads no mail (kureha#235); of a mail folder only the directories
 //! are listed. One more line, `service`, checks what the service would have, which is not what
 //! the shell has: on macOS the LaunchAgent (kureha#222), elsewhere the systemd user unit
@@ -111,7 +112,7 @@ fn yield_to_service(checks: &mut [Check], hosts: Option<OsString>) {
     const SHELL: &str = "このシェルでの話で、サービスのことではありません（判定は service の行）：";
     for check in checks.iter_mut().filter(|c| c.shell_lacks) {
         // With no model command in the shell, its line never came to the network bound, which
-        // the `service` line does not look at.
+        // the `service` line does not try (it reads only the form of the file's hosts).
         if check.what == "KUREHA_MODEL"
             && let Some(failed) = service_bound(hosts.clone())
         {
@@ -348,7 +349,34 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
             None => {}
         }
     }
+    // What the bot refuses at start, whatever the shell has (kureha#256). The network bound
+    // itself is the host's matter, not the setting's, and is not tried here.
     let hosts = get("KUREHA_MODEL_API_HOSTS");
+    if hosts
+        .as_ref()
+        .is_some_and(|h| bot::config::parse_api_hosts(&h.to_string_lossy()).is_err())
+    {
+        // The error quotes the text it refuses: not repeated.
+        lacks.push(
+            "カンマで区切ったホスト名として読める KUREHA_MODEL_API_HOSTS（英数字、ハイフン、ドットだけの名前）"
+                .to_string(),
+        );
+    }
+    // Only a database the file names: the `database` line opens the shell's (kureha#256).
+    if let Some(db) = get("KUREHA_DB") {
+        let db = root.join(db);
+        if let Err(e) = writable(&db) {
+            // The path and the error are the file's value.
+            lacks.push(if systemd_unit {
+                "開いて書き込めるデータベース（KUREHA_DB が指すものは開けません。書き込めるファイルのパスを書いてください）".to_string()
+            } else {
+                format!(
+                    "開いて書き込めるデータベース（KUREHA_DB の {}: {e}）",
+                    db.display()
+                )
+            });
+        }
+    }
     let check = if lacks.is_empty() && !warnings.is_empty() {
         Check {
             what: WHAT,
@@ -541,19 +569,7 @@ fn database() -> Check {
             return fail(WHAT, e.to_string(), "set KUREHA_DB, XDG_STATE_HOME or HOME");
         }
     };
-    let opened = (|| -> Result<(), Error> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let mut conn = store::open(&path)?;
-        // A real write (it needs the journal file too): set `user_version` to its own value.
-        let tx = conn.transaction()?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        tx.pragma_update(None, "user_version", version)?;
-        tx.commit()?;
-        Ok(())
-    })();
-    match opened {
+    match writable(&path) {
         Ok(()) => pass(WHAT, format!("{} is writable", path.display())),
         Err(e) => fail(
             WHAT,
@@ -561,6 +577,20 @@ fn database() -> Check {
             "make its folder writable, or set KUREHA_DB to a writable path",
         ),
     }
+}
+
+/// Opens (and so creates) the database at `path`, as `kureha bot` would, and writes to it.
+fn writable(path: &Path) -> Result<(), Error> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut conn = store::open(path)?;
+    // A real write (it needs the journal file too): set `user_version` to its own value.
+    let tx = conn.transaction()?;
+    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    tx.pragma_update(None, "user_version", version)?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// The settings without which the bot starts and then calls no model or reads no mail, as `get`

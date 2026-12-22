@@ -159,9 +159,6 @@ what to do.
   settings, `KUREHA_MODEL_ENV`, mail) judges your shell's environment. Where the `service` line
   could judge the file, a setting that only your shell lacks is a `WARN` there and the `service`
   line decides.
-- No line checks a `KUREHA_DB` that only the settings file sets. If yours does, run
-  `(set -a; . "${XDG_CONFIG_HOME:-$HOME/.config}/kureha/env"; set +a; kureha doctor)`, so that the
-  `database` line opens that one.
 
 It also names what would leave the bot running and doing nothing: money settings, a variable of
 `KUREHA_MODEL_ENV` that is not set, and the mail folders and address. It never prints the token,
