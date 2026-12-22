@@ -600,8 +600,8 @@
   write account 1, the one account there is (the `account` table). The tables kureha#86 added
   (`ACCOUNTS_SQL` in `src/store.rs`: matter, draft, approval, send, kind_stage, track_record,
   absence, method, about_you, connector_read, handover, money_cap, spend, deleted) have no
-  default: a writer names the account. Nothing reads or writes them yet; a later Issue that needs
-  a table looks there before it adds a migration.
+  default: a writer names the account. A later Issue that needs a table looks there before it adds
+  a migration; `absence` is read (`bot::ladder`) and nothing in `src/` writes it yet.
 - Keys such as `gate`'s single row, `present`'s `source_id` and `list_slot`'s `slot` are not yet
   per account; a second account widens them.
 

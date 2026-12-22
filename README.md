@@ -1,125 +1,303 @@
 # kureha
 
-kureha is a resident program that reads [makiba](https://github.com/suisya-systems)'s pending
-decisions through `makiba screen model` and talks to one person about them in a Discord DM.
+kureha is a resident program that talks to one person in a Discord DM. It reads the pending
+decisions of [makiba](https://github.com/suisya-systems) through `makiba screen model` and, if you
+give it a mail folder, tells you which mail needs a reply and drafts one for you to approve.
 
-## What it does today
+It reads mail and sends none. Before you give it any, read "What leaves your machine".
 
-- Records each pending entry it sees in its own SQLite file (`kureha`, `kureha order`,
-  `kureha events`).
-- `kureha bot` answers the person's DM only: it sends the pending list (with a one-line "why now"
-  from a model you configure), tells the person once when makiba cannot be read for 10 minutes
-  and once when it can be read again, and refuses model calls beyond a daily cap.
-- Stops everything at once, without asking the model, on a stop word or the stop button.
+kureha runs on Linux and on macOS. It needs `makiba` on your `PATH` and a model command, such as
+`claude -p`.
 
-## Install
+## Setup
+
+Do the steps in this order. Each one adds lines to the settings file,
+`$XDG_CONFIG_HOME/kureha/env` (default `~/.config/kureha/env`), one `NAME=value` per line. Put a
+value that holds spaces or quotes in single quotes, and write full paths: `~` and `$HOME` are not
+expanded there.
 
 ```sh
 cargo install --path .
+```
+
+### 1. Discord bot
+
+1. In the Discord developer portal, make an application and open its Bot page. Leave the
+   privileged intents off.
+2. Copy the bot token and put it alone in `$XDG_CONFIG_HOME/kureha/discord-token` (default
+   `~/.config/kureha/discord-token`), readable by you only (`chmod 600`). The token does not go in
+   the settings file; `KUREHA_DISCORD_TOKEN_FILE` names another file.
+3. Invite the bot (OAuth2 scope `bot`) to a server you are in, so that you can exchange DMs with
+   it.
+4. Turn on Developer Mode in Discord, copy your own user ID, and add:
+
+```
+KUREHA_PERSON_ID=<your Discord user id>
+```
+
+kureha answers that person's DM only.
+
+### 2. Model
+
+```
+PATH=/home/you/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+KUREHA_MODEL='["claude","-p","--tools","","--strict-mcp-config","--model","<model>"]'
+CLAUDE_CODE_OAUTH_TOKEN=<the token claude setup-token printed>
+KUREHA_MODEL_ENV=CLAUDE_CODE_OAUTH_TOKEN
+```
+
+- `PATH` holds absolute directories with `makiba` and your model command: a service does not
+  inherit your shell's `PATH`.
+- `KUREHA_MODEL` is the command, as a JSON array. `kureha bot` does not start unless it reads the
+  command as running with web fetch, web search and shell tools off. A program other than
+  `claude` with no tools of its own is declared by name in `KUREHA_MODEL_NO_TOOLS` (names
+  separated by commas, each equal to the first word of `KUREHA_MODEL`); kureha does not check the
+  claim, and a declaration naming `claude` is ignored.
+- The model runs with a fresh, empty `HOME`, so it does not see your own sign-in. Run
+  `claude setup-token` once, or use `ANTHROPIC_API_KEY`. `KUREHA_MODEL_ENV` names, separated by
+  commas, the variables passed to the model besides `PATH` and `LANG`.
+- The model reaches `api.anthropic.com` only. For another provider, list its hosts in
+  `KUREHA_MODEL_API_HOSTS`, separated by commas.
+- On Linux the host must allow unprivileged user namespaces (`unshare -rn true` must work).
+
+### 3. Money caps
+
+Without all five of these no model is ever called:
+
+```
+KUREHA_MONEY_CURRENCY=USD
+KUREHA_MONEY_CAP_DAY=1.00
+KUREHA_MONEY_CAP_MONTH=20.00
+KUREHA_MODEL_NAME=<model>
+KUREHA_MODEL_PRICES='{"<model>":{"currency":"USD","per_call":"0.02"}}'
+```
+
+kureha does not ask your provider what a call cost. It counts each call at the price you write
+here, so write one that is not below the real cost. `KUREHA_MODEL_NAME` is the name the price and
+the record go by; make it the model your command runs. With these example numbers the day's cap
+allows 50 calls.
+
+The number of calls is bounded too: `KUREHA_DAILY_CAP` (default 200 a day), of which mail may
+take `KUREHA_MAIL_DAILY_CAP` (default 120, or three fifths of the day's cap when that is less).
+
+### 4. Mail folder (optional)
+
+kureha holds no mail credential and speaks no mail protocol. It reads a Maildir folder that
+another program of your choice fills. That program must:
+
+- deliver into Maildir folders (each with `cur/`, `new/` and `tmp/`);
+- only fetch: nothing is sent, and nothing is written back to your mail account (no read marks,
+  moves or deletions);
+- fetch your sent mail too, so that kureha knows what you answered;
+- keep running on a schedule. kureha only looks at the folders.
+
+```
+KUREHA_MAIL_DIR=/home/you/Mail/kureha/sent,/home/you/Mail/kureha/inbox
+KUREHA_MAIL_SELF=you@example.com
+```
+
+`KUREHA_MAIL_DIR` names one folder, or several full paths separated by commas. If a mailing list
+hands your own mail back to you, name the sent folder first. `KUREHA_MAIL_SELF` holds your own
+addresses, separated by commas; without it no mail is judged and no reply is awaited.
+
+One example is [mbsync](https://isync.sourceforge.io/) (isync), in `~/.mbsyncrc`. It was written
+from mbsync's online manual and has not been tried against a mail server, so check after the first run
+that nothing changed in your account (an unread mail is still unread).
+
+```
+IMAPAccount kureha
+Host imap.example.com
+User you@example.com
+PassCmd "<a command that prints your password>"
+TLSType IMAPS
+
+IMAPStore kureha-remote
+Account kureha
+
+MaildirStore kureha-local
+Path ~/Mail/kureha/
+Inbox ~/Mail/kureha/inbox
+
+Channel kureha-inbox
+Far :kureha-remote:
+Near :kureha-local:
+Sync Pull
+Create Near
+Remove None
+Expunge None
+SyncState *
+
+Channel kureha-sent
+# the name your server gives its sent folder
+Far :kureha-remote:"Sent"
+Near :kureha-local:sent
+Sync Pull
+Create Near
+Remove None
+Expunge None
+SyncState *
+
+Group kureha kureha-inbox kureha-sent
+```
+
+Run `mkdir -p ~/Mail/kureha && mbsync kureha` once, then every few minutes from cron or your
+scheduler. kureha tells you when no new mail has arrived for `KUREHA_MAIL_SILENT_HOURS`.
+
+### 5. Check
+
+```sh
+(set -a; . "${XDG_CONFIG_HOME:-$HOME/.config}/kureha/env"; set +a; kureha doctor)
+```
+
+`kureha doctor` checks in one run what the bot needs, one line each: `ok`, `WARN` or `FAIL` with
+what to do.
+
+- The `service` line, on Linux and on macOS, judges the settings file itself, as the service would
+  read it. On Linux it prints no value of that file, and it is left out where there is neither
+  that file nor an installed unit.
+- Every other line (person id, model command, token file, `makiba` on `PATH`, database, money
+  settings, `KUREHA_MODEL_ENV`, mail) judges your shell's environment, so the command above loads
+  the settings file first.
+
+It also names what would leave the bot running and doing nothing: money settings, a variable of
+`KUREHA_MODEL_ENV` that is not set, and the mail folders and address. It never prints the token,
+never calls Discord, runs no model and opens no mail.
+
+### 6. Start
+
+Linux (systemd):
+
+```sh
 kureha service install
 systemctl --user daemon-reload
 systemctl --user enable --now kureha.service
 ```
 
-`kureha service install` writes `$XDG_CONFIG_HOME/systemd/user/kureha.service` (default
-`~/.config/systemd/user/`). It runs this executable's `bot` with `Restart=on-failure` and reads
-the settings file below. It prints the two `systemctl --user` lines and does not run them. On a
-host without systemd it says so and exits non-zero. `kureha service uninstall` removes the unit.
+`kureha service install` writes `$XDG_CONFIG_HOME/systemd/user/kureha.service`, which runs
+`kureha bot` with the settings file and restarts it on failure. It prints the `systemctl` lines and
+does not run them. `kureha service uninstall` removes the unit.
 
-### macOS
+macOS:
 
 ```sh
-cargo install --path .
 kureha service install
 ```
 
-`kureha service install` writes a LaunchAgent,
-`~/Library/LaunchAgents/io.github.suisya-systems.kureha.plist`, and prints the two `launchctl`
-lines to run; it does not run them. The service starts at login and starts again after a failure
-(at most once a minute), not after an ordinary end. It runs this executable's
-`bot --env-file <the settings file below>`: kureha reads that file itself, and the LaunchAgent
-holds none of its values. Write each value on one line; a form kureha would not read as systemd
-does (a continuation, a quote left open) stops the start and names the line.
+This writes `~/Library/LaunchAgents/io.github.suisya-systems.kureha.plist` and prints the two
+`launchctl` lines to run. The service starts at login and again after a failure. kureha reads the
+settings file itself, one value per line; a form systemd would read differently (a continuation,
+a quote left open) stops the start and names the line. The log is
+`~/Library/Logs/kureha/kureha.log` (with `kureha.log.1`, each at most 5 MiB). A service gets a
+short `PATH`, so set `PATH` in the settings file. On macOS one gap is left in the model's network
+bound: it can also reach a program listening on the Mac's own address at exactly the port the bot
+picked for it.
 
-The output is in `~/Library/Logs/kureha/kureha.log`, with what came before in `kureha.log.1`;
-each holds at most 5 MiB. `kureha service uninstall` removes the LaunchAgent and prints the
-`launchctl bootout` line; the logs stay. A service gets a short `PATH`
-(`/usr/bin:/bin:/usr/sbin:/sbin`), so set `PATH` in the settings file; on macOS `kureha doctor`
-has a `service` line that says what the service would be missing.
+## What leaves your machine
 
-## The settings file
+kureha sends no mail and posts to no outside service. The only sender built in is a dry run: it
+records a send and delivers it to nobody. Two parties do receive text of your mail.
 
-`$XDG_CONFIG_HOME/kureha/env` (default `~/.config/kureha/env`), one `NAME=value` per line:
+**The model provider**, through your model command:
 
-```
-KUREHA_PERSON_ID=<your Discord user id>
-KUREHA_MODEL=["your-model-command","arg"]
-PATH=/home/you/.cargo/bin:/usr/local/bin:/usr/bin:/bin
-```
+- To judge whether a thread needs a reply: its newest 5 messages, each as its text (at most 4000
+  characters), its date and whether you wrote it.
+- To write a draft: the text of the mail to answer and of the other messages of its thread, whole,
+  with the time kureha read each one. A way of writing you approved on the page goes along.
+- To propose a new way of writing, after you edited several drafts: up to 10 of them, each both
+  as kureha wrote it and as you approved it, with how much you changed and what became of its
+  send, and the way of writing in use.
 
-Set `PATH` to absolute directories that hold `makiba` and your model command: a systemd user
-service does not inherit your shell's `PATH`. `kureha doctor` has a `service` line that says what
-the service would be missing from this file; its other lines judge the shell it runs in.
+No header is handed, so no subject or address unless the text itself quotes it. Attachments are
+not handed. Outside mail, the provider also gets your DMs to kureha with the recent turns before
+them, the "about you" lines you confirmed, and makiba's pending entries.
 
-The model child runs with a fresh, empty `HOME` of its own (the only place it may write), so it
-does not see your own sign-in of the model CLI. Pass its credential by name: for `claude -p`, run
-`claude setup-token` once in your own shell and add
+**Discord**: the DMs to you carry subjects, senders, the draft's text and recipients, and check
+warnings that can quote a mail.
 
-```
-CLAUDE_CODE_OAUTH_TOKEN=<the token it printed>
-KUREHA_MODEL_ENV=CLAUDE_CODE_OAUTH_TOKEN
-```
+The record stays on your machine, in `KUREHA_DB` (default
+`$XDG_STATE_HOME/kureha/kureha.db`, else `~/.local/state/kureha/kureha.db`), with daily copies
+beside it (7 kept). A mail older than `KUREHA_MAIL_WINDOW_DAYS` is not read in, and a mail's body
+is emptied `KUREHA_BODY_DAYS` after it was read.
 
-(or `ANTHROPIC_API_KEY=...` and `KUREHA_MODEL_ENV=ANTHROPIC_API_KEY`). `KUREHA_MODEL_ENV` names,
-separated by commas, the variables passed to the model child besides `PATH` and `LANG`.
+## What you see each day
 
-`kureha bot` runs on Linux and on macOS. On both the model child cannot open the database or the
-token, and reaches the network only through the bot, which passes it on to the model's API host
-alone; where the bot cannot make sure of that at start, it does not start. On macOS one gap is left:
-the child can also reach a program that listens on the Mac's own address at exactly the port the
-bot picked for it.
+- **The morning list**, at `KUREHA_LIST_TIMES` in `KUREHA_TIME_ZONE`: makiba's pending entries
+  (buttons `1時間後` and `明日9:00` put them off), the mail that needs a reply, the mail kureha
+  could not read, and the replies you are still waiting for after `KUREHA_AWAITED_DAYS`. New
+  makiba entries also come at once.
+- **A draft**, for each mail that needs a reply: `このまま承認` approves it, `画面で直して承認`
+  opens a page to edit it first, `返信不要にする` takes the mail off the list. Approving sends
+  nothing.
+- **After an approval**, a DM with `送る`. A press numbers the send and records it 5 minutes later
+  (`取り消す` stops it meanwhile). It is a dry run: **nobody receives anything**, so send the reply
+  yourself from your mail program. If a check doubts a draft, the button is `警告を承知で送る`.
+- **Pages.** DM `画面` or `screen` for a one-time link to a page of what is pending, put off and
+  told today. A link to "about you" comes too once it has lines, and one to the proposed ways of
+  writing while one waits. The links open only on the machine kureha runs on.
 
-Optional: `KUREHA_DAILY_CAP` (model calls a day, default 200), `KUREHA_MAIL_DAILY_CAP` (how many of
-those calls judging mail and writing drafts may take together; default 120, or three fifths of
-`KUREHA_DAILY_CAP` when that is less), `KUREHA_UNREADABLE_MINUTES` (default 10), `KUREHA_MAIL_SILENT_HOURS` (default 24: hours with no new
-mail in the mail folders before a DM asks you to check the program that fetches it), `KUREHA_LIST_TIMES` (morning list times, `HH:MM` separated by commas, default
-`09:00`), `KUREHA_NON_URGENT_CAP` (morning lists and returns a day, default 3), `KUREHA_DB`. The Discord bot token is not in this file: put it alone in
-`$XDG_CONFIG_HOME/kureha/discord-token`, readable by you only (`chmod 600`), or name another file
-with `KUREHA_DISCORD_TOKEN_FILE`.
-
-## doctor
-
-`kureha doctor` checks, in one run, everything the bot needs to start (person id, model command,
-token file, makiba on `PATH`, database), one line per check, and exits non-zero if any failed. It
-never prints the token and never calls Discord. A `service` line judges the settings file as the
-service would read it; on Linux it prints no value of that file, and it is left out where there is
-neither that file nor an installed unit. On the model line it also says, in Japanese,
-whether the model command runs with its web fetch, web search and shell tools off (for
-`claude -p`: `--tools ""` or `--disallowedTools Bash WebFetch WebSearch`, with
-`--strict-mcp-config`); where it cannot tell, the line starts with `WARN` and says so.
-
-It also names, in Japanese, the settings without which the bot starts and then does nothing:
-
-- `money settings`: `KUREHA_MONEY_CURRENCY`, `KUREHA_MONEY_CAP_DAY`, `KUREHA_MONEY_CAP_MONTH`,
-  `KUREHA_MODEL_NAME` and `KUREHA_MODEL_PRICES` (with a price for that model in the caps'
-  currency). Without any one of them no model is ever called.
-- `KUREHA_MODEL_ENV`: a variable it names that is not set.
-- `mail`: `WARN` with no `KUREHA_MAIL_DIR`; `FAIL` when a folder of it cannot be read, or
-  `KUREHA_MAIL_SELF` holds no address. No mail is opened.
-
-`kureha bot` refuses to start (a Japanese line names what is missing) unless `KUREHA_MODEL` is read
-that way as tools-off, whether it says "tools on" or "cannot tell". For `claude -p` the read was
-written for Claude Code 2.1.353 (the version the person reported; the flags `--model` and
-`--setting-sources` are known ones). A program other than `claude`, such as a local model with no
-tools, starts only when you declare it by name in `KUREHA_MODEL_NO_TOOLS` (names separated by
-commas, each equal to the first word of `KUREHA_MODEL` as written). kureha does not check the
-claim, and a declaration naming `claude` is ignored. `kureha doctor` says the declaration, or
-where to make it.
-
-## Stop and resume
+### Stop and resume
 
 Send the DM `stop`, `停止`, `止めて` or `ストップ` (the whole message), or press the stop button.
-kureha kills every running model call and answers no more model work. To open it again, send the
-whole message `resume` (any case) or `再開`. A restart does not resume it: a stopped kureha stays
-stopped across `systemctl --user restart kureha.service`, and on macOS across
-`launchctl kickstart -k gui/<your uid>/io.github.suisya-systems.kureha`.
+kureha kills every running model call, cancels every waiting send and answers no more model work.
+To open it again, send `resume` or `再開`. A restart does not resume it. To end the service:
+`systemctl --user stop kureha.service`, or on macOS the `launchctl bootout` line that
+`kureha service uninstall` prints.
+
+### Forget
+
+```sh
+kureha forget --source mail --ref '<the mail file name, without the ":" and what follows>'
+kureha forget --before 2026-01-31T00:00:00Z
+```
+
+The first deletes a mail, its drafts and approvals, and keeps it from being read in again. A draft
+of another mail that was written from it, or in a way of writing learned from it, is deleted only
+while you have not approved it: an approved one stays. So does one older than kureha's record of
+what a draft was written from. The answer counts what stayed.
+
+If two of your mail folders hold different mails under one file name, kureha stores the second one
+under that name with a suffix. No command shows it, so the bare name deletes the first one.
+
+The second command deletes your DM conversation said before that time. Neither command reaches the
+daily copies, DMs already in Discord, or what the model provider received; the answer lists what
+was handed over.
+
+## The week's numbers and other commands
+
+Commands you run by hand use your shell's environment, not the settings file (`kureha week` is the
+exception for `KUREHA_MAIL_SELF` and `KUREHA_TIME_ZONE`). If you set `KUREHA_DB` or anything else
+there that a command needs, load the file as for `kureha doctor`.
+
+| Command | What it prints |
+| --- | --- |
+| `kureha week [--json]` | The last seven days: drafts approved, edited, dismissed or left, mail missed, unused days, approvals per kind, makiba's times |
+| `kureha spend` | Today's and this month's model spend, with the caps |
+| `kureha sends` | The recorded (dry-run) sends |
+| `kureha checks` | What each draft check refused, and how often you sent it unchanged anyway |
+| `kureha ready` | Whether kureha has run long and well enough on the targets below |
+| `kureha order` | makiba's pending entries, ranked by what they unblock |
+| `kureha events [--since <time>]` | What kureha did |
+
+## Other settings
+
+All are optional.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `KUREHA_LIST_TIMES` | `09:00` | Morning list times, `HH:MM` separated by commas |
+| `KUREHA_TIME_ZONE` | the system's | IANA name, such as `Asia/Tokyo` |
+| `KUREHA_NON_URGENT_CAP` | 3 | Morning lists and returns of put-off entries a day |
+| `KUREHA_MAIL_MINUTES` | 5 | Minutes between reads of the mail folders |
+| `KUREHA_MAIL_WINDOW_DAYS` | 30 | Older mail is not read in |
+| `KUREHA_MAIL_SILENT_HOURS` | 24 | Hours with no new mail before a DM asks you to check the fetching program |
+| `KUREHA_STALE_MINUTES` | 60 | Minutes a source may go unread before you are told |
+| `KUREHA_AWAITED_DAYS` | 3 | Days without an answer before a thread is listed as awaited |
+| `KUREHA_BODY_DAYS` | 30 | Days after which a mail body is emptied |
+| `KUREHA_UNREADABLE_MINUTES` | 10 | Minutes makiba or a folder may be unreadable before you are told |
+| `KUREHA_STALLED_HOURS` | 72 | Age at which a pending entry is marked as stalled |
+| `KUREHA_HISTORY_TURNS` | 10 | Earlier DM turns the model is given |
+| `KUREHA_HISTORY_CHARS` | 4000 | Their length at most, in characters |
+| `KUREHA_READY_TOLD` | 20 | `kureha ready`: entries told at least |
+| `KUREHA_READY_LOST` | 0 | `kureha ready`: entries lost at most |
+| `KUREHA_READY_RESTARTS` | 3 | `kureha ready`: restarts survived at least |
+| `KUREHA_READY_MEDIAN_SECONDS` | 120 | `kureha ready`: median time to tell, under |

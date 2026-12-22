@@ -4,8 +4,8 @@
 //! field the AI wrote would let the AI choose its own permission. [`kind_of`] therefore reads
 //! only the connector and operation the program is about to call, the account, the recipients
 //! against the original thread's party, the attachments and the links found in the body. Nothing
-//! here reads a draft's own "kind", "risk" or similar field. Nothing calls it yet outside its
-//! tests.
+//! here reads a draft's own "kind", "risk" or similar field. The send gate (`gate.rs`), the
+//! track record (`bot::track`) and the methods (`bot::methods`) call it.
 
 use std::collections::BTreeSet;
 
