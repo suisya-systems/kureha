@@ -1,0 +1,5 @@
+# The one compiler CI and local builds judge with: a newer stable can add lints that fail
+# `-D warnings` here and nowhere else. Raise it on purpose.
+[toolchain]
+channel = "1.95.0"
+components = ["rustfmt", "clippy"]

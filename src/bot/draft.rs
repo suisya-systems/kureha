@@ -18,7 +18,7 @@
 //! executor from [`Bot::draft_matters`], after each timer read of the mail: one run per open
 //! `needs_reply` matter with no draft, at most [`PER_PASS`] calls a pass, each through the bot's
 //! model path (gate, day's count, money caps). A stored draft is offered by #104's DM
-//! (`approval::offer`); a refusal is told to the person once per matter and outcome, as a
+//! (`approval::offer`, sent again until Discord takes it); a refusal is told to the person once per matter and outcome, as a
 //! queued notice.
 
 use super::{Bot, Discord};

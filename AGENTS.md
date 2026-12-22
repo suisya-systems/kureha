@@ -187,8 +187,13 @@
   is bound to that version. Another message of the thread is handed only at its latest version,
   when that version keeps its body and is not in `deleted`; an older version is never handed.
   Rows of another account or source are never handed.
-- A stored draft is offered with #104's DM (`approval::offer`). An offer DM that Discord refuses
-  is not retried; `approval::run` offers the waiting drafts again at the next start.
+- A stored draft is offered with #104's DM (`approval::offer`). The outbox sends an offer Discord
+  refuses (or whose DM channel cannot be opened) again with its doubling wait, the same message
+  and `approval_offered` record, until Discord takes it, a stop cancels it, or the draft no longer
+  waits (kureha#157; `approval::offer_due`, asked before each try). An accepted offer writes
+  `approval_offer_sent` (ref draft id); `approval::run` offers at a start only the waiting drafts
+  that have none, so an accepted one is not sent again. A failed try is `send_failed` with the ref
+  `draft@<id>`.
 - A refusal (no source, expired, unreadable answer, record error) writes `draft_refused`, and the
   matter is not tried again. A failed call (also a money refusal) writes
   `draft_failed`, and the matter is tried again in a later pass. The person is told once per
