@@ -48,6 +48,18 @@ fn doctor(name: &str, envs: &[(&str, &str)], token_mode: u32, makiba_out: &str) 
 
 const GOOD_MAKIBA: &str = r#"{"interface": 3, "model": {}}"#;
 
+/// The money settings without which no model is ever called (kureha#235).
+const MONEY: [(&str, &str); 5] = [
+    ("KUREHA_MONEY_CURRENCY", "USD"),
+    ("KUREHA_MONEY_CAP_DAY", "1.00"),
+    ("KUREHA_MONEY_CAP_MONTH", "20.00"),
+    ("KUREHA_MODEL_NAME", "m1"),
+    (
+        "KUREHA_MODEL_PRICES",
+        r#"{"m1":{"currency":"USD","per_call":"0.02"}}"#,
+    ),
+];
+
 fn text(out: &Output) -> String {
     format!(
         "{}{}",
@@ -76,15 +88,12 @@ fn everything_in_place_passes_and_exits_zero() {
     if !common::namespace_gate("everything_in_place_passes_and_exits_zero") {
         return;
     }
-    let out = doctor(
-        "all-ok",
-        &[
-            ("KUREHA_PERSON_ID", "42"),
-            ("KUREHA_MODEL", r#"["sh","-c","true"]"#),
-        ],
-        0o600,
-        GOOD_MAKIBA,
-    );
+    let mut envs = vec![
+        ("KUREHA_PERSON_ID", "42"),
+        ("KUREHA_MODEL", r#"["sh","-c","true"]"#),
+    ];
+    envs.extend(MONEY);
+    let out = doctor("all-ok", &envs, 0o600, GOOD_MAKIBA);
     let all = text(&out);
     assert!(out.status.success(), "{all}");
     assert!(!all.lines().any(|l| l.starts_with("FAIL")), "{all}");
@@ -93,15 +102,12 @@ fn everything_in_place_passes_and_exits_zero() {
 
 #[test]
 fn an_open_token_file_a_wrong_interface_and_a_missing_model_program_all_fail() {
-    let out = doctor(
-        "bad",
-        &[
-            ("KUREHA_PERSON_ID", "42"),
-            ("KUREHA_MODEL", r#"["no-such-program-kureha"]"#),
-        ],
-        0o644,
-        r#"{"interface": 4}"#,
-    );
+    let mut envs = vec![
+        ("KUREHA_PERSON_ID", "42"),
+        ("KUREHA_MODEL", r#"["no-such-program-kureha"]"#),
+    ];
+    envs.extend(MONEY);
+    let out = doctor("bad", &envs, 0o644, r#"{"interface": 4}"#);
     let all = text(&out);
     assert!(!out.status.success(), "{all}");
     let fails: Vec<&str> = all.lines().filter(|l| l.starts_with("FAIL")).collect();
