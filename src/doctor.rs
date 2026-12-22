@@ -2,10 +2,12 @@
 //!
 //! It never prints the token, never calls Discord and never runs the model (the model check is
 //! only "the first word is an executable"). The database check opens (and so creates) the
-//! database, as `kureha bot` would at start.
+//! database, as `kureha bot` would at start. On macOS one more line, `service`, checks what the
+//! LaunchAgent would have (kureha#222), which is not what the shell has.
 
 use crate::model_tools::{self, Verdict};
-use crate::{Error, bot, screen, store};
+use crate::{Error, bot, launchd, screen, store};
+use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -56,7 +58,146 @@ fn fail(what: &'static str, found: impl Into<String>, todo: impl Into<String>) -
 
 /// Runs every check, in a fixed order, whatever fails before.
 pub fn run() -> Vec<Check> {
-    vec![person(), model(), token(), makiba(), database()]
+    let mut checks = vec![person(), model(), token(), makiba(), database()];
+    if cfg!(target_os = "macos") {
+        checks.push(installed_service());
+    }
+    checks
+}
+
+/// The `service` line for the settings file the installed LaunchAgent names, else the one
+/// `kureha service install` would name.
+fn installed_service() -> Check {
+    let home = std::env::var_os("HOME");
+    let named = launchd::plist_file_in(home.clone())
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|text| launchd::env_file_of_plist(&text));
+    match named.map_or_else(crate::service::env_file, Ok) {
+        Ok(env_file) => service(home, &env_file),
+        Err(e) => fail("service", e.to_string(), "HOME を設定してください"),
+    }
+}
+
+/// What the service would lack. It sees what launchd gives a LaunchAgent (`home`, a short
+/// `PATH`) with the settings file's values over it, and nothing else of the shell's environment.
+pub fn service(home: Option<OsString>, env_file: &Path) -> Check {
+    const WHAT: &str = "service";
+    let file = match launchd::read_env_file(env_file) {
+        Ok(vars) => vars,
+        Err(e) => return fail(WHAT, e.to_string(), "設定ファイルを直してください"),
+    };
+    let get = |name: &str| -> Option<OsString> {
+        match file.iter().rev().find(|(n, _)| n == name) {
+            Some((_, v)) => Some(OsString::from(v)),
+            None if name == "HOME" => home.clone(),
+            None if name == "PATH" => Some(launchd::DEFAULT_PATH.into()),
+            None => None,
+        }
+        .filter(|v| !v.is_empty())
+    };
+    let mut lacks = Vec::new();
+    if get("KUREHA_PERSON_ID").is_none_or(|v| v.to_string_lossy().trim().parse::<u64>().is_err()) {
+        lacks.push("KUREHA_PERSON_ID（Discord のユーザー ID）".to_string());
+    }
+    // A LaunchAgent runs in `/`: a relative path is read from there.
+    let root = Path::new("/");
+    let path = get("PATH").unwrap_or_default();
+    let at = |p: PathBuf| find_executable(&root.join(p).to_string_lossy(), &path).is_some();
+    let found = |word: &str| {
+        if word.contains('/') {
+            at(PathBuf::from(word))
+        } else {
+            std::env::split_paths(&path).any(|dir| at(root.join(dir).join(word)))
+        }
+    };
+    if !found("makiba") {
+        lacks.push("サービスの PATH にある makiba".to_string());
+    }
+    let argv = get("KUREHA_MODEL")
+        .and_then(|v| serde_json::from_str::<Vec<String>>(&v.to_string_lossy()).ok())
+        .filter(|argv| !argv.is_empty());
+    // The bot's own refusal of a model command not read as tools-off (kureha#161). One read as
+    // "cannot tell" is a warning, as on the `KUREHA_MODEL` line.
+    let mut unsure = None;
+    match argv {
+        None => lacks.push("KUREHA_MODEL（文字列の JSON 配列）".to_string()),
+        Some(argv) => {
+            if !found(&argv[0]) {
+                lacks.push(format!(
+                    "サービスの PATH にあるモデルのコマンド {}",
+                    argv[0]
+                ));
+            }
+            let declared: Vec<String> = get("KUREHA_MODEL_NO_TOOLS")
+                .map(|v| {
+                    v.to_string_lossy()
+                        .split(',')
+                        .map(|name| name.trim().to_string())
+                        .filter(|name| !name.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(line) = model_tools::refusal(&argv, &declared) {
+                if matches!(
+                    model_tools::classify_with(&argv, &declared),
+                    Verdict::On { .. }
+                ) {
+                    lacks.push(line);
+                } else {
+                    unsure = Some(line);
+                }
+            }
+        }
+    }
+    let token = get("KUREHA_DISCORD_TOKEN_FILE")
+        .map(PathBuf::from)
+        .or_else(|| {
+            get("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| get("HOME").map(|h| PathBuf::from(h).join(".config")))
+                .map(|config| config.join("kureha/discord-token"))
+        });
+    // `read_token` errors never hold the token; the token itself is dropped here unprinted.
+    if token
+        .as_ref()
+        .is_none_or(|p| bot::config::read_token(&root.join(p)).is_err())
+    {
+        lacks.push(match token {
+            Some(p) => format!(
+                "本人だけが読める Discord のトークンファイル {}",
+                p.display()
+            ),
+            None => "Discord のトークンファイル".to_string(),
+        });
+    }
+    if lacks.is_empty() {
+        if let Some(line) = unsure {
+            return Check {
+                what: WHAT,
+                found: line,
+                todo: None,
+                warn: true,
+            };
+        }
+        pass(
+            WHAT,
+            format!(
+                "{} の設定で、必要なものはそろっています",
+                env_file.display()
+            ),
+        )
+    } else {
+        lacks.extend(unsure);
+        fail(
+            WHAT,
+            format!("サービスに足りないもの：{}", lacks.join("、")),
+            format!(
+                "{} に書いてください（サービスはシェルの PATH を引き継ぎません）",
+                env_file.display()
+            ),
+        )
+    }
 }
 
 fn person() -> Check {
@@ -83,7 +224,8 @@ fn model() -> Check {
             );
         }
     };
-    let Some(p) = find_executable(&argv[0]) else {
+    let shell_path = std::env::var_os("PATH").unwrap_or_default();
+    let Some(p) = find_executable(&argv[0], &shell_path) else {
         return fail(
             WHAT,
             format!("{} is not an executable", argv[0]),
@@ -235,8 +377,8 @@ fn database() -> Check {
     }
 }
 
-/// The file `word` names as a program: a path with a slash as it is, a bare name on `PATH`.
-fn find_executable(word: &str) -> Option<PathBuf> {
+/// The file `word` names as a program: a path with a slash as it is, a bare name on `path`.
+fn find_executable(word: &str, path: &OsStr) -> Option<PathBuf> {
     let is_exec = |p: &Path| {
         let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
             return false;
@@ -249,7 +391,7 @@ fn find_executable(word: &str) -> Option<PathBuf> {
         let p = PathBuf::from(word);
         return is_exec(&p).then_some(p);
     }
-    std::env::split_paths(&std::env::var_os("PATH")?)
+    std::env::split_paths(path)
         .map(|d| d.join(word))
         .find(|p| is_exec(p))
 }

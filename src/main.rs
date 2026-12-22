@@ -19,7 +19,9 @@
 //! `kureha doctor`: check, in one run, everything the bot needs to start; one line per check.
 //!
 //! `kureha service install`: write a systemd user unit that runs this executable's `bot` and
-//! print the two `systemctl --user` lines to run; `kureha service uninstall` removes it.
+//! print the two `systemctl --user` lines to run; `kureha service uninstall` removes it. On macOS
+//! it is a LaunchAgent and `launchctl` lines (`launchd.rs`), and the service runs
+//! `kureha bot --env-file <path>`, which reads the settings file itself and logs to a file.
 //!
 //! `kureha schema proposal`: print the JSON schema of a proposal from the AI.
 //!
@@ -48,14 +50,22 @@
 
 use jiff::Timestamp;
 use kureha::bot::{self, Bot, ChildModel, StderrLog};
-use kureha::{Error, doctor, order, screen, store};
-use std::path::PathBuf;
+use kureha::{Error, doctor, launchd, order, screen, store};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Before anything else: it sets the environment, which needs this to be the only thread.
+    if cfg!(target_os = "macos")
+        && let [a, flag, path] = args.as_slice()
+        && a == "bot"
+        && flag == "--env-file"
+    {
+        return run_service_bot(Path::new(path));
+    }
     let result = match args.as_slice() {
         [] => run(false),
         [a] if a == "order" => run(true),
@@ -199,19 +209,71 @@ fn print_proposal_schema() -> Result<(), Error> {
     Ok(())
 }
 
+/// The bot as launchd starts it: the settings file's values first (on the only thread), then the
+/// log, and only then anything that is said.
+fn run_service_bot(env_file: &Path) -> ExitCode {
+    let log = launchd::log_file_in(std::env::var_os("HOME"));
+    let settings = launchd::read_env_file(env_file);
+    if let Ok(vars) = &settings {
+        for (name, value) in vars {
+            // SAFETY: called from `main` before any thread is started.
+            unsafe { std::env::set_var(name, value) };
+        }
+    }
+    let _guard = match log.and_then(|path| {
+        let log = launchd::BoundedLog::open(&path, launchd::LOG_LIMIT)?;
+        Ok(launchd::redirect(log)?)
+    }) {
+        Ok(guard) => guard,
+        Err(e) => {
+            eprintln!("kureha: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match settings.and_then(|_| run_bot()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("kureha: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn uid() -> u32 {
+    // SAFETY: `getuid` takes nothing and cannot fail.
+    unsafe { libc::getuid() }
+}
+
 fn service_install() -> Result<(), Error> {
     let exe = std::env::current_exe()?;
-    let said = kureha::service::install(
-        std::path::Path::new("/run/systemd"),
-        &kureha::service::unit_file()?,
-        &exe,
-        &kureha::service::env_file()?,
-    )?;
+    let env_file = kureha::service::env_file()?;
+    let said = if cfg!(target_os = "macos") {
+        let home = std::env::var_os("HOME");
+        launchd::install(
+            &launchd::plist_file_in(home.clone())?,
+            &exe,
+            &env_file,
+            &launchd::log_file_in(home)?,
+            uid(),
+        )?
+    } else {
+        kureha::service::install(
+            Path::new("/run/systemd"),
+            &kureha::service::unit_file()?,
+            &exe,
+            &env_file,
+        )?
+    };
     print!("{said}");
     Ok(())
 }
 
 fn service_uninstall() -> Result<(), Error> {
+    if cfg!(target_os = "macos") {
+        let plist = launchd::plist_file_in(std::env::var_os("HOME"))?;
+        print!("{}", launchd::uninstall(&plist, uid())?);
+        return Ok(());
+    }
     let unit = kureha::service::unit_file()?;
     kureha::service::uninstall(&unit)?;
     println!(

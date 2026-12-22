@@ -26,6 +26,27 @@ systemctl --user enable --now kureha.service
 the settings file below. It prints the two `systemctl --user` lines and does not run them. On a
 host without systemd it says so and exits non-zero. `kureha service uninstall` removes the unit.
 
+### macOS
+
+```sh
+cargo install --path .
+kureha service install
+```
+
+`kureha service install` writes a LaunchAgent,
+`~/Library/LaunchAgents/io.github.suisya-systems.kureha.plist`, and prints the two `launchctl`
+lines to run; it does not run them. The service starts at login and starts again after a failure
+(at most once a minute), not after an ordinary end. It runs this executable's
+`bot --env-file <the settings file below>`: kureha reads that file itself, and the LaunchAgent
+holds none of its values. Write each value on one line; a form kureha would not read as systemd
+does (a continuation, a quote left open) stops the start and names the line.
+
+The output is in `~/Library/Logs/kureha/kureha.log`, with what came before in `kureha.log.1`;
+each holds at most 5 MiB. `kureha service uninstall` removes the LaunchAgent and prints the
+`launchctl bootout` line; the logs stay. A service gets a short `PATH`
+(`/usr/bin:/bin:/usr/sbin:/sbin`), so set `PATH` in the settings file; on macOS `kureha doctor`
+has a `service` line that says what the service would be missing.
+
 ## The settings file
 
 `$XDG_CONFIG_HOME/kureha/env` (default `~/.config/kureha/env`), one `NAME=value` per line:
@@ -87,4 +108,5 @@ where to make it.
 Send the DM `stop`, `停止`, `止めて` or `ストップ` (the whole message), or press the stop button.
 kureha kills every running model call and answers no more model work. To open it again, send the
 whole message `resume` (any case) or `再開`. A restart does not resume it: a stopped kureha stays
-stopped across `systemctl --user restart kureha.service`.
+stopped across `systemctl --user restart kureha.service`, and on macOS across
+`launchctl kickstart -k gui/<your uid>/io.github.suisya-systems.kureha`.
