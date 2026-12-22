@@ -171,6 +171,11 @@ that key alone by a later read of its message. A thread is awaited when its newe
 `KUREHA_AWAITED_DAYS` (default 3) days old; a newer message from anyone else answers it. The list
 is made by the program at each morning-list time; no model decides it and no body is read.
 
+Mail older than the window (`KUREHA_MAIL_WINDOW_DAYS`, default 30 days, counted on the message's
+`date`) is not stored when it is first read (kureha#232); a message without a readable `date` is
+stored. A thread whose newest message is older than the window is not listed as awaited. A row
+already in the record is not deleted for its age.
+
 ## What a second and a third source add
 
 A calendar: `source = 'calendar'`, `source_ref` the event id, `version` its `etag` or update

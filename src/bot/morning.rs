@@ -122,9 +122,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
         self.read_mail_for_list(events, now).await;
         let settings = self.inner.awaited.lock().unwrap().clone();
         let days = settings.days;
+        let window = self.inner.mail_read.lock().unwrap().window();
         let ev = events.clone();
         let mail = tokio::task::spawn_blocking(move || {
-            ev.with_conn(|conn| awaited::awaited(conn, 1, now, settings.days, &settings.self_addrs))
+            ev.with_conn(|conn| {
+                awaited::awaited_within(conn, 1, now, settings.days, &settings.self_addrs, window)
+            })
         })
         .await;
         let list = match mail {
