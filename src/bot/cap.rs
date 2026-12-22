@@ -15,6 +15,7 @@
 //! call is taken before the mail is handed over ([`MailCall`]), so that no mail is recorded as
 //! handed over for a call the cap then refuses.
 
+use super::ModelError;
 use crate::store::{self, EventLog};
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use std::sync::{Arc, Mutex};
@@ -137,7 +138,10 @@ pub struct MailCall {
 impl MailCall {
     /// Takes a call about mail; `None` when none is left for mail today.
     pub fn take(cap: &Arc<Mutex<DailyCap>>) -> Option<Self> {
-        let day = today();
+        Self::take_on(cap, today())
+    }
+
+    fn take_on(cap: &Arc<Mutex<DailyCap>>, day: Date) -> Option<Self> {
         cap.lock().unwrap().take_mail(day).then(|| MailCall {
             cap: cap.clone(),
             day,
@@ -145,9 +149,27 @@ impl MailCall {
         })
     }
 
-    /// The call is about to start: it stays counted.
-    pub fn start(mut self) {
+    /// The call is about to start at `at`: it is written down and stays counted, on the day it
+    /// starts also when it was taken before midnight. When it cannot be, it is given back and
+    /// must not start.
+    pub fn start(mut self, events: Option<&EventLog>, at: Timestamp) -> Result<(), ModelError> {
+        let day = TimeZone::system().to_datetime(at).date();
+        if self.day != day {
+            let mut cap = self.cap.lock().unwrap();
+            if !cap.take_mail(day) {
+                return Err(ModelError::CapReached(cap.mail_share().min(cap.limit())));
+            }
+            drop(cap);
+            // The day it was taken on is over: nothing of it is left to give back.
+            self.day = day;
+        }
+        if let Some(events) = events {
+            events
+                .reserve_mail_call(at)
+                .map_err(|e| ModelError::Failed(format!("could not count the call: {e}")))?;
+        }
         self.started = true;
+        Ok(())
     }
 }
 
@@ -289,9 +311,42 @@ mod tests {
         // Another call cannot take it meanwhile.
         assert!(!cap.lock().unwrap().take(today()));
         drop(call);
-        MailCall::take(&cap).expect("it was given back").start();
+        let call = MailCall::take(&cap).expect("it was given back");
+        call.start(None, Timestamp::now()).unwrap();
         assert!(MailCall::take(&cap).is_none());
         assert!(!cap.lock().unwrap().take(today()));
+    }
+
+    #[test]
+    fn a_mail_call_taken_before_midnight_counts_on_the_day_it_starts() {
+        let cap = Arc::new(Mutex::new(DailyCap::new(5)));
+        let call = MailCall::take_on(&cap, today().yesterday().unwrap()).unwrap();
+        call.start(None, Timestamp::now()).unwrap();
+        // Two of mail's three calls are left today.
+        let mut cap = cap.lock().unwrap();
+        assert!(cap.take_mail(today()) && cap.take_mail(today()) && !cap.take_mail(today()));
+    }
+
+    #[test]
+    fn a_mail_call_that_cannot_be_written_down_is_given_back() {
+        let dir = std::env::temp_dir().join(format!("kureha-cap-mail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let log = EventLog::open(&dir.join("k.db")).unwrap();
+        log.with_conn(|c| c.execute("DROP TABLE model_start", []))
+            .unwrap();
+        let cap = Arc::new(Mutex::new(DailyCap::new(1)));
+        cap.lock().unwrap().set_mail_share(Some(1));
+        let call = MailCall::take(&cap).unwrap();
+        assert!(matches!(
+            call.start(Some(&log), Timestamp::now()),
+            Err(ModelError::Failed(_))
+        ));
+        assert!(
+            cap.lock().unwrap().take_mail(today()),
+            "both counts are back"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -265,8 +265,8 @@ impl<D: Discord, M: Model> Inner<D, M> {
         if !self.children.is_open() {
             return Err(ModelError::GateClosed);
         }
-        call.start();
-        self.run_call(what, true, prompt, Some(deadline)).await
+        call.start(self.events.as_deref(), jiff::Timestamp::now())?;
+        self.run_call(what, prompt, Some(deadline)).await
     }
 
     /// Every model call goes through here, or [`Inner::ask_about_mail`] when it is about mail:
@@ -299,28 +299,23 @@ impl<D: Discord, M: Model> Inner<D, M> {
             }
             return Err(ModelError::CapReached(limit));
         }
-        self.run_call(what, false, prompt, deadline).await
-    }
-
-    /// Runs a call already taken from the day's cap (`mail`: and from mail's share of it).
-    async fn run_call(
-        &self,
-        what: &'static str,
-        mail: bool,
-        prompt: String,
-        deadline: Option<Duration>,
-    ) -> Result<String, ModelError> {
         // Written down before the child starts, so a kill and a restart cannot hand the call back.
         // When it cannot be written down, no child starts: the count would not hold.
         if let Some(events) = &self.events
-            && let Err(e) = if mail {
-                events.reserve_mail_call(jiff::Timestamp::now())
-            } else {
-                events.reserve_call(jiff::Timestamp::now())
-            }
+            && let Err(e) = events.reserve_call(jiff::Timestamp::now())
         {
             return Err(ModelError::Failed(format!("could not count the call: {e}")));
         }
+        self.run_call(what, prompt, deadline).await
+    }
+
+    /// Runs a call already taken from the day's cap and written down.
+    async fn run_call(
+        &self,
+        what: &'static str,
+        prompt: String,
+        deadline: Option<Duration>,
+    ) -> Result<String, ModelError> {
         let mut record = cap::CallRecord::start(self.events.clone(), what);
         let result = match deadline {
             Some(d) => self.model.ask_within(&self.children, prompt, d).await,

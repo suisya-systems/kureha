@@ -1016,7 +1016,7 @@ mod tests {
             "2026-12-20T00:00:00Z".parse().unwrap(),
             || MailCall::take(&cap),
             |call, _| {
-                call.start();
+                call.start(None, Timestamp::now()).unwrap();
                 // The person's own calls take the rest of the day's cap meanwhile.
                 while cap.lock().unwrap().take(today()) {}
                 std::future::ready(Ok(r#"{"needs_reply": false}"#.to_string()))
