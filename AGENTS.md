@@ -363,7 +363,9 @@
 - The LaunchAgent runs `kureha bot --env-file <path>` (accepted on macOS only). That path reads
   the settings file and sets the variables before any thread exists, then sends stdout and stderr
   through a pipe to `BoundedLog`. It must stay `main`'s first branch.
-- A new setting the service cannot start without is also checked by `doctor::service`.
+- A new setting the service cannot start without is also checked by `doctor::service`, whose body
+  also makes the `service` line of the systemd unit (kureha#248). That one prints no value of the
+  settings file: name the setting, not what it holds.
 
 ## Putting an entry off
 

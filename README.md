@@ -146,11 +146,19 @@ scheduler. kureha tells you when no new mail has arrived for `KUREHA_MAIL_SILENT
 ### 5. Check
 
 ```sh
-(set -a; . ~/.config/kureha/env; set +a; kureha doctor)
+(set -a; . "${XDG_CONFIG_HOME:-$HOME/.config}/kureha/env"; set +a; kureha doctor)
 ```
 
-`kureha doctor` reads your shell's environment, so the line above loads the settings file first.
-It checks in one run what the bot needs, one line each: `ok`, `WARN` or `FAIL` with what to do.
+`kureha doctor` checks in one run what the bot needs, one line each: `ok`, `WARN` or `FAIL` with
+what to do.
+
+- The `service` line, on Linux and on macOS, judges the settings file itself, as the service would
+  read it. On Linux it prints no value of that file, and it is left out where there is neither
+  that file nor an installed unit.
+- Every other line (person id, model command, token file, `makiba` on `PATH`, database, money
+  settings, `KUREHA_MODEL_ENV`, mail) judges your shell's environment, so the command above loads
+  the settings file first.
+
 It also names what would leave the bot running and doing nothing: money settings, a variable of
 `KUREHA_MODEL_ENV` that is not set, and the mail folders and address. It never prints the token,
 never calls Discord, runs no model and opens no mail.
@@ -180,9 +188,9 @@ This writes `~/Library/LaunchAgents/io.github.suisya-systems.kureha.plist` and p
 settings file itself, one value per line; a form systemd would read differently (a continuation,
 a quote left open) stops the start and names the line. The log is
 `~/Library/Logs/kureha/kureha.log` (with `kureha.log.1`, each at most 5 MiB). A service gets a
-short `PATH`, so set `PATH` in the settings file; `kureha doctor` has a `service` line that says
-what the service would miss. On macOS one gap is left in the model's network bound: it can also
-reach a program listening on the Mac's own address at exactly the port the bot picked for it.
+short `PATH`, so set `PATH` in the settings file. On macOS one gap is left in the model's network
+bound: it can also reach a program listening on the Mac's own address at exactly the port the bot
+picked for it.
 
 ## What leaves your machine
 

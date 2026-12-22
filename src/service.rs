@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 
 const UNIT_NAME: &str = "kureha.service";
 
+/// The `PATH` systemd gives a user service that sets none (its built-in one).
+pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
 /// Quotes a systemd command or path word when it needs it; `%` is doubled (a specifier).
 fn word(p: &Path) -> String {
     let s = p.to_string_lossy().replace('%', "%%");
