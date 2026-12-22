@@ -51,9 +51,10 @@
 //! `KUREHA_MODEL_ENV` (variables passed to the model child, separated by commas, such as its
 //! CLI's credential: the child's `HOME` is a fresh folder of its own) and the token file
 //! (`KUREHA_DISCORD_TOKEN_FILE`, else `$XDG_CONFIG_HOME/kureha/discord-token`, which must be
-//! readable by its owner alone). The executor that writes a draft for a matter (`bot::draft`) is not called by the bot yet.
+//! readable by its owner alone).
 //! After each timer read of the mail the bot asks the model which new threads need a reply and
-//! writes a matter for each (`bot::needs_reply`); the morning list names the open ones.
+//! writes a matter for each (`bot::needs_reply`); the morning list names the open ones. It then
+//! has a draft written for each matter that has none (`bot::draft`) and offers it for approval.
 
 use jiff::Timestamp;
 use kureha::bot::{self, Bot, ChildModel, StderrLog};
