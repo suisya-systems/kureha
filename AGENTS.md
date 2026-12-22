@@ -79,9 +79,17 @@
 - With `KUREHA_MAIL_DIR` set, `kureha bot` reads the Maildir folder every `KUREHA_MAIL_MINUTES`
   (default 5) through `Bot::mail_loop`; unset, it reads nothing. The morning list's read of the
   folder (`read_mail_for_list`) is skipped when that timer read within its interval.
+- `KUREHA_MAIL_DIR` names one folder, or several as full paths separated by commas
+  (`mail::folders`, kureha#231; only a comma before a `/` separates), such as the inbox and the
+  folder of sent mail. A message takes part once: a file whose `Message-ID` the record holds under
+  another name makes no row (`mail::read_all`), so of two copies the one read first stays. Where a
+  mailing list hands the person's own mail back under the list's address, name the sent folder
+  first. `deleted.message_key` (a hash of the `Message-ID`) keeps the copy of a forgotten mail out.
 - A failed read is a log line; once the folder has been unreadable for `KUREHA_UNREADABLE_MINUTES`
-  one DM names the error (which names `KUREHA_MAIL_DIR`), and one more says it reads again. It
-  goes through the same `health.rs` marks as makiba, under the source name `mail`.
+  one DM names the error (which names `KUREHA_MAIL_DIR` and the folder), and one more says it reads
+  again. It goes through the same `health.rs` marks as makiba, under the source name `mail`. Of
+  several folders each has its own mark and its own `connector_read` row, `mail:<path>`; one that
+  fails does not stop the others, and its "last read at" stays.
 - A connector last read longer ago than `KUREHA_STALE_MINUTES` (default 60; `connector_read`,
   `bot::connector`) is told once per stale spell: `Bot::tell_stale` (run by `mail_loop`) queues
   the DM, and the outbox's sender calls `connector::told` only once Discord took it.

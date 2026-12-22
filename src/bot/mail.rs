@@ -1,10 +1,15 @@
-//! A connector that reads a Maildir folder into `source_observation` rows (kureha#93).
+//! A connector that reads Maildir folders into `source_observation` rows (kureha#93).
 //!
-//! The folder is named by the setting [`SETTING`]. Each message file under `cur/` and `new/` is
+//! The folders are named by the setting [`SETTING`]. Each message file under `cur/` and `new/` is
 //! one row: source `mail`, `source_ref` the file's name without its flags (the part before `:`),
 //! `version` a hash of the file's content, `body` the message as text. A message already read
 //! with the same content makes no second row; a changed one makes a new version; one whose
-//! (source, ref, version) is in `deleted` (forget removed it) is not read in again.
+//! content or `Message-ID` is in `deleted` (forget removed it) is not read in again.
+//!
+//! A message takes part once (kureha#231): a file whose `Message-ID` the record holds under
+//! another name (a copy in another folder) makes no row, so the copy read first stays the one. Two
+//! messages with one file name in two folders are told apart by their `Message-ID`: the later one's
+//! `source_ref` is `<name>#<16 hex digits of its hash>`.
 //!
 //! The connector only reads: it lists directories and reads files, and has no code path that
 //! writes to the folder, moves a message or sends. The body is stored in the record only; nothing
@@ -23,11 +28,14 @@ use crate::Error;
 use crate::bot::connector;
 use jiff::Timestamp;
 use rusqlite::{Connection, params};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-/// The setting that names the Maildir folder.
+/// The setting that names the Maildir folder, or several.
 pub const SETTING: &str = "KUREHA_MAIL_DIR";
 /// The source name of a mail row.
 pub const SOURCE: &str = "mail";
@@ -254,11 +262,36 @@ fn detail_subject(detail: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The folder from [`SETTING`]; `None` when the person set none.
-pub fn folder() -> Option<PathBuf> {
+/// The value of [`SETTING`] as written (see [`folders`]); `None` when the person set none.
+pub fn setting() -> Option<PathBuf> {
     std::env::var_os(SETTING)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+}
+
+/// The folders a value of [`SETTING`] names, each once, in order: full paths separated by commas.
+/// Only a comma before a `/` (blanks between them aside) separates, so one folder whose name holds
+/// a comma stays one.
+pub fn folders(setting: &Path) -> Vec<PathBuf> {
+    let bytes = setting.as_os_str().as_bytes();
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut add = |part: &[u8]| {
+        let dir = PathBuf::from(OsStr::from_bytes(part));
+        if !out.contains(&dir) {
+            out.push(dir);
+        }
+    };
+    let mut start = 0;
+    for (i, _) in bytes.iter().enumerate().filter(|(_, b)| **b == b',') {
+        let blanks = bytes[i + 1..].iter().take_while(|b| **b == b' ').count();
+        let next = i + 1 + blanks;
+        if i > start && bytes.get(next) == Some(&b'/') {
+            add(&bytes[start..i]);
+            start = next;
+        }
+    }
+    add(&bytes[start..]);
+    out
 }
 
 fn unreadable(dir: &Path, e: impl std::fmt::Display) -> Error {
@@ -311,17 +344,127 @@ fn message_files(dir: &Path) -> Result<Vec<PathBuf>, Error> {
     Ok(out)
 }
 
-/// Reads the folder once into the record and notes "last read at" as `now`. A failed read writes
+/// Reads one folder into the record and notes "last read at" as `now`. A failed read writes
 /// nothing, and does not move "last read at".
 pub fn read(conn: &Connection, account: i64, dir: &Path, now: Timestamp) -> Result<Report, Error> {
+    let mut read = read_all(conn, account, &[dir.to_path_buf()], now)?;
+    read.remove(0).result
+}
+
+/// What became of one folder of a read.
+#[derive(Debug)]
+pub struct FolderRead {
+    pub dir: PathBuf,
+    /// The folder's name in `connector_read` and in the health marks: [`CONNECTOR`] when it is the
+    /// only one, else `mail:<its path>`.
+    pub name: String,
+    /// What the read did; [`Error::Config`], naming the folder, when it could not be read.
+    pub result: Result<Report, Error>,
+}
+
+/// The folder a [`FolderRead::name`] names, when it is one of several.
+pub fn folder_of(name: &str) -> Option<&str> {
+    name.strip_prefix(CONNECTOR)?.strip_prefix(':')
+}
+
+/// Reads each folder of `dirs`, in order, into the record. A folder that cannot be read writes
+/// nothing and leaves its own "last read at" where it was; the others are still read, and theirs
+/// becomes `now`. An error of the record itself is returned, and then nothing was written.
+pub fn read_all(
+    conn: &Connection,
+    account: i64,
+    dirs: &[PathBuf],
+    now: Timestamp,
+) -> Result<Vec<FolderRead>, Error> {
+    let mut tx = conn.unchecked_transaction()?;
+    let mut out = Vec::new();
+    for dir in dirs {
+        let name = match dirs {
+            [_] => CONNECTOR.to_string(),
+            _ => format!("{CONNECTOR}:{}", dir.display()),
+        };
+        // What a failed folder wrote before its failure is rolled back when `part` is dropped.
+        let part = tx.savepoint()?;
+        let result = match read_folder(&part, account, dir, now) {
+            Ok(report) => {
+                connector::record_read(&part, account, &name, None, now)?;
+                part.commit()?;
+                Ok(report)
+            }
+            Err(e @ Error::Config(_)) => Err(e),
+            Err(e) => return Err(e),
+        };
+        out.push(FolderRead {
+            dir: dir.clone(),
+            name,
+            result,
+        });
+    }
+    // A folder the setting no longer names is not read any more, so it is not stale either.
+    let names: Vec<&str> = out.iter().map(|f| f.name.as_str()).collect();
+    connector::keep_only(&tx, account, CONNECTOR, &names)?;
+    tx.commit()?;
+    Ok(out)
+}
+
+/// The messages the record holds.
+struct Known {
+    /// Each `source_ref`, with the `Message-ID` of its latest version.
+    refs: HashMap<String, Option<String>>,
+    /// Every `Message-ID`.
+    ids: HashSet<String>,
+}
+
+impl Known {
+    fn load(conn: &Connection, account: i64) -> Result<Self, Error> {
+        let mut known = Known {
+            refs: HashMap::new(),
+            ids: HashSet::new(),
+        };
+        let mut stmt = conn.prepare(
+            "SELECT source_ref, json_extract(detail, '$.message_id') FROM source_observation
+             WHERE account = ?1 AND source = ?2 ORDER BY id",
+        )?;
+        let mut rows = stmt.query(params![account, SOURCE])?;
+        while let Some(r) = rows.next()? {
+            known.add(r.get(0)?, r.get(1)?);
+        }
+        Ok(known)
+    }
+
+    fn add(&mut self, source_ref: String, id: Option<String>) {
+        self.ids.extend(id.clone());
+        self.refs.insert(source_ref, id);
+    }
+
+    /// The `source_ref` of a message in a file named `name`: that name, unless the record holds
+    /// another message under it (two folders can use one file name).
+    fn source_ref(&self, name: &str, id: Option<&str>) -> String {
+        match (self.refs.get(name), id) {
+            (Some(Some(held)), Some(id)) if held != id => {
+                format!("{name}#{}", &message_key(id)[..16])
+            }
+            _ => name.to_string(),
+        }
+    }
+}
+
+/// What a `deleted` row keeps of a forgotten message's `Message-ID`, so that another copy of the
+/// message is not read in again.
+pub fn message_key(message_id: &str) -> String {
+    content_hash(message_id.as_bytes())
+}
+
+/// Reads the messages of one folder into the record.
+fn read_folder(tx: &Connection, account: i64, dir: &Path, now: Timestamp) -> Result<Report, Error> {
     let files = message_files(dir)?;
-    // One message in memory at a time; an error leaves the transaction to roll back.
-    let tx = conn.unchecked_transaction()?;
+    let mut known = Known::load(tx, account)?;
     let mut report = Report {
         new: 0,
         skipped: 0,
         filled: 0,
     };
+    // One message in memory at a time.
     for path in files {
         let bytes = match fs::read(&path) {
             Ok(b) => b,
@@ -330,15 +473,34 @@ pub fn read(conn: &Connection, account: i64, dir: &Path, now: Timestamp) -> Resu
             Err(e) => return Err(unreadable(dir, e)),
         };
         let file = path.file_name().unwrap_or_default().to_string_lossy();
-        let source_ref = stable_name(&file).to_string();
         let version = content_hash(&bytes);
+        let detail = detail_of(&bytes);
+        let id = detail["message_id"].as_str().map(str::to_string);
+        let detail = detail.to_string();
+        let source_ref = known.source_ref(stable_name(&file), id.as_deref());
+        let key = id.as_deref().map(message_key);
+        // The same content, or the same `Message-ID`, is the same message, also under another name.
         let forgotten: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM deleted
-             WHERE account = ?1 AND source = ?2 AND source_ref = ?3 AND version = ?4)",
-            params![account, SOURCE, source_ref, version],
+             WHERE account = ?1 AND source = ?2 AND (version = ?3 OR message_key = ?4))",
+            params![account, SOURCE, version, key],
             |r| r.get(0),
         )?;
-        let detail = detail_of(&bytes).to_string();
+        if forgotten && key.is_some() {
+            // Forgotten before `message_key` was kept: its other copies are known from now on.
+            tx.execute(
+                "UPDATE deleted SET message_key = ?4
+                 WHERE account = ?1 AND source = ?2 AND version = ?3 AND message_key IS NULL",
+                params![account, SOURCE, version, key],
+            )?;
+        }
+        // Another copy of a message the record holds: it takes part once (kureha#231).
+        if !known.refs.contains_key(&source_ref)
+            && id.as_ref().is_some_and(|id| known.ids.contains(id))
+        {
+            report.skipped += 1;
+            continue;
+        }
         let written = if forgotten {
             0
         } else {
@@ -359,6 +521,7 @@ pub fn read(conn: &Connection, account: i64, dir: &Path, now: Timestamp) -> Resu
         };
         if written == 1 {
             report.new += 1;
+            known.add(source_ref, id);
         } else {
             report.skipped += 1;
             // A row stored before `detail` was written gets it now, from the file's headers (so
@@ -382,7 +545,5 @@ pub fn read(conn: &Connection, account: i64, dir: &Path, now: Timestamp) -> Resu
             }
         }
     }
-    connector::record_read(&tx, account, CONNECTOR, None, now)?;
-    tx.commit()?;
     Ok(report)
 }

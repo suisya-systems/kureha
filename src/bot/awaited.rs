@@ -36,7 +36,8 @@ const LINE_LIMIT: usize = 120;
 /// What the morning list needs to read the mail and to judge a thread.
 #[derive(Debug, Clone)]
 pub struct Settings {
-    /// The Maildir folder; `None` reads none (the record's rows are still judged).
+    /// The Maildir folder, or several as [`mail::folders`] reads them; `None` reads none (the
+    /// record's rows are still judged).
     pub mail_dir: Option<PathBuf>,
     /// The person's own addresses, in lower case.
     pub self_addrs: Vec<String>,
@@ -76,7 +77,7 @@ impl Settings {
             .filter(|a| !a.is_empty())
             .collect();
         Ok(Settings {
-            mail_dir: mail::folder(),
+            mail_dir: mail::setting(),
             self_addrs,
             days,
         })
@@ -418,19 +419,36 @@ impl<D: Discord, M: Model> Bot<D, M> {
         self.read_mail_into(events, now).await;
     }
 
-    /// One read of the folder into the record. A failed read is a log line and, past the
-    /// unreadable limit, one DM naming the setting; it is told again only after a good read.
+    /// One read of each folder into the record. A folder's failed read is a log line and, past the
+    /// unreadable limit, one DM naming the setting and the folder; it is told again only after a
+    /// good read of that folder.
     async fn read_mail_into(&self, events: &Arc<EventLog>, now: Timestamp) {
-        let Some(dir) = self.inner.awaited.lock().unwrap().mail_dir.clone() else {
+        let Some(setting) = self.inner.awaited.lock().unwrap().mail_dir.clone() else {
             return;
         };
         let ev = events.clone();
         let result = tokio::task::spawn_blocking(move || {
-            ev.with_conn(|conn| mail::read(conn, 1, &dir, now))
+            ev.with_conn(|conn| mail::read_all(conn, 1, &mail::folders(&setting), now))
         })
         .await;
         match result {
-            Ok(Ok(_)) => self.source_read(mail::SOURCE, 0).await,
+            Ok(Ok(folders)) => {
+                // The record took this read: an earlier failure of the record itself is over.
+                if folders.len() > 1 {
+                    self.source_read(mail::SOURCE, 0).await;
+                }
+                for folder in folders {
+                    match folder.result {
+                        Ok(_) => self.source_read(&folder.name, 0).await,
+                        Err(e) => {
+                            self.inner
+                                .log
+                                .line(&format!("could not read the mail folder: {e}"));
+                            self.source_failed(&folder.name, &e).await;
+                        }
+                    }
+                }
+            }
             Ok(Err(e)) => {
                 self.inner
                     .log
