@@ -150,8 +150,38 @@ fn run_events(since: Option<&String>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Prints the seven days up to now (or `--until`), from the event log only; no model is called.
+/// Takes each of `names` that this shell's environment does not set from the settings file the
+/// service reads, so that a command run by hand counts with the bot's settings. A variable set to
+/// nothing is set: the file does not override it. No other variable of the file is taken. With no
+/// such file nothing changes; one that does not read is said.
+fn take_settings(names: &[&str]) {
+    let missing: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| std::env::var_os(n).is_none())
+        .collect();
+    let Ok(path) = kureha::service::env_file() else {
+        return;
+    };
+    if missing.is_empty() || !path.exists() {
+        return;
+    }
+    match launchd::read_env_file(&path) {
+        Ok(vars) => {
+            for (name, value) in vars {
+                if missing.contains(&name.as_str()) {
+                    // SAFETY: called from `main`'s own thread, before any other is started.
+                    unsafe { std::env::set_var(name, value) };
+                }
+            }
+        }
+        Err(e) => eprintln!("kureha: {e}"),
+    }
+}
+
+/// Prints the seven days up to now (or `--until`), from the record only; no model is called.
 fn run_week(args: &[String]) -> Result<(), Error> {
+    take_settings(&[bot::awaited::SELF_SETTING, "KUREHA_TIME_ZONE"]);
     let (mut json, mut until) = (false, Timestamp::now());
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -168,17 +198,20 @@ fn run_week(args: &[String]) -> Result<(), Error> {
             other => return Err(Error::Command(format!("week: unknown argument {other:?}"))),
         }
     }
+    let zone = bot::config::time_zone()?;
     let conn = store::open(&db_path()?)?;
     let week = kureha::week::compute(&store::events(&conn, None)?, until);
+    let numbers = bot::weekly::numbers(&conn, &week, &bot::awaited::self_addrs(), &zone)?;
     let text = if json {
         format!(
             "{}\n",
             serde_json::to_string_pretty(&kureha::week::to_json(&week))?
         )
     } else {
-        kureha::week::render(&week)
+        kureha::week::render(&week, &zone)
     };
-    let text = kureha::bot::track::append(&conn, &week, json, text)?;
+    let text = bot::weekly::append(&numbers, json, text)?;
+    let text = bot::track::append(&conn, &week, json, text)?;
     std::io::Write::write_all(&mut std::io::stdout().lock(), text.as_bytes())?;
     Ok(())
 }
@@ -319,6 +352,7 @@ fn run_bot() -> Result<(), Error> {
     let events = Arc::new(store::EventLog::open(&db)?);
     events.record(store::kind::START, "bot", "");
     bot::ladder::on_start(&conn, &argv, Timestamp::now())?;
+    bot::weekly::on_start(&conn, Timestamp::now())?;
     let events_for_backup = Arc::clone(&events);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

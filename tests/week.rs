@@ -94,7 +94,10 @@ fn numbers_from_a_fixed_event_log_match() {
         String::from_utf8(out.stdout).unwrap()
     };
     let json: serde_json::Value = serde_json::from_str(&run(&["--json"])).unwrap();
-    assert_eq!(json, week::to_json(&w));
+    // The command adds keys of its own beside these (kureha#234); these stay as they are.
+    for (key, value) in week::to_json(&w).as_object().unwrap() {
+        assert_eq!(&json[key], value, "{key}");
+    }
     assert_eq!(json["told"], 3);
     assert_eq!(json["asked_to_told_median_s"], 120);
     assert_eq!(json["asked_to_told_worst_s"], 1200);
@@ -104,9 +107,15 @@ fn numbers_from_a_fixed_event_log_match() {
     assert_eq!(json["restarts"], 3);
     assert_eq!(json["source_unreadable_s"], 360);
     let text = run(&[]);
-    assert!(text.contains("told\t3\n"), "{text}");
-    assert!(text.contains("asked_to_told_worst\t1200s\n"), "{text}");
-    assert!(text.contains("source_unreadable\t360s\n"), "{text}");
+    assert!(text.contains("お知らせした makiba の保留\t3件\n"), "{text}");
+    assert!(
+        text.contains("依頼からお知らせまで（最長）\t20分0秒\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("makiba を読めなかった時間\t6分0秒\n"),
+        "{text}"
+    );
 }
 
 #[test]

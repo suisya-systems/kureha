@@ -692,7 +692,7 @@ fn text(status: u16, t: &str) -> Response {
 }
 
 /// The kind's label for the person; a key no mail reply has is shown as it is.
-fn label(key: &str) -> String {
+pub(super) fn label(key: &str) -> String {
     let flags = [false, true];
     for audience in [Audience::OriginalParty, Audience::NewRecipient] {
         for has_attachment in flags {
@@ -967,6 +967,7 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
         Some(request) => respond(db, tokens, loopback, &request, Timestamp::now()),
         None => text(413, BAD_REQUEST),
     };
+    super::weekly::page_answered(db, response.status, Timestamp::now());
     let _ = stream.write_all(&to_bytes(&response)).await;
     let _ = stream.shutdown().await;
 }
