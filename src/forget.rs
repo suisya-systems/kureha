@@ -125,13 +125,19 @@ pub fn forget(
     // The write lock from the start: an approval is either in before this reads, or finds its
     // draft gone.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let rows: Vec<(i64, String)> = {
+    // Each version, with what is kept of its `Message-ID` (kureha#231).
+    let rows: Vec<(i64, String, Option<String>)> = {
         let mut stmt = tx.prepare(
-            "SELECT id, version FROM source_observation
+            "SELECT id, version, json_extract(detail, '$.message_id') FROM source_observation
              WHERE account = ?1 AND source = ?2 AND source_ref = ?3 ORDER BY id",
         )?;
         stmt.query_map(params![account, source, source_ref], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            let message_id: Option<String> = r.get(2)?;
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                message_id.as_deref().map(super::mail::message_key),
+            ))
         })?
         .collect::<Result<_, _>>()?
     };
@@ -141,7 +147,7 @@ pub fn forget(
     // Integer ids from the record itself, so they are safe to put in the statements.
     let ids = rows
         .iter()
-        .map(|(id, _)| id.to_string())
+        .map(|(id, _, _)| id.to_string())
         .collect::<Vec<_>>()
         .join(",");
 
@@ -285,11 +291,11 @@ pub fn forget(
         params![account],
     )?;
 
-    for (id, version) in &rows {
+    for (id, version, message_key) in &rows {
         tx.execute(
             "INSERT INTO deleted (account, at, source_table, source_id, forget_ref, source,
-                                  source_ref, version)
-             VALUES (?1, ?2, 'source_observation', ?3, ?4, ?5, ?6, ?7)",
+                                  source_ref, version, message_key)
+             VALUES (?1, ?2, 'source_observation', ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 account,
                 now.to_string(),
@@ -297,7 +303,8 @@ pub fn forget(
                 format!("forget@{now}"),
                 source,
                 source_ref,
-                version
+                version,
+                message_key
             ],
         )?;
     }

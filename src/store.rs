@@ -225,7 +225,29 @@ const MIGRATIONS: &[&str] = &[
     // `add_mail_column` adds `model_start.mail` after this (empty) SQL. A call written down
     // before this version counts as not about mail.
     "SELECT 1;",
+    // kureha#231: `deleted.message_key`, a hash of a forgotten mail's `Message-ID`, so that its
+    // copy in another folder is not read in again: `add_message_key` adds it after this (empty)
+    // SQL. NULL: the mail gave none, or was forgotten before this version (the connector fills
+    // it when it meets that mail again).
+    "SELECT 1;",
 ];
+
+/// The version whose migration adds `deleted.message_key`.
+const MESSAGE_KEY_VERSION: i64 = 18;
+
+/// Adds `deleted.message_key`; one that is there already (a database put back to an older
+/// version) is left as it is.
+fn add_message_key(tx: &rusqlite::Transaction) -> Result<(), Error> {
+    let there: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('deleted') WHERE name = 'message_key')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !there {
+        tx.execute_batch("ALTER TABLE deleted ADD COLUMN message_key TEXT;")?;
+    }
+    Ok(())
+}
 
 /// The version whose migration adds `model_start.mail`.
 const MAIL_CALLS_VERSION: i64 = 17;
@@ -1727,6 +1749,9 @@ fn migrate(conn: &mut Connection) -> Result<(), Error> {
         }
         if version == MAIL_CALLS_VERSION {
             add_mail_column(&tx)?;
+        }
+        if version == MESSAGE_KEY_VERSION {
+            add_message_key(&tx)?;
         }
         tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;

@@ -33,7 +33,8 @@
 //! default 120, at most three fifths of the day's cap),
 //! `KUREHA_UNREADABLE_MINUTES` (how long makiba may stay unreadable before the person is told,
 //! default 10), `KUREHA_TIME_ZONE` (the IANA zone a put-off to "tomorrow 9:00" is read in;
-//! unset, the system's), `KUREHA_MAIL_DIR` (the Maildir folder the mail connector reads on a timer and at each morning-list time),
+//! unset, the system's), `KUREHA_MAIL_DIR` (the Maildir folder the mail connector reads on a timer and at each morning-list time;
+//! several, such as the inbox and the sent mail, as full paths separated by commas),
 //! `KUREHA_MAIL_MINUTES` (minutes between reads of it, default 5),
 //! `KUREHA_STALE_MINUTES` (how long a connector may go unread before the person is told, default 60),
 //! `KUREHA_MAIL_SELF` (the person's own addresses, separated by commas; with none, no reply is

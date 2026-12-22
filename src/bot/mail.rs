@@ -1,10 +1,17 @@
-//! A connector that reads a Maildir folder into `source_observation` rows (kureha#93).
+//! A connector that reads Maildir folders into `source_observation` rows (kureha#93).
 //!
-//! The folder is named by the setting [`SETTING`]. Each message file under `cur/` and `new/` is
+//! The folders are named by the setting [`SETTING`]. Each message file under `cur/` and `new/` is
 //! one row: source `mail`, `source_ref` the file's name without its flags (the part before `:`),
 //! `version` a hash of the file's content, `body` the message as text. A message already read
 //! with the same content makes no second row; a changed one makes a new version; one whose
-//! (source, ref, version) is in `deleted` (forget removed it) is not read in again.
+//! content or `Message-ID` is in `deleted` (forget removed it) is not read in again.
+//!
+//! A message takes part once (kureha#231): a file whose `Message-ID` the record holds under
+//! another name, or under the same name from another folder, makes no row, so the copy read first
+//! stays the one. Two messages with one file name in two folders are told apart by their
+//! `Message-ID`, or by their folder when one of them gives none: the later one's `source_ref` is
+//! `<name>#<16 hex digits of a hash>`. While several folders are read, `detail` also holds
+//! `folder`, the folder the row was read from.
 //!
 //! The connector only reads: it lists directories and reads files, and has no code path that
 //! writes to the folder, moves a message or sends. The body is stored in the record only; nothing
@@ -23,11 +30,14 @@ use crate::Error;
 use crate::bot::connector;
 use jiff::Timestamp;
 use rusqlite::{Connection, params};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-/// The setting that names the Maildir folder.
+/// The setting that names the Maildir folder, or several.
 pub const SETTING: &str = "KUREHA_MAIL_DIR";
 /// The source name of a mail row.
 pub const SOURCE: &str = "mail";
@@ -254,11 +264,36 @@ fn detail_subject(detail: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The folder from [`SETTING`]; `None` when the person set none.
-pub fn folder() -> Option<PathBuf> {
+/// The value of [`SETTING`] as written (see [`folders`]); `None` when the person set none.
+pub fn setting() -> Option<PathBuf> {
     std::env::var_os(SETTING)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+}
+
+/// The folders a value of [`SETTING`] names, each once, in order: full paths separated by commas.
+/// Only a comma before a `/` (blanks between them aside) separates, so one folder whose name holds
+/// a comma stays one.
+pub fn folders(setting: &Path) -> Vec<PathBuf> {
+    let bytes = setting.as_os_str().as_bytes();
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut add = |part: &[u8]| {
+        let dir = PathBuf::from(OsStr::from_bytes(part));
+        if !out.contains(&dir) {
+            out.push(dir);
+        }
+    };
+    let mut start = 0;
+    for (i, _) in bytes.iter().enumerate().filter(|(_, b)| **b == b',') {
+        let blanks = bytes[i + 1..].iter().take_while(|b| **b == b' ').count();
+        let next = i + 1 + blanks;
+        if i > start && bytes.get(next) == Some(&b'/') {
+            add(&bytes[start..i]);
+            start = next;
+        }
+    }
+    add(&bytes[start..]);
+    out
 }
 
 fn unreadable(dir: &Path, e: impl std::fmt::Display) -> Error {
@@ -311,17 +346,295 @@ fn message_files(dir: &Path) -> Result<Vec<PathBuf>, Error> {
     Ok(out)
 }
 
-/// Reads the folder once into the record and notes "last read at" as `now`. A failed read writes
+/// Reads one folder into the record and notes "last read at" as `now`. A failed read writes
 /// nothing, and does not move "last read at".
 pub fn read(conn: &Connection, account: i64, dir: &Path, now: Timestamp) -> Result<Report, Error> {
+    let mut read = read_all(conn, account, &[dir.to_path_buf()], now)?;
+    read.remove(0).result
+}
+
+/// What became of one folder of a read.
+#[derive(Debug)]
+pub struct FolderRead {
+    pub dir: PathBuf,
+    /// The folder's name in `connector_read` and in the health marks: [`CONNECTOR`] when it is the
+    /// only one, else `mail:<its path>`.
+    pub name: String,
+    /// What the read did; [`Error::Config`], naming the folder, when it could not be read.
+    pub result: Result<Report, Error>,
+}
+
+/// The folder a [`FolderRead::name`] names, when it is one of several.
+pub fn folder_of(name: &str) -> Option<&str> {
+    name.strip_prefix(CONNECTOR)?.strip_prefix(':')
+}
+
+/// Reads each folder of `dirs`, in order, into the record. A folder that cannot be read writes
+/// nothing and leaves its own "last read at" where it was; the others are still read, and theirs
+/// becomes `now`. An error of the record itself is returned, and then nothing was written.
+pub fn read_all(
+    conn: &Connection,
+    account: i64,
+    dirs: &[PathBuf],
+    now: Timestamp,
+) -> Result<Vec<FolderRead>, Error> {
+    let listing = (dirs.len() > 1).then(|| Listing::new(dirs));
+    let mut tx = conn.unchecked_transaction()?;
+    let mut out = Vec::new();
+    for dir in dirs {
+        let name = match dirs {
+            [_] => CONNECTOR.to_string(),
+            _ => format!("{CONNECTOR}:{}", dir.display()),
+        };
+        // What a failed folder wrote before its failure is rolled back when `part` is dropped.
+        let part = tx.savepoint()?;
+        let result = match read_folder(&part, account, dir, dirs, listing.as_ref(), now) {
+            Ok(report) => {
+                connector::record_read(&part, account, &name, None, now)?;
+                part.commit()?;
+                Ok(report)
+            }
+            Err(e @ Error::Config(_)) => Err(e),
+            Err(e) => return Err(e),
+        };
+        out.push(FolderRead {
+            dir: dir.clone(),
+            name,
+            result,
+        });
+    }
+    // A folder the setting no longer names is not read any more, so it is not stale either.
+    let names: Vec<&str> = out.iter().map(|f| f.name.as_str()).collect();
+    connector::keep_only(&tx, account, CONNECTOR, &names)?;
+    tx.commit()?;
+    Ok(out)
+}
+
+/// What the record holds under one `source_ref`.
+#[derive(Default)]
+struct Held {
+    /// The `Message-ID` of its latest version.
+    id: Option<String>,
+    /// The folder it was read from, where that is known.
+    folder: Option<String>,
+}
+
+/// The messages the record holds.
+struct Known {
+    refs: HashMap<String, Held>,
+    /// Each file name with each content it had, and the `source_ref` that holds it.
+    contents: HashMap<(String, String), String>,
+    /// Each file name, with every `source_ref` it gave.
+    names: HashMap<String, Vec<String>>,
+    /// Every `Message-ID`.
+    ids: HashSet<String>,
+}
+
+/// The message files of each of several folders, by file name; `None` for one that cannot be
+/// listed.
+struct Listing(HashMap<String, Option<HashMap<String, Vec<PathBuf>>>>);
+
+impl Listing {
+    fn new(dirs: &[PathBuf]) -> Self {
+        let list = |dir: &PathBuf| {
+            let mut out: HashMap<String, Vec<PathBuf>> = HashMap::new();
+            for path in message_files(dir).ok()? {
+                let file = path.file_name().unwrap_or_default().to_string_lossy();
+                let name = stable_name(&file).to_string();
+                out.entry(name).or_default().push(path);
+            }
+            Some(out)
+        };
+        Listing(
+            dirs.iter()
+                .map(|d| (d.display().to_string(), list(d)))
+                .collect(),
+        )
+    }
+
+    /// Whether `folder` was listed and has no file named `name`.
+    fn lacks(&self, folder: &str, name: &str) -> bool {
+        matches!(self.0.get(folder), Some(Some(files)) if !files.contains_key(name))
+    }
+
+    /// Whether a file named `name` of any folder has a content that `is` accepts; also when a
+    /// folder or such a file cannot be read, since then nothing says that none has.
+    fn may_hold(&self, name: &str, is: impl Fn(&str) -> bool) -> bool {
+        self.0.values().any(|files| match files {
+            None => true,
+            Some(files) => files.get(name).is_some_and(|paths| {
+                paths.iter().any(|p| match fs::read(p) {
+                    Ok(b) => is(&content_hash(&b)),
+                    Err(_) => true,
+                })
+            }),
+        })
+    }
+}
+
+impl Known {
+    /// `dirs` are the folders the setting names; a row of any other has no known folder.
+    fn load(conn: &Connection, account: i64, dirs: &[PathBuf]) -> Result<Self, Error> {
+        let named: HashSet<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+        let mut known = Known {
+            refs: HashMap::new(),
+            contents: HashMap::new(),
+            names: HashMap::new(),
+            ids: HashSet::new(),
+        };
+        let mut stmt = conn.prepare(
+            "SELECT source_ref, version, json_extract(detail, '$.message_id'),
+                    json_extract(detail, '$.folder')
+             FROM source_observation WHERE account = ?1 AND source = ?2 ORDER BY id",
+        )?;
+        let mut rows = stmt.query(params![account, SOURCE])?;
+        while let Some(r) = rows.next()? {
+            let folder = r.get::<_, Option<String>>(3)?;
+            let folder = folder.filter(|f| named.contains(f));
+            known.add(r.get(0)?, r.get(1)?, r.get(2)?, folder);
+        }
+        Ok(known)
+    }
+
+    fn add(
+        &mut self,
+        source_ref: String,
+        version: String,
+        id: Option<String>,
+        folder: Option<String>,
+    ) {
+        self.ids.extend(id.clone());
+        // The file's name: a `source_ref` without the mark `source_ref` below puts after it.
+        let name = match source_ref.rsplit_once('#') {
+            Some((name, mark)) if mark.len() == MARK => name,
+            _ => &source_ref,
+        };
+        self.contents
+            .insert((name.to_string(), version), source_ref.clone());
+        if !self.refs.contains_key(&source_ref) {
+            let refs = self.names.entry(name.to_string()).or_default();
+            refs.push(source_ref.clone());
+        }
+        let held = self.refs.entry(source_ref).or_default();
+        held.id = id;
+        if folder.is_some() {
+            held.folder = folder;
+        }
+    }
+
+    /// The `source_ref` of the message with content `version` in a file named `name`: that name,
+    /// unless the record holds another message under it (two folders can use one file name).
+    /// `folder` is the file's folder when several are read. `None`: the file is another folder's
+    /// copy of the message held under its name, with other bytes.
+    fn source_ref(
+        &self,
+        name: &str,
+        version: &str,
+        id: Option<&str>,
+        folder: Option<&str>,
+    ) -> Option<String> {
+        if let Some(source_ref) = self.holding(name, version) {
+            return Some(source_ref.to_string());
+        }
+        // The same file of the same folder with new content is a new version.
+        let own = |source_ref: &&String| {
+            self.refs.get(*source_ref).is_some_and(|h| {
+                h.folder.as_deref() == folder
+                    && (h.id.is_none() || id.is_none() || h.id.as_deref() == id)
+            })
+        };
+        if folder.is_some()
+            && let Some(source_ref) = self.names.get(name).and_then(|r| r.iter().find(own))
+        {
+            return Some(source_ref.clone());
+        }
+        let source_ref = self.by_id(name, id);
+        let (Some(held), Some(folder)) = (self.refs.get(&source_ref), folder) else {
+            return Some(source_ref);
+        };
+        if held.id.is_some() && id.is_some() {
+            None
+        } else {
+            // One of the two gives no `Message-ID`, so nothing says they are one message.
+            Some(marked(name, folder))
+        }
+    }
+
+    /// The `source_ref` that holds the content `version` of a file named `name`.
+    fn holding(&self, name: &str, version: &str) -> Option<&str> {
+        let content = (name.to_string(), version.to_string());
+        self.contents.get(&content).map(String::as_str)
+    }
+
+    /// `name`, or its marked form when the record holds a message with another `Message-ID` there.
+    fn by_id(&self, name: &str, id: Option<&str>) -> String {
+        match (self.refs.get(name).and_then(|h| h.id.as_deref()), id) {
+            (Some(held), Some(id)) if held != id => marked(name, id),
+            _ => name.to_string(),
+        }
+    }
+
+    /// Settles whose a row is that no folder of `dirs` is known to own (it was stored while one
+    /// folder was read, or its folder left the setting), before a file of `folder` with its name
+    /// and other content is placed: while a folder still holds the content the record has, or one
+    /// cannot be read, it is left to that folder; else the file is that message, changed.
+    fn settle(
+        &mut self,
+        name: &str,
+        version: &str,
+        id: Option<&str>,
+        folder: &str,
+        listing: &Listing,
+    ) {
+        let source_ref = self.by_id(name, id);
+        let unowned = self
+            .refs
+            .get(&source_ref)
+            .is_some_and(|h| h.folder.is_none());
+        if !unowned || self.holding(name, version).is_some() {
+            return;
+        }
+        let still_held = listing.may_hold(name, |v| self.holding(name, v) == Some(&source_ref));
+        if !still_held && let Some(held) = self.refs.get_mut(&source_ref) {
+            held.folder = Some(folder.to_string());
+        }
+    }
+}
+
+/// The `source_ref` of a second message in a file named `name`, told apart by `by`.
+fn marked(name: &str, by: &str) -> String {
+    format!("{name}#{}", &message_key(by)[..MARK])
+}
+
+/// The length of the hash that tells two messages with one file name apart.
+const MARK: usize = 16;
+
+/// What a `deleted` row keeps of a forgotten message's `Message-ID`, so that another copy of the
+/// message is not read in again.
+pub fn message_key(message_id: &str) -> String {
+    content_hash(message_id.as_bytes())
+}
+
+/// Reads the messages of `dir`, one of the folders `dirs`, into the record; `listing` is there
+/// when they are several.
+fn read_folder(
+    tx: &Connection,
+    account: i64,
+    dir: &Path,
+    dirs: &[PathBuf],
+    listing: Option<&Listing>,
+    now: Timestamp,
+) -> Result<Report, Error> {
+    let several = listing.map(|l| (dir.display().to_string(), l));
+    let folder = several.as_ref().map(|(folder, _)| folder.clone());
     let files = message_files(dir)?;
-    // One message in memory at a time; an error leaves the transaction to roll back.
-    let tx = conn.unchecked_transaction()?;
+    let mut known = Known::load(tx, account, dirs)?;
     let mut report = Report {
         new: 0,
         skipped: 0,
         filled: 0,
     };
+    // One message in memory at a time.
     for path in files {
         let bytes = match fs::read(&path) {
             Ok(b) => b,
@@ -330,15 +643,44 @@ pub fn read(conn: &Connection, account: i64, dir: &Path, now: Timestamp) -> Resu
             Err(e) => return Err(unreadable(dir, e)),
         };
         let file = path.file_name().unwrap_or_default().to_string_lossy();
-        let source_ref = stable_name(&file).to_string();
         let version = content_hash(&bytes);
+        let mut detail = detail_of(&bytes);
+        let id = detail["message_id"].as_str().map(str::to_string);
+        if let Some((folder, listing)) = &several {
+            detail["folder"] = folder.as_str().into();
+            known.settle(stable_name(&file), &version, id.as_deref(), folder, listing);
+        }
+        let detail = detail.to_string();
+        let source_ref = known.source_ref(
+            stable_name(&file),
+            &version,
+            id.as_deref(),
+            folder.as_deref(),
+        );
+        let key = id.as_deref().map(message_key);
+        // The same content, or the same `Message-ID`, is the same message, also under another name.
         let forgotten: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM deleted
-             WHERE account = ?1 AND source = ?2 AND source_ref = ?3 AND version = ?4)",
-            params![account, SOURCE, source_ref, version],
+             WHERE account = ?1 AND source = ?2 AND (version = ?3 OR message_key = ?4))",
+            params![account, SOURCE, version, key],
             |r| r.get(0),
         )?;
-        let detail = detail_of(&bytes).to_string();
+        if forgotten && key.is_some() {
+            // Forgotten before `message_key` was kept: its other copies are known from now on.
+            tx.execute(
+                "UPDATE deleted SET message_key = ?4
+                 WHERE account = ?1 AND source = ?2 AND version = ?3 AND message_key IS NULL",
+                params![account, SOURCE, version, key],
+            )?;
+        }
+        // Another copy of a message the record holds: it takes part once (kureha#231).
+        let source_ref = source_ref.filter(|r| {
+            known.refs.contains_key(r) || !id.as_ref().is_some_and(|id| known.ids.contains(id))
+        });
+        let Some(source_ref) = source_ref else {
+            report.skipped += 1;
+            continue;
+        };
         let written = if forgotten {
             0
         } else {
@@ -359,6 +701,7 @@ pub fn read(conn: &Connection, account: i64, dir: &Path, now: Timestamp) -> Resu
         };
         if written == 1 {
             report.new += 1;
+            known.add(source_ref, version, id, folder.clone());
         } else {
             report.skipped += 1;
             // A row stored before `detail` was written gets it now, from the file's headers (so
@@ -379,10 +722,23 @@ pub fn read(conn: &Connection, account: i64, dir: &Path, now: Timestamp) -> Resu
                         params![account, SOURCE, source_ref, version, subject],
                     )?;
                 }
+                // A message stored while one folder was read, or moved here since, gets its folder.
+                if let Some((folder, listing)) = &several
+                    && let Some(held) = known.refs.get_mut(&source_ref)
+                    && held
+                        .folder
+                        .as_ref()
+                        .is_none_or(|f| f != folder && listing.lacks(f, stable_name(&file)))
+                {
+                    held.folder = Some(folder.clone());
+                    tx.execute(
+                        "UPDATE source_observation SET detail = json_set(detail, '$.folder', ?4)
+                         WHERE account = ?1 AND source = ?2 AND source_ref = ?3",
+                        params![account, SOURCE, source_ref, folder],
+                    )?;
+                }
             }
         }
     }
-    connector::record_read(&tx, account, CONNECTOR, None, now)?;
-    tx.commit()?;
     Ok(report)
 }

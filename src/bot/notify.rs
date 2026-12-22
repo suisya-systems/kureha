@@ -449,8 +449,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         let minutes = limit.as_secs().div_ceil(60);
         let error = excerpt(&error.to_string());
-        // The mail folder's warning names its setting (the error text does), not makiba.
-        let text = if source == super::mail::SOURCE {
+        // A mail folder's warning names its setting and the folder (the error text does), not
+        // makiba.
+        let text = if source == super::mail::SOURCE || super::mail::folder_of(source).is_some() {
             Text::MailUnreadable { minutes, error }
         } else {
             Text::SourceUnreadable { minutes, error }
@@ -482,6 +483,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         let text = if source == super::mail::SOURCE {
             Text::MailRecovered
+        } else if let Some(folder) = super::mail::folder_of(source) {
+            Text::MailFolderRecovered {
+                folder: folder.to_string(),
+            }
         } else {
             Text::SourceRecovered { pending }
         };

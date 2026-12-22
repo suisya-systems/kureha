@@ -93,6 +93,10 @@ const TABLE: &[Entry] = &[
         "メールフォルダをまた読めるようになりました。",
     ),
     e(
+        "mail_folder_recovered",
+        "メールフォルダ {folder} をまた読めるようになりました。",
+    ),
+    e(
         "mail_unjudged",
         "まだ判断できていないメールのスレッド {n}件：メールに使うモデル呼び出しの今日の分を使い切ったため、返信が必要か確認していません。明日の0時（この端末のローカル時刻）を過ぎると、順に確認します。",
     ),
@@ -337,6 +341,10 @@ pub enum Text {
     },
     /// Sent once when the mail folder that was reported unreadable reads again.
     MailRecovered,
+    /// The same for one of several mail folders (kureha#231).
+    MailFolderRecovered {
+        folder: String,
+    },
     /// The line of the morning list saying how many threads are not judged because no model call
     /// is left for mail today (kureha#228).
     MailUnjudged {
@@ -440,6 +448,7 @@ impl Text {
             Text::SourceRecovered { .. } => "source_recovered",
             Text::MailUnreadable { .. } => "mail_unreadable",
             Text::MailRecovered => "mail_recovered",
+            Text::MailFolderRecovered { .. } => "mail_folder_recovered",
             Text::MailUnjudged { .. } => "mail_unjudged",
             Text::PendingHead { .. } => "pending_head",
             Text::PendingHeadUnordered { .. } => "pending_head_unordered",
@@ -526,6 +535,7 @@ impl Text {
             Text::SourceUnreadable { minutes, error } | Text::MailUnreadable { minutes, error } => {
                 vec![("minutes", minutes.to_string()), ("error", error.clone())]
             }
+            Text::MailFolderRecovered { folder } => vec![("folder", folder.clone())],
             Text::SourceRecovered { pending } => vec![("pending", pending.to_string())],
             Text::Working => vec![("stop_words", stop_words_quoted())],
             Text::LaterMade { n, at } => vec![("n", n.to_string()), ("at", at.clone())],

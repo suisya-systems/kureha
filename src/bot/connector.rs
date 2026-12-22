@@ -69,6 +69,24 @@ pub fn record_read(
     Ok(())
 }
 
+/// Removes the times of `connector` and of its folders (`<connector>:<folder>`) that are not in
+/// `names`: what is no longer read is not stale.
+pub fn keep_only(
+    conn: &Connection,
+    account: i64,
+    connector: &str,
+    names: &[&str],
+) -> Result<(), Error> {
+    conn.execute(
+        "DELETE FROM connector_read
+         WHERE account = ?1
+           AND (connector = ?2 OR substr(connector, 1, length(?2) + 1) = ?2 || ':')
+           AND connector NOT IN (SELECT value FROM json_each(?3))",
+        params![account, connector, serde_json::json!(names).to_string()],
+    )?;
+    Ok(())
+}
+
 /// What the record holds of `connector`; `None` when it was never read.
 pub fn read_back(conn: &Connection, account: i64, connector: &str) -> Result<Option<Read>, Error> {
     let row = conn
