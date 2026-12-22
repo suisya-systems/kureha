@@ -629,7 +629,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
             model: model.as_deref(),
         };
         for m in events.with_conn(to_draft)? {
-            if pass.asked >= PER_PASS {
+            // kureha#228: with no call left for mail today the matters wait for the next day;
+            // nothing is handed over or written as failed.
+            if pass.asked >= PER_PASS || !self.inner.mail_calls_left() {
                 break;
             }
             let now = self.inner.now();
@@ -652,7 +654,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     }
                     continue;
                 }
-                Err(Refused::Model(ModelError::GateClosed | ModelError::Stopped)) => break,
+                Err(Refused::Model(
+                    ModelError::GateClosed | ModelError::Stopped | ModelError::CapReached(_),
+                )) => break,
                 // Not a refusal of the matter: the next pass writes it, without what was forgotten.
                 Err(Refused::MethodForgotten | Refused::SourceForgotten) => continue,
                 Err(r) => r,

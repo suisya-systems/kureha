@@ -9,6 +9,9 @@
 //! its child starts, so a call killed with the program still counts, and a call over midnight
 //! counts on the day it began. The `model_call` event, with the duration, is written when the
 //! call ends.
+//!
+//! The calls about mail ([`MAIL`]) take from the same count and have a share of it (kureha#228):
+//! past the share no mail call starts, and the rest of the day's calls stays for everything else.
 
 use crate::store::{self, EventLog};
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
@@ -18,19 +21,33 @@ use std::time::Instant;
 /// The calls allowed a day unless the setting says otherwise.
 pub const DEFAULT_DAILY_CAP: u32 = 200;
 
+/// The most of the day's calls that judging mail and writing drafts take together unless the
+/// setting says otherwise; with a smaller day's cap, at most three fifths of it (which 120 is of
+/// 200), so that a lowered cap still leaves calls for the person.
+pub const DEFAULT_MAIL_SHARE: u32 = 120;
+
+/// What the calls that take from mail's share are for, as `Inner::ask_model` is told.
+pub const MAIL: [&str; 2] = ["needs_reply", "draft"];
+
 /// How many calls were taken on one day.
 pub struct DailyCap {
     limit: u32,
+    /// Mail's share as set; `None` is the default.
+    mail_share: Option<u32>,
     day: Option<Date>,
     used: u32,
+    /// How many of `used` were about mail.
+    mail_used: u32,
 }
 
 impl DailyCap {
     pub fn new(limit: u32) -> Self {
         DailyCap {
             limit,
+            mail_share: None,
             day: None,
             used: 0,
+            mail_used: 0,
         }
     }
 
@@ -42,6 +59,47 @@ impl DailyCap {
         self.limit = limit;
     }
 
+    pub fn set_mail_share(&mut self, share: Option<u32>) {
+        self.mail_share = share;
+    }
+
+    /// The most calls a day about mail.
+    pub fn mail_share(&self) -> u32 {
+        let part = u64::from(self.limit) * 3 / 5;
+        self.mail_share
+            .unwrap_or_else(|| DEFAULT_MAIL_SHARE.min(part as u32))
+    }
+
+    /// Calls about mail already taken on the day given to [`DailyCap::seed`].
+    pub fn seed_mail(&mut self, used: u32) {
+        self.mail_used = used;
+    }
+
+    /// Whether a call about mail can start on `today`: neither mail's share nor the day's cap is
+    /// used up.
+    pub fn mail_left(&mut self, today: Date) -> bool {
+        self.turn(today);
+        self.mail_used < self.mail_share() && self.used < self.limit
+    }
+
+    /// Takes one call about mail on `today`; false, taking nothing, when none is left for mail.
+    pub fn take_mail(&mut self, today: Date) -> bool {
+        if !self.mail_left(today) || !self.take(today) {
+            return false;
+        }
+        self.mail_used += 1;
+        true
+    }
+
+    /// A new day starts from none.
+    fn turn(&mut self, today: Date) {
+        if self.day != Some(today) {
+            self.day = Some(today);
+            self.used = 0;
+            self.mail_used = 0;
+        }
+    }
+
     /// Calls already taken on `today` (calls made before a restart, read from the log).
     pub fn seed(&mut self, today: Date, used: u32) {
         self.day = Some(today);
@@ -51,10 +109,7 @@ impl DailyCap {
     /// Takes one call on `today`; false, taking nothing, when the day's cap is used up. A new
     /// day starts from none.
     pub fn take(&mut self, today: Date) -> bool {
-        if self.day != Some(today) {
-            self.day = Some(today);
-            self.used = 0;
-        }
+        self.turn(today);
         if self.used >= self.limit {
             return false;
         }
@@ -81,6 +136,14 @@ pub fn day_start() -> Timestamp {
 pub fn calls_today(events: &EventLog) -> u32 {
     events.calls_since(day_start()).unwrap_or_else(|e| {
         eprintln!("kureha: could not count today's model calls, so none will start: {e}");
+        u32::MAX
+    })
+}
+
+/// As [`calls_today`], the calls about mail alone.
+pub fn mail_calls_today(events: &EventLog) -> u32 {
+    events.mail_calls_since(day_start()).unwrap_or_else(|e| {
+        eprintln!("kureha: could not count today's calls about mail, so none will start: {e}");
         u32::MAX
     })
 }
@@ -161,6 +224,27 @@ mod tests {
         cap.seed(today(), calls_today(&restarted));
         assert!(!cap.take(today()), "the killed call used the cap");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mails_share_leaves_the_rest_and_a_new_day_starts_from_none() {
+        let mut cap = DailyCap::new(5);
+        assert_eq!(cap.mail_share(), 3);
+        assert!((0..3).all(|_| cap.take_mail(day(1))));
+        assert!(!cap.mail_left(day(1)) && !cap.take_mail(day(1)));
+        assert!(cap.take(day(1)) && cap.take(day(1)) && !cap.take(day(1)));
+        assert!(cap.take_mail(day(2)));
+        // The day's cap still bounds mail when others used it.
+        let mut cap = DailyCap::new(1);
+        cap.set_mail_share(Some(1));
+        assert!(cap.take(day(1)) && !cap.take_mail(day(1)));
+    }
+
+    #[test]
+    fn the_default_share_is_120_and_less_under_a_lowered_cap() {
+        assert_eq!(DailyCap::new(DEFAULT_DAILY_CAP).mail_share(), 120);
+        assert_eq!(DailyCap::new(u32::MAX).mail_share(), 120);
+        assert_eq!(DailyCap::new(100).mail_share(), 60);
     }
 
     #[test]

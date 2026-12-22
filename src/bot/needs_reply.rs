@@ -8,7 +8,9 @@
 //!    with a kept body, not forgotten, dated within [`RECENT_DAYS`], with no open `needs_reply`
 //!    matter and whose newest row was not judged before. At most [`PER_PASS`] a pass; threads
 //!    never tried come first (newest first), then those whose last try failed (oldest failure
-//!    first). A pass ends at its first failed call.
+//!    first). A pass ends at its first failed call. With no model call left for mail today
+//!    (kureha#228) nothing is asked, handed or written as failed: the threads wait for the next
+//!    day, and the morning list says how many ([`unjudged`]).
 //! 3. For each, the newest [`MESSAGES`] messages with a kept body are handed to the model: per
 //!    message only its place, whether the person wrote it, its date and its text as
 //!    [`mail_text::read`] decodes it (kureha#144: text parts only, a marker in place of an
@@ -302,8 +304,33 @@ fn row_ref(id: i64) -> String {
     format!("mail-row@{id}")
 }
 
-/// The threads to ask about now, in the order they are asked.
+/// The threads to ask about in one pass: the first [`PER_PASS`] of [`waiting`].
 fn candidates(
+    conn: &Connection,
+    account: i64,
+    self_addrs: &[String],
+    now: Timestamp,
+) -> Result<Vec<Candidate>, Error> {
+    let mut picked = waiting(conn, account, self_addrs, now)?;
+    picked.truncate(PER_PASS);
+    Ok(picked)
+}
+
+/// How many threads of `account` wait to be judged. With no address of the person's own none is.
+pub fn unjudged(
+    conn: &Connection,
+    account: i64,
+    self_addrs: &[String],
+    now: Timestamp,
+) -> Result<usize, Error> {
+    if self_addrs.is_empty() {
+        return Ok(0);
+    }
+    Ok(waiting(conn, account, self_addrs, now)?.len())
+}
+
+/// Every thread not judged yet, in the order they are asked about.
+fn waiting(
     conn: &Connection,
     account: i64,
     self_addrs: &[String],
@@ -340,7 +367,6 @@ fn candidates(
     Ok(fresh
         .into_iter()
         .chain(retried.into_iter().map(|(_, m)| m))
-        .take(PER_PASS)
         .map(|m| Candidate {
             thread: m.thread,
             newest: m.id,
@@ -542,6 +568,23 @@ pub async fn judge_new_mail<F, Fut>(
     log: &EventLog,
     settings: &Settings,
     now: Timestamp,
+    ask: F,
+) -> Result<Report, Error>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<String, ModelError>>,
+{
+    judge_while(log, settings, now, || true, ask).await
+}
+
+/// [`judge_new_mail`], asking only while `calls_left` says that a call about mail can start
+/// (kureha#228). Once none can, nothing is handed over and no failure is written; the pass then
+/// only sets aside the mail that cannot be decoded, which needs no call.
+async fn judge_while<F, Fut>(
+    log: &EventLog,
+    settings: &Settings,
+    now: Timestamp,
+    calls_left: impl Fn() -> bool,
     mut ask: F,
 ) -> Result<Report, Error>
 where
@@ -555,9 +598,10 @@ where
     if settings.self_addrs.is_empty() {
         return Ok(report);
     }
-    let picked = log.with_conn(|c| candidates(c, ACCOUNT, &settings.self_addrs, now))?;
+    let pick = if calls_left() { candidates } else { waiting };
+    let picked = log.with_conn(|c| pick(c, ACCOUNT, &settings.self_addrs, now))?;
     for c in picked {
-        if log.with_conn(|conn| set_aside_undecodable(conn, &c, now))? {
+        if log.with_conn(|conn| set_aside_undecodable(conn, &c, now))? || !calls_left() {
             continue;
         }
         let Some(handed) = log.with_conn(|conn| hand_over(conn, ACCOUNT, settings, &c, now))?
@@ -567,6 +611,8 @@ where
         report.asked += 1;
         let answer = match ask(handed.prompt).await {
             Ok(answer) => answer,
+            // The last call was taken since `calls_left` was asked: the thread waits.
+            Err(ModelError::CapReached(_)) => break,
             Err(e) => {
                 let why = match e {
                     ModelError::GateClosed => "gate_closed".to_string(),
@@ -840,7 +886,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
             model: self.inner.handover_model.lock().unwrap().clone(),
         };
         let inner = self.inner.clone();
-        let result = judge_new_mail(events, &settings, self.inner.now(), |prompt| {
+        let left = || self.inner.mail_calls_left();
+        let result = judge_while(events, &settings, self.inner.now(), left, |prompt| {
             let inner = inner.clone();
             async move { inner.ask_model("needs_reply", prompt, Some(LIMIT)).await }
         })

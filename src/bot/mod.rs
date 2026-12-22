@@ -241,8 +241,15 @@ impl<D, M> Inner<D, M> {
 }
 
 impl<D: Discord, M: Model> Inner<D, M> {
-    /// Every model call goes through here: past the day's cap no child is started, and each
-    /// call is written to the event log with its duration. `what` says what it is for.
+    /// Whether a call about mail can start now: neither mail's share of the day's calls nor the
+    /// day's cap is used up (kureha#228).
+    fn mail_calls_left(&self) -> bool {
+        self.cap.lock().unwrap().mail_left(cap::today())
+    }
+
+    /// Every model call goes through here: past the day's cap no child is started, nor past
+    /// mail's share of it when `what` is one of [`cap::MAIL`], and each call is written to the
+    /// event log with its duration. `what` says what it is for.
     async fn ask_model(
         &self,
         what: &'static str,
@@ -252,12 +259,14 @@ impl<D: Discord, M: Model> Inner<D, M> {
         if !self.children.is_open() {
             return Err(ModelError::GateClosed);
         }
+        let mail = cap::MAIL.contains(&what);
         let cap = {
             let mut cap = self.cap.lock().unwrap();
-            if cap.take(cap::today()) {
-                None
+            if mail {
+                let share = cap.mail_share().min(cap.limit());
+                (!cap.take_mail(cap::today())).then_some(share)
             } else {
-                Some(cap.limit())
+                (!cap.take(cap::today())).then_some(cap.limit())
             }
         };
         if let Some(limit) = cap {
@@ -273,7 +282,11 @@ impl<D: Discord, M: Model> Inner<D, M> {
         // Written down before the child starts, so a kill and a restart cannot hand the call back.
         // When it cannot be written down, no child starts: the count would not hold.
         if let Some(events) = &self.events
-            && let Err(e) = events.reserve_call(jiff::Timestamp::now())
+            && let Err(e) = if mail {
+                events.reserve_mail_call(jiff::Timestamp::now())
+            } else {
+                events.reserve_call(jiff::Timestamp::now())
+            }
         {
             return Err(ModelError::Failed(format!("could not count the call: {e}")));
         }
@@ -297,6 +310,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
     /// Sets the day's cap of model calls (default [`cap::DEFAULT_DAILY_CAP`]).
     pub fn set_daily_cap(&self, cap: u32) {
         self.inner.cap.lock().unwrap().set_limit(cap);
+    }
+
+    /// Sets how many of the day's calls judging mail and writing drafts may take together;
+    /// `None` is the default ([`cap::DEFAULT_MAIL_SHARE`], at most three fifths of the day's cap).
+    pub fn set_mail_share(&self, share: Option<u32>) {
+        self.inner.cap.lock().unwrap().set_mail_share(share);
     }
 
     /// Sets how many earlier turns, and how many characters of them at most, a DM's prompt
@@ -342,6 +361,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let mut daily = cap::DailyCap::new(cap::DEFAULT_DAILY_CAP);
         if let Some(events) = &events {
             daily.seed(cap::today(), cap::calls_today(events));
+            daily.seed_mail(cap::mail_calls_today(events));
         }
         let children = Arc::new(Children::new());
         // The gate a stop closed stays closed across a restart, until the person's resume word.

@@ -221,7 +221,31 @@ const MIGRATIONS: &[&str] = &[
         source_observation_id INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS draft_claim_draft ON draft_claim (draft_id);",
+    // kureha#228: which of the day's model calls were about mail, for mail's share of them:
+    // `add_mail_column` adds `model_start.mail` after this (empty) SQL. A call written down
+    // before this version counts as not about mail.
+    "SELECT 1;",
 ];
+
+/// The version whose migration adds `model_start.mail`.
+const MAIL_CALLS_VERSION: i64 = 17;
+
+/// Adds `model_start.mail`; one that is there already (a database put back to an older version)
+/// is left as it is.
+fn add_mail_column(tx: &rusqlite::Transaction) -> Result<(), Error> {
+    let there: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('model_start') WHERE name = 'mail')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !there {
+        tx.execute_batch(
+            "ALTER TABLE model_start
+             ADD COLUMN mail INTEGER NOT NULL DEFAULT 0 CHECK (mail IN (0, 1));",
+        )?;
+    }
+    Ok(())
+}
 
 /// The version whose migration gives `matter`, `draft` and `approval` AUTOINCREMENT ids.
 const AUTOINCREMENT_VERSION: i64 = 14;
@@ -511,7 +535,8 @@ pub mod kind {
     pub const BACKUP_FAILED: &str = "backup_failed";
     /// One model call; its detail is `duration_ms=<n> outcome=<what>`, its ref what it was for.
     pub const MODEL_CALL: &str = "model_call";
-    /// A model call refused because the day's cap was used up; no child was started.
+    /// A model call refused because the day's cap, or mail's share of it, was used up; no child
+    /// was started.
     pub const MODEL_CAP_REACHED: &str = "model_cap_reached";
     /// The person's resume word opened the gate; its detail is what the stops had dropped.
     pub const RESUME: &str = "resume";
@@ -788,11 +813,32 @@ impl EventLog {
         Ok(())
     }
 
+    /// As [`EventLog::reserve_call`], for a call about mail: it counts towards the day's cap and
+    /// towards mail's share of it (kureha#228).
+    pub fn reserve_mail_call(&self, at: Timestamp) -> Result<(), Error> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        conn.execute(
+            "INSERT INTO model_start (at, mail) VALUES (?1, 1)",
+            params![at.to_string()],
+        )?;
+        Ok(())
+    }
+
     /// How many model calls were written down at or after `since`.
     pub fn calls_since(&self, since: Timestamp) -> Result<u32, Error> {
+        self.count_calls("SELECT at FROM model_start", since)
+    }
+
+    /// How many of them were about mail.
+    pub fn mail_calls_since(&self, since: Timestamp) -> Result<u32, Error> {
+        self.count_calls("SELECT at FROM model_start WHERE mail = 1", since)
+    }
+
+    /// How many of the times `sql` selects are at or after `since`.
+    fn count_calls(&self, sql: &str, since: Timestamp) -> Result<u32, Error> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let times: Vec<String> = conn
-            .prepare("SELECT at FROM model_start")?
+            .prepare(sql)?
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         let mut n: u32 = 0;
@@ -1288,8 +1334,8 @@ impl EventLog {
     }
 
     /// As [`EventLog::queue_morning`], where the mail lines (threads awaiting a reply, kureha#101,
-    /// mail that needs a reply, kureha#139, and mail that could not be read, kureha#150) are part
-    /// of `body` too: the list is empty only with no `sources` and no mail line. The notice names the present observation of each of
+    /// mail that needs a reply, kureha#139, mail that could not be read, kureha#150, and mail
+    /// that waits for a model call, kureha#228) are part of `body` too:the list is empty only with no `sources` and no mail line. The notice names the present observation of each of
     /// `sources` only.
     ///
     /// `forgets` is [`last_forget`] from before the mail was read: when a mail was forgotten since
@@ -1309,6 +1355,7 @@ impl EventLog {
             awaited,
             replies,
             unread,
+            unjudged,
         } = mail;
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn.transaction()?;
@@ -1326,7 +1373,7 @@ impl EventLog {
             return Ok(Morning::Forgotten);
         }
         let reference = format!("morning-list@{slot}");
-        if sources.is_empty() && awaited == 0 && replies == 0 && unread == 0 {
+        if sources.is_empty() && awaited == 0 && replies == 0 && unread == 0 && unjudged == 0 {
             tx.execute("INSERT INTO list_slot (slot) VALUES (?1)", params![slot])?;
             tx.commit()?;
             return Ok(Morning::Empty);
@@ -1376,6 +1423,9 @@ impl EventLog {
             };
             if unread > 0 {
                 detail.push_str(&format!(" and {unread} unread"));
+            }
+            if unjudged > 0 {
+                detail.push_str(&format!(" and {unjudged} unjudged"));
             }
             detail
         })?;
@@ -1435,6 +1485,8 @@ pub struct MailLines {
     pub replies: usize,
     /// Mails kureha could not read and so did not judge (kureha#150).
     pub unread: usize,
+    /// Threads not judged yet because no model call is left for mail today (kureha#228).
+    pub unjudged: usize,
 }
 
 /// The day's cap of non-urgent notices: the day is `from` to `to` (the person's local day), and
@@ -1673,6 +1725,9 @@ fn migrate(conn: &mut Connection) -> Result<(), Error> {
         }
         if version == AUTOINCREMENT_VERSION {
             add_autoincrement(&tx)?;
+        }
+        if version == MAIL_CALLS_VERSION {
+            add_mail_column(&tx)?;
         }
         tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;

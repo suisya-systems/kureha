@@ -79,8 +79,9 @@ alone; where the bot cannot make sure of that at start, it does not start. On ma
 the child can also reach a program that listens on the Mac's own address at exactly the port the
 bot picked for it.
 
-Optional: `KUREHA_DAILY_CAP` (model calls a day, default 200), `KUREHA_UNREADABLE_MINUTES`
-(default 10), `KUREHA_LIST_TIMES` (morning list times, `HH:MM` separated by commas, default
+Optional: `KUREHA_DAILY_CAP` (model calls a day, default 200), `KUREHA_MAIL_DAILY_CAP` (how many of
+those calls judging mail and writing drafts may take together; default 120, or three fifths of
+`KUREHA_DAILY_CAP` when that is less), `KUREHA_UNREADABLE_MINUTES` (default 10), `KUREHA_LIST_TIMES` (morning list times, `HH:MM` separated by commas, default
 `09:00`), `KUREHA_NON_URGENT_CAP` (morning lists and returns a day, default 3), `KUREHA_DB`. The Discord bot token is not in this file: put it alone in
 `$XDG_CONFIG_HOME/kureha/discord-token`, readable by you only (`chmod 600`), or name another file
 with `KUREHA_DISCORD_TOKEN_FILE`.
