@@ -55,6 +55,10 @@ pub const OFFERED: &str = "approval_offered";
 /// (`ref` = approval id).
 pub const BOUND: &str = "approval_bound";
 
+/// The event the outbox's sender writes once Discord accepted a draft's approval DM
+/// (`ref` = draft id, no detail).
+pub const OFFER_SENT: &str = "approval_offer_sent";
+
 /// The largest request the page reads, head and body; a longer one is refused whole.
 pub const REQUEST_MAX: usize = 1024 * 1024;
 
@@ -493,9 +497,44 @@ fn dm_text(cur: &Current) -> (String, bool) {
     }
 }
 
-/// Shows draft `draft_id` to the person by DM. True when a DM was queued; false when the draft
-/// is not one that may be approved now (gone, not the newest, or its source moved on), or the
-/// DM could not be queued.
+/// A draft's approval DM in the outbox (kureha#157).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Offer {
+    pub(super) draft_id: i64,
+    /// Whom the DM channel is opened with, when it could not be opened at the offer.
+    pub(super) person: u64,
+    /// The `approval_shown` row the approve button leads to; `None` for a DM without one.
+    shown: Option<i64>,
+    /// The newest event when the DM was built: an acceptance after it is of this draft's DM.
+    after: i64,
+}
+
+/// Whether the DM of `offer` is still to be sent: Discord accepted none of its draft since it
+/// was built, the draft still waits, and what its button shows is still recorded (forget deletes
+/// it).
+pub(super) fn offer_due(conn: &Connection, offer: &Offer) -> Result<bool, Error> {
+    if accepted(conn, offer.draft_id, offer.after)? || !waits(conn, offer.draft_id)? {
+        return Ok(false);
+    }
+    Ok(match offer.shown {
+        Some(row) => read_shown(conn, row, offer.draft_id, SHOWN_OFFERED)?.is_some(),
+        None => true,
+    })
+}
+
+/// Whether Discord accepted an approval DM of `draft_id` after the event `after`.
+fn accepted(conn: &Connection, draft_id: i64, after: i64) -> Result<bool, Error> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM event WHERE kind = ?1 AND \"ref\" = ?2 AND id > ?3)",
+        params![OFFER_SENT, draft_id.to_string(), after],
+        |r| r.get(0),
+    )?)
+}
+
+/// Shows draft `draft_id` to the person by DM; the outbox sends it again until Discord accepts
+/// it, a stop cancels it or the draft no longer waits. True when a DM was queued; false when the
+/// draft is not one that may be approved now (gone, not the newest, or its source moved on), or
+/// the gate is closed.
 pub async fn offer<D: Discord, M: Model>(bot: &Bot<D, M>, draft_id: i64) -> Result<bool, Error> {
     let Some(events) = bot.inner.events.clone() else {
         return Ok(false);
@@ -504,7 +543,8 @@ pub async fn offer<D: Discord, M: Model>(bot: &Bot<D, M>, draft_id: i64) -> Resu
     // What the DM shows is written down before it is queued; the button names that record. One
     // transaction with the write lock from the start: a forget either finds the shown copy of
     // the draft and deletes it, or is seen here and nothing is copied (kureha#190).
-    let built = events.with_conn(|c| -> Result<Option<Outgoing>, Error> {
+    let person = bot.inner.config.person;
+    let built = events.with_conn(|c| -> Result<Option<(Outgoing, Offer)>, Error> {
         let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
         let Some(cur) = current(&tx, draft_id)? else {
             return Ok(None);
@@ -514,6 +554,7 @@ pub async fn offer<D: Discord, M: Model>(bot: &Bot<D, M>, draft_id: i64) -> Resu
         }
         let (text, button) = dm_text(&cur);
         let mut buttons = Vec::new();
+        let mut shown = None;
         if button {
             let row = write_shown(
                 &tx,
@@ -526,6 +567,7 @@ pub async fn offer<D: Discord, M: Model>(bot: &Bot<D, M>, draft_id: i64) -> Resu
             )?;
             store::append(&tx, now, OFFERED, &draft_id.to_string(), &shown_detail(row))?;
             let event = tx.last_insert_rowid();
+            shown = Some(row);
             buttons.push(Button {
                 custom_id: format!("{APPROVE_PREFIX}{draft_id}:{event}"),
                 label: APPROVE_LABEL.to_string(),
@@ -536,26 +578,34 @@ pub async fn offer<D: Discord, M: Model>(bot: &Bot<D, M>, draft_id: i64) -> Resu
             label: PAGE_LABEL.to_string(),
         });
         buttons.push(super::dismiss::button(cur.matter_id));
+        let after = tx.query_row("SELECT ifnull(max(id), 0) FROM event", [], |r| r.get(0))?;
         tx.commit()?;
-        Ok(Some(Outgoing { text, buttons }))
+        let offer = Offer {
+            draft_id,
+            person,
+            shown,
+            after,
+        };
+        Ok(Some((Outgoing { text, buttons }, offer)))
     })?;
-    let Some(msg) = built else {
+    let Some((msg, offer)) = built else {
         return Ok(false);
     };
-    match bot.dm_channel().await {
-        Some(channel) => Ok(bot.inner.outbox.enqueue(channel, msg)),
-        None => {
-            bot.inner
-                .log
-                .line("a draft could not be offered: no DM channel");
-            Ok(false)
-        }
-    }
+    let channel = bot.dm_channel().await;
+    Ok(bot.inner.outbox.enqueue_offer(channel, msg, offer))
 }
 
-/// The drafts that wait for the person: the newest draft of each open matter, its source
-/// version still the newest, with no approval that holds.
-fn waiting(conn: &Connection) -> Result<Vec<i64>, Error> {
+/// Whether draft `draft_id` waits for the person: the newest draft of its open matter, its
+/// source version still the newest, with no approval that holds.
+fn waits(conn: &Connection, draft_id: i64) -> Result<bool, Error> {
+    let Some(cur) = current(conn, draft_id)? else {
+        return Ok(false);
+    };
+    Ok(cur.open_and_newest && cur.current_version() && live_approval(conn, draft_id)?.is_none())
+}
+
+/// The drafts to offer at a start: those that wait and no DM of which Discord accepted.
+fn unoffered(conn: &Connection) -> Result<Vec<i64>, Error> {
     let ids: Vec<i64> = conn
         .prepare(
             "SELECT d.id FROM draft d JOIN matter m ON m.id = d.matter_id AND m.account = d.account
@@ -568,10 +618,7 @@ fn waiting(conn: &Connection) -> Result<Vec<i64>, Error> {
         .collect::<Result<_, _>>()?;
     let mut out = Vec::new();
     for id in ids {
-        let Some(cur) = current(conn, id)? else {
-            continue;
-        };
-        if cur.current_version() && live_approval(conn, id)?.is_none() {
+        if waits(conn, id)? && !accepted(conn, id, 0)? {
             out.push(id);
         }
     }
@@ -1124,7 +1171,7 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
 
 /// Runs the approval page for a bot: binds the loopback interface, makes the page reachable from
 /// the DM's page button, voids the approvals that no longer hold, offers each draft that waits
-/// and serves until dropped. A start that cannot bind is a log line.
+/// and whose DM Discord has not accepted, and serves until dropped. A start that cannot bind is a log line.
 pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
     let Some(events) = bot.inner.events.clone() else {
         return;
@@ -1152,7 +1199,7 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
     let now = bot.inner.now();
     let ready = events.with_conn(|c| {
         void_stale(c, now)?;
-        waiting(c)
+        unoffered(c)
     });
     match ready {
         Ok(ids) => {

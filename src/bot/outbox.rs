@@ -7,6 +7,7 @@
 //! outlives the work whatever the order of the send and the end: ended before it is sent, the
 //! note is never sent; ended while it is being sent, it is edited as soon as it is sent.
 
+use super::approval::{self, Offer};
 use super::connector::{self, Stale};
 use super::health::{Health, HealthDm};
 use super::history::Delivery;
@@ -22,6 +23,9 @@ use tokio::time::Instant;
 /// How long a failed send of a notice or health DM waits before its first retry; each further
 /// failure doubles the wait, up to 64 times the first.
 pub const DEFAULT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The channel of an item whose DM channel is opened when it is sent; Discord has none of id 0.
+const UNOPENED: u64 = 0;
 
 /// The account whose connectors the stale DMs are about (the one mail is read for).
 const STALE_ACCOUNT: i64 = 1;
@@ -50,6 +54,8 @@ struct Item {
     stale: Option<Stale>,
     /// A part of a model's answer (see [`Outbox::enqueue_answer`]).
     answer: Option<Arc<Delivery>>,
+    /// A draft's approval DM (see [`Outbox::enqueue_offer`]).
+    offer: Option<Offer>,
     /// Failed sends of this item so far.
     attempts: u32,
     /// Not to be sent before this: a failed send waits here for its retry.
@@ -187,7 +193,7 @@ impl Outbox {
         self.flying.lock().unwrap().iter().copied().collect()
     }
 
-    /// Puts a notice or health DM whose send failed back at the head of the queue, to be sent
+    /// Puts a notice, health DM, stale-connector DM or approval DM whose send failed back at the head of the queue, to be sent
     /// again after a wait that doubles with each failure. It stays in the queue, so a stop's
     /// cancel counts and drops it like any waiting send, and a closed gate holds it back. A send
     /// that was in flight when a stop cancelled (`generation` is no longer current) is not put
@@ -211,6 +217,18 @@ impl Outbox {
             return;
         }
         if item.stale.is_some() && queue.iter().any(|i| i.stale == item.stale) {
+            return;
+        }
+        queue.push_front(item);
+        drop(queue);
+        self.ready.notify_one();
+    }
+
+    /// Puts an item taken at `generation` back at the head of the queue; one that a stop
+    /// cancelled since is dropped.
+    fn requeue(&self, item: Item, generation: u64) {
+        let mut queue = self.queue.lock().unwrap();
+        if self.generation.load(Ordering::SeqCst) != generation {
             return;
         }
         queue.push_front(item);
@@ -255,6 +273,7 @@ impl Outbox {
             health: Some(dm),
             stale: None,
             answer: None,
+            offer: None,
             attempts: 0,
             due: None,
         });
@@ -286,6 +305,33 @@ impl Outbox {
             health: None,
             stale: Some(stale),
             answer: None,
+            offer: None,
+            attempts: 0,
+            due: None,
+        });
+        drop(queue);
+        self.ready.notify_one();
+        true
+    }
+
+    /// Queues a draft's approval DM; returns false, dropping it, when the gate is closed. The
+    /// sender asks [`approval::offer_due`] before each try, sends it again after a failed one,
+    /// and writes [`approval::OFFER_SENT`] once Discord took it. With no `channel` (the DM could
+    /// not be opened) the sender opens it at each try.
+    pub(super) fn enqueue_offer(&self, channel: Option<u64>, msg: Outgoing, offer: Offer) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        if !self.gate.is_open() {
+            return false;
+        }
+        queue.push_back(Item {
+            channel: channel.unwrap_or(UNOPENED),
+            msg,
+            note: None,
+            notice: None,
+            health: None,
+            stale: None,
+            answer: None,
+            offer: Some(offer),
             attempts: 0,
             due: None,
         });
@@ -311,6 +357,7 @@ impl Outbox {
             health: None,
             stale: None,
             answer: None,
+            offer: None,
             attempts: 0,
             due: None,
         });
@@ -340,6 +387,7 @@ impl Outbox {
             health: None,
             stale: None,
             answer: Some(answer),
+            offer: None,
             attempts: 0,
             due: None,
         });
@@ -372,6 +420,7 @@ impl Outbox {
             health: None,
             stale: None,
             answer: None,
+            offer: None,
             attempts: 0,
             due: None,
         });
@@ -404,6 +453,7 @@ impl Outbox {
             health: None,
             stale: None,
             answer: None,
+            offer: None,
             attempts: 0,
             due: None,
         });
@@ -590,6 +640,7 @@ pub(super) fn spawn_sender<D: Discord>(
                 health: dm,
                 stale,
                 answer,
+                offer,
                 attempts,
                 due,
             } = item;
@@ -614,9 +665,10 @@ pub(super) fn spawn_sender<D: Discord>(
             let reference = notice
                 .as_ref()
                 .map(|n| n.reference.clone())
+                .or_else(|| offer.map(|o| format!("draft@{}", o.draft_id)))
                 .unwrap_or_else(|| "reply".to_string());
             let Some(token) = note else {
-                let again = Item {
+                let mut again = Item {
                     channel,
                     msg: msg.clone(),
                     note: None,
@@ -624,9 +676,41 @@ pub(super) fn spawn_sender<D: Discord>(
                     health: dm.clone(),
                     stale: stale.clone(),
                     answer: None,
+                    offer,
                     attempts,
                     due,
                 };
+                // An approval DM goes only while it is still due: asked here, the last point
+                // before Discord. When the record cannot be read it waits like a failed send.
+                if let (Some(offer), Some(events)) = (&offer, &events) {
+                    match events.with_conn(|c| approval::offer_due(c, offer)) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(e) => {
+                            log.line(&format!("an offer could not be read, not sent yet: {e}"));
+                            outbox.retry(again, generation);
+                            continue;
+                        }
+                    }
+                }
+                if let Some(offer) = offer
+                    && channel == UNOPENED
+                {
+                    match discord.open_dm(offer.person).await {
+                        // Opening took time: it is queued again with its channel, so that all
+                        // that is asked before a send is asked again.
+                        Ok(c) => {
+                            again.channel = c;
+                            outbox.requeue(again, generation);
+                        }
+                        Err(e) => {
+                            log.line(&format!("could not open the DM: {e}"));
+                            event(kind::SEND_FAILED, &reference, &e);
+                            outbox.retry(again, generation);
+                        }
+                    }
+                    continue;
+                }
                 // A notice with a row goes only while the row is `queued`: a forget, in another
                 // process, drops the row of a DM that can hold text of the forgotten mail
                 // (kureha#205). When the row cannot be read the DM waits like a failed send.
@@ -666,6 +750,11 @@ pub(super) fn spawn_sender<D: Discord>(
                             }
                         }
                     }
+                    Ok(_) if offer.is_some() => {
+                        if let Some(offer) = offer {
+                            event(approval::OFFER_SENT, &offer.draft_id.to_string(), "");
+                        }
+                    }
                     Ok(message) => match (&notice, &events, &dm) {
                         (
                             Some(Notice {
@@ -697,10 +786,14 @@ pub(super) fn spawn_sender<D: Discord>(
                         if let Some(answer) = &answer {
                             answer.part_failed();
                         }
-                        // A notice or a health DM is not lost with its failed send: it is sent
-                        // again until Discord takes it (a health DM only while its source is
-                        // still where it would put it).
-                        if again.notice.is_some() || again.health.is_some() || again.stale.is_some()
+                        // A notice, a health DM or an approval DM is not lost with its failed
+                        // send: it is sent again until Discord takes it (a health DM only while
+                        // its source is still where it would put it, an approval DM only while
+                        // its draft waits).
+                        if again.notice.is_some()
+                            || again.health.is_some()
+                            || again.stale.is_some()
+                            || again.offer.is_some()
                         {
                             outbox.retry(again, generation);
                         }
