@@ -146,7 +146,7 @@ scheduler. kureha tells you when no new mail has arrived for `KUREHA_MAIL_SILENT
 ### 5. Check
 
 ```sh
-(set -a; . "${XDG_CONFIG_HOME:-$HOME/.config}/kureha/env"; set +a; kureha doctor)
+kureha doctor
 ```
 
 `kureha doctor` checks in one run what the bot needs, one line each: `ok`, `WARN` or `FAIL` with
@@ -156,8 +156,9 @@ what to do.
   read it. On Linux it prints no value of that file, and it is left out where there is neither
   that file nor an installed unit.
 - Every other line (person id, model command, token file, `makiba` on `PATH`, database, money
-  settings, `KUREHA_MODEL_ENV`, mail) judges your shell's environment, so the command above loads
-  the settings file first.
+  settings, `KUREHA_MODEL_ENV`, mail) judges your shell's environment. Where the `service` line
+  could judge the file, a setting that only your shell lacks is a `WARN` there and the `service`
+  line decides.
 
 It also names what would leave the bot running and doing nothing: money settings, a variable of
 `KUREHA_MODEL_ENV` that is not set, and the mail folders and address. It never prints the token,
@@ -266,7 +267,8 @@ was handed over.
 
 Commands you run by hand use your shell's environment, not the settings file (`kureha week` is the
 exception for `KUREHA_MAIL_SELF` and `KUREHA_TIME_ZONE`). If you set `KUREHA_DB` or anything else
-there that a command needs, load the file as for `kureha doctor`.
+there that a command needs, load the file first, as in
+`(set -a; . "${XDG_CONFIG_HOME:-$HOME/.config}/kureha/env"; set +a; kureha spend)`.
 
 | Command | What it prints |
 | --- | --- |

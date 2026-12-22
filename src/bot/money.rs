@@ -491,6 +491,8 @@ pub struct Lack {
     /// `what` and `write` naming settings only, with no value of any (kureha#248).
     pub bare_what: String,
     pub bare_write: String,
+    /// Nothing is given for the setting: it is not a value that does not read (kureha#251).
+    pub unset: bool,
 }
 
 /// Every money setting of those `get` gives that is missing or does not read, and a model with no
@@ -499,17 +501,19 @@ pub fn lacks(get: impl Fn(&str) -> Option<OsString>) -> Vec<Lack> {
     let var = |name: &str| trimmed(get(name));
     let mut out = Vec::new();
     // Neither text holds a value of the settings.
-    let mut lack = |what: String, write: String| {
+    let mut lack = |unset: bool, what: String, write: String| {
         out.push(Lack {
             bare_what: what.clone(),
             bare_write: write.clone(),
             what,
             write,
+            unset,
         })
     };
     let currency = var("KUREHA_MONEY_CURRENCY");
     if currency.is_none() {
         lack(
+            true,
             "KUREHA_MONEY_CURRENCY が未設定".into(),
             "KUREHA_MONEY_CURRENCY=USD（上限の通貨）".into(),
         );
@@ -518,12 +522,15 @@ pub fn lacks(get: impl Fn(&str) -> Option<OsString>) -> Vec<Lack> {
         ("KUREHA_MONEY_CAP_DAY", "1.00"),
         ("KUREHA_MONEY_CAP_MONTH", "20.00"),
     ] {
-        let wrong = match var(name) {
+        let value = var(name);
+        let unset = value.is_none();
+        let wrong = match value {
             None => "未設定",
             Some(v) if parse_micros(&v).is_none() => "金額として読めません",
             Some(_) => continue,
         };
         lack(
+            unset,
             format!("{name} が{wrong}"),
             format!("{name}={example}（小数は6桁まで）"),
         );
@@ -531,6 +538,7 @@ pub fn lacks(get: impl Fn(&str) -> Option<OsString>) -> Vec<Lack> {
     let model = var("KUREHA_MODEL_NAME");
     if model.is_none() {
         lack(
+            true,
             "KUREHA_MODEL_NAME が未設定".into(),
             "KUREHA_MODEL_NAME=<モデル名>".into(),
         );
@@ -568,6 +576,7 @@ pub fn lacks(get: impl Fn(&str) -> Option<OsString>) -> Vec<Lack> {
     };
     if let Some((what, bare_what)) = wrong {
         out.push(Lack {
+            unset: var("KUREHA_MODEL_PRICES").is_none(),
             what,
             write: price,
             bare_what: bare_what.to_string(),

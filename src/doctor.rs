@@ -6,7 +6,8 @@
 //! and then calls no model or reads no mail (kureha#235); of a mail folder only the directories
 //! are listed. One more line, `service`, checks what the service would have, which is not what
 //! the shell has: on macOS the LaunchAgent (kureha#222), elsewhere the systemd user unit
-//! (kureha#248).
+//! (kureha#248). Where that line judged the settings, a line above it that lacks only what the
+//! shell was not given warns and does not fail (kureha#251).
 
 use crate::model_tools::{self, Verdict};
 use crate::{Error, bot, launchd, screen, service as systemd, store};
@@ -24,6 +25,9 @@ pub struct Check {
     pub todo: Option<String>,
     /// The check passed but could not settle everything it looks at (the line says what).
     pub warn: bool,
+    /// What the line says is wrong is only that this shell has no value for a setting
+    /// (kureha#251).
+    shell_lacks: bool,
 }
 
 impl Check {
@@ -48,6 +52,7 @@ fn pass(what: &'static str, found: impl Into<String>) -> Check {
         found: found.into(),
         todo: None,
         warn: false,
+        shell_lacks: false,
     }
 }
 
@@ -57,7 +62,28 @@ fn fail(what: &'static str, found: impl Into<String>, todo: impl Into<String>) -
         found: found.into(),
         todo: Some(todo.into()),
         warn: false,
+        shell_lacks: false,
     }
+}
+
+/// `check`, marked as failing only for what this shell has no value for, when `shell_lacks`.
+fn mark(mut check: Check, shell_lacks: bool) -> Check {
+    check.shell_lacks = shell_lacks;
+    check
+}
+
+/// Whether this process has no value for `name`.
+fn unset(name: &str) -> bool {
+    std::env::var_os(name).is_none_or(|v| v.is_empty())
+}
+
+/// The `service` line and what `run` needs to know of it.
+struct Service {
+    check: Check,
+    /// The settings were judged, so this line says what the service lacks.
+    judged: bool,
+    /// The settings file's `KUREHA_MODEL_API_HOSTS`.
+    hosts: Option<OsString>,
 }
 
 /// Runs every check, in a fixed order, whatever fails before.
@@ -65,17 +91,81 @@ pub fn run() -> Vec<Check> {
     let mut checks = vec![person(), model(), token(), makiba(), database()];
     let shell = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
     checks.extend(week(&shell, Path::new(""), false));
-    if cfg!(target_os = "macos") {
-        checks.push(installed_service());
+    let service = if cfg!(target_os = "macos") {
+        Some(installed_service())
     } else {
-        checks.extend(systemd_service());
+        systemd_service()
+    };
+    if let Some(service) = service {
+        if service.judged {
+            yield_to_service(&mut checks, service.hosts);
+        }
+        checks.push(service.check);
     }
     checks
 }
 
+/// Where the `service` line decides, a shell line that lacks only what the shell was not given
+/// becomes a warning that says so (kureha#251).
+fn yield_to_service(checks: &mut [Check], hosts: Option<OsString>) {
+    const SHELL: &str = "このシェルでの話で、サービスのことではありません（判定は service の行）：";
+    for check in checks.iter_mut().filter(|c| c.shell_lacks) {
+        // With no model command in the shell, its line never came to the network bound, which
+        // the `service` line does not look at.
+        if check.what == "KUREHA_MODEL"
+            && let Some(failed) = service_bound(hosts.clone())
+        {
+            *check = failed;
+            continue;
+        }
+        check.found = match check.todo.take() {
+            Some(todo) => format!("{SHELL}{}（{todo}）", check.found),
+            None => format!("{SHELL}{}", check.found),
+        };
+        check.warn = true;
+    }
+}
+
+/// The network bound of a model child with the settings file's hosts; a line only when it cannot
+/// be applied. The line holds no value of the file.
+fn service_bound(hosts: Option<OsString>) -> Option<Check> {
+    const WHAT: &str = "KUREHA_MODEL";
+    let from_file = hosts.is_some();
+    let raw = hosts.map_or_else(
+        || bot::config::DEFAULT_API_HOSTS.to_string(),
+        |h| h.to_string_lossy().into_owned(),
+    );
+    // The error quotes the text it refuses: not repeated.
+    let Ok(hosts) = bot::config::parse_api_hosts(&raw) else {
+        return Some(fail(
+            WHAT,
+            "設定ファイルの KUREHA_MODEL_API_HOSTS が、カンマで区切ったホスト名として読めないため、kureha bot は起動しません",
+            "英数字、ハイフン、ドットだけのホスト名を、カンマで区切って書いてください",
+        ));
+    };
+    let error = bot::netns::Bound::for_bot(hosts).err()?;
+    Some(fail(
+        WHAT,
+        if from_file {
+            "設定ファイルの KUREHA_MODEL_API_HOSTS では、モデルの子プロセスのネットワークを絞れません"
+                .to_string()
+        } else {
+            error.to_string()
+        },
+        BOUND_TODO,
+    ))
+}
+
+/// What to do when the network bound cannot be applied.
+const BOUND_TODO: &str = if cfg!(target_os = "linux") {
+    "run kureha where unprivileged user namespaces are allowed (`unshare -rn true` must work)"
+} else {
+    "/usr/bin/sandbox-exec と /usr/bin/perl が使える Mac の、サンドボックスの外のターミナルで、もう一度 `kureha doctor` を実行してください"
+};
+
 /// The `service` line for the systemd unit's settings file: none where there is neither that file
 /// nor an installed unit.
-fn systemd_service() -> Option<Check> {
+fn systemd_service() -> Option<Service> {
     let env_file = systemd::env_file().ok()?;
     let installed = systemd::unit_file().is_ok_and(|unit| unit.exists());
     // A file that cannot be looked at is judged, and the line says why it cannot be read.
@@ -87,15 +177,19 @@ fn systemd_service() -> Option<Check> {
 
 /// The `service` line for the settings file the installed LaunchAgent names, else the one
 /// `kureha service install` would name.
-fn installed_service() -> Check {
+fn installed_service() -> Service {
     let home = std::env::var_os("HOME");
     let named = launchd::plist_file_in(home.clone())
         .ok()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|text| launchd::env_file_of_plist(&text));
     match named.map_or_else(crate::service::env_file, Ok) {
-        Ok(env_file) => service(home, &env_file),
-        Err(e) => fail("service", e.to_string(), "HOME を設定してください"),
+        Ok(env_file) => judge(Manager::Launchd, home, &env_file),
+        Err(e) => Service {
+            check: fail("service", e.to_string(), "HOME を設定してください"),
+            judged: true,
+            hosts: None,
+        },
     }
 }
 
@@ -109,11 +203,11 @@ enum Manager {
 /// What the LaunchAgent would lack. It sees what launchd gives a LaunchAgent (`home`, a short
 /// `PATH`) with the settings file's values over it, and nothing else of the shell's environment.
 pub fn service(home: Option<OsString>, env_file: &Path) -> Check {
-    judge(Manager::Launchd, home, env_file)
+    judge(Manager::Launchd, home, env_file).check
 }
 
 /// The `service` line. The systemd one names settings and never a value of the file (kureha#248).
-fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Check {
+fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
     const WHAT: &str = "service";
     let systemd_unit = manager == Manager::Systemd;
     let default_path = if systemd_unit {
@@ -126,14 +220,25 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Check {
         // systemd reads forms kureha does not (a continuation, a quoted value over lines): of
         // such a file nothing is judged, which is not the service lacking something.
         Err(e) if systemd_unit && std::fs::read(env_file).is_ok() => {
-            return Check {
-                what: WHAT,
-                found: format!("{e}。サービスに足りないものは判定していません"),
-                todo: None,
-                warn: true,
+            return Service {
+                check: Check {
+                    what: WHAT,
+                    found: format!("{e}。サービスに足りないものは判定していません"),
+                    todo: None,
+                    warn: true,
+                    shell_lacks: false,
+                },
+                judged: false,
+                hosts: None,
             };
         }
-        Err(e) => return fail(WHAT, e.to_string(), "設定ファイルを直してください"),
+        Err(e) => {
+            return Service {
+                check: fail(WHAT, e.to_string(), "設定ファイルを直してください"),
+                judged: true,
+                hosts: None,
+            };
+        }
     };
     let get = |name: &str| -> Option<OsString> {
         match file.iter().rev().find(|(n, _)| n == name) {
@@ -243,15 +348,16 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Check {
             None => {}
         }
     }
-    if lacks.is_empty() {
-        if !warnings.is_empty() {
-            return Check {
-                what: WHAT,
-                found: warnings.join("、"),
-                todo: None,
-                warn: true,
-            };
+    let hosts = get("KUREHA_MODEL_API_HOSTS");
+    let check = if lacks.is_empty() && !warnings.is_empty() {
+        Check {
+            what: WHAT,
+            found: warnings.join("、"),
+            todo: None,
+            warn: true,
+            shell_lacks: false,
         }
+    } else if lacks.is_empty() {
         pass(
             WHAT,
             format!(
@@ -269,6 +375,11 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Check {
                 env_file.display()
             ),
         )
+    };
+    Service {
+        check,
+        judged: true,
+        hosts,
     }
 }
 
@@ -276,10 +387,13 @@ fn person() -> Check {
     const WHAT: &str = "KUREHA_PERSON_ID";
     match bot::config::person_id() {
         Ok(_) => pass(WHAT, "set"),
-        Err(e) => fail(
-            WHAT,
-            e.to_string(),
-            "set it to the person's numeric Discord user id",
+        Err(e) => mark(
+            fail(
+                WHAT,
+                e.to_string(),
+                "set it to the person's numeric Discord user id",
+            ),
+            unset(WHAT),
         ),
     }
 }
@@ -289,10 +403,13 @@ fn model() -> Check {
     let argv = match bot::config::model_argv() {
         Ok(a) => a,
         Err(e) => {
-            return fail(
-                WHAT,
-                e.to_string(),
-                "set it to a JSON array of strings, the model command",
+            return mark(
+                fail(
+                    WHAT,
+                    e.to_string(),
+                    "set it to a JSON array of strings, the model command",
+                ),
+                unset(WHAT),
             );
         }
     };
@@ -318,15 +435,7 @@ fn model() -> Check {
     let bound = match bot::netns::Bound::for_bot(hosts) {
         Ok(bound) => bound,
         Err(e) => {
-            return fail(
-                WHAT,
-                e.to_string(),
-                if cfg!(target_os = "linux") {
-                    "run kureha where unprivileged user namespaces are allowed (`unshare -rn true` must work)"
-                } else {
-                    "/usr/bin/sandbox-exec と /usr/bin/perl が使える Mac の、サンドボックスの外のターミナルで、もう一度 `kureha doctor` を実行してください"
-                },
-            );
+            return fail(WHAT, e.to_string(), BOUND_TODO);
         }
     };
     let found = format!(
@@ -371,6 +480,7 @@ fn model() -> Check {
             ),
             todo: None,
             warn: true,
+            shell_lacks: false,
         },
     }
 }
@@ -386,10 +496,14 @@ fn token() -> Check {
     // `read_token` errors never hold the token; the token itself is dropped here unprinted.
     match bot::config::read_token(&path) {
         Ok(_) => pass(WHAT, format!("{} is private and not empty", path.display())),
-        Err(e) => fail(
-            WHAT,
-            e.to_string(),
-            format!("put the bot token in {} and chmod 600 it", path.display()),
+        Err(e) => mark(
+            fail(
+                WHAT,
+                e.to_string(),
+                format!("put the bot token in {} and chmod 600 it", path.display()),
+            ),
+            // Nothing at the default place, and the shell names no other.
+            unset("KUREHA_DISCORD_TOKEN_FILE") && matches!(path.try_exists(), Ok(false)),
         ),
     }
 }
@@ -479,13 +593,16 @@ fn money_settings(get: &dyn Fn(&str) -> Option<OsString>, bare: bool) -> Check {
             }
         })
         .unzip();
-    fail(
-        WHAT,
-        format!(
-            "このままではモデルは一度も呼ばれません：{}",
-            what.join("、")
+    mark(
+        fail(
+            WHAT,
+            format!(
+                "このままではモデルは一度も呼ばれません：{}",
+                what.join("、")
+            ),
+            format!("次のように書いてください：{}", write.join("、")),
         ),
-        format!("次のように書いてください：{}", write.join("、")),
+        lacks.iter().all(|l| l.unset),
     )
 }
 
@@ -518,10 +635,13 @@ fn model_env(get: &dyn Fn(&str) -> Option<OsString>, bare: bool) -> Check {
         );
     }
     let unset = unset.join("、");
-    fail(
-        WHAT,
-        format!("KUREHA_MODEL_ENV が名指しする {unset} が設定されていません"),
-        format!("{unset} を設定するか、KUREHA_MODEL_ENV から外してください"),
+    mark(
+        fail(
+            WHAT,
+            format!("KUREHA_MODEL_ENV が名指しする {unset} が設定されていません"),
+            format!("{unset} を設定するか、KUREHA_MODEL_ENV から外してください"),
+        ),
+        true,
     )
 }
 
@@ -537,6 +657,7 @@ fn mail_settings(get: &dyn Fn(&str) -> Option<OsString>, root: &Path, bare: bool
             ),
             todo: None,
             warn: true,
+            shell_lacks: true,
         };
     };
     let mut wrong = Vec::new();
@@ -557,6 +678,8 @@ fn mail_settings(get: &dyn Fn(&str) -> Option<OsString>, root: &Path, bare: bool
             mail::SETTING
         ));
     }
+    // Only an address that was never given, with folders that read, is the shell's lack.
+    let only_own_unset = wrong.is_empty() && get(awaited::SELF_SETTING).is_none();
     let own = get(awaited::SELF_SETTING).unwrap_or_default();
     if awaited::addresses(&own.to_string_lossy()).is_empty() {
         wrong.push(format!(
@@ -571,7 +694,10 @@ fn mail_settings(get: &dyn Fn(&str) -> Option<OsString>, root: &Path, bare: bool
     if wrong.is_empty() {
         return pass(WHAT, "the mail folders are readable, your address is set");
     }
-    fail(WHAT, wrong.join("、"), todo.join("、"))
+    mark(
+        fail(WHAT, wrong.join("、"), todo.join("、")),
+        only_own_unset,
+    )
 }
 
 /// The file `word` names as a program: a path with a slash as it is, a bare name on `path`.
