@@ -190,7 +190,7 @@ struct Inner<D, M> {
     /// Where the notice sends, failures and stops are written down, when kureha keeps a log.
     events: Option<Arc<EventLog>>,
     /// The day's cap of model calls and how many were taken today.
-    cap: Mutex<cap::DailyCap>,
+    cap: Arc<Mutex<cap::DailyCap>>,
     /// Held by a stop and by a resume while they write the gate (a stop also while it kills,
     /// cancels and takes its notes), never across a Discord call, so that one never writes the
     /// gate between the other's writes.
@@ -247,9 +247,31 @@ impl<D: Discord, M: Model> Inner<D, M> {
         self.cap.lock().unwrap().mail_left(cap::today())
     }
 
-    /// Every model call goes through here: past the day's cap no child is started, nor past
-    /// mail's share of it when `what` is one of [`cap::MAIL`], and each call is written to the
-    /// event log with its duration. `what` says what it is for.
+    /// Takes a call about mail before the mail is handed over; `None` when none is left for mail
+    /// today (kureha#228).
+    fn take_mail_call(&self) -> Option<cap::MailCall> {
+        cap::MailCall::take(&self.cap)
+    }
+
+    /// A model call about mail, with the call taken for it by [`Inner::take_mail_call`]; else as
+    /// [`Inner::ask_model`].
+    async fn ask_about_mail(
+        &self,
+        what: &'static str,
+        call: cap::MailCall,
+        prompt: String,
+        deadline: Duration,
+    ) -> Result<String, ModelError> {
+        if !self.children.is_open() {
+            return Err(ModelError::GateClosed);
+        }
+        call.start();
+        self.run_call(what, true, prompt, Some(deadline)).await
+    }
+
+    /// Every model call goes through here, or [`Inner::ask_about_mail`] when it is about mail:
+    /// past the day's cap no child is started, and each call is written to the event log with
+    /// its duration. `what` says what it is for.
     async fn ask_model(
         &self,
         what: &'static str,
@@ -259,14 +281,12 @@ impl<D: Discord, M: Model> Inner<D, M> {
         if !self.children.is_open() {
             return Err(ModelError::GateClosed);
         }
-        let mail = cap::MAIL.contains(&what);
         let cap = {
             let mut cap = self.cap.lock().unwrap();
-            if mail {
-                let share = cap.mail_share().min(cap.limit());
-                (!cap.take_mail(cap::today())).then_some(share)
+            if cap.take(cap::today()) {
+                None
             } else {
-                (!cap.take(cap::today())).then_some(cap.limit())
+                Some(cap.limit())
             }
         };
         if let Some(limit) = cap {
@@ -279,6 +299,17 @@ impl<D: Discord, M: Model> Inner<D, M> {
             }
             return Err(ModelError::CapReached(limit));
         }
+        self.run_call(what, false, prompt, deadline).await
+    }
+
+    /// Runs a call already taken from the day's cap (`mail`: and from mail's share of it).
+    async fn run_call(
+        &self,
+        what: &'static str,
+        mail: bool,
+        prompt: String,
+        deadline: Option<Duration>,
+    ) -> Result<String, ModelError> {
         // Written down before the child starts, so a kill and a restart cannot hand the call back.
         // When it cannot be written down, no child starts: the count would not hold.
         if let Some(events) = &self.events
@@ -402,7 +433,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 work: Mutex::new(Vec::new()),
                 dm: Mutex::new(None),
                 events,
-                cap: Mutex::new(daily),
+                cap: Arc::new(Mutex::new(daily)),
                 gate_op: tokio::sync::Mutex::new(()),
                 dropped: Mutex::new(store::Dropped::default()),
                 health,

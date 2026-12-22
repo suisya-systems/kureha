@@ -629,18 +629,22 @@ impl<D: Discord, M: Model> Bot<D, M> {
             model: model.as_deref(),
         };
         for m in events.with_conn(to_draft)? {
-            // kureha#228: with no call left for mail today the matters wait for the next day;
-            // nothing is handed over or written as failed.
-            if pass.asked >= PER_PASS || !self.inner.mail_calls_left() {
+            if pass.asked >= PER_PASS {
                 break;
             }
+            // kureha#228: the call is taken before anything is handed over (one not used is given
+            // back). With none left for mail today the matters wait for the next day; nothing is
+            // handed over or written as failed.
+            let Some(call) = self.inner.take_mail_call() else {
+                break;
+            };
             let now = self.inner.now();
             let mut asked = false;
             let inner = self.inner.clone();
             let mut rows = Vec::new();
             let result = write_handing(&events, ACCOUNT, m, provider, now, &mut rows, |prompt| {
                 asked = true;
-                async move { inner.ask_model("draft", prompt, Some(LIMIT)).await }
+                async move { inner.ask_about_mail("draft", call, prompt, LIMIT).await }
             })
             .await;
             pass.asked += usize::from(asked);
@@ -654,9 +658,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     }
                     continue;
                 }
-                Err(Refused::Model(
-                    ModelError::GateClosed | ModelError::Stopped | ModelError::CapReached(_),
-                )) => break,
+                Err(Refused::Model(ModelError::GateClosed | ModelError::Stopped)) => break,
                 // Not a refusal of the matter: the next pass writes it, without what was forgotten.
                 Err(Refused::MethodForgotten | Refused::SourceForgotten) => continue,
                 Err(r) => r,

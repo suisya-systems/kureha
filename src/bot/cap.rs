@@ -10,12 +10,14 @@
 //! counts on the day it began. The `model_call` event, with the duration, is written when the
 //! call ends.
 //!
-//! The calls about mail ([`MAIL`]) take from the same count and have a share of it (kureha#228):
-//! past the share no mail call starts, and the rest of the day's calls stays for everything else.
+//! The calls about mail take from the same count and have a share of it (kureha#228): past the
+//! share no mail call starts, and the rest of the day's calls stays for everything else. Such a
+//! call is taken before the mail is handed over ([`MailCall`]), so that no mail is recorded as
+//! handed over for a call the cap then refuses.
 
 use crate::store::{self, EventLog};
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// The calls allowed a day unless the setting says otherwise.
@@ -25,9 +27,6 @@ pub const DEFAULT_DAILY_CAP: u32 = 200;
 /// setting says otherwise; with a smaller day's cap, at most three fifths of it (which 120 is of
 /// 200), so that a lowered cap still leaves calls for the person.
 pub const DEFAULT_MAIL_SHARE: u32 = 120;
-
-/// What the calls that take from mail's share are for, as `Inner::ask_model` is told.
-pub const MAIL: [&str; 2] = ["needs_reply", "draft"];
 
 /// How many calls were taken on one day.
 pub struct DailyCap {
@@ -91,6 +90,15 @@ impl DailyCap {
         true
     }
 
+    /// Gives back a call about mail taken on `day` that did not start; on a later day there is
+    /// nothing to give back.
+    fn give_back_mail(&mut self, day: Date) {
+        if self.day == Some(day) {
+            self.used = self.used.saturating_sub(1);
+            self.mail_used = self.mail_used.saturating_sub(1);
+        }
+    }
+
     /// A new day starts from none.
     fn turn(&mut self, today: Date) {
         if self.day != Some(today) {
@@ -115,6 +123,39 @@ impl DailyCap {
         }
         self.used += 1;
         true
+    }
+}
+
+/// A call about mail taken from the day's cap and mail's share, not started yet. Dropped before
+/// [`MailCall::start`], it is given back.
+pub struct MailCall {
+    cap: Arc<Mutex<DailyCap>>,
+    day: Date,
+    started: bool,
+}
+
+impl MailCall {
+    /// Takes a call about mail; `None` when none is left for mail today.
+    pub fn take(cap: &Arc<Mutex<DailyCap>>) -> Option<Self> {
+        let day = today();
+        cap.lock().unwrap().take_mail(day).then(|| MailCall {
+            cap: cap.clone(),
+            day,
+            started: false,
+        })
+    }
+
+    /// The call is about to start: it stays counted.
+    pub fn start(mut self) {
+        self.started = true;
+    }
+}
+
+impl Drop for MailCall {
+    fn drop(&mut self) {
+        if !self.started {
+            self.cap.lock().unwrap().give_back_mail(self.day);
+        }
     }
 }
 
@@ -238,6 +279,19 @@ mod tests {
         let mut cap = DailyCap::new(1);
         cap.set_mail_share(Some(1));
         assert!(cap.take(day(1)) && !cap.take_mail(day(1)));
+    }
+
+    #[test]
+    fn a_taken_mail_call_holds_its_place_and_is_given_back_only_when_it_did_not_start() {
+        let cap = Arc::new(Mutex::new(DailyCap::new(5)));
+        cap.lock().unwrap().seed(today(), 4);
+        let call = MailCall::take(&cap).expect("the last call of the day");
+        // Another call cannot take it meanwhile.
+        assert!(!cap.lock().unwrap().take(today()));
+        drop(call);
+        MailCall::take(&cap).expect("it was given back").start();
+        assert!(MailCall::take(&cap).is_none());
+        assert!(!cap.lock().unwrap().take(today()));
     }
 
     #[test]

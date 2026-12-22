@@ -107,7 +107,7 @@
 - Handed to the model per thread: the newest 5 messages with a kept body, each only as `n`,
   `from_person`, `date` and its decoded text (at most 4000 characters of it; see "What of a mail
   reaches a model" below). Each handed row gets a `handover` row (`provider` `model-command`, `model` `KUREHA_MODEL_NAME`) in the same
-  transaction that reads it, before the call. The call goes through `Inner::ask_model`, so through
+  transaction that reads it, before the call. The call goes through `Inner::ask_about_mail`, so through
   the gate, the day's call cap and `money::Priced`.
 - The answer is read as `{"needs_reply": bool}` and nothing else; another answer is refused whole
   (`outcome=unreadable`, not asked again). A failed call writes `needs_reply_failed` and ends the
@@ -126,7 +126,9 @@
   so the count survives a restart. When the share or the day's cap is used up, neither pass hands
   a row over, asks or writes a `needs_reply_failed` or `draft_failed` event; the mail waits for the
   next day (the machine's local day, as the day's cap). The needs-reply pass still sets aside the
-  mail that cannot be decoded. A new kind of call about mail is added to `cap::MAIL`.
+  mail that cannot be decoded. A call about mail is taken (`Inner::take_mail_call`) before the
+  mail is handed over, given back when it does not start, and run by `Inner::ask_about_mail`; a
+  new kind of call about mail does the same.
 
 ## What of a mail reaches a model
 
@@ -168,7 +170,7 @@
   matters with no `draft` row and no `draft_refused` event (ref `matter@<id>`): those never
   tried first (oldest matter first), then those whose last call failed (oldest failure first).
   It makes at most 3 model calls a pass (`draft::PER_PASS`), and a failed call ends the pass.
-- Each run is #100's executor (`draft::write_with`), asked through `Inner::ask_model`, so through
+- Each run is #100's executor (`draft::write_with`), asked through `Inner::ask_about_mail`, so through
   the gate, the day's call cap and `money::Priced`. `handover` names `model-command` and
   `KUREHA_MODEL_NAME`. The message the matter names is read at its latest version, and the draft
   is bound to that version. Another message of the thread is handed only at its latest version,

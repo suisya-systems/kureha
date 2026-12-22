@@ -535,8 +535,7 @@ pub mod kind {
     pub const BACKUP_FAILED: &str = "backup_failed";
     /// One model call; its detail is `duration_ms=<n> outcome=<what>`, its ref what it was for.
     pub const MODEL_CALL: &str = "model_call";
-    /// A model call refused because the day's cap, or mail's share of it, was used up; no child
-    /// was started.
+    /// A model call refused because the day's cap was used up; no child was started.
     pub const MODEL_CAP_REACHED: &str = "model_cap_reached";
     /// The person's resume word opened the gate; its detail is what the stops had dropped.
     pub const RESUME: &str = "resume";
