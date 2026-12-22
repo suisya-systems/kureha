@@ -3,8 +3,9 @@
 //! This module is built on every system, so that a Linux CI tests the text.
 //!
 //! The profile denies by default. It allows reading, except the protected files; writing the
-//! child's own folder and `/dev/null`; and no network. The rules of the network's bound
-//! (kureha#221) go in one marked place.
+//! child's own folder and `/dev/null`; and no network, but for the one rule of the network's bound
+//! (kureha#221) in its marked place, when the child has one: TCP over IPv4 to one port of
+//! `localhost`, the relay's door (`netns_macos.rs`).
 //!
 //! Measured on macOS 26.7.5 (Intel, 2026-12-22): a rule's operation counts before its filter.
 //! `(deny file* ...)` beside `(allow file-read*)` refuses no read, while
@@ -49,6 +50,38 @@ const BASE: &str = r#"(version 1)
 
 /// The one place for the rules of the network's bound.
 const NETWORK: &str = "; the network's rules go here (kureha#221): none, so no network at all\n";
+
+/// What goes there for a bounded child. `tcp4` and not `tcp`, which would also let the child
+/// reach the port on `::1` (measured as above).
+fn network_to(port: u16) -> String {
+    format!(
+        "; the network's rules go here (kureha#221): the relay's door alone\n(allow network-outbound (remote tcp4 \"localhost:{port}\"))\n"
+    )
+}
+
+/// The command line that runs `argv` under the profile bounded to `port`, with no protected
+/// file: the proof of the network's bound (`netns_macos.rs`). `own` is the child's folder.
+pub fn bound_alone(own: &Path, port: u16, argv: &[String]) -> io::Result<Vec<String>> {
+    let own = ("OWN".to_string(), text(own)?.to_string());
+    let profile = format!("{BASE}{}", network_to(port));
+    Ok(line_of(profile, [own], argv))
+}
+
+/// `sandbox-exec` with a profile and its parameters, then `argv`.
+fn line_of(
+    profile: String,
+    params: impl IntoIterator<Item = (String, String)>,
+    argv: &[String],
+) -> Vec<String> {
+    let mut line = vec![SANDBOX_EXEC.to_string(), "-p".into(), profile];
+    for (name, value) in params {
+        line.push("-D".into());
+        line.push(format!("{name}={value}"));
+    }
+    line.push("--".into());
+    line.extend_from_slice(argv);
+    line
+}
 
 /// The protected files, by the paths they resolve to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,9 +177,18 @@ impl Protected {
         Ok(())
     }
 
-    /// The profile. It names the paths by parameter only.
+    /// The profile, with no network. It names the paths by parameter only.
     pub fn profile(&self) -> String {
-        let mut out = format!("{BASE}{NETWORK}(deny file-read* file-write*");
+        self.profile_with(NETWORK)
+    }
+
+    /// The same profile, but the child reaches TCP `port` of `localhost` (kureha#221).
+    pub fn bounded_profile(&self, port: u16) -> String {
+        self.profile_with(&network_to(port))
+    }
+
+    fn profile_with(&self, network: &str) -> String {
+        let mut out = format!("{BASE}{network}(deny file-read* file-write*");
         for i in 0..self.dbs.len() {
             out.push_str(&format!(
                 "\n  (prefix (param \"DB{i}\")) (prefix (param \"DB{i}_DATA\"))"
@@ -176,14 +218,17 @@ impl Protected {
 
     /// The command line that runs `argv` under the profile, `own` being its folder.
     pub fn command(&self, own: &Path, argv: &[String]) -> io::Result<Vec<String>> {
-        let mut line = vec![SANDBOX_EXEC.to_string(), "-p".into(), self.profile()];
-        for (name, value) in self.params(own)? {
-            line.push("-D".into());
-            line.push(format!("{name}={value}"));
-        }
-        line.push("--".into());
-        line.extend_from_slice(argv);
-        Ok(line)
+        Ok(line_of(self.profile(), self.params(own)?, argv))
+    }
+
+    /// The same with the profile bounded to `port` (kureha#221).
+    pub fn bounded_command(
+        &self,
+        own: &Path,
+        port: u16,
+        argv: &[String],
+    ) -> io::Result<Vec<String>> {
+        Ok(line_of(self.bounded_profile(port), self.params(own)?, argv))
     }
 }
 

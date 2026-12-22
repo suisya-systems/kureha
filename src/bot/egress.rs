@@ -7,12 +7,18 @@
 //! Client Hello). Then, and only then, it dials that host from the bot's own network and copies
 //! bytes both ways; it never decrypts. Anything else is answered 403, or closed, and nothing is
 //! dialed.
+//!
+//! On macOS there is no such namespace: the bot itself listens, on its own loopback
+//! (`netns_macos.rs`), where any program of the machine can connect. There the relay also asks
+//! for a [`Word`] only this child was given, before it looks at anything else (kureha#221).
 
+use std::any::Any;
 use std::future::Future;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -37,6 +43,10 @@ const MAX_AT_ONCE: usize = 16;
 const FORBIDDEN: &[u8] =
     b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+const NO_WORD: &[u8] = b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"kureha\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// The user name that goes with a [`Word`] in the proxy's URL.
+const WORD_USER: &str = "kureha";
 
 /// The extension types read from a ClientHello.
 const EXT_SERVER_NAME: u16 = 0;
@@ -73,25 +83,122 @@ pub fn refused_words(target: Option<&str>, hosts: &[String]) -> String {
     )
 }
 
-/// Serves the relay on the listener a child handed over, until the task is dropped; dropping it
-/// drops every connection it relays.
+/// What a relay asks of every connection where other programs can reach it too (kureha#221): 32
+/// random bytes in hex, new for each child, which finds it in its proxy variables. It goes on no
+/// command line and in no log.
+pub struct Word(String);
+
+impl std::fmt::Debug for Word {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Word(..)")
+    }
+}
+
+impl Word {
+    /// A new one, from the system's random bytes.
+    pub fn fresh() -> io::Result<Word> {
+        let mut bytes = [0u8; 32];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        Ok(Word(bytes.iter().map(|b| format!("{b:02x}")).collect()))
+    }
+
+    /// Whether `head` shows the word, in exactly one `Proxy-Authorization: Basic` header.
+    fn shown_in(&self, head: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(head);
+        let mut shown = text
+            .split("\r\n")
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(name, _)| name.trim().eq_ignore_ascii_case("proxy-authorization"))
+            .map(|(_, value)| value.trim());
+        let (Some(value), None) = (shown.next(), shown.next()) else {
+            return false;
+        };
+        let Some((scheme, given)) = value.split_once(' ') else {
+            return false;
+        };
+        let expected = base64(format!("{WORD_USER}:{}", self.0).as_bytes());
+        scheme.eq_ignore_ascii_case("basic") && same(given.trim().as_bytes(), expected.as_bytes())
+    }
+}
+
+/// Whether both are equal, in a time that tells nothing of where they differ.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    let differ = a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y));
+    a.len() == b.len() && std::hint::black_box(differ) == 0
+}
+
+/// Standard base64, padded (RFC 4648, 4).
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let at = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
+        let bits = at(0) << 16 | at(1) << 8 | at(2);
+        for i in 0..4 {
+            out.push(if i <= chunk.len() {
+                char::from(DIGITS[(bits >> (18 - 6 * i)) as usize & 63])
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+/// The proxy a bounded child is pointed at: `port` of the loopback, with the relay's word when
+/// it asks for one.
+pub fn proxy_url(port: u16, word: Option<&Word>) -> String {
+    match word {
+        Some(Word(word)) => format!("http://{WORD_USER}:{word}@127.0.0.1:{port}"),
+        None => format!("http://127.0.0.1:{port}"),
+    }
+}
+
+/// How one child reaches its relay.
+pub(crate) struct Door {
+    pub(crate) port: u16,
+    /// What the relay asks for; `None` where no other program can reach it.
+    pub(crate) word: Option<Arc<Word>>,
+    /// What stays lent to the child until its relay ends.
+    pub(crate) held: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+/// Serves the relay on the listener behind a child's `door`, until the task is dropped; dropping
+/// it drops every connection it relays, and gives back what the door holds.
 pub(crate) async fn serve_fd(
     listener: OwnedFd,
+    door: Door,
     hosts: Arc<[String]>,
     dial: Dial,
     refused: OnRefused,
 ) -> io::Result<()> {
+    let _held = door.held;
     let listener = std::net::TcpListener::from(listener);
     listener.set_nonblocking(true)?;
     let listener = TcpListener::from_std(listener)?;
-    serve_with(listener, hosts.to_vec(), dial, refused).await;
+    serve_asking(listener, door.word, hosts.to_vec(), dial, refused).await;
     Ok(())
 }
 
 /// Serves the relay on `listener` for the allowed `hosts` (lower-case names), opening each
 /// passed connection with `dial`. Runs until dropped; dropping it drops every connection.
 pub async fn serve_with(listener: TcpListener, hosts: Vec<String>, dial: Dial, refused: OnRefused) {
+    serve_asking(listener, None, hosts, dial, refused).await;
+}
+
+/// [`serve_with`], but with a `word` every connection must show it first. One that does not is
+/// answered 407 and closed: it is not this child's, so `refused` is not told, and only the first
+/// is logged.
+pub async fn serve_asking(
+    listener: TcpListener,
+    word: Option<Arc<Word>>,
+    hosts: Vec<String>,
+    dial: Dial,
+    refused: OnRefused,
+) {
     let hosts: Arc<[String]> = hosts.into();
+    let logged = Arc::new(AtomicBool::new(false));
     let room = Arc::new(Semaphore::new(MAX_AT_ONCE));
     let mut conns = JoinSet::new();
     loop {
@@ -105,15 +212,23 @@ pub async fn serve_with(listener: TcpListener, hosts: Vec<String>, dial: Dial, r
             continue;
         };
         let (hosts, dial, refused) = (hosts.clone(), dial.clone(), refused.clone());
+        let (word, logged) = (word.clone(), logged.clone());
         conns.spawn(async move {
             let _permit = permit;
-            relay(stream, &hosts, &dial, &refused).await;
+            let asked = word.as_deref().map(|word| (word, &*logged));
+            relay(stream, asked, &hosts, &dial, &refused).await;
         });
     }
 }
 
-/// One connection: the CONNECT, the ClientHello, then the copy.
-async fn relay(mut child: TcpStream, hosts: &[String], dial: &Dial, refused: &OnRefused) {
+/// One connection: the word when one is `asked`, the CONNECT, the ClientHello, then the copy.
+async fn relay(
+    mut child: TcpStream,
+    asked: Option<(&Word, &AtomicBool)>,
+    hosts: &[String],
+    dial: &Dial,
+    refused: &OnRefused,
+) {
     let refuse = |target: Option<String>| {
         let shown: String = target
             .as_deref()
@@ -125,7 +240,19 @@ async fn relay(mut child: TcpStream, hosts: &[String], dial: &Dial, refused: &On
         eprintln!("kureha: refused a model child's connection to {shown}");
         refused(target);
     };
-    let (head, rest) = match within(read_head(&mut child)).await {
+    let read = within(read_head(&mut child)).await;
+    if let Some((word, logged)) = asked
+        && !read.as_ref().is_some_and(|(head, _)| word.shown_in(head))
+    {
+        let _ = child.write_all(NO_WORD).await;
+        if !logged.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "kureha: refused a connection to a model child's relay without its word (logged once per relay)"
+            );
+        }
+        return;
+    }
+    let (head, rest) = match read {
         Some(read) => read,
         None => {
             let _ = child.write_all(FORBIDDEN).await;

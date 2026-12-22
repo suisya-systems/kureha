@@ -15,11 +15,12 @@
 //! - a copy of a protected file, a mounted snapshot of the disk, or a file system that shows a
 //!   protected file a second time;
 //! - other files of the person: they stay readable, as on Linux;
-//! - other processes' arguments are refused, as measured on macOS 26.7.5 (Intel) alone; not
-//!   measured for a child that joins another process group, and the startup proof does not try it;
+//! - other processes' arguments are refused, also to a child that joined another process's group,
+//!   as measured on macOS 26.7.5 (Intel) alone; the startup proof does not try it;
 //! - a program that needs a system service or a `sysctl` the profile does not name, or that
 //!   starts a sandbox of its own: it may fail, and then it fails closed.
 
+use super::netns::ChildSide;
 use super::seatbelt::{self, Protected, SANDBOX_EXEC};
 use super::workroot::{
     NOT_ENFORCED, NOT_IN_TIME, OWN_FOLDER_NOT_WRITABLE, PREPARE_DEADLINE, PROOF_DEADLINE,
@@ -84,7 +85,7 @@ pub(crate) struct ChildIsolation {
     protected: Arc<Protected>,
 }
 
-/// What a child applies to itself between fork and exec: nothing on macOS.
+/// What the isolation applies between fork and exec: nothing on macOS.
 #[derive(Clone, Copy)]
 pub(crate) enum Restrict {}
 
@@ -100,9 +101,13 @@ impl ChildIsolation {
         &self.dir
     }
 
-    /// The command line that runs `argv` under the profile.
-    pub(crate) fn command(&self, argv: &[String]) -> io::Result<Vec<String>> {
-        self.protected.command(&self.dir, argv)
+    /// The command line that runs `argv` under the profile, bounded to the relay's `port` when
+    /// one is given: a sandbox cannot be put inside another, so one profile holds both.
+    pub(crate) fn command(&self, argv: &[String], port: Option<u16>) -> io::Result<Vec<String>> {
+        match port {
+            Some(port) => self.protected.bounded_command(&self.dir, port, argv),
+            None => self.protected.command(&self.dir, argv),
+        }
     }
 
     pub(crate) fn restrict(&self) -> Option<Restrict> {
@@ -262,8 +267,7 @@ fn odd(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(ODD_ANSWER.replace("{error}", &error.to_string()))
 }
 
-/// Runs the proof's child with the command line a model child gets, and judges each try. A child
-/// that has not answered by `PROOF_DEADLINE` is killed with its group.
+/// Runs the proof's child with the command line a model child gets, and judges each try.
 fn prove(protected: &Protected, own: &Path, tries: &[Try]) -> io::Result<()> {
     let mut argv: Vec<String> = ["/bin/sh", "-c", PROOF, "sh"].map(String::from).into();
     for t in tries {
@@ -271,8 +275,24 @@ fn prove(protected: &Protected, own: &Path, tries: &[Try]) -> io::Result<()> {
         argv.push(t.path.to_str().ok_or_else(|| odd("UTF-8"))?.into());
     }
     let line = protected.command(own, &argv)?;
+    judge(&answer_of(&line, own, None)?, tries)
+}
+
+/// Runs a startup proof's child: `line` starts with `sandbox-exec`, `own` is its folder, `side`
+/// what it runs between fork and exec. It is handed a line on stdin, and must end well; what it
+/// printed. One that has not ended by `PROOF_DEADLINE` is killed with its group.
+pub(super) fn answer_of(
+    line: &[String],
+    own: &Path,
+    side: Option<ChildSide>,
+) -> io::Result<String> {
     let not_started = |e: String| io::Error::other(NOT_STARTED.replace("{error}", e.trim()));
-    let mut child = Command::new(SANDBOX_EXEC)
+    let mut command = Command::new(SANDBOX_EXEC);
+    if let Some(side) = side {
+        // SAFETY: the hook makes plain system calls and allocates nothing.
+        unsafe { command.pre_exec(move || side.seal()) };
+    }
+    let mut child = command
         .args(&line[1..])
         .env_clear()
         .env("LC_ALL", "C")
@@ -317,7 +337,7 @@ fn prove(protected: &Protected, own: &Path, tries: &[Try]) -> io::Result<()> {
     if !(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0) {
         return Err(not_started(format!("{status}: {err}")));
     }
-    judge(&out, tries)
+    Ok(out)
 }
 
 /// Whether every try went as it must. A refusal counts only with the system's words for one.

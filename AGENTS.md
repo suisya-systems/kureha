@@ -176,8 +176,8 @@
 
 ## The model child's network (kureha#155)
 
-- Every model child of the bot runs in a user and network namespace of its own
-  (`src/bot/netns.rs`), whose only interface is its own loopback. Before its exec the child makes
+- On Linux (macOS: the section below) every model child of the bot runs in a user and network
+  namespace of its own (`src/bot/netns.rs`), whose only interface is its own loopback. Before its exec the child makes
   a listener on `127.0.0.1:3128` there and hands it to the bot; `HTTPS_PROXY` (and
   `https_proxy`, `HTTP_PROXY`, `http_proxy`) point the child at it. A seccomp filter refuses the
   child every socket family but IPv4, IPv6 and netlink, every socketpair but a stream one, and
@@ -193,6 +193,8 @@
   `モデルの子プロセスが {host} へつなごうとしましたが、ネットワークの絞りで断りました。モデルのサインインの更新などに要るホストなら、KUREHA_MODEL_API_HOSTS に足してください（いまは {hosts}）。`
   A model call that fails after its relay refused something names it in its failure
   (`the network bound refused: <host>`), which the draft and needs-reply events carry.
+  `http-intake.logs.us5.datadoghq.com` is a telemetry host Claude Code asked for in a real run
+  (2.1.354, 2026-12-22): it answered without it, so it is not to be added.
 - At start, `kureha bot` and `kureha doctor` (its `KUREHA_MODEL` line) apply the bound to a
   throwaway child, which must fail to reach 192.0.2.1 by TCP and UDP and to make a Unix socket,
   and must reach the bot through the handed listener. A host without unprivileged user
@@ -243,7 +245,7 @@
   `--strict-mcp-config` (MCP servers of the child's own home can add tools). The bot does not
   check it at start.
 
-## The model child on macOS (kureha#111)
+## The model child on macOS (kureha#111, kureha#221)
 
 - `src/bot/mod.rs` picks the modules by system: `isolate.rs` and `netns.rs` on Linux,
   `isolate_macos.rs` and `netns_macos.rs` on macOS, with the same names inside. What both share is
@@ -251,21 +253,38 @@
 - On macOS the child's command line starts with `/usr/bin/sandbox-exec` and a profile
   (`src/bot/seatbelt.rs`, built on every system so that Linux CI holds its text). It reads
   everything but the DB, the files whose names begin with the DB's, and the token; it writes its own
-  folder and `/dev/null`; it has no network.
+  folder and `/dev/null`; of the network it has one port (below).
 - The deny of the protected files names the same operations as the allows (`file-read*`,
   `file-write*`) and stands last. `(deny file* ...)` beside `(allow file-read*)` refused nothing
   (macOS 26.7.5, Intel, 2026-12-22). `job-creation` is not granted: with it, launchd copied the DB for
   a sandboxed program.
-- The network's rules (kureha#221) go in the profile's one marked place: a sandbox inside a sandbox
-  is refused there. **Until then the bot starts no model child on macOS**: `Bound::for_bot` always
-  fails, with a Japanese line.
+- The network's bound (`src/bot/netns_macos.rs`) is one rule in the profile's marked place, since a
+  sandbox inside a sandbox is refused there: `(allow network-outbound (remote tcp4
+  "localhost:<port>"))`. The bot itself listens at that port of 127.0.0.1 (the child's door), and the
+  relay above answers there. Everything else is refused: other addresses and ports by TCP and UDP,
+  IPv6, listening, Unix sockets by path and so the system's name lookup. `with_bound` without the
+  isolation fails every call.
+- Any program of the machine can connect to the door, so the relay first asks for a word: 32 random
+  bytes, new for each child, in its proxy variables (`http://kureha:<word>@127.0.0.1:<port>`) and
+  nowhere else, never on a command line or in a log. Without it: 407, nothing dialed, nothing told to
+  the person, one log line per relay. Doors stay open until the bot ends and are used again.
+- **Known gap, accepted by the person (kureha#221):** the profile's `localhost` means the machine's
+  own addresses too. A program that listens on one of them at exactly the door's port can be reached
+  by the child, and could be handed what the child was given. Holding the port there does not close
+  it. Linux has no such gap. The other limits are at the head of `src/bot/netns_macos.rs`.
+- At start a throwaway child under the bounded profile must be refused, with the error number of
+  `Operation not permitted`, outside addresses, other local ports, `::1`, Unix sockets and listening,
+  and must reach the bot at a door; otherwise the bot does not start, with the same Japanese line as on
+  Linux.
 - At start a protected file with a second hard link stops the bot (the profile goes by path), and a
   throwaway child must be refused each protected file with the system's own words. What is not
   covered is listed at the head of `src/bot/isolate_macos.rs`.
 - `tests/isolate_macos.rs` holds the profile's text everywhere and runs real children on macOS. A
   refusal there counts only with its control outside the sandbox and the words `Operation not
   permitted`; `tests/bot.rs` and `tests/model_writes.rs` take any failure for a refusal, so on macOS
-  they are no evidence for the protection.
+  they are no evidence for the protection. Its ignored test `a_real_model_answers_under_the_bound`
+  asks the model of `KUREHA_MODEL` for real, by hand. `tests/egress.rs` and
+  `tests/egress_ok_call_172.rs` bound a child with no isolation, so they do not pass on macOS.
 
 ## Putting an entry off
 
