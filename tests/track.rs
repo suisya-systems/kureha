@@ -296,8 +296,8 @@ fn week_prints_approved_and_edit_amount_per_kind_and_no_mail() {
     let text = run(&[]);
     assert!(
         text.contains(
-            "track\tMail/Reply/1/OriginalParty/no-attachment/no-link\t\
-             approved=3\tedited=1\tedit_amount=1\n"
+            "メールの返信（元のやり取りの相手のみ、添付・リンクなし、1）\t\
+             承認3件\tうち直して承認1件\t直した文字数1\n"
         ),
         "{text}"
     );
