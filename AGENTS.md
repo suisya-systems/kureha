@@ -85,6 +85,13 @@
   another name makes no row (`mail::read_all`), so of two copies the one read first stays. Where a
   mailing list hands the person's own mail back under the list's address, name the sent folder
   first. `deleted.message_key` (a hash of the `Message-ID`) keeps the copy of a forgotten mail out.
+- Two folders can use one file name, so while several are read a row's `detail` holds `folder`, the
+  folder it was read from; it follows the mail once another folder holds the same content and the
+  first has no file of that name. **Known limit, accepted by the person (kureha#231):** a mail both
+  moved to another of the folders and changed in content between two reads keeps its old content,
+  or, with no `Message-ID`, is in the record twice. Letting the other folder's file take over there
+  would let a mailing list's copy replace the person's own reply once they delete the sent one
+  (`tests/mail_folders_names.rs`).
 - A failed read is a log line; once the folder has been unreadable for `KUREHA_UNREADABLE_MINUTES`
   one DM names the error (which names `KUREHA_MAIL_DIR` and the folder), and one more says it reads
   again. It goes through the same `health.rs` marks as makiba, under the source name `mail`. Of
