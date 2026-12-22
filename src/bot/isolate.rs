@@ -30,6 +30,11 @@
 //! made later in a folder above a protected file is refused to the child; a file open for
 //! writing before the child started would stay writable, but none is handed to it.
 
+pub(super) use super::workroot::wait_within;
+use super::workroot::{
+    NOT_ENFORCED, NOT_IN_TIME, OWN_FOLDER_NOT_WRITABLE, PREPARE_DEADLINE, PROOF_DEADLINE,
+    WRITE_NOT_ENFORCED, WorkRoot, within,
+};
 use crate::{Error, store};
 
 use std::collections::BTreeSet;
@@ -40,8 +45,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::Ordering;
 
 /// The line startup prints when the isolation could not be applied, in the person's language
 /// (Japanese). `{reason}` is what failed.
@@ -50,19 +54,6 @@ const CANNOT_ISOLATE: &str = "モデルの子プロセスを隔離（Landlock）
 const UNAVAILABLE: &str = "このカーネルでは Landlock を使えません（{error}）";
 const TOO_OLD: &str = "このカーネルの Landlock は ABI {abi} で、ファイルの切り詰めを止められません（ABI {min} 以上が必要です）";
 const NOT_APPLIED: &str = "カーネルが隔離の適用を拒みました";
-const NOT_ENFORCED: &str = "隔離した試しの子プロセスが、守るべきファイルを開けました";
-const NOT_IN_TIME: &str = "隔離を試す子プロセスが時間内に終わりませんでした";
-const WORK_ROOT_NOT_MADE: &str =
-    "モデルの子プロセスの作業フォルダ {path} を用意できませんでした（{error}）";
-const WRITE_NOT_ENFORCED: &str =
-    "隔離した試しの子プロセスが、書いてはいけない場所にファイルを作れました";
-const OWN_FOLDER_NOT_WRITABLE: &str =
-    "隔離した試しの子プロセスが、自分の作業フォルダに書けませんでした";
-
-/// How long the startup proof's child may take.
-const PROOF_DEADLINE: Duration = Duration::from_secs(5);
-/// How long building and proving the ruleset at startup may take in all.
-const PREPARE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// The first ABI that also refuses truncating a file by path.
 const MIN_ABI: i64 = 3;
@@ -179,54 +170,16 @@ fn child_layer(abi: i64, dir: &Path) -> io::Result<OwnedFd> {
     Ok(ruleset)
 }
 
-/// The folder all of one isolation's children work in, made at startup, removed when the last
-/// clone of its isolation goes.
-#[derive(Debug)]
-struct WorkRoot {
-    path: PathBuf,
-    next: AtomicU64,
-}
+/// The base layer and the child's layer, as a child applies them to itself between fork and
+/// exec, in this order. The descriptors are the [`ChildIsolation`]'s, which outlives the spawn.
+#[derive(Clone, Copy)]
+pub(crate) struct Restrict(RawFd, RawFd);
 
-impl WorkRoot {
-    /// `<temp>/kureha-isolated-<pid>-<k>`: a prefix no other folder of kureha's uses, and `k`
-    /// counted per process, so two isolations of one process never share a root.
-    fn make() -> io::Result<WorkRoot> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "kureha-isolated-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let made = |path: &Path| {
-            // A leftover of this exact name, from a crashed process whose pid was reused.
-            let _ = std::fs::remove_dir_all(path);
-            std::fs::DirBuilder::new().mode(0o700).create(path)
-        };
-        made(&path).map_err(|e| {
-            io::Error::other(
-                WORK_ROOT_NOT_MADE
-                    .replace("{path}", &path.display().to_string())
-                    .replace("{error}", &e.to_string()),
-            )
-        })?;
-        Ok(WorkRoot {
-            path,
-            next: AtomicU64::new(0),
-        })
-    }
-}
-
-impl Drop for WorkRoot {
-    /// Removes the root with whatever children's folders are left in it. A runner removing its
-    /// child's folder at the same moment can make one pass fail; the next pass finds less.
-    fn drop(&mut self) {
-        for _ in 0..3 {
-            match std::fs::remove_dir_all(&self.path) {
-                Ok(()) => return,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return,
-                Err(_) => continue,
-            }
-        }
+impl Restrict {
+    /// Plain system calls, safe after a fork.
+    pub(crate) fn apply(self) -> io::Result<()> {
+        restrict_self(self.0)?;
+        restrict_self(self.1)
     }
 }
 
@@ -247,9 +200,14 @@ impl ChildIsolation {
         &self.dir
     }
 
-    /// The base layer and the child's layer, to apply in this order between fork and exec.
-    pub(crate) fn layers(&self) -> (RawFd, RawFd) {
-        (self.base.as_raw_fd(), self.layer.as_raw_fd())
+    /// The command line that runs `argv` isolated: itself, since the child applies the layers.
+    pub(crate) fn command(&self, argv: &[String]) -> io::Result<Vec<String>> {
+        Ok(argv.to_vec())
+    }
+
+    /// The base layer and the child's layer, to apply between fork and exec.
+    pub(crate) fn restrict(&self) -> Option<Restrict> {
+        Some(Restrict(self.base.as_raw_fd(), self.layer.as_raw_fd()))
     }
 }
 
@@ -354,22 +312,6 @@ impl Isolation {
             layer,
         })
     }
-}
-
-/// Runs `f` on a thread of its own and waits at most `deadline` for its answer. A thread still
-/// running then is left to end by itself; its answer is dropped.
-fn within<T: Send + 'static>(
-    deadline: Duration,
-    f: impl FnOnce() -> io::Result<T> + Send + 'static,
-) -> io::Result<T> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("kureha-isolate".into())
-        .spawn(move || {
-            let _ = tx.send(f());
-        })?;
-    rx.recv_timeout(deadline)
-        .unwrap_or_else(|_| Err(io::Error::other(NOT_IN_TIME)))
 }
 
 /// Adds a path-beneath rule for `opened` with `rights` to `ruleset`.
@@ -685,47 +627,6 @@ fn open_path(path: &Path) -> io::Result<Option<(OwnedFd, Kind)>> {
     Ok(Some((fd, kind)))
 }
 
-/// Waits for the child `pid` until `deadline`: its wait status, or `None` when it had not
-/// ended by then. Then it is sent SIGKILL and reaped, waiting at most one more second for that.
-/// A child stuck where SIGKILL cannot end it (an uninterruptible file system wait) is left
-/// unreaped rather than waited for.
-pub(super) fn wait_within(pid: libc::pid_t, deadline: Duration) -> io::Result<Option<libc::c_int>> {
-    let poll = |status: &mut libc::c_int| -> io::Result<bool> {
-        loop {
-            // SAFETY: polls the caller's own child, into a local.
-            let r = unsafe { libc::waitpid(pid, status, libc::WNOHANG) };
-            if r == pid {
-                return Ok(true);
-            }
-            if r == 0 {
-                return Ok(false);
-            }
-            let e = io::Error::last_os_error();
-            if e.kind() != io::ErrorKind::Interrupted {
-                return Err(e);
-            }
-        }
-    };
-    let mut status = 0;
-    let end = Instant::now() + deadline;
-    while Instant::now() < end {
-        if poll(&mut status)? {
-            return Ok(Some(status));
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    if poll(&mut status)? {
-        return Ok(Some(status));
-    }
-    // SAFETY: the child is not reaped yet (the last poll said so), so `pid` is still its own.
-    unsafe { libc::kill(pid, libc::SIGKILL) };
-    let reap_end = Instant::now() + Duration::from_secs(1);
-    while Instant::now() < reap_end && !poll(&mut status)? {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    Ok(None)
-}
-
 /// The kernel's Landlock ABI version; an error when Landlock is not available.
 fn abi() -> io::Result<i64> {
     // SAFETY: the version query passes no memory.
@@ -745,7 +646,7 @@ fn abi() -> io::Result<i64> {
 
 /// Run in the model child between fork and exec: no new privileges, then the ruleset. Both are
 /// plain system calls, safe after a fork.
-pub(crate) fn restrict_self(ruleset: RawFd) -> io::Result<()> {
+fn restrict_self(ruleset: RawFd) -> io::Result<()> {
     // SAFETY: plain system calls with integer arguments.
     unsafe {
         if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
@@ -876,6 +777,7 @@ fn unescape(field: &[u8]) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     /// Forks a child that runs `f` and exits with what it returns.
     fn fork_child(f: fn() -> i32) -> libc::pid_t {

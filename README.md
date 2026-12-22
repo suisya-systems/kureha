@@ -52,6 +52,10 @@ KUREHA_MODEL_ENV=CLAUDE_CODE_OAUTH_TOKEN
 (or `ANTHROPIC_API_KEY=...` and `KUREHA_MODEL_ENV=ANTHROPIC_API_KEY`). `KUREHA_MODEL_ENV` names,
 separated by commas, the variables passed to the model child besides `PATH` and `LANG`.
 
+`kureha bot` runs on Linux. On macOS kureha builds, but the bot does not start yet: it can keep the
+model child from the database and the token there, and cannot yet bound its network, and it starts
+no model without both.
+
 Optional: `KUREHA_DAILY_CAP` (model calls a day, default 200), `KUREHA_UNREADABLE_MINUTES`
 (default 10), `KUREHA_LIST_TIMES` (morning list times, `HH:MM` separated by commas, default
 `09:00`), `KUREHA_NON_URGENT_CAP` (morning lists and returns a day, default 3), `KUREHA_DB`. The Discord bot token is not in this file: put it alone in

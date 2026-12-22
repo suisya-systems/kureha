@@ -70,7 +70,7 @@ pub struct ChildModel {
 }
 
 impl ChildModel {
-    /// A model child with no Landlock isolation (the tests' stand-ins). The bot builds its
+    /// A model child with no isolation (the tests' stand-ins). The bot builds its
     /// model with [`ChildModel::isolated`] and [`Isolation::for_bot`], bounded by
     /// [`ChildModel::with_bound`].
     pub fn new(argv: Vec<String>) -> Self {
@@ -339,13 +339,15 @@ impl Children {
         bound: Option<&Bound>,
         extra_env: &[String],
     ) -> Result<oneshot::Receiver<Result<String, ModelError>>, ModelError> {
-        let (program, args) = argv
-            .split_first()
+        let program = argv
+            .first()
             .ok_or_else(|| ModelError::Failed("no model command".into()))?;
         // The environment is cleared and the working folder is fresh and empty. With an
-        // isolation, Landlock refuses the child the DB and the token file and lets it write
-        // only this folder, its `HOME` and `TMPDIR` too (`isolate.rs`): the base layer was
-        // built at startup, and only this child's own layer is built here.
+        // isolation, the child is refused the DB and the token file and may write only this
+        // folder, its `HOME` and `TMPDIR` too. On Linux Landlock does it (`isolate.rs`): the
+        // base layer was built at startup, and only this child's own layer is built here. On
+        // macOS the command line starts the program under a sandbox profile
+        // (`isolate_macos.rs`), and nothing runs between fork and exec.
         let dir = match isolation {
             Some(i) => WorkDir::Isolated(
                 i.for_child()
@@ -355,9 +357,14 @@ impl Children {
                 ModelError::Failed(format!("no working folder for {program}: {e}"))
             })?),
         };
-        let ruleset = match &dir {
-            WorkDir::Isolated(child) => Some(child.layers()),
-            WorkDir::Plain(_) => None,
+        let (line, restrict) = match &dir {
+            WorkDir::Isolated(child) => (
+                child
+                    .command(argv)
+                    .map_err(|e| ModelError::Failed(format!("no isolation for {program}: {e}")))?,
+                child.restrict(),
+            ),
+            WorkDir::Plain(_) => (argv.to_vec(), None),
         };
         let side = bound
             .map(|b| b.for_child())
@@ -367,12 +374,12 @@ impl Children {
         if !state.open {
             return Err(ModelError::GateClosed);
         }
-        let mut command = Command::new(program);
+        let mut command = Command::new(&line[0]);
         let (ours, child_side) = match side {
             Some((ours, child_side)) => (Some(ours), Some(Arc::new(child_side))),
             None => (None, None),
         };
-        if ruleset.is_some() || child_side.is_some() {
+        if restrict.is_some() || child_side.is_some() {
             let child_side = child_side.clone();
             // SAFETY: the hook makes plain system calls on memory made before the fork and
             // allocates nothing; both layers are held open by `dir`, and the child's end of the
@@ -382,9 +389,8 @@ impl Children {
                     if let Some(side) = &child_side {
                         side.enter()?;
                     }
-                    if let Some((base, layer)) = ruleset {
-                        super::isolate::restrict_self(base)?;
-                        super::isolate::restrict_self(layer)?;
+                    if let Some(restrict) = restrict {
+                        restrict.apply()?;
                     }
                     if let Some(side) = &child_side {
                         side.seal()?;
@@ -399,7 +405,7 @@ impl Children {
                 command.env(name, value);
             }
         }
-        if ruleset.is_some() {
+        if isolation.is_some() {
             command.env("HOME", dir.path()).env("TMPDIR", dir.path());
         }
         if bound.is_some() {
@@ -408,7 +414,7 @@ impl Children {
             }
         }
         let mut child = command
-            .args(args)
+            .args(&line[1..])
             .current_dir(dir.path())
             .process_group(0)
             .stdin(Stdio::piped())
