@@ -58,8 +58,8 @@ PATH=/home/you/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 ```
 
 Set `PATH` to absolute directories that hold `makiba` and your model command: a systemd user
-service does not inherit your shell's `PATH`, and `kureha doctor` run in a shell would not show
-the difference.
+service does not inherit your shell's `PATH`. `kureha doctor` has a `service` line that says what
+the service would be missing from this file; its other lines judge the shell it runs in.
 
 The model child runs with a fresh, empty `HOME` of its own (the only place it may write), so it
 does not see your own sign-in of the model CLI. Pass its credential by name: for `claude -p`, run
@@ -91,7 +91,9 @@ with `KUREHA_DISCORD_TOKEN_FILE`.
 
 `kureha doctor` checks, in one run, everything the bot needs to start (person id, model command,
 token file, makiba on `PATH`, database), one line per check, and exits non-zero if any failed. It
-never prints the token and never calls Discord. On the model line it also says, in Japanese,
+never prints the token and never calls Discord. A `service` line judges the settings file as the
+service would read it; on Linux it prints no value of that file, and it is left out where there is
+neither that file nor an installed unit. On the model line it also says, in Japanese,
 whether the model command runs with its web fetch, web search and shell tools off (for
 `claude -p`: `--tools ""` or `--disallowedTools Bash WebFetch WebSearch`, with
 `--strict-mcp-config`); where it cannot tell, the line starts with `WARN` and says so.

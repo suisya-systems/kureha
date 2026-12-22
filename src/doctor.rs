@@ -4,11 +4,12 @@
 //! only "the first word is an executable"). The database check opens (and so creates) the
 //! database, as `kureha bot` would at start. The last three lines are what the bot starts without
 //! and then calls no model or reads no mail (kureha#235); of a mail folder only the directories
-//! are listed. On macOS one more line, `service`, checks what the LaunchAgent would have
-//! (kureha#222), which is not what the shell has.
+//! are listed. One more line, `service`, checks what the service would have, which is not what
+//! the shell has: on macOS the LaunchAgent (kureha#222), elsewhere the systemd user unit
+//! (kureha#248).
 
 use crate::model_tools::{self, Verdict};
-use crate::{Error, bot, launchd, screen, store};
+use crate::{Error, bot, launchd, screen, service as systemd, store};
 use bot::{awaited, mail, money};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
@@ -63,11 +64,25 @@ fn fail(what: &'static str, found: impl Into<String>, todo: impl Into<String>) -
 pub fn run() -> Vec<Check> {
     let mut checks = vec![person(), model(), token(), makiba(), database()];
     let shell = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
-    checks.extend(week(&shell, Path::new("")));
+    checks.extend(week(&shell, Path::new(""), false));
     if cfg!(target_os = "macos") {
         checks.push(installed_service());
+    } else {
+        checks.extend(systemd_service());
     }
     checks
+}
+
+/// The `service` line for the systemd unit's settings file: none where there is neither that file
+/// nor an installed unit.
+fn systemd_service() -> Option<Check> {
+    let env_file = systemd::env_file().ok()?;
+    let installed = systemd::unit_file().is_ok_and(|unit| unit.exists());
+    // A file that cannot be looked at is judged, and the line says why it cannot be read.
+    if matches!(env_file.try_exists(), Ok(false)) && !installed {
+        return None;
+    }
+    Some(judge(Manager::Systemd, std::env::var_os("HOME"), &env_file))
 }
 
 /// The `service` line for the settings file the installed LaunchAgent names, else the one
@@ -84,10 +99,28 @@ fn installed_service() -> Check {
     }
 }
 
-/// What the service would lack. It sees what launchd gives a LaunchAgent (`home`, a short
+/// Who runs the service.
+#[derive(Clone, Copy, PartialEq)]
+enum Manager {
+    Launchd,
+    Systemd,
+}
+
+/// What the LaunchAgent would lack. It sees what launchd gives a LaunchAgent (`home`, a short
 /// `PATH`) with the settings file's values over it, and nothing else of the shell's environment.
 pub fn service(home: Option<OsString>, env_file: &Path) -> Check {
+    judge(Manager::Launchd, home, env_file)
+}
+
+/// The `service` line. The systemd one names settings and never a value of the file (kureha#248).
+fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Check {
     const WHAT: &str = "service";
+    let systemd_unit = manager == Manager::Systemd;
+    let default_path = if systemd_unit {
+        systemd::DEFAULT_PATH
+    } else {
+        launchd::DEFAULT_PATH
+    };
     let file = match launchd::read_env_file(env_file) {
         Ok(vars) => vars,
         Err(e) => return fail(WHAT, e.to_string(), "設定ファイルを直してください"),
@@ -96,7 +129,7 @@ pub fn service(home: Option<OsString>, env_file: &Path) -> Check {
         match file.iter().rev().find(|(n, _)| n == name) {
             Some((_, v)) => Some(OsString::from(v)),
             None if name == "HOME" => home.clone(),
-            None if name == "PATH" => Some(launchd::DEFAULT_PATH.into()),
+            None if name == "PATH" => Some(default_path.into()),
             None => None,
         }
         .filter(|v| !v.is_empty())
@@ -105,8 +138,12 @@ pub fn service(home: Option<OsString>, env_file: &Path) -> Check {
     if get("KUREHA_PERSON_ID").is_none_or(|v| v.to_string_lossy().trim().parse::<u64>().is_err()) {
         lacks.push("KUREHA_PERSON_ID（Discord のユーザー ID）".to_string());
     }
-    // A LaunchAgent runs in `/`: a relative path is read from there.
-    let root = Path::new("/");
+    // A LaunchAgent runs in `/` and a systemd user service in the home: a relative path is read
+    // from there.
+    let root = home
+        .as_deref()
+        .filter(|h| systemd_unit && !h.is_empty())
+        .map_or(Path::new("/"), Path::new);
     let path = get("PATH").unwrap_or_default();
     let at = |p: PathBuf| find_executable(&root.join(p).to_string_lossy(), &path).is_some();
     let found = |word: &str| {
@@ -129,10 +166,11 @@ pub fn service(home: Option<OsString>, env_file: &Path) -> Check {
         None => lacks.push("KUREHA_MODEL（文字列の JSON 配列）".to_string()),
         Some(argv) => {
             if !found(&argv[0]) {
-                lacks.push(format!(
-                    "サービスの PATH にあるモデルのコマンド {}",
-                    argv[0]
-                ));
+                lacks.push(if systemd_unit {
+                    "サービスの PATH にあるモデルのコマンド（KUREHA_MODEL の最初の語）".to_string()
+                } else {
+                    format!("サービスの PATH にあるモデルのコマンド {}", argv[0])
+                });
             }
             let declared: Vec<String> = get("KUREHA_MODEL_NO_TOOLS")
                 .map(|v| {
@@ -143,7 +181,18 @@ pub fn service(home: Option<OsString>, env_file: &Path) -> Check {
                         .collect()
                 })
                 .unwrap_or_default();
-            if let Some(line) = model_tools::refusal(&argv, &declared) {
+            if let Some(mut line) = model_tools::refusal(&argv, &declared) {
+                // The bot's words quote the command.
+                if systemd_unit {
+                    line = format!(
+                        "KUREHA_MODEL はツールが切ってあると読めないため、kureha bot を起動しません。{}",
+                        if model_tools::is_claude(&argv) {
+                            "--tools \"\" と --strict-mcp-config を付け、知っているフラグだけにしてください"
+                        } else {
+                            "ツールを持たないモデルなら、KUREHA_MODEL_NO_TOOLS に KUREHA_MODEL の最初の語を書いてください"
+                        }
+                    );
+                }
                 if matches!(
                     model_tools::classify_with(&argv, &declared),
                     Verdict::On { .. }
@@ -169,6 +218,7 @@ pub fn service(home: Option<OsString>, env_file: &Path) -> Check {
         .is_none_or(|p| bot::config::read_token(&root.join(p)).is_err())
     {
         lacks.push(match token {
+            _ if systemd_unit => "本人だけが読める Discord のトークンファイル（KUREHA_DISCORD_TOKEN_FILE、未設定なら設定フォルダの kureha/discord-token）".to_string(),
             Some(p) => format!(
                 "本人だけが読める Discord のトークンファイル {}",
                 p.display()
@@ -176,7 +226,7 @@ pub fn service(home: Option<OsString>, env_file: &Path) -> Check {
             None => "Discord のトークンファイル".to_string(),
         });
     }
-    for check in week(&get, root) {
+    for check in week(&get, root, systemd_unit) {
         match check.todo {
             Some(todo) => lacks.push(format!("{}（{todo}）", check.found)),
             None if check.warn => warnings.push(check.found),
@@ -390,16 +440,17 @@ fn database() -> Check {
 }
 
 /// The settings without which the bot starts and then calls no model or reads no mail, as `get`
-/// gives them; a relative mail folder is read from `root` (kureha#235).
-fn week(get: &dyn Fn(&str) -> Option<OsString>, root: &Path) -> [Check; 3] {
+/// gives them; a relative mail folder is read from `root` (kureha#235). With `bare` the words
+/// name settings and hold no value of one (kureha#248).
+fn week(get: &dyn Fn(&str) -> Option<OsString>, root: &Path, bare: bool) -> [Check; 3] {
     [
-        money_settings(get),
-        model_env(get),
-        mail_settings(get, root),
+        money_settings(get, bare),
+        model_env(get, bare),
+        mail_settings(get, root, bare),
     ]
 }
 
-fn money_settings(get: &dyn Fn(&str) -> Option<OsString>) -> Check {
+fn money_settings(get: &dyn Fn(&str) -> Option<OsString>, bare: bool) -> Check {
     const WHAT: &str = "money settings";
     let lacks = money::lacks(get);
     if lacks.is_empty() {
@@ -408,8 +459,16 @@ fn money_settings(get: &dyn Fn(&str) -> Option<OsString>) -> Check {
             "the caps, the model's name and its price are set".to_string(),
         );
     }
-    let what: Vec<&str> = lacks.iter().map(|l| l.what.as_str()).collect();
-    let write: Vec<&str> = lacks.iter().map(|l| l.write.as_str()).collect();
+    let (what, write): (Vec<&str>, Vec<&str>) = lacks
+        .iter()
+        .map(|l| {
+            if bare {
+                (l.bare_what.as_str(), l.bare_write.as_str())
+            } else {
+                (l.what.as_str(), l.write.as_str())
+            }
+        })
+        .unzip();
     fail(
         WHAT,
         format!(
@@ -420,7 +479,7 @@ fn money_settings(get: &dyn Fn(&str) -> Option<OsString>) -> Check {
     )
 }
 
-fn model_env(get: &dyn Fn(&str) -> Option<OsString>) -> Check {
+fn model_env(get: &dyn Fn(&str) -> Option<OsString>, bare: bool) -> Check {
     const WHAT: &str = "KUREHA_MODEL_ENV";
     let raw = get(WHAT).unwrap_or_default();
     // The bot's own refusal repeats the word it could not read, which may be a value pasted in
@@ -440,6 +499,14 @@ fn model_env(get: &dyn Fn(&str) -> Option<OsString>) -> Check {
     if unset.is_empty() {
         return pass(WHAT, "every variable it names is set");
     }
+    // The names are what the file holds as `KUREHA_MODEL_ENV`'s value.
+    if bare {
+        return fail(
+            WHAT,
+            "KUREHA_MODEL_ENV が名指しする変数に、設定されていないものがあります",
+            "名指しした変数をそれぞれ書くか、KUREHA_MODEL_ENV から外してください",
+        );
+    }
     let unset = unset.join("、");
     fail(
         WHAT,
@@ -448,7 +515,7 @@ fn model_env(get: &dyn Fn(&str) -> Option<OsString>) -> Check {
     )
 }
 
-fn mail_settings(get: &dyn Fn(&str) -> Option<OsString>, root: &Path) -> Check {
+fn mail_settings(get: &dyn Fn(&str) -> Option<OsString>, root: &Path, bare: bool) -> Check {
     const WHAT: &str = "mail";
     let Some(setting) = get(mail::SETTING) else {
         return Check {
@@ -466,7 +533,12 @@ fn mail_settings(get: &dyn Fn(&str) -> Option<OsString>, root: &Path) -> Check {
     let mut todo = Vec::new();
     for folder in mail::folders(Path::new(&setting)) {
         if let Err(e) = mail::readable(&root.join(folder)) {
-            wrong.push(e.to_string());
+            // The error names the folder.
+            wrong.push(if bare {
+                format!("{} のメールフォルダを読めません", mail::SETTING)
+            } else {
+                e.to_string()
+            });
         }
     }
     if !wrong.is_empty() {

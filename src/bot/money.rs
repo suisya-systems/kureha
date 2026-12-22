@@ -488,6 +488,9 @@ pub struct Lack {
     pub what: String,
     /// What to write.
     pub write: String,
+    /// `what` and `write` naming settings only, with no value of any (kureha#248).
+    pub bare_what: String,
+    pub bare_write: String,
 }
 
 /// Every money setting of those `get` gives that is missing or does not read, and a model with no
@@ -495,7 +498,15 @@ pub struct Lack {
 pub fn lacks(get: impl Fn(&str) -> Option<OsString>) -> Vec<Lack> {
     let var = |name: &str| trimmed(get(name));
     let mut out = Vec::new();
-    let mut lack = |what: String, write: String| out.push(Lack { what, write });
+    // Neither text holds a value of the settings.
+    let mut lack = |what: String, write: String| {
+        out.push(Lack {
+            bare_what: what.clone(),
+            bare_write: write.clone(),
+            what,
+            write,
+        })
+    };
     let currency = var("KUREHA_MONEY_CURRENCY");
     if currency.is_none() {
         lack(
@@ -529,24 +540,39 @@ pub fn lacks(get: impl Fn(&str) -> Option<OsString>) -> Vec<Lack> {
         "KUREHA_MODEL_PRICES={{\"{name}\":{{\"currency\":\"{}\",\"per_call\":\"0.02\"}}}}（1回の呼び出しの値段）",
         currency.as_deref().unwrap_or("USD")
     );
-    match var("KUREHA_MODEL_PRICES").map(|raw| parse_prices(&raw)) {
-        None => lack("KUREHA_MODEL_PRICES が未設定".into(), price),
-        Some(None) => lack("KUREHA_MODEL_PRICES が読めません".into(), price),
+    // What is wrong with the prices, with the values and without.
+    let wrong = match var("KUREHA_MODEL_PRICES").map(|raw| parse_prices(&raw)) {
+        None => Some((
+            "KUREHA_MODEL_PRICES が未設定".to_string(),
+            "KUREHA_MODEL_PRICES が未設定",
+        )),
+        Some(None) => Some((
+            "KUREHA_MODEL_PRICES が読めません".to_string(),
+            "KUREHA_MODEL_PRICES が読めません",
+        )),
         Some(Some(prices)) => {
-            if let Some(model) = &model {
-                match (prices.get(model), &currency) {
-                    (None, _) => lack(
+            model
+                .as_ref()
+                .and_then(|model| match (prices.get(model), &currency) {
+                    (None, _) => Some((
                         format!("KUREHA_MODEL_PRICES にモデル {model} の値段がありません"),
-                        price,
-                    ),
-                    (Some(p), Some(c)) if p.currency != *c => lack(
+                        "KUREHA_MODEL_PRICES に KUREHA_MODEL_NAME のモデルの値段がありません",
+                    )),
+                    (Some(p), Some(c)) if p.currency != *c => Some((
                         format!("モデル {model} の値段は {}、上限は {c} です", p.currency),
-                        price,
-                    ),
-                    _ => {}
-                }
-            }
+                        "KUREHA_MODEL_PRICES の値段の通貨が KUREHA_MONEY_CURRENCY と違います",
+                    )),
+                    _ => None,
+                })
         }
+    };
+    if let Some((what, bare_what)) = wrong {
+        out.push(Lack {
+            what,
+            write: price,
+            bare_what: bare_what.to_string(),
+            bare_write: "KUREHA_MODEL_PRICES={\"<モデル名>\":{\"currency\":\"<通貨>\",\"per_call\":\"0.02\"}}（1回の呼び出しの値段）".to_string(),
+        });
     }
     out
 }
