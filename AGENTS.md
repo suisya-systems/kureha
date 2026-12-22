@@ -286,6 +286,15 @@
   asks the model of `KUREHA_MODEL` for real, by hand. `tests/egress.rs` and
   `tests/egress_ok_call_172.rs` bound a child with no isolation, so they do not pass on macOS.
 
+## The service on macOS (kureha#222)
+
+- `kureha service` uses `src/service.rs` (systemd) elsewhere and `src/launchd.rs` (a LaunchAgent)
+  on macOS; `launchd.rs` is built on every system so that Linux CI holds it (`tests/launchd.rs`).
+- The LaunchAgent runs `kureha bot --env-file <path>` (accepted on macOS only). That path reads
+  the settings file and sets the variables before any thread exists, then sends stdout and stderr
+  through a pipe to `BoundedLog`. It must stay `main`'s first branch.
+- A new setting the service cannot start without is also checked by `doctor::service`.
+
 ## Putting an entry off
 
 - A pending DM of a bot with an event log carries two buttons, "1時間後" and "明日9:00"

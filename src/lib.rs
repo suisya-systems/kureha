@@ -9,6 +9,7 @@ pub mod backup;
 pub mod bot;
 pub mod doctor;
 pub mod error;
+pub mod launchd;
 pub mod model_tools;
 pub mod order;
 pub mod proposal;
