@@ -7,9 +7,11 @@
 //! content or `Message-ID` is in `deleted` (forget removed it) is not read in again.
 //!
 //! A message takes part once (kureha#231): a file whose `Message-ID` the record holds under
-//! another name (a copy in another folder) makes no row, so the copy read first stays the one. Two
-//! messages with one file name in two folders are told apart by their `Message-ID`: the later one's
-//! `source_ref` is `<name>#<16 hex digits of its hash>`.
+//! another name, or under the same name from another folder, makes no row, so the copy read first
+//! stays the one. Two messages with one file name in two folders are told apart by their
+//! `Message-ID`, or by their folder when one of them gives none: the later one's `source_ref` is
+//! `<name>#<16 hex digits of a hash>`. While several folders are read, `detail` also holds
+//! `folder`, the folder the row was read from.
 //!
 //! The connector only reads: it lists directories and reads files, and has no code path that
 //! writes to the folder, moves a message or sends. The body is stored in the record only; nothing
@@ -385,7 +387,7 @@ pub fn read_all(
         };
         // What a failed folder wrote before its failure is rolled back when `part` is dropped.
         let part = tx.savepoint()?;
-        let result = match read_folder(&part, account, dir, now) {
+        let result = match read_folder(&part, account, dir, dirs.len() > 1, now) {
             Ok(report) => {
                 connector::record_read(&part, account, &name, None, now)?;
                 part.commit()?;
@@ -407,10 +409,20 @@ pub fn read_all(
     Ok(out)
 }
 
+/// What the record holds under one `source_ref`.
+#[derive(Default)]
+struct Held {
+    /// The `Message-ID` of its latest version.
+    id: Option<String>,
+    /// The folder it was read from, where that is known.
+    folder: Option<String>,
+}
+
 /// The messages the record holds.
 struct Known {
-    /// Each `source_ref`, with the `Message-ID` of its latest version.
-    refs: HashMap<String, Option<String>>,
+    refs: HashMap<String, Held>,
+    /// Each file name with each content it had, and the `source_ref` that holds it.
+    contents: HashMap<(String, String), String>,
     /// Every `Message-ID`.
     ids: HashSet<String>,
 }
@@ -419,35 +431,75 @@ impl Known {
     fn load(conn: &Connection, account: i64) -> Result<Self, Error> {
         let mut known = Known {
             refs: HashMap::new(),
+            contents: HashMap::new(),
             ids: HashSet::new(),
         };
         let mut stmt = conn.prepare(
-            "SELECT source_ref, json_extract(detail, '$.message_id') FROM source_observation
-             WHERE account = ?1 AND source = ?2 ORDER BY id",
+            "SELECT source_ref, version, json_extract(detail, '$.message_id'),
+                    json_extract(detail, '$.folder')
+             FROM source_observation WHERE account = ?1 AND source = ?2 ORDER BY id",
         )?;
         let mut rows = stmt.query(params![account, SOURCE])?;
         while let Some(r) = rows.next()? {
-            known.add(r.get(0)?, r.get(1)?);
+            known.add(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
         }
         Ok(known)
     }
 
-    fn add(&mut self, source_ref: String, id: Option<String>) {
+    fn add(
+        &mut self,
+        source_ref: String,
+        version: String,
+        id: Option<String>,
+        folder: Option<String>,
+    ) {
         self.ids.extend(id.clone());
-        self.refs.insert(source_ref, id);
+        // The file's name: a `source_ref` without the mark `source_ref` below puts after it.
+        let name = match source_ref.rsplit_once('#') {
+            Some((name, mark)) if mark.len() == MARK => name,
+            _ => &source_ref,
+        };
+        self.contents
+            .insert((name.to_string(), version), source_ref.clone());
+        let held = self.refs.entry(source_ref).or_default();
+        held.id = id;
+        if folder.is_some() {
+            held.folder = folder;
+        }
     }
 
-    /// The `source_ref` of a message in a file named `name`: that name, unless the record holds
-    /// another message under it (two folders can use one file name).
-    fn source_ref(&self, name: &str, id: Option<&str>) -> String {
-        match (self.refs.get(name), id) {
-            (Some(Some(held)), Some(id)) if held != id => {
-                format!("{name}#{}", &message_key(id)[..16])
-            }
-            _ => name.to_string(),
+    /// The `source_ref` of the message with content `version` in a file named `name`: that name,
+    /// unless the record holds another message under it (two folders can use one file name).
+    /// `folder` is the file's folder when several are read. `None`: the file is another folder's
+    /// copy of the message held under its name, with other bytes.
+    fn source_ref(
+        &self,
+        name: &str,
+        version: &str,
+        id: Option<&str>,
+        folder: Option<&str>,
+    ) -> Option<String> {
+        let content = (name.to_string(), version.to_string());
+        if let Some(source_ref) = self.contents.get(&content) {
+            return Some(source_ref.clone());
+        }
+        let Some(held) = self.refs.get(name) else {
+            return Some(name.to_string());
+        };
+        let marked = |by: &str| Some(format!("{name}#{}", &message_key(by)[..MARK]));
+        match (held.id.as_deref(), id) {
+            (Some(held), Some(id)) if held != id => marked(id),
+            // The same file with new content is a new version.
+            _ if folder.is_none() || held.folder.as_deref() == folder => Some(name.to_string()),
+            (Some(_), Some(_)) => None,
+            // One of the two gives no `Message-ID`, so nothing says they are one message.
+            _ => folder.and_then(marked),
         }
     }
 }
+
+/// The length of the hash that tells two messages with one file name apart.
+const MARK: usize = 16;
 
 /// What a `deleted` row keeps of a forgotten message's `Message-ID`, so that another copy of the
 /// message is not read in again.
@@ -455,8 +507,15 @@ pub fn message_key(message_id: &str) -> String {
     content_hash(message_id.as_bytes())
 }
 
-/// Reads the messages of one folder into the record.
-fn read_folder(tx: &Connection, account: i64, dir: &Path, now: Timestamp) -> Result<Report, Error> {
+/// Reads the messages of one folder into the record; `several` when it is not the only one.
+fn read_folder(
+    tx: &Connection,
+    account: i64,
+    dir: &Path,
+    several: bool,
+    now: Timestamp,
+) -> Result<Report, Error> {
+    let folder = several.then(|| dir.display().to_string());
     let files = message_files(dir)?;
     let mut known = Known::load(tx, account)?;
     let mut report = Report {
@@ -474,10 +533,18 @@ fn read_folder(tx: &Connection, account: i64, dir: &Path, now: Timestamp) -> Res
         };
         let file = path.file_name().unwrap_or_default().to_string_lossy();
         let version = content_hash(&bytes);
-        let detail = detail_of(&bytes);
+        let mut detail = detail_of(&bytes);
         let id = detail["message_id"].as_str().map(str::to_string);
+        if let Some(folder) = &folder {
+            detail["folder"] = folder.as_str().into();
+        }
         let detail = detail.to_string();
-        let source_ref = known.source_ref(stable_name(&file), id.as_deref());
+        let source_ref = known.source_ref(
+            stable_name(&file),
+            &version,
+            id.as_deref(),
+            folder.as_deref(),
+        );
         let key = id.as_deref().map(message_key);
         // The same content, or the same `Message-ID`, is the same message, also under another name.
         let forgotten: bool = tx.query_row(
@@ -495,12 +562,13 @@ fn read_folder(tx: &Connection, account: i64, dir: &Path, now: Timestamp) -> Res
             )?;
         }
         // Another copy of a message the record holds: it takes part once (kureha#231).
-        if !known.refs.contains_key(&source_ref)
-            && id.as_ref().is_some_and(|id| known.ids.contains(id))
-        {
+        let source_ref = source_ref.filter(|r| {
+            known.refs.contains_key(r) || !id.as_ref().is_some_and(|id| known.ids.contains(id))
+        });
+        let Some(source_ref) = source_ref else {
             report.skipped += 1;
             continue;
-        }
+        };
         let written = if forgotten {
             0
         } else {
@@ -521,7 +589,7 @@ fn read_folder(tx: &Connection, account: i64, dir: &Path, now: Timestamp) -> Res
         };
         if written == 1 {
             report.new += 1;
-            known.add(source_ref, id);
+            known.add(source_ref, version, id, folder.clone());
         } else {
             report.skipped += 1;
             // A row stored before `detail` was written gets it now, from the file's headers (so
@@ -541,6 +609,20 @@ fn read_folder(tx: &Connection, account: i64, dir: &Path, now: Timestamp) -> Res
                            AND json_extract(detail, '$.subject') IS NULL",
                         params![account, SOURCE, source_ref, version, subject],
                     )?;
+                }
+                // A row stored while one folder was read gets its folder.
+                if let Some(folder) = &folder
+                    && known
+                        .refs
+                        .get(&source_ref)
+                        .is_some_and(|h| h.folder.is_none())
+                {
+                    tx.execute(
+                        "UPDATE source_observation SET detail = json_set(detail, '$.folder', ?5)
+                         WHERE account = ?1 AND source = ?2 AND source_ref = ?3 AND version = ?4",
+                        params![account, SOURCE, source_ref, version, folder],
+                    )?;
+                    known.add(source_ref, version, id, Some(folder.clone()));
                 }
             }
         }
