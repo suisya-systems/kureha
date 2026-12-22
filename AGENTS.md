@@ -119,6 +119,17 @@
   `needs_reply_judged` with `outcome=undecodable handed=` and is not picked again. Such rows are
   counted from the `event` table: `kind = 'needs_reply_judged'` and `detail` containing
   `outcome=undecodable` (ref `mail-row@<id>`).
+- The person ends a matter by the button `返信不要にする` (`src/bot/dismiss.rs`, kureha#229), on the
+  draft's DM and on the DM that says no draft could be made (also when either is sent again at a
+  start). The press, and nothing else, sets the open matter `dropped`; in the same transaction every
+  approval of its drafts is revoked (`approval::revoke_matter`), every send of them still waiting is
+  cancelled as the cancel button does it (`gate::cancel_matter`), and one `needs_reply_dismissed`
+  event is written (ref `matter@<id>`, detail `draft=<id|none> revoked=<ids> cancelled=<numbers>`).
+  A second press writes nothing. `done` means the person answered, `dropped` that they dismissed it;
+  code that lists matters or drafts reads `open` ones only. A newer mail of the thread is judged as
+  any other, also one that came while the dismissed matter was open.
+- Before its first draft try a matter has no DM, so no button. A morning list already queued at the
+  press still names the mail.
 - Mail's share of the day's calls (kureha#228, `src/bot/cap.rs`): the `needs_reply` and `draft`
   calls together take at most `KUREHA_MAIL_DAILY_CAP` of the day's `KUREHA_DAILY_CAP` calls
   (default 120, or three fifths of the day's cap when that is less); the rest stays for
@@ -185,7 +196,7 @@
   (`outcome=<o> notice=<id>`), written in one transaction. The DM is `draft::words` and a line
   `件名: {summary}`. It is sent through `Outbox::enqueue_notice`, so it is retried until Discord
   takes it and replayed at start while it is `queued`. One that a closed gate refuses is marked
-  `dropped`. These DMs are not counted in the day's cap of non-urgent notices.
+  `dropped`. Nothing is recorded or told for a matter that is no longer open when the answer comes. These DMs are not counted in the day's cap of non-urgent notices.
 
 ## The model child's network (kureha#155)
 

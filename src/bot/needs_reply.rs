@@ -27,6 +27,9 @@
 //! 6. When a row handed to the call was forgotten meanwhile, nothing of the answer is written,
 //!    whatever it is; the next pass asks again about what is left of the thread (kureha#190).
 //!
+//! A matter also ends when the person says that the mail needs no reply (`dismiss.rs`,
+//! kureha#229): it becomes `dropped`, and its row, judged already, is not asked about again.
+//!
 //! One rule picks the messages that take part everywhere: the latest version of each mail message
 //! whose `detail` has `thread`, `from` and a valid `date`. They are ordered by the key
 //! (`date`, sender rank, row id), the person's message ranking below anyone else's on an equal

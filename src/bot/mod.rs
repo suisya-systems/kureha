@@ -25,6 +25,7 @@ pub mod claims;
 pub mod config;
 pub mod connector;
 pub mod discord;
+pub mod dismiss;
 pub mod draft;
 pub mod egress;
 mod event;
@@ -501,6 +502,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         if let Some(task) = notice::press(&inner, &ev)
             .or_else(|| approval::press(&inner, &ev))
             .or_else(|| gate::press(&inner, &ev))
+            .or_else(|| dismiss::press(&inner, &ev))
         {
             return task;
         }

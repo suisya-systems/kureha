@@ -3,7 +3,8 @@
 //!
 //! A draft is shown to the person by DM ([`offer`]): the subject, the recipients and the body in
 //! one fenced block (where Discord draws no link, mention or other markup), with a button
-//! "このまま承認" and a button "画面で直して承認". What the DM showed is written first as an
+//! "このまま承認", a button "画面で直して承認" and the button that says the mail needs no reply
+//! (`dismiss.rs`, kureha#229). What the DM showed is written first as an
 //! `approval_shown` row (kind `offered`) and an `approval_offered` event naming that row by id;
 //! the approve button names the draft and that event, and its press approves only when the
 //! draft's body, recipients and source version are still, byte for byte, the ones the row
@@ -20,7 +21,8 @@
 //! against (an `approval_shown` row of kind `bound`, which an `approval_bound` event names), and
 //! the recipients and source version are still the
 //! draft's and the newest version of the source row; [`void_stale`] writes `revoked_at` on the
-//! ones that no longer hold, at start and inside every approval act. Nothing is sent here.
+//! ones that no longer hold, at start and inside every approval act, and [`revoke_matter`] on those
+//! of a mail the person dismissed. Nothing is sent here.
 //!
 //! The event log is append-only and keeps no draft content: the two approval events hold only
 //! `{"shown": <row id>}`. The `approval_shown` rows are written and deleted here and nowhere else.
@@ -98,6 +100,7 @@ const NO_RECORD: &str = "記録を読めませんでした。";
 
 /// A draft as the record holds it now, with what decides whether it may be approved.
 struct Current {
+    matter_id: i64,
     body: String,
     recipients: String,
     source_version: Option<String>,
@@ -127,7 +130,7 @@ fn current(conn: &Connection, draft_id: i64) -> Result<Option<Current>, Error> {
                      WHERE s2.account = s.account AND s2.source = s.source
                        AND s2.source_ref = s.source_ref
                      ORDER BY s2.id DESC LIMIT 1),
-                    json_extract(s.detail, '$.subject')
+                    json_extract(s.detail, '$.subject'), m.id
              FROM draft d
              JOIN matter m ON m.id = d.matter_id AND m.account = d.account
              LEFT JOIN source_observation s
@@ -142,6 +145,7 @@ fn current(conn: &Connection, draft_id: i64) -> Result<Option<Current>, Error> {
                     open_and_newest: r.get::<_, Option<bool>>(3)?.unwrap_or(false),
                     newest_version: r.get(4)?,
                     subject: r.get::<_, Option<String>>(5).ok().flatten(),
+                    matter_id: r.get(6)?,
                 })
             },
         )
@@ -214,6 +218,31 @@ pub fn void_stale(conn: &Connection, now: Timestamp) -> Result<usize, Error> {
         }
     }
     Ok(n)
+}
+
+/// Writes `revoked_at` on every approval of the drafts of matter `matter` that has none; returns
+/// their ids. Called by the person's dismissal of the matter alone (kureha#229), inside its
+/// transaction.
+pub(super) fn revoke_matter(
+    tx: &Transaction,
+    matter: i64,
+    now: Timestamp,
+) -> Result<Vec<i64>, Error> {
+    let ids: Vec<i64> = tx
+        .prepare(
+            "SELECT a.id FROM approval a
+             JOIN draft d ON d.id = a.draft_id AND d.account = a.account
+             WHERE a.account = ?1 AND d.matter_id = ?2 AND a.revoked_at IS NULL ORDER BY a.id",
+        )?
+        .query_map(params![ACCOUNT, matter], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for id in &ids {
+        tx.execute(
+            "UPDATE approval SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+            params![id, now.to_string()],
+        )?;
+    }
+    Ok(ids)
 }
 
 /// Who approved.
@@ -506,6 +535,7 @@ pub async fn offer<D: Discord, M: Model>(bot: &Bot<D, M>, draft_id: i64) -> Resu
             custom_id: PAGE_ID.to_string(),
             label: PAGE_LABEL.to_string(),
         });
+        buttons.push(super::dismiss::button(cur.matter_id));
         tx.commit()?;
         Ok(Some(Outgoing { text, buttons }))
     })?;
