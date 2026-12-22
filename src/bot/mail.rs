@@ -370,6 +370,11 @@ fn message_files(dir: &Path) -> Result<Vec<PathBuf>, Error> {
     Ok(out)
 }
 
+/// Whether `dir` can be read as a mail folder: its directories are listed, no message is opened.
+pub fn readable(dir: &Path) -> Result<(), Error> {
+    message_files(dir).map(|_| ())
+}
+
 /// Reads one folder into the record and notes "last read at" as `now`. A failed read writes
 /// nothing, and does not move "last read at".
 pub fn read(conn: &Connection, account: i64, dir: &Path, now: Timestamp) -> Result<Report, Error> {

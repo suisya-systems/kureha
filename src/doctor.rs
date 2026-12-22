@@ -2,11 +2,14 @@
 //!
 //! It never prints the token, never calls Discord and never runs the model (the model check is
 //! only "the first word is an executable"). The database check opens (and so creates) the
-//! database, as `kureha bot` would at start. On macOS one more line, `service`, checks what the
-//! LaunchAgent would have (kureha#222), which is not what the shell has.
+//! database, as `kureha bot` would at start. The last three lines are what the bot starts without
+//! and then calls no model or reads no mail (kureha#235); of a mail folder only the directories
+//! are listed. On macOS one more line, `service`, checks what the LaunchAgent would have
+//! (kureha#222), which is not what the shell has.
 
 use crate::model_tools::{self, Verdict};
 use crate::{Error, bot, launchd, screen, store};
+use bot::{awaited, mail, money};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -59,6 +62,8 @@ fn fail(what: &'static str, found: impl Into<String>, todo: impl Into<String>) -
 /// Runs every check, in a fixed order, whatever fails before.
 pub fn run() -> Vec<Check> {
     let mut checks = vec![person(), model(), token(), makiba(), database()];
+    let shell = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    checks.extend(week(&shell, Path::new("")));
     if cfg!(target_os = "macos") {
         checks.push(installed_service());
     }
@@ -119,7 +124,7 @@ pub fn service(home: Option<OsString>, env_file: &Path) -> Check {
         .filter(|argv| !argv.is_empty());
     // The bot's own refusal of a model command not read as tools-off (kureha#161). One read as
     // "cannot tell" is a warning, as on the `KUREHA_MODEL` line.
-    let mut unsure = None;
+    let mut warnings = Vec::new();
     match argv {
         None => lacks.push("KUREHA_MODEL（文字列の JSON 配列）".to_string()),
         Some(argv) => {
@@ -145,7 +150,7 @@ pub fn service(home: Option<OsString>, env_file: &Path) -> Check {
                 ) {
                     lacks.push(line);
                 } else {
-                    unsure = Some(line);
+                    warnings.push(line);
                 }
             }
         }
@@ -171,11 +176,18 @@ pub fn service(home: Option<OsString>, env_file: &Path) -> Check {
             None => "Discord のトークンファイル".to_string(),
         });
     }
+    for check in week(&get, root) {
+        match check.todo {
+            Some(todo) => lacks.push(format!("{}（{todo}）", check.found)),
+            None if check.warn => warnings.push(check.found),
+            None => {}
+        }
+    }
     if lacks.is_empty() {
-        if let Some(line) = unsure {
+        if !warnings.is_empty() {
             return Check {
                 what: WHAT,
-                found: line,
+                found: warnings.join("、"),
                 todo: None,
                 warn: true,
             };
@@ -188,7 +200,7 @@ pub fn service(home: Option<OsString>, env_file: &Path) -> Check {
             ),
         )
     } else {
-        lacks.extend(unsure);
+        lacks.extend(warnings);
         fail(
             WHAT,
             format!("サービスに足りないもの：{}", lacks.join("、")),
@@ -375,6 +387,109 @@ fn database() -> Check {
             "make its folder writable, or set KUREHA_DB to a writable path",
         ),
     }
+}
+
+/// The settings without which the bot starts and then calls no model or reads no mail, as `get`
+/// gives them; a relative mail folder is read from `root` (kureha#235).
+fn week(get: &dyn Fn(&str) -> Option<OsString>, root: &Path) -> [Check; 3] {
+    [
+        money_settings(get),
+        model_env(get),
+        mail_settings(get, root),
+    ]
+}
+
+fn money_settings(get: &dyn Fn(&str) -> Option<OsString>) -> Check {
+    const WHAT: &str = "money settings";
+    let lacks = money::lacks(get);
+    if lacks.is_empty() {
+        return pass(
+            WHAT,
+            "the caps, the model's name and its price are set".to_string(),
+        );
+    }
+    let what: Vec<&str> = lacks.iter().map(|l| l.what.as_str()).collect();
+    let write: Vec<&str> = lacks.iter().map(|l| l.write.as_str()).collect();
+    fail(
+        WHAT,
+        format!(
+            "このままではモデルは一度も呼ばれません：{}",
+            what.join("、")
+        ),
+        format!("次のように書いてください：{}", write.join("、")),
+    )
+}
+
+fn model_env(get: &dyn Fn(&str) -> Option<OsString>) -> Check {
+    const WHAT: &str = "KUREHA_MODEL_ENV";
+    let raw = get(WHAT).unwrap_or_default();
+    // The bot's own refusal repeats the word it could not read, which may be a value pasted in
+    // place of a name: not repeated here.
+    let Ok(names) = bot::config::parse_model_env(&raw.to_string_lossy()) else {
+        return fail(
+            WHAT,
+            "KUREHA_MODEL_ENV に、渡せる環境変数の名前として読めないものがあるので、kureha bot は起動しません",
+            "値ではなく名前だけを、カンマで区切って書いてください（HOME など kureha が決める変数は書けません）",
+        );
+    };
+    let unset: Vec<&str> = names
+        .iter()
+        .filter(|name| get(name).is_none())
+        .map(String::as_str)
+        .collect();
+    if unset.is_empty() {
+        return pass(WHAT, "every variable it names is set");
+    }
+    let unset = unset.join("、");
+    fail(
+        WHAT,
+        format!("KUREHA_MODEL_ENV が名指しする {unset} が設定されていません"),
+        format!("{unset} を設定するか、KUREHA_MODEL_ENV から外してください"),
+    )
+}
+
+fn mail_settings(get: &dyn Fn(&str) -> Option<OsString>, root: &Path) -> Check {
+    const WHAT: &str = "mail";
+    let Some(setting) = get(mail::SETTING) else {
+        return Check {
+            what: WHAT,
+            found: format!(
+                "メールは読みません。読むには {} に Maildir のフォルダを、{} にご自分のアドレスを書いてください",
+                mail::SETTING,
+                awaited::SELF_SETTING
+            ),
+            todo: None,
+            warn: true,
+        };
+    };
+    let mut wrong = Vec::new();
+    let mut todo = Vec::new();
+    for folder in mail::folders(Path::new(&setting)) {
+        if let Err(e) = mail::readable(&root.join(folder)) {
+            wrong.push(e.to_string());
+        }
+    }
+    if !wrong.is_empty() {
+        todo.push(format!(
+            "{} には、cur か new がある読めるフォルダを書いてください",
+            mail::SETTING
+        ));
+    }
+    let own = get(awaited::SELF_SETTING).unwrap_or_default();
+    if awaited::addresses(&own.to_string_lossy()).is_empty() {
+        wrong.push(format!(
+            "{} がないので、返信が必要かは判断されず、返事待ちも出ません",
+            awaited::SELF_SETTING
+        ));
+        todo.push(format!(
+            "{} にご自分のアドレスを（いくつもあればカンマで区切って）書いてください",
+            awaited::SELF_SETTING
+        ));
+    }
+    if wrong.is_empty() {
+        return pass(WHAT, "the mail folders are readable, your address is set");
+    }
+    fail(WHAT, wrong.join("、"), todo.join("、"))
 }
 
 /// The file `word` names as a program: a path with a slash as it is, a bare name on `path`.

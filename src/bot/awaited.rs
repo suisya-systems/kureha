@@ -81,9 +81,12 @@ impl Settings {
 
 /// The person's own addresses from [`SELF_SETTING`], in lower case; none when it is not set.
 pub fn self_addrs() -> Vec<String> {
-    std::env::var(SELF_SETTING)
-        .unwrap_or_default()
-        .split(',')
+    addresses(&std::env::var(SELF_SETTING).unwrap_or_default())
+}
+
+/// The addresses a value of [`SELF_SETTING`] names.
+pub fn addresses(raw: &str) -> Vec<String> {
+    raw.split(',')
         .map(|a| a.trim().to_lowercase())
         .filter(|a| !a.is_empty())
         .collect()

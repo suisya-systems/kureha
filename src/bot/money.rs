@@ -27,6 +27,7 @@ use crate::{Error, store};
 use jiff::{Timestamp, tz::TimeZone};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -457,12 +458,101 @@ pub fn format_micros(micros: i64) -> String {
     format!("{trimmed:0<width$}", width = at + 2)
 }
 
+/// A money setting as it is read: trimmed, and not set when nothing is left.
+fn trimmed(value: Option<OsString>) -> Option<String> {
+    value
+        .map(|v| v.to_string_lossy().trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// `KUREHA_MODEL_PRICES` read; `None` when it does not read.
+fn parse_prices(raw: &str) -> Option<BTreeMap<String, Price>> {
+    let map: BTreeMap<String, BTreeMap<String, String>> = serde_json::from_str(raw).ok()?;
+    map.into_iter()
+        .map(|(name, fields)| {
+            let currency = fields.get("currency").filter(|c| !c.is_empty())?.clone();
+            let per_call_micros = fields.get("per_call").and_then(|p| parse_micros(p))?;
+            let price = Price {
+                currency,
+                per_call_micros,
+            };
+            Some((name, price))
+        })
+        .collect()
+}
+
+/// A money setting for want of which the model is never called (kureha#235).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lack {
+    /// What is wrong, in the person's language (Japanese).
+    pub what: String,
+    /// What to write.
+    pub write: String,
+}
+
+/// Every money setting of those `get` gives that is missing or does not read, and a model with no
+/// price in the caps' currency (what [`Priced`] refuses a call for, and what stops `kureha bot`).
+pub fn lacks(get: impl Fn(&str) -> Option<OsString>) -> Vec<Lack> {
+    let var = |name: &str| trimmed(get(name));
+    let mut out = Vec::new();
+    let mut lack = |what: String, write: String| out.push(Lack { what, write });
+    let currency = var("KUREHA_MONEY_CURRENCY");
+    if currency.is_none() {
+        lack(
+            "KUREHA_MONEY_CURRENCY が未設定".into(),
+            "KUREHA_MONEY_CURRENCY=USD（上限の通貨）".into(),
+        );
+    }
+    for (name, example) in [
+        ("KUREHA_MONEY_CAP_DAY", "1.00"),
+        ("KUREHA_MONEY_CAP_MONTH", "20.00"),
+    ] {
+        let wrong = match var(name) {
+            None => "未設定",
+            Some(v) if parse_micros(&v).is_none() => "金額として読めません",
+            Some(_) => continue,
+        };
+        lack(
+            format!("{name} が{wrong}"),
+            format!("{name}={example}（小数は6桁まで）"),
+        );
+    }
+    let model = var("KUREHA_MODEL_NAME");
+    if model.is_none() {
+        lack(
+            "KUREHA_MODEL_NAME が未設定".into(),
+            "KUREHA_MODEL_NAME=<モデル名>".into(),
+        );
+    }
+    let name = model.as_deref().unwrap_or("<モデル名>");
+    let price = format!(
+        "KUREHA_MODEL_PRICES={{\"{name}\":{{\"currency\":\"{}\",\"per_call\":\"0.02\"}}}}（1回の呼び出しの値段）",
+        currency.as_deref().unwrap_or("USD")
+    );
+    match var("KUREHA_MODEL_PRICES").map(|raw| parse_prices(&raw)) {
+        None => lack("KUREHA_MODEL_PRICES が未設定".into(), price),
+        Some(None) => lack("KUREHA_MODEL_PRICES が読めません".into(), price),
+        Some(Some(prices)) => {
+            if let Some(model) = &model {
+                match (prices.get(model), &currency) {
+                    (None, _) => lack(
+                        format!("KUREHA_MODEL_PRICES にモデル {model} の値段がありません"),
+                        price,
+                    ),
+                    (Some(p), Some(c)) if p.currency != *c => lack(
+                        format!("モデル {model} の値段は {}、上限は {c} です", p.currency),
+                        price,
+                    ),
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
 fn settings_from_env() -> Result<Settings, Error> {
-    let var = |name: &str| {
-        std::env::var_os(name)
-            .map(|v| v.to_string_lossy().trim().to_string())
-            .filter(|v| !v.is_empty())
-    };
+    let var = |name: &str| trimmed(std::env::var_os(name));
     let amount = |name: &str| -> Result<Option<i64>, Error> {
         var(name)
             .map(|v| {
@@ -474,35 +564,16 @@ fn settings_from_env() -> Result<Settings, Error> {
             })
             .transpose()
     };
-    let mut prices = BTreeMap::new();
-    if let Some(raw) = var("KUREHA_MODEL_PRICES") {
-        let bad = || {
+    let prices = match var("KUREHA_MODEL_PRICES") {
+        None => BTreeMap::new(),
+        Some(raw) => parse_prices(&raw).ok_or_else(|| {
             Error::Config(
                 "KUREHA_MODEL_PRICES is not a JSON object of model name to \
                  {\"currency\": \"USD\", \"per_call\": \"0.02\"}"
                     .into(),
             )
-        };
-        let map: BTreeMap<String, BTreeMap<String, String>> =
-            serde_json::from_str(&raw).map_err(|_| bad())?;
-        for (name, fields) in map {
-            let currency = fields
-                .get("currency")
-                .filter(|c| !c.is_empty())
-                .ok_or_else(bad)?;
-            let per_call = fields
-                .get("per_call")
-                .and_then(|p| parse_micros(p))
-                .ok_or_else(bad)?;
-            prices.insert(
-                name,
-                Price {
-                    currency: currency.clone(),
-                    per_call_micros: per_call,
-                },
-            );
-        }
-    }
+        })?,
+    };
     Ok(Settings {
         model: var("KUREHA_MODEL_NAME"),
         prices,
