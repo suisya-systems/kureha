@@ -96,6 +96,15 @@ whether the model command runs with its web fetch, web search and shell tools of
 `claude -p`: `--tools ""` or `--disallowedTools Bash WebFetch WebSearch`, with
 `--strict-mcp-config`); where it cannot tell, the line starts with `WARN` and says so.
 
+It also names, in Japanese, the settings without which the bot starts and then does nothing:
+
+- `money settings`: `KUREHA_MONEY_CURRENCY`, `KUREHA_MONEY_CAP_DAY`, `KUREHA_MONEY_CAP_MONTH`,
+  `KUREHA_MODEL_NAME` and `KUREHA_MODEL_PRICES` (with a price for that model in the caps'
+  currency). Without any one of them no model is ever called.
+- `KUREHA_MODEL_ENV`: a variable it names that is not set.
+- `mail`: `WARN` with no `KUREHA_MAIL_DIR`; `FAIL` when a folder of it cannot be read, or
+  `KUREHA_MAIL_SELF` holds no address. No mail is opened.
+
 `kureha bot` refuses to start (a Japanese line names what is missing) unless `KUREHA_MODEL` is read
 that way as tools-off, whether it says "tools on" or "cannot tell". For `claude -p` the read was
 written for Claude Code 2.1.353 (the version the person reported; the flags `--model` and

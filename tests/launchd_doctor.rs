@@ -35,9 +35,18 @@ fn a_model_command_the_bot_would_refuse_is_not_ok() {
     let d = tmp("tools");
     setup(&d);
     let env = d.join("env");
+    // What the model calls and the mail need besides (kureha#235).
+    std::fs::create_dir_all(d.join("mail/cur")).unwrap();
+    let week = format!(
+        "KUREHA_MONEY_CURRENCY=USD\nKUREHA_MONEY_CAP_DAY=1.00\nKUREHA_MONEY_CAP_MONTH=20.00\n\
+         KUREHA_MODEL_NAME=m1\n\
+         KUREHA_MODEL_PRICES='{{\"m1\":{{\"currency\":\"USD\",\"per_call\":\"0.02\"}}}}'\n\
+         KUREHA_MAIL_DIR={}\nKUREHA_MAIL_SELF=me@example.com\n",
+        d.join("mail").display()
+    );
     let line = |model: &str, more: &str| {
         let text = format!(
-            "KUREHA_PERSON_ID=1\nPATH={}\nKUREHA_MODEL={model}\n{more}",
+            "KUREHA_PERSON_ID=1\nPATH={}\nKUREHA_MODEL={model}\n{week}{more}",
             d.join("bin").display()
         );
         std::fs::write(&env, text).unwrap();

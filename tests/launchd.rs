@@ -181,8 +181,12 @@ fn doctor_says_what_the_service_would_be_missing() {
     std::fs::write(&token, "secret-token\n").unwrap();
     std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
     let check = || doctor::service(Some(home.clone().into()), &env);
+    // With the money settings, without which no model is ever called (kureha#235).
     let settings = format!(
-        "KUREHA_PERSON_ID=1\nKUREHA_MODEL=[\"model-of-kureha-222\"]\nPATH={}\n",
+        "KUREHA_PERSON_ID=1\nKUREHA_MODEL=[\"model-of-kureha-222\"]\nPATH={}\n\
+         KUREHA_MONEY_CURRENCY=USD\nKUREHA_MONEY_CAP_DAY=1.00\n\
+         KUREHA_MONEY_CAP_MONTH=20.00\nKUREHA_MODEL_NAME=m1\n\
+         KUREHA_MODEL_PRICES='{{\"m1\":{{\"currency\":\"USD\",\"per_call\":\"0.02\"}}}}'\n",
         bin.display()
     );
 
