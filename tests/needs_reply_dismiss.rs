@@ -317,11 +317,12 @@ async fn a_dismissed_mail_leaves_the_list_and_its_draft_is_not_offered_again() {
     assert_eq!(approvals, 0);
     page.abort();
 
-    // The next start offers the other draft only: drafts are offered oldest first, so the
-    // dismissed one would have come before it.
+    // The next start offers only a draft no DM of which Discord accepted: drafts are offered
+    // oldest first, so the dismissed one and the already accepted one would have come before it.
+    drafted(&path, "t3", "Lunch", "Yes, lunch.");
     let (bot, discord) = make_bot(&path);
     let page = tokio::spawn(approval::run(bot.clone(), path.clone()));
-    discord.dm("Yes, let us meet.").await;
+    discord.dm("Yes, lunch.").await;
     let sent = discord.sent();
     assert_eq!(sent.len(), 1, "{sent:?}");
     page.abort();
