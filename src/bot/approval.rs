@@ -1165,6 +1165,7 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
         Some(request) => respond(db, tokens, loopback, &request, Timestamp::now()),
         None => text(413, BAD_REQUEST),
     };
+    super::weekly::page_answered(db, response.status, Timestamp::now());
     let _ = stream.write_all(&to_bytes(&response)).await;
     let _ = stream.shutdown().await;
 }

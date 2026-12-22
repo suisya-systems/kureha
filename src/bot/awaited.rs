@@ -70,18 +70,22 @@ impl Settings {
             },
             _ => DEFAULT_DAYS,
         };
-        let self_addrs = std::env::var(SELF_SETTING)
-            .unwrap_or_default()
-            .split(',')
-            .map(|a| a.trim().to_lowercase())
-            .filter(|a| !a.is_empty())
-            .collect();
         Ok(Settings {
             mail_dir: mail::setting(),
-            self_addrs,
+            self_addrs: self_addrs(),
             days,
         })
     }
+}
+
+/// The person's own addresses from [`SELF_SETTING`], in lower case; none when it is not set.
+pub fn self_addrs() -> Vec<String> {
+    std::env::var(SELF_SETTING)
+        .unwrap_or_default()
+        .split(',')
+        .map(|a| a.trim().to_lowercase())
+        .filter(|a| !a.is_empty())
+        .collect()
 }
 
 /// One thread the person awaits a reply to.

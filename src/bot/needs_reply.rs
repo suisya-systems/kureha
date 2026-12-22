@@ -296,6 +296,90 @@ pub fn close_answered(
     Ok(closed)
 }
 
+/// The threads the person answered themself before kureha had named them (kureha#234).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Missed {
+    /// How many.
+    Threads(usize),
+    /// Not known: no address of the person's own is set.
+    NoAddress,
+    /// Not known: the record holds no mail of the person's own, so no answer of theirs can be seen.
+    NoOwnMail,
+}
+
+/// How many threads of `account` the person answered between `from` and `until` with no
+/// `needs_reply` matter named before the answer was written. Every message takes part by the one
+/// rule above. An answer is the person's first message after messages of someone else, and what
+/// counts for it are the matters that name one of those: one of an earlier exchange in the thread
+/// does not. A matter counts whatever became of it (dismissed too). An answer from before kureha
+/// first read mail is not counted.
+pub fn missed(
+    conn: &Connection,
+    account: i64,
+    self_addrs: &[String],
+    from: Timestamp,
+    until: Timestamp,
+) -> Result<Missed, Error> {
+    if self_addrs.is_empty() {
+        return Ok(Missed::NoAddress);
+    }
+    let threads = threads(conn, account, self_addrs)?;
+    if !threads.values().flatten().any(|m| m.mine) {
+        return Ok(Missed::NoOwnMail);
+    }
+    let first_read = conn
+        .prepare("SELECT observed_at FROM source_observation WHERE account = ?1 AND source = ?2")?
+        .query_map(params![account, mail::SOURCE], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .filter_map(|t| t.parse::<Timestamp>().ok())
+        .min();
+    // When each message was first named, by the id of its latest version.
+    let mut named: HashMap<i64, Timestamp> = HashMap::new();
+    let rows: Vec<(i64, String)> = conn
+        .prepare(
+            "SELECT (SELECT max(o.id) FROM source_observation o
+                     WHERE o.account = s.account AND o.source = s.source
+                       AND o.source_ref = s.source_ref), m.created_at
+             FROM matter m JOIN source_observation s ON s.id = m.source_observation_id
+             WHERE m.account = ?1 AND m.kind = ?2",
+        )?
+        .query_map(params![account, KIND], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (row, at) in rows {
+        if let Ok(at) = at.parse::<Timestamp>() {
+            named
+                .entry(row)
+                .and_modify(|t| *t = at.min(*t))
+                .or_insert(at);
+        }
+    }
+    let counts = |answer: &Message, asked: &[&Message]| {
+        answer.date >= from
+            && answer.date <= until
+            && first_read.is_some_and(|t| answer.date >= t)
+            && !asked
+                .iter()
+                .any(|m| named.get(&m.id).is_some_and(|t| *t <= answer.date))
+    };
+    let mut n = 0;
+    for list in threads.values() {
+        // The messages of others since the person's last one.
+        let mut asked: Vec<&Message> = Vec::new();
+        let mut missed = false;
+        for m in list {
+            if !m.mine {
+                asked.push(m);
+            } else if !asked.is_empty() {
+                missed |= counts(m, &asked);
+                asked.clear();
+            }
+        }
+        n += usize::from(missed);
+    }
+    Ok(Missed::Threads(n))
+}
+
 /// A thread to ask about: its key and its newest row.
 #[derive(Debug, Clone)]
 struct Candidate {

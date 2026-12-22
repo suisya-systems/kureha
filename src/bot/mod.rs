@@ -72,6 +72,7 @@ mod stalled;
 mod stop;
 pub mod text;
 pub mod track;
+pub mod weekly;
 pub mod why;
 mod workroot;
 
@@ -499,6 +500,14 @@ impl<D: Discord, M: Model> Bot<D, M> {
             return tokio::spawn(async {});
         }
         let inner = self.inner.clone();
+        // Whatever becomes of it (a closed gate, an old button): the person used kureha.
+        if let Some(events) = &inner.events {
+            let what = match &ev {
+                Incoming::Message { .. } => "message",
+                Incoming::Button { .. } => "button",
+            };
+            weekly::acted(events.clone(), what, inner.now());
+        }
         if let Some(task) = notice::press(&inner, &ev)
             .or_else(|| approval::press(&inner, &ev))
             .or_else(|| gate::press(&inner, &ev))

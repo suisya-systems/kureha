@@ -31,8 +31,8 @@ const SHOW_ONLY: &str = "show_only";
 /// rewrite of the differing middle.
 const CELLS_MAX: usize = 25_000_000;
 
-// The week's texts.
-const HEAD: &str = "track record (per kind: approved, edited, edit amount in characters)";
+// The week's texts, in the person's conversation language (Japanese).
+const HEAD: &str = "今週の承認（種類ごと。前の週にお見せした下書きの承認も含みます）";
 
 /// The number of single-character insertions, deletions and replacements that turn `from` into
 /// `to`. The common start and end are set aside first; where what is left is too large to
@@ -187,8 +187,11 @@ pub fn render(kinds: &[KindWeek]) -> String {
     let mut out = format!("{HEAD}\n");
     for k in kinds {
         out.push_str(&format!(
-            "track\t{}\tapproved={}\tedited={}\tedit_amount={}\n",
-            k.kind, k.approved, k.edited, k.edit_amount
+            "　{}\t承認{}件\tうち直して承認{}件\t直した文字数{}\n",
+            super::methods::label(&k.kind),
+            k.approved,
+            k.edited,
+            k.edit_amount
         ));
     }
     out

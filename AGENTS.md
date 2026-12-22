@@ -42,12 +42,28 @@
 
 ## The week's numbers
 
-- `kureha week [--json] [--until <time>]` prints the seven days up to now from the `event` table
-  alone (`src/week.rs`); it calls no model. Asked time is the `asked_at=` of an
+- `kureha week [--json] [--until <time>]` prints the seven days up to now, in the person's
+  language; it calls no model. The rest of this item is makiba's part, from the `event` table
+  alone (`src/week.rs`). Asked time is the `asked_at=` of an
   `observation_recorded` event; told is the first `notice_sent` of the notice queued at the same
   time; gone is the first `gone` after the entry's latest observation. The time the source was
   unreadable is from `source_unreadable` to the next `source_readable`, which the bot writes only
   when the state changes.
+- The rest is `src/bot/track.rs` (approvals per kind) and `src/bot/weekly.rs` (kureha#234), counts
+  only, nothing of a mail:
+  - Drafts whose DM Discord first accepted in the week (`approval_offer_sent`), each in one of:
+    approved as it was, approved after an edit, dismissed, left. A forgotten draft is in none.
+  - Missed (`needs_reply::missed`): threads the person answered in the week with no `needs_reply`
+    matter, made by the time of the answer, for a mail of others since their previous mail in it.
+    Not known (JSON `null`) with no `KUREHA_MAIL_SELF`, or no mail of the person's in the record.
+  - Unused days: of the seven calendar days (`KUREHA_TIME_ZONE`) up to the week's end, those with
+    no `person_act` event. `weekly.rs` alone writes it, with no detail: ref `message` or `button`
+    for each event of the person's own DM (`Bot::handle`), `page` for each page answered. A new page
+    calls `weekly::page_answered` too. A day before the acts were recorded (`person_act_recorded`,
+    written once at a start) is not counted; that day itself and a day still running count only
+    once something was done.
+  - `KUREHA_MAIL_SELF` and `KUREHA_TIME_ZONE`, where the shell does not set them, are read from
+    the settings file of the service.
 
 ## The "why now" under a DM entry
 

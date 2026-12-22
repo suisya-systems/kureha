@@ -6,7 +6,8 @@
 //! address, or with a method other than GET is refused, and the refusal shows nothing of the
 //! record. The peer and the method are checked before the token, so a refused request never
 //! spends one, and neither does a failed read of the record: the token is spent only by the
-//! request that gets the page. The record is opened read-only, so the page cannot change it.
+//! request that gets the page. The record is opened read-only, so the page cannot change it; that
+//! the page was opened is written by `weekly.rs` alone, through a handle of its own.
 //!
 //! The link opens once, but the open sets a session cookie that lets the same browser reload for
 //! [`SESSION_SECS`] (kureha#133). The person asks for a fresh link with a page word in the DM
@@ -388,6 +389,7 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let request = String::from_utf8_lossy(&buf);
     let (response, session) = respond_session(db, tokens, peer, &request, Timestamp::now(), zone);
+    super::weekly::page_answered(db, response.status, Timestamp::now());
     let _ = stream
         .write_all(&response.to_bytes(session.as_deref()))
         .await;

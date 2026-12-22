@@ -1,5 +1,7 @@
 //! `kureha week`: the week's numbers, worked out from the `event` table alone. No model is
-//! called and no other table is read.
+//! called and no other table is read here; the command adds the approvals per kind
+//! (`bot/track.rs`) and what became of the drafts, the missed mail and the unused days
+//! (`bot/weekly.rs`), which read other tables too.
 //!
 //! Reading of the log:
 //! - An entry is *asked* at the `asked_at=` its `observation_recorded` event carries (the event's
@@ -9,6 +11,7 @@
 //! - The window is the seven days up to `until`; its cohort is the observations recorded in it.
 
 use crate::store::{self, Event, kind};
+use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -157,18 +160,29 @@ pub fn compute(events: &[Event], until: Timestamp) -> Week {
     }
 }
 
+/// A length of time as the person reads it; a dash where there is none.
 fn dur(s: Option<i64>) -> String {
-    s.map_or_else(|| "-".to_string(), |s| format!("{s}s"))
+    let Some(s) = s else {
+        return "—".to_string();
+    };
+    match (s / 3600, s % 3600 / 60, s % 60) {
+        (0, 0, s) => format!("{s}秒"),
+        (0, m, s) => format!("{m}分{s}秒"),
+        (h, m, _) => format!("{h}時間{m}分"),
+    }
 }
 
-/// The numbers as lines, `name<TAB>value`.
-pub fn render(w: &Week) -> String {
+/// The numbers as lines, `name<TAB>value`, in the person's conversation language (Japanese) and
+/// their time zone.
+pub fn render(w: &Week, zone: &TimeZone) -> String {
+    let at = |t: Timestamp| zone.to_datetime(t).strftime("%Y-%m-%d %H:%M").to_string();
     format!(
-        "window\t{} .. {}\ntold\t{}\nasked_to_told_median\t{}\nasked_to_told_worst\t{}\n\
-         told_to_gone_median\t{}\ngone_before_told\t{}\nstops\t{}\nrestarts\t{}\n\
-         source_unreadable\t{}s\n",
-        w.from,
-        w.until,
+        "期間\t{} から {} まで\nお知らせした makiba の保留\t{}件\n\
+         依頼からお知らせまで（中央値）\t{}\n依頼からお知らせまで（最長）\t{}\n\
+         お知らせから片付くまで（中央値）\t{}\nお知らせの前に片付いた保留\t{}件\n\
+         停止した回数\t{}回\n再起動した回数\t{}回\nmakiba を読めなかった時間\t{}\n",
+        at(w.from),
+        at(w.until),
         w.told,
         dur(w.asked_to_told_median_s),
         dur(w.asked_to_told_worst_s),
@@ -176,7 +190,7 @@ pub fn render(w: &Week) -> String {
         w.gone_before_told,
         w.stops,
         w.restarts,
-        w.unreadable_s
+        dur(Some(w.unreadable_s))
     )
 }
 

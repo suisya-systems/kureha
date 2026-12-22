@@ -604,6 +604,7 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
     // Only the request as framed: bytes beyond its announced body are not read.
     let request = String::from_utf8_lossy(&buf[..total]);
     let response = respond(db, tokens, loopback, &request, Timestamp::now(), zone);
+    super::weekly::page_answered(db, response.status, Timestamp::now());
     let _ = stream.write_all(&to_bytes(&response)).await;
     let _ = stream.shutdown().await;
 }
