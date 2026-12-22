@@ -107,7 +107,7 @@
 - Handed to the model per thread: the newest 5 messages with a kept body, each only as `n`,
   `from_person`, `date` and its decoded text (at most 4000 characters of it; see "What of a mail
   reaches a model" below). Each handed row gets a `handover` row (`provider` `model-command`, `model` `KUREHA_MODEL_NAME`) in the same
-  transaction that reads it, before the call. The call goes through `Inner::ask_model`, so through
+  transaction that reads it, before the call. The call goes through `Inner::ask_about_mail`, so through
   the gate, the day's call cap and `money::Priced`.
 - The answer is read as `{"needs_reply": bool}` and nothing else; another answer is refused whole
   (`outcome=unreadable`, not asked again). A failed call writes `needs_reply_failed` and ends the
@@ -119,6 +119,16 @@
   `needs_reply_judged` with `outcome=undecodable handed=` and is not picked again. Such rows are
   counted from the `event` table: `kind = 'needs_reply_judged'` and `detail` containing
   `outcome=undecodable` (ref `mail-row@<id>`).
+- Mail's share of the day's calls (kureha#228, `src/bot/cap.rs`): the `needs_reply` and `draft`
+  calls together take at most `KUREHA_MAIL_DAILY_CAP` of the day's `KUREHA_DAILY_CAP` calls
+  (default 120, or three fifths of the day's cap when that is less); the rest stays for
+  everything else. Each such call is a `model_start` row with `mail` = 1, written before the call,
+  so the count survives a restart. When the share or the day's cap is used up, neither pass hands
+  a row over, asks or writes a `needs_reply_failed` or `draft_failed` event; the mail waits for the
+  next day (the machine's local day, as the day's cap). The needs-reply pass still sets aside the
+  mail that cannot be decoded. A call about mail is taken (`Inner::take_mail_call`) before the
+  mail is handed over, given back when it does not start, and run by `Inner::ask_about_mail`; a
+  new kind of call about mail does the same.
 
 ## What of a mail reaches a model
 
@@ -149,6 +159,9 @@
   drops out when the person answers, a newer message comes, or the mail is forgotten. The section
   is absent at zero, and shows nothing of the body. The pending entries are cut so that the
   smallest form of every mail section (heading, first line, "more" line) always fits in the DM.
+- While no call is left for mail today, one line between those two sections says how many threads
+  wait unjudged for that reason (`Text::MailUnjudged`, `needs_reply::unjudged`, kureha#228); a list
+  with only this line goes out too. With calls left it is absent: the next passes judge them.
 
 ## A draft for each needs-reply matter
 
@@ -157,7 +170,7 @@
   matters with no `draft` row and no `draft_refused` event (ref `matter@<id>`): those never
   tried first (oldest matter first), then those whose last call failed (oldest failure first).
   It makes at most 3 model calls a pass (`draft::PER_PASS`), and a failed call ends the pass.
-- Each run is #100's executor (`draft::write_with`), asked through `Inner::ask_model`, so through
+- Each run is #100's executor (`draft::write_with`), asked through `Inner::ask_about_mail`, so through
   the gate, the day's call cap and `money::Priced`. `handover` names `model-command` and
   `KUREHA_MODEL_NAME`. The message the matter names is read at its latest version, and the draft
   is bound to that version. Another message of the thread is handed only at its latest version,
@@ -166,7 +179,7 @@
 - A stored draft is offered with #104's DM (`approval::offer`). An offer DM that Discord refuses
   is not retried; `approval::run` offers the waiting drafts again at the next start.
 - A refusal (no source, expired, unreadable answer, record error) writes `draft_refused`, and the
-  matter is not tried again. A failed call (also a money or day-cap refusal) writes
+  matter is not tried again. A failed call (also a money refusal) writes
   `draft_failed`, and the matter is tried again in a later pass. The person is told once per
   matter and outcome: a `notice` row (`queued`) and a `draft_told` event
   (`outcome=<o> notice=<id>`), written in one transaction. The DM is `draft::words` and a line

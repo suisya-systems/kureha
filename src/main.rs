@@ -29,6 +29,8 @@
 //! `$HOME/.local/state/kureha/kureha.db`.
 //!
 //! The bot reads `KUREHA_DAILY_CAP` (model calls a day, default 200),
+//! `KUREHA_MAIL_DAILY_CAP` (how many of them judging mail and writing drafts may take together,
+//! default 120, at most three fifths of the day's cap),
 //! `KUREHA_UNREADABLE_MINUTES` (how long makiba may stay unreadable before the person is told,
 //! default 10), `KUREHA_TIME_ZONE` (the IANA zone a put-off to "tomorrow 9:00" is read in;
 //! unset, the system's), `KUREHA_MAIL_DIR` (the Maildir folder the mail connector reads on a timer and at each morning-list time),
@@ -295,6 +297,7 @@ fn run_bot() -> Result<(), Error> {
     let model_env = bot::config::model_env()?;
     let token = bot::config::read_token(&bot::config::token_path()?)?;
     let daily_cap = bot::config::daily_cap()?;
+    let mail_daily_cap = bot::config::mail_daily_cap()?;
     let unreadable_limit = bot::config::unreadable_limit()?;
     let zone = bot::config::time_zone()?;
     let (history_turns, history_chars) = bot::config::history_limits()?;
@@ -336,6 +339,7 @@ fn run_bot() -> Result<(), Error> {
             events,
         );
         bot.set_daily_cap(daily_cap);
+        bot.set_mail_share(mail_daily_cap);
         bot.set_unreadable_limit(unreadable_limit);
         bot.set_time_zone(zone);
         bot.set_history(history_turns, history_chars);
