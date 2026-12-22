@@ -1,6 +1,8 @@
 //! kureha#66: `makiba screen model` runs under a deadline that kills and reaps its process
 //! group; a read that hit the deadline is a failed read, and a late answer is never used.
 
+mod common;
+
 use kureha::Error;
 use kureha::screen::read_command;
 use std::os::unix::fs::PermissionsExt;
@@ -23,13 +25,7 @@ fn stand_in(dir: &Path, body: &str) -> PathBuf {
 
 /// Whether `pid` is gone or only a zombie.
 fn ended(pid: i32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Err(_) => true,
-        Ok(s) => {
-            let after = s.rsplit(')').next().unwrap_or("").trim_start();
-            matches!(after.chars().next(), Some('Z') | Some('X'))
-        }
-    }
+    common::process_ended(pid)
 }
 
 #[test]
@@ -42,15 +38,22 @@ fn a_hung_makiba_is_killed_with_its_group_at_the_deadline_and_the_caller_gets_an
         &format!("sleep 600 &\necho $! > {}\nwait", pidfile.display()),
     );
 
-    let start = Instant::now();
-    let result = read_command(prog.to_str().unwrap(), Duration::from_millis(500));
-    let took = start.elapsed();
+    // The deadline may pass before a new script got as far as naming its descendant (a slow
+    // start): then there is no kill of a descendant to see, and a longer one is tried.
+    for deadline in [500, 2000, 8000] {
+        let start = Instant::now();
+        let result = read_command(prog.to_str().unwrap(), Duration::from_millis(deadline));
+        let took = start.elapsed();
 
-    match result {
-        Err(Error::Command(text)) => assert!(text.contains("deadline"), "{text}"),
-        other => panic!("expected a deadline error, got {other:?}"),
+        match result {
+            Err(Error::Command(text)) => assert!(text.contains("deadline"), "{text}"),
+            other => panic!("expected a deadline error, got {other:?}"),
+        }
+        assert!(took < Duration::from_secs(10), "returned after {took:?}");
+        if std::fs::read_to_string(&pidfile).is_ok_and(|t| t.ends_with('\n')) {
+            break;
+        }
     }
-    assert!(took < Duration::from_secs(10), "returned after {took:?}");
 
     let pid: i32 = std::fs::read_to_string(&pidfile)
         .unwrap()

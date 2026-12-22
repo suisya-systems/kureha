@@ -53,6 +53,17 @@ pub fn probe_with(forced: bool) -> Probe {
     if forced {
         return Probe::Refused(format!("forced by {FORCE_REFUSED}=1"));
     }
+    probe()
+}
+
+/// Only Linux has these namespaces; elsewhere `namespace_gate` does not ask.
+#[cfg(not(target_os = "linux"))]
+fn probe() -> Probe {
+    Probe::Other("this system has no such namespaces".to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn probe() -> Probe {
     // SAFETY: the child makes only async-signal-safe calls (`unshare`, `_exit`) after the fork;
     // the parent waits for that child and nothing else.
     let code = unsafe {
@@ -98,7 +109,15 @@ fn probe_once() -> &'static Probe {
 }
 
 /// `true` when the test goes on. `false` after it wrote its `NOT RUN` line; a panic in CI.
+/// On a system other than Linux it is never run, in CI either: there is nothing to run.
 pub fn namespace_gate(test: &str) -> bool {
+    if !cfg!(target_os = "linux") {
+        let _ = writeln!(
+            std::io::stderr(),
+            "NOT RUN {test}: the network bound of this test is Linux only"
+        );
+        return false;
+    }
     let ci = ci_set(std::env::var_os("CI").as_deref());
     match decide(probe_once(), ci) {
         Gate::Run => true,
@@ -108,5 +127,37 @@ pub fn namespace_gate(test: &str) -> bool {
             false
         }
         Gate::Fail(why) => panic!("{test} cannot be left out in CI: {why}"),
+    }
+}
+
+/// Whether a process is ended: no /proc entry, or a zombie (Z) or dead (X) one.
+#[cfg(target_os = "linux")]
+pub fn process_ended(pid: i32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        Ok(stat) => {
+            let state = stat
+                .rfind(')')
+                .and_then(|i| stat[i + 1..].trim_start().chars().next());
+            matches!(state, Some('Z') | Some('X'))
+        }
+    }
+}
+
+/// Whether a process is ended: `ps` lists none, or a zombie (Z). An answer of `ps` that says
+/// neither is a panic, so that a test never passes by not looking.
+#[cfg(not(target_os = "linux"))]
+pub fn process_ended(pid: i32) -> bool {
+    // `ps` prints one line about one process and ends.
+    #[allow(clippy::disallowed_methods)]
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps starts");
+    let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    match (out.status.code(), state.chars().next()) {
+        (Some(1), None) => true,
+        (Some(0), Some(first)) => first == 'Z',
+        _ => panic!("ps answered {out:?}"),
     }
 }

@@ -325,6 +325,7 @@ fn a_bad_api_host_setting_is_refused_in_japanese() {
 
 /// Puts this thread (and the threads and children it starts) under a seccomp filter that
 /// refuses `unshare` with EPERM, as a host without user namespaces does.
+#[cfg(target_os = "linux")]
 fn refuse_unshare_on_this_thread() {
     #[repr(C)]
     struct Filter {
@@ -385,6 +386,7 @@ fn refuse_unshare_on_this_thread() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_host_that_cannot_hold_the_bound_says_so_in_japanese() {
     refuse_unshare_on_this_thread();
