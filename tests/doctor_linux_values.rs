@@ -27,7 +27,7 @@ fn judged(name: &str, settings: &str) -> (String, String) {
     let out = String::from_utf8_lossy(&out.stdout).into_owned();
     let line = out
         .lines()
-        .find(|l| l.starts_with("FAIL service:"))
+        .find(|l| l.split_whitespace().nth(1) == Some("service:"))
         .unwrap_or_else(|| panic!("{out}"))
         .to_string();
     (line, out)
@@ -56,6 +56,13 @@ fn a_price_in_another_currency_and_an_unreadable_folder_are_named_without_values
     ] {
         assert!(line.contains(name), "{name}: {line}");
     }
+}
+
+#[test]
+fn a_file_only_systemd_reads_is_a_warning_not_a_lack() {
+    let (line, out) = judged("forms", "KUREHA_MODEL=[\"a-value248\", \\\n\"b\"]\n");
+    assert!(line.starts_with("WARN service:"), "{line}");
+    assert!(!out.contains("value248"), "{out}");
 }
 
 #[test]

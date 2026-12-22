@@ -123,6 +123,16 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Check {
     };
     let file = match launchd::read_env_file(env_file) {
         Ok(vars) => vars,
+        // systemd reads forms kureha does not (a continuation, a quoted value over lines): of
+        // such a file nothing is judged, which is not the service lacking something.
+        Err(e) if systemd_unit && std::fs::read(env_file).is_ok() => {
+            return Check {
+                what: WHAT,
+                found: format!("{e}。サービスに足りないものは判定していません"),
+                todo: None,
+                warn: true,
+            };
+        }
         Err(e) => return fail(WHAT, e.to_string(), "設定ファイルを直してください"),
     };
     let get = |name: &str| -> Option<OsString> {
