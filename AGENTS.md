@@ -56,6 +56,8 @@
   - Missed (`needs_reply::missed`): threads the person answered in the week with no `needs_reply`
     matter, made by the time of the answer, for a mail of others since their previous mail in it.
     Not known (JSON `null`) with no `KUREHA_MAIL_SELF`, or no mail of the person's in the record.
+    An answer from before mail was first read (`mail_first_read`, written once by
+    `mail::read_all`, also for an empty folder) is not counted.
   - Unused days: of the seven calendar days (`KUREHA_TIME_ZONE`) up to the week's end, those with
     no `person_act` event. `weekly.rs` alone writes it, with no detail: ref `message` or `button`
     for each event of the person's own DM (`Bot::handle`), `page` for each page answered. A new page
@@ -63,7 +65,7 @@
     written once at a start) is not counted; that day itself and a day still running count only
     once something was done.
   - `KUREHA_MAIL_SELF` and `KUREHA_TIME_ZONE`, where the shell does not set them, are read from
-    the settings file of the service.
+    the settings file of the service. One set to nothing in the shell stays so.
 
 ## The "why now" under a DM entry
 

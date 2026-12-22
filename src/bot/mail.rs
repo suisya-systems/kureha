@@ -28,6 +28,7 @@
 
 use crate::Error;
 use crate::bot::connector;
+use crate::store;
 use jiff::Timestamp;
 use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
@@ -391,6 +392,7 @@ pub fn read_all(
         let result = match read_folder(&part, account, dir, dirs, listing.as_ref(), now) {
             Ok(report) => {
                 connector::record_read(&part, account, &name, None, now)?;
+                mark_first_read(&part, now)?;
                 part.commit()?;
                 Ok(report)
             }
@@ -408,6 +410,22 @@ pub fn read_all(
     connector::keep_only(&tx, account, CONNECTOR, &names)?;
     tx.commit()?;
     Ok(out)
+}
+
+/// The event written once, at the first good read of mail, also of an empty folder; ref `mail`, no
+/// detail. The rows alone do not say when that was: the folder can be empty, or its rows forgotten.
+pub const FIRST_READ: &str = "mail_first_read";
+
+fn mark_first_read(conn: &Connection, now: Timestamp) -> Result<(), Error> {
+    let marked: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM event WHERE kind = ?1)",
+        [FIRST_READ],
+        |r| r.get(0),
+    )?;
+    if !marked {
+        store::append(conn, now, FIRST_READ, CONNECTOR, "")?;
+    }
+    Ok(())
 }
 
 /// What the record holds under one `source_ref`.

@@ -149,13 +149,14 @@ fn run_events(since: Option<&String>) -> Result<(), Error> {
 }
 
 /// Takes each of `names` that this shell's environment does not set from the settings file the
-/// service reads, so that a command run by hand counts with the bot's settings. No other variable
-/// of the file is taken. With no such file nothing changes; one that does not read is said.
+/// service reads, so that a command run by hand counts with the bot's settings. A variable set to
+/// nothing is set: the file does not override it. No other variable of the file is taken. With no
+/// such file nothing changes; one that does not read is said.
 fn take_settings(names: &[&str]) {
     let missing: Vec<&str> = names
         .iter()
         .copied()
-        .filter(|n| std::env::var_os(n).is_none_or(|v| v.is_empty()))
+        .filter(|n| std::env::var_os(n).is_none())
         .collect();
     let Ok(path) = kureha::service::env_file() else {
         return;

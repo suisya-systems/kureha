@@ -327,9 +327,15 @@ pub fn missed(
     if !threads.values().flatten().any(|m| m.mine) {
         return Ok(Missed::NoOwnMail);
     }
+    // A record from before the event was written has only its rows to say when mail was first read.
     let first_read = conn
-        .prepare("SELECT observed_at FROM source_observation WHERE account = ?1 AND source = ?2")?
-        .query_map(params![account, mail::SOURCE], |r| r.get::<_, String>(0))?
+        .prepare(
+            "SELECT observed_at FROM source_observation WHERE account = ?1 AND source = ?2
+             UNION ALL SELECT at FROM event WHERE kind = ?3",
+        )?
+        .query_map(params![account, mail::SOURCE, mail::FIRST_READ], |r| {
+            r.get::<_, String>(0)
+        })?
         .collect::<Result<Vec<_>, _>>()?
         .iter()
         .filter_map(|t| t.parse::<Timestamp>().ok())
@@ -1068,6 +1074,43 @@ mod tests {
             "z",
         );
         assert!(open_matters(&c, 1).unwrap().is_empty());
+    }
+
+    /// kureha#234: mail was first read when the folder was empty, or the rows of that read were
+    /// forgotten since; an answer after it still counts.
+    #[test]
+    fn an_answer_after_a_first_read_that_left_no_row_is_missed() {
+        let at = |s: &str| s.parse::<Timestamp>().unwrap();
+        let dir = std::env::temp_dir().join(format!("kureha-first-read-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("cur")).unwrap();
+        let c = record("first-read");
+        let missed = |c: &Connection| {
+            let me = ["me@example.com".to_string()];
+            let (from, until) = (at("2026-12-14T00:00:00Z"), at("2026-12-21T00:00:00Z"));
+            missed(c, 1, &me, from, until).unwrap()
+        };
+        // Both rows were observed at 09:00, after the answer.
+        for (r, from, date) in [
+            ("m1", "bob@example.com", "2026-12-19T08:01:00Z"),
+            ("m2", "me@example.com", "2026-12-19T08:02:00Z"),
+        ] {
+            let detail = serde_json::json!({"thread": "t", "from": from, "date": date});
+            put(&c, r, "v", detail, "x");
+        }
+        assert_eq!(missed(&c), Missed::Threads(0));
+        for read in ["2026-12-19T08:00:00Z", "2026-12-19T08:05:00Z"] {
+            mail::read(&c, 1, &dir, at(read)).unwrap();
+        }
+        let marks: i64 = c
+            .query_row(
+                "SELECT count(*) FROM event WHERE kind = ?1",
+                [mail::FIRST_READ],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(marks, 1);
+        assert_eq!(missed(&c), Missed::Threads(1));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// kureha#228: other calls use the day's cap up while a pass runs. No thread is handed over
