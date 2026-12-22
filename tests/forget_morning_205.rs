@@ -248,8 +248,11 @@ async fn a_sent_morning_list_is_emptied_and_its_buttons_do_nothing_harmful() {
     assert_eq!(edits.len(), 1, "{edits:?}");
     assert!(!edits[0].is_empty());
 
-    // A press on each button left there says the entry is gone, and writes nothing.
-    let events = count(&path, "SELECT count(*) FROM event");
+    // A press on each button left there says the entry is gone, and writes nothing but that the
+    // person pressed it (kureha#234).
+    let acts = "SELECT count(*) FROM event WHERE kind = 'person_act'";
+    let others = "SELECT count(*) FROM event WHERE kind <> 'person_act'";
+    let (acts_before, others_before) = (count(&path, acts), count(&path, others));
     for (n, button) in lists[0].buttons.iter().enumerate() {
         bot.handle(Incoming::Button {
             author: PERSON,
@@ -271,7 +274,8 @@ async fn a_sent_morning_list_is_emptied_and_its_buttons_do_nothing_harmful() {
         vec![Text::LaterGone.render(); 2]
     );
     assert_eq!(count(&path, "SELECT count(*) FROM promise"), 0);
-    assert_eq!(count(&path, "SELECT count(*) FROM event"), events);
+    assert_eq!(count(&path, others), others_before);
+    assert_eq!(count(&path, acts), acts_before + 2);
     assert_eq!(discord.edits.lock().unwrap().len(), 1);
 }
 
