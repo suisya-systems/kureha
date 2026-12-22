@@ -52,9 +52,11 @@ KUREHA_MODEL_ENV=CLAUDE_CODE_OAUTH_TOKEN
 (or `ANTHROPIC_API_KEY=...` and `KUREHA_MODEL_ENV=ANTHROPIC_API_KEY`). `KUREHA_MODEL_ENV` names,
 separated by commas, the variables passed to the model child besides `PATH` and `LANG`.
 
-`kureha bot` runs on Linux. On macOS kureha builds, but the bot does not start yet: it can keep the
-model child from the database and the token there, and cannot yet bound its network, and it starts
-no model without both.
+`kureha bot` runs on Linux and on macOS. On both the model child cannot open the database or the
+token, and reaches the network only through the bot, which passes it on to the model's API host
+alone; where the bot cannot make sure of that at start, it does not start. On macOS one gap is left:
+the child can also reach a program that listens on the Mac's own address at exactly the port the
+bot picked for it.
 
 Optional: `KUREHA_DAILY_CAP` (model calls a day, default 200), `KUREHA_UNREADABLE_MINUTES`
 (default 10), `KUREHA_LIST_TIMES` (morning list times, `HH:MM` separated by commas, default

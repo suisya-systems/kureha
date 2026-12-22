@@ -5,6 +5,7 @@
 //! process group: its pid, which is the group id, cannot be reused before the reap. Stop never
 //! signals a group itself; it asks each runner to.
 
+use super::egress::Door;
 use super::isolate::Isolation;
 use super::netns::Bound;
 use std::collections::HashMap;
@@ -101,8 +102,10 @@ impl ChildModel {
         self
     }
 
-    /// The same model, each child in a network namespace of its own whose only way out is the
-    /// bot's relay to the allowed API hosts (kureha#155, `netns.rs`).
+    /// The same model, each child's only way out being the bot's relay to the allowed API hosts:
+    /// on Linux from a network namespace of its own (kureha#155, `netns.rs`), on macOS by the
+    /// sandbox profile it is isolated with (kureha#221, `netns_macos.rs`), so there every call of
+    /// a model that is not [`ChildModel::isolated`] fails.
     pub fn with_bound(mut self, bound: Bound) -> Self {
         self.bound = Some(Arc::new(bound));
         self
@@ -201,9 +204,51 @@ fn push_once(list: &watch::Sender<Vec<Option<String>>>, target: Option<String>) 
     });
 }
 
-/// The proxy every bounded child is pointed at: the relay socket on its own loopback.
-fn proxy_url() -> String {
-    format!("http://127.0.0.1:{}", super::egress::PORT)
+/// The door of a bounded child: the relay socket on its own loopback, where no other program is.
+#[cfg(target_os = "linux")]
+fn door_of(_ours: &std::os::fd::OwnedFd) -> Door {
+    Door {
+        port: super::egress::PORT,
+        word: None,
+        held: None,
+    }
+}
+
+/// The door of a bounded child: a port of the machine's loopback, lent to it with a word.
+#[cfg(target_os = "macos")]
+fn door_of(ours: &super::netns::Lent) -> Door {
+    ours.door()
+}
+
+/// The command line that starts `argv` in `dir`. What bounds the network is applied between fork
+/// and exec, not here.
+#[cfg(target_os = "linux")]
+fn command_line(
+    dir: &WorkDir,
+    argv: &[String],
+    _door: Option<&Door>,
+) -> std::io::Result<Vec<String>> {
+    match dir {
+        WorkDir::Isolated(child) => child.command(argv),
+        WorkDir::Plain(_) => Ok(argv.to_vec()),
+    }
+}
+
+/// The command line that starts `argv` in `dir`. The isolation's sandbox profile holds the
+/// network's bound too, so a child with a `door` and no isolation is refused.
+#[cfg(target_os = "macos")]
+fn command_line(
+    dir: &WorkDir,
+    argv: &[String],
+    door: Option<&Door>,
+) -> std::io::Result<Vec<String>> {
+    match (dir, door) {
+        (WorkDir::Isolated(child), door) => child.command(argv, door.map(|d| d.port)),
+        (WorkDir::Plain(_), None) => Ok(argv.to_vec()),
+        (WorkDir::Plain(_), Some(_)) => Err(std::io::Error::other(
+            "on macOS a network bound needs the isolation",
+        )),
+    }
 }
 
 /// Lowers the count of live relays when the relay task ends, whichever way.
@@ -347,7 +392,7 @@ impl Children {
         // folder, its `HOME` and `TMPDIR` too. On Linux Landlock does it (`isolate.rs`): the
         // base layer was built at startup, and only this child's own layer is built here. On
         // macOS the command line starts the program under a sandbox profile
-        // (`isolate_macos.rs`), and nothing runs between fork and exec.
+        // (`isolate_macos.rs`), which holds the network's bound too.
         let dir = match isolation {
             Some(i) => WorkDir::Isolated(
                 i.for_child()
@@ -357,19 +402,17 @@ impl Children {
                 ModelError::Failed(format!("no working folder for {program}: {e}"))
             })?),
         };
-        let (line, restrict) = match &dir {
-            WorkDir::Isolated(child) => (
-                child
-                    .command(argv)
-                    .map_err(|e| ModelError::Failed(format!("no isolation for {program}: {e}")))?,
-                child.restrict(),
-            ),
-            WorkDir::Plain(_) => (argv.to_vec(), None),
-        };
         let side = bound
             .map(|b| b.for_child())
             .transpose()
             .map_err(|e| ModelError::Failed(format!("no network bound for {program}: {e}")))?;
+        let door = side.as_ref().map(|(ours, _)| door_of(ours));
+        let line = command_line(&dir, argv, door.as_ref())
+            .map_err(|e| ModelError::Failed(format!("no isolation for {program}: {e}")))?;
+        let restrict = match &dir {
+            WorkDir::Isolated(child) => child.restrict(),
+            WorkDir::Plain(_) => None,
+        };
         let mut state = self.state.lock().unwrap();
         if !state.open {
             return Err(ModelError::GateClosed);
@@ -408,9 +451,10 @@ impl Children {
         if isolation.is_some() {
             command.env("HOME", dir.path()).env("TMPDIR", dir.path());
         }
-        if bound.is_some() {
+        if let Some(door) = &door {
+            let url = super::egress::proxy_url(door.port, door.word.as_deref());
             for name in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
-                command.env(name, proxy_url());
+                command.env(name, &url);
             }
         }
         let mut child = command
@@ -427,10 +471,11 @@ impl Children {
             .and_then(|p| i32::try_from(p).ok())
             .ok_or_else(|| ModelError::Failed("the model exited before it was seen".into()))?;
         drop(child_side);
-        // The child handed its relay socket over before its exec, which `spawn` waited for.
-        let relay = match (bound, &ours) {
-            (Some(bound), Some(ours)) => match super::netns::take_listener(ours) {
-                Ok(listener) => Some((bound, listener)),
+        // The child handed its relay socket over before its exec, which `spawn` waited for (on
+        // macOS the bot had it already).
+        let relay = match (bound, &ours, door) {
+            (Some(bound), Some(ours), Some(door)) => match super::netns::take_listener(ours) {
+                Ok(listener) => Some((bound, listener, door)),
                 Err(e) => {
                     kill_group(pgid);
                     tokio::spawn(async move {
@@ -444,7 +489,7 @@ impl Children {
             _ => None,
         };
         let refused_here: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
-        let relay = relay.map(|(bound, listener)| {
+        let relay = relay.map(|(bound, listener, door)| {
             self.relays.send_modify(|n| *n += 1);
             let alive = RelayAlive(self.clone());
             let children = self.clone();
@@ -462,7 +507,7 @@ impl Children {
             let (hosts, dial) = (bound.hosts_shared(), bound.dial());
             tokio::spawn(async move {
                 let _alive = alive;
-                let _ = super::egress::serve_fd(listener, hosts, dial, on_refused).await;
+                let _ = super::egress::serve_fd(listener, door, hosts, dial, on_refused).await;
             })
             .abort_handle()
         });
