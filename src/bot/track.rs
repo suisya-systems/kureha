@@ -106,9 +106,10 @@ pub(super) fn record(
         attachments: 0,
     })
     .key();
-    // The step the sample was shown at: "show only" while an absence is current, so that an edit
-    // made then is only the record and a delegated kind is not dropped by it.
-    let stage: String = if super::ladder::absent(conn, now)? {
+    // The step the sample was shown at: "show only" under the ladder's hold and while an absence
+    // is current, so that an edit made then is only the record and a delegated kind is not
+    // dropped by it.
+    let stage: String = if super::ladder::shown_only(conn, now)? {
         SHOW_ONLY.to_string()
     } else {
         conn.query_row(

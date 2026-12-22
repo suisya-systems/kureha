@@ -14,6 +14,10 @@
 //! the program's own record: no model output, executor answer or proposal reaches a step. What
 //! it remembers of the last model command and method set is `ladder_*` events, which only this
 //! file writes. It shows the person nothing: the step is not part of any text.
+//!
+//! Nothing sends by a step yet (kureha#187), so the program's start puts a hold ([`on_start`],
+//! kureha#230): while it stands every kind acts at "show only" ([`shown_only`]), and the earned
+//! step is still computed and kept. Only the change that sends by a step lifts it.
 
 use crate::Error;
 use crate::store;
@@ -41,6 +45,9 @@ const METHODS_SEEN: &str = "ladder_methods_seen";
 const METHODS_BASE: &str = "ladder_methods_base";
 /// The event kind that says a kind was dropped; its detail names the cause.
 const DROPPED: &str = "ladder_dropped";
+/// The event kind that says every kind is held at "show only" (kureha#230). Written once, at the
+/// first start; nothing withdraws it before kureha#187.
+const HELD: &str = "ladder_held";
 
 /// A step of the ladder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -118,20 +125,35 @@ pub fn absent(conn: &Connection, now: Timestamp) -> Result<bool, Error> {
     }))
 }
 
-/// The step a kind acts at now: "show only" while an absence is current, whatever its record;
+/// Whether the program's start has put the hold.
+fn held(conn: &Connection) -> Result<bool, Error> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM event WHERE kind = ?1)",
+        params![HELD],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether every kind acts at "show only" at `now`, whatever its record: under the hold, or
+/// while an absence is current.
+pub fn shown_only(conn: &Connection, now: Timestamp) -> Result<bool, Error> {
+    Ok(held(conn)? || absent(conn, now)?)
+}
+
+/// The step a kind acts at now: "show only" while [`shown_only`] says so, whatever its record;
 /// otherwise the step its record gives. The earned step is kept, so it returns when the
-/// absence ends.
+/// absence ends or the hold is lifted.
 pub fn effective_stage(conn: &Connection, kind: &str, now: Timestamp) -> Result<Stage, Error> {
-    if absent(conn, now)? {
+    if shown_only(conn, now)? {
         return Ok(Stage::ShowOnly);
     }
     stage_of(conn, kind)
 }
 
-/// [`pull_back_due`] at `now`: nothing is due while an absence is current, since every kind is
+/// [`pull_back_due`] at `now`: nothing is due while [`shown_only`] says so, since every kind is
 /// shown then anyway.
 pub fn pull_back_due_at(conn: &Connection, kind: &str, now: Timestamp) -> Result<bool, Error> {
-    if absent(conn, now)? {
+    if shown_only(conn, now)? {
         return Ok(false);
     }
     pull_back_due(conn, kind)
@@ -387,8 +409,12 @@ fn baseline(conn: &Connection, kind: &str, now: Timestamp) -> Result<(), Error> 
     store::append(conn, now, METHODS_BASE, kind, &serde_json::to_string(&set)?)
 }
 
-/// What the program does at its start: takes the model command and the methods in.
+/// What the program does at its start: holds every kind at "show only", and takes the model
+/// command and the methods in.
 pub fn on_start(conn: &Connection, argv: &[String], now: Timestamp) -> Result<(), Error> {
+    if !held(conn)? {
+        store::append(conn, now, HELD, "all", "nothing sends by a step yet")?;
+    }
     model_changed(conn, argv, now)?;
     methods_changed(conn, now)?;
     Ok(())
