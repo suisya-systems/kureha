@@ -166,6 +166,22 @@ pub fn stale_limit() -> Result<std::time::Duration, Error> {
     }
 }
 
+/// How long no new mail may arrive before the person is told, from `KUREHA_MAIL_SILENT_HOURS` (a
+/// whole number of hours, at least 1; default 24).
+pub fn mail_silent_limit() -> Result<std::time::Duration, Error> {
+    match var("KUREHA_MAIL_SILENT_HOURS") {
+        None => Ok(super::connector::DEFAULT_SILENT_LIMIT),
+        Some(raw) => match raw.to_string_lossy().trim().parse::<u64>() {
+            Ok(h) if h >= 1 && h.checked_mul(3600).is_some() => {
+                Ok(std::time::Duration::from_secs(h * 3600))
+            }
+            _ => Err(Error::Config(
+                "KUREHA_MAIL_SILENT_HOURS is not a whole number of hours, at least 1".into(),
+            )),
+        },
+    }
+}
+
 /// How often the mail folder is read, from `KUREHA_MAIL_MINUTES` (a whole number of minutes, at
 /// least 1; default 5).
 pub fn mail_interval() -> Result<std::time::Duration, Error> {

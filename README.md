@@ -81,7 +81,8 @@ bot picked for it.
 
 Optional: `KUREHA_DAILY_CAP` (model calls a day, default 200), `KUREHA_MAIL_DAILY_CAP` (how many of
 those calls judging mail and writing drafts may take together; default 120, or three fifths of
-`KUREHA_DAILY_CAP` when that is less), `KUREHA_UNREADABLE_MINUTES` (default 10), `KUREHA_LIST_TIMES` (morning list times, `HH:MM` separated by commas, default
+`KUREHA_DAILY_CAP` when that is less), `KUREHA_UNREADABLE_MINUTES` (default 10), `KUREHA_MAIL_SILENT_HOURS` (default 24: hours with no new
+mail in the mail folders before a DM asks you to check the program that fetches it), `KUREHA_LIST_TIMES` (morning list times, `HH:MM` separated by commas, default
 `09:00`), `KUREHA_NON_URGENT_CAP` (morning lists and returns a day, default 3), `KUREHA_DB`. The Discord bot token is not in this file: put it alone in
 `$XDG_CONFIG_HOME/kureha/discord-token`, readable by you only (`chmod 600`), or name another file
 with `KUREHA_DISCORD_TOKEN_FILE`.
