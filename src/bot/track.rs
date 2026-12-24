@@ -120,7 +120,11 @@ pub(super) fn record(
         .optional()?
         .unwrap_or_else(|| SHOW_ONLY.to_string())
     };
-    let amount = edit_amount(draft, approved);
+    // The line breaks a browser rewrote are not the person's edit.
+    let amount = edit_amount(
+        &super::approval::line_breaks(draft),
+        &super::approval::line_breaks(approved),
+    );
     conn.execute(
         "INSERT INTO track_record
              (account, kind, draft_id, stage, edited, edit_amount, by, at)

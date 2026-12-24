@@ -402,7 +402,10 @@ pub fn respond(
             // A correction needs a usable body; it is checked before the nonce is spent, so a
             // blank form can be sent again.
             let new_body = if action == "correct" {
-                match form_value(body, "body").and_then(decode) {
+                // A browser submits line breaks as CRLF: LF is what it showed and what its
+                // `maxlength` counted.
+                let posted = form_value(body, "body").and_then(decode);
+                match posted.map(|b| super::approval::line_breaks(&b)) {
                     Some(b) if !b.trim().is_empty() && b.trim().chars().count() <= BODY_MAX => b,
                     _ => return text(400, BAD_REQUEST),
                 }

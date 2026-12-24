@@ -289,6 +289,11 @@ impl Outcome {
     }
 }
 
+/// `s` with every line break as LF. A `textarea` shows CRLF and CR as LF and submits CRLF.
+pub(super) fn line_breaks(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 /// The one place an approval row is written: in one transaction, stale approvals are voided,
 /// the draft is checked against what the person saw, the earlier approvals of the draft are
 /// revoked and the new one is written.
@@ -325,7 +330,16 @@ fn approve(
     let body = match (&seen.body, posted) {
         (Some(shown), None) if *shown == cur.body => shown.clone(),
         (Some(_), None) => return Ok(Outcome::Changed),
-        (None, Some(text)) if !text.trim().is_empty() => text.to_string(),
+        // A browser rewrites line breaks: a text that differs from the draft in them alone is
+        // the draft's, and is approved as the draft has it.
+        (None, Some(text)) if !text.trim().is_empty() => {
+            let text = line_breaks(text);
+            if text == line_breaks(&cur.body) {
+                cur.body.clone()
+            } else {
+                text
+            }
+        }
         (None, Some(_)) => return Ok(Outcome::Empty),
         _ => return Ok(Outcome::Changed),
     };
@@ -1070,6 +1084,8 @@ fn list_page(db: &Path, tokens: &Tokens, lead: &str) -> Result<String, Error> {
             out.push_str(&format!("<p>{IS_APPROVED}</p>"));
         }
         let shown = approved.unwrap_or_else(|| cur.body.clone());
+        // The HTML parser drops one line break right after `<textarea>`: the form writes one
+        // there, so that a body's own first line break is kept.
         let edit = tokens.nonce_for(Seen {
             draft_id: id,
             body: None,
@@ -1086,7 +1102,7 @@ fn list_page(db: &Path, tokens: &Tokens, lead: &str) -> Result<String, Error> {
             "<form method=\"post\" action=\"/approve\" data-kind=\"edit\" data-draft=\"{id}\">\
              <input type=\"hidden\" name=\"id\" value=\"{id}\">\
              <input type=\"hidden\" name=\"n\" value=\"{edit}\">\
-             <textarea name=\"body\" rows=\"12\" cols=\"80\">{}</textarea>\
+             <textarea name=\"body\" rows=\"12\" cols=\"80\">\n{}</textarea>\
              <p><button type=\"submit\">{APPROVE_EDITED}</button></p></form>\
              <form method=\"post\" action=\"/approve\" data-kind=\"as-is\" data-draft=\"{id}\">\
              <p style=\"white-space:pre-wrap\">{}</p>\
