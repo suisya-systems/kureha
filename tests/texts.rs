@@ -410,7 +410,7 @@ async fn the_pending_list_dm_is_all_table_text() {
         assert_all_from_table(&r.shown, &[]);
         let dm = &all[0];
         assert!(
-            dm.starts_with(&format!("makiba に新しい保留が{count}件あります。")),
+            dm.starts_with(&format!("makiba に新しい判断待ちが{count}件あります。")),
             "{dm}"
         );
         assert!(

@@ -25,8 +25,8 @@ fn one_old_and_two_new_entries_are_headed_two_new_and_three_in_all() {
     let view = screen::read(&screen_of(&[1, 2, 3])).unwrap();
     let m = pending_message(&view, 2);
     let head = m.text.lines().next().unwrap();
-    assert!(head.contains("新しい保留が2件"), "{head}");
-    assert!(head.contains("現在の保留は全部で3件"), "{head}");
+    assert!(head.contains("新しい判断待ちが2件"), "{head}");
+    assert!(head.contains("現在の判断待ちは全部で3件"), "{head}");
     let listed = m.text.lines().filter(|l| l.contains(" #")).count();
     assert_eq!(listed, 3, "{}", m.text);
 }
@@ -36,6 +36,6 @@ fn the_total_is_the_listed_entries_even_when_all_are_new() {
     let view = screen_of(&[7]);
     let m = pending_message(&screen::read(&view).unwrap(), 1);
     let head = m.text.lines().next().unwrap();
-    assert!(head.contains("新しい保留が1件"), "{head}");
+    assert!(head.contains("新しい判断待ちが1件"), "{head}");
     assert!(head.contains("全部で1件"), "{head}");
 }
