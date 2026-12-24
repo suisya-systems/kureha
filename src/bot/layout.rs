@@ -9,7 +9,15 @@
 //! [`Outside`], which escapes them; every other word is an entry of the text table. [`Md`] takes
 //! nothing else, so words from outside make no heading, link, button or label of kureha's.
 //!
+//! The DMs of drafts, sends and the partner are drawn from the same pieces in `layout/sheet.rs`.
 //! What kureha says itself, notices and replies, is laid out in [`said`].
+
+mod sheet;
+
+pub(super) use sheet::{
+    About, Finding, Hole as SheetHole, Kept, NoDraft, Sentence, Sheet, State as SheetState,
+    draft_hides,
+};
 
 #[path = "layout_morning.rs"]
 pub(super) mod reminders;
@@ -309,10 +317,25 @@ fn frame(colour: u32, parts: Vec<Value>) -> Value {
     json!({"type": 17, "accent_color": colour, "components": parts})
 }
 
-/// A button's look, by what it does: stop is drawn as the one that ends things, the put-off
-/// buttons plainly. Its label says it in words too. The one place that decides it.
+/// A button's look, by what it does: stop, a cancel and a send over a warning are drawn as the
+/// ones to be careful with, the main act of a DM as the one that goes on, the page's link as a
+/// link, the rest plainly. Its label says it in words too. The one place that decides it.
 pub(super) fn button_style(custom_id: &str) -> u8 {
-    if custom_id == super::STOP_ID { 4 } else { 2 }
+    use super::{approval, gate, notice};
+    let is = |prefixes: &[&str]| prefixes.iter().any(|p| custom_id.starts_with(p));
+    if custom_id == super::STOP_ID || is(&[gate::CANCEL_PREFIX, gate::ANYWAY_PREFIX]) {
+        4
+    } else if is(&[
+        approval::APPROVE_PREFIX,
+        gate::SEND_PREFIX,
+        notice::USEFUL_PREFIX,
+    ]) {
+        3
+    } else if custom_id == approval::PAGE_ID {
+        1
+    } else {
+        2
+    }
 }
 
 fn button_rows(buttons: &[Button]) -> Vec<Value> {
@@ -532,10 +555,13 @@ pub(super) enum Laying {
     #[default]
     Plain,
     Laid(Box<Layout>),
+    Sheet(Box<Sheet>),
     /// What kureha says itself (kureha#275).
     Said(Box<said::Said>),
     /// As the plain stand-in of a layout that Discord refused or that does not read.
     StandIn,
+    /// The same, of a [`Sheet`] whose words are kept nowhere (see [`Sheet::page`]).
+    StandInUnkept,
 }
 
 impl Laying {
@@ -543,17 +569,44 @@ impl Laying {
     pub(super) fn laid(&self, plain: Outgoing) -> Option<Laid> {
         match self {
             Laying::Laid(layout) => Some(layout.laid(plain)),
+            Laying::Sheet(sheet) => Some(sheet.laid(plain)),
             Laying::Said(said) => Some(said.laid(plain)),
-            Laying::Plain | Laying::StandIn => None,
+            Laying::Plain | Laying::StandIn | Laying::StandInUnkept => None,
         }
     }
 
-    /// The plain message that goes in place of a layout Discord refused.
+    /// The plain message that goes in place of a layout Discord refused. `None` also for a
+    /// [`Sheet`], whose stand-in can be its plain text itself: see [`Laying::refused`].
     pub(super) fn stand_in(&self, buttons: Vec<Button>) -> Option<Outgoing> {
         match self {
             Laying::Laid(layout) => Some(layout.stand_in(buttons)),
             Laying::Said(said) => Some(said.stand_in(buttons)),
-            Laying::Plain | Laying::StandIn => None,
+            Laying::Plain | Laying::Sheet(_) | Laying::StandIn | Laying::StandInUnkept => None,
+        }
+    }
+
+    /// What goes next once Discord refused the layout of `plain`, and how; `None` for a message
+    /// without a layout.
+    pub(super) fn refused(&self, plain: Outgoing) -> Option<(Outgoing, Laying)> {
+        match self {
+            Laying::Sheet(sheet) => {
+                let next = if sheet.page() {
+                    Laying::StandIn
+                } else {
+                    Laying::StandInUnkept
+                };
+                Some((sheet.stand_in(plain), next))
+            }
+            _ => Some((self.stand_in(plain.buttons)?, Laying::StandIn)),
+        }
+    }
+
+    /// Whether the words of the message may be kept beside its notice, for the page.
+    pub(super) fn kept(&self) -> bool {
+        match self {
+            Laying::Sheet(sheet) => sheet.page(),
+            Laying::StandInUnkept => false,
+            Laying::Plain | Laying::Laid(_) | Laying::Said(_) | Laying::StandIn => true,
         }
     }
 }
@@ -563,6 +616,15 @@ impl Laying {
 pub(super) struct Dm {
     pub(super) plain: Outgoing,
     pub(super) laying: Laying,
+}
+
+impl Dm {
+    pub(super) fn drawn(plain: Outgoing, sheet: Sheet) -> Dm {
+        Dm {
+            plain,
+            laying: Laying::Sheet(Box::new(sheet)),
+        }
+    }
 }
 
 impl From<Outgoing> for Dm {

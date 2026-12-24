@@ -521,7 +521,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     },
                 }
             } else if let Some(msg) = super::draft::replayed(conn, q.id, &q.body)? {
-                msg.into()
+                msg
             } else {
                 Outgoing::composed(q.body).into()
             };

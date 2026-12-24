@@ -211,6 +211,22 @@ impl Discord for SerenityDiscord {
             .map_err(|e| e.to_string())
     }
 
+    // The acknowledgement cannot say that its message will be laid out; the edit of it can.
+    async fn answer_deferred(
+        &self,
+        interaction: &InteractionRef,
+        msg: Laid,
+    ) -> Result<(), LaidError> {
+        self.ensure_application_id()
+            .await
+            .map_err(LaidError::Failed)?;
+        self.http
+            .edit_original_interaction_response(&interaction.token, &laid_body(&msg), Vec::new())
+            .await
+            .map(|_| ())
+            .map_err(laid_error)
+    }
+
     async fn followup_laid(
         &self,
         interaction: &InteractionRef,

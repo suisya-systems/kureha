@@ -188,6 +188,18 @@ pub trait Discord: Send + Sync + 'static {
         interaction: &InteractionRef,
         msg: Outgoing,
     ) -> impl Future<Output = Result<(), String>> + Send;
+    /// Lays the answer to an acknowledged interaction out, in the place of the acknowledgement.
+    /// The default, for a transport without layouts, sends its plain text as a followup.
+    fn answer_deferred(
+        &self,
+        interaction: &InteractionRef,
+        msg: Laid,
+    ) -> impl Future<Output = Result<(), LaidError>> + Send {
+        async move {
+            let sent = self.followup(interaction, msg.plain).await;
+            sent.map_err(LaidError::Failed)
+        }
+    }
     /// As [`Discord::followup`], for a laid-out message. The default sends its plain text.
     fn followup_laid(
         &self,
@@ -318,6 +330,32 @@ impl<D, M> Inner<D, M> {
 }
 
 impl<D: Discord, M: Model> Inner<D, M> {
+    /// Answers an acknowledged press with `plain`, laid out as `sheet`. A layout Discord refuses
+    /// (it took nothing of it) is answered once more as plain text; the error of an answer that
+    /// may or may not have arrived is the caller's.
+    async fn answer(
+        &self,
+        interaction: &InteractionRef,
+        plain: Outgoing,
+        sheet: &layout::Sheet,
+    ) -> Result<(), String> {
+        let laid = sheet.laid(plain.clone());
+        match self.discord.answer_deferred(interaction, laid).await {
+            Ok(()) => Ok(()),
+            Err(LaidError::Failed(e)) => Err(e),
+            Err(LaidError::Refused(e)) => {
+                self.log.line(&format!(
+                    "the layout of an answer was refused, sent as plain text: {e}"
+                ));
+                if let Some(events) = &self.events {
+                    events.record(store::kind::LAYOUT_REFUSED, "answer", "");
+                }
+                let stand_in = sheet.stand_in(plain);
+                self.discord.followup(interaction, stand_in).await
+            }
+        }
+    }
+
     /// Whether a call about mail can start now: neither mail's share of the day's calls nor the
     /// day's cap is used up (kureha#228).
     fn mail_calls_left(&self) -> bool {

@@ -1080,7 +1080,7 @@ impl EventLog {
                         channel as i64,
                         message_id as i64,
                         took.map(|t| if t.laid { LAID } else { "plain" }),
-                        took.map(|t| &t.shown),
+                        took.and_then(|t| t.shown.as_deref()),
                     ],
                 )?;
             }
@@ -1699,8 +1699,9 @@ const LAID: &str = "laid";
 pub struct Took {
     /// Laid out, or as its plain stand-in.
     pub laid: bool,
-    /// Its words, for the page.
-    pub shown: String,
+    /// Its words, for the page. `None` when they may not be kept: a warning of the checks quotes
+    /// mail that no forget would find again (kureha#205).
+    pub shown: Option<String>,
 }
 
 /// A stored text, of whatever type its value turns out to be: one that is no text must not fail

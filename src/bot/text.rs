@@ -693,7 +693,224 @@ const TABLE: &[Entry] = &[
         "say_link_new",
         "新しいリンクが要るときは{page_words}と送ってください。",
     ),
+    // The DMs of drafts and approvals (`approval.rs`), and the answers to their presses.
+    e(
+        "approval_head",
+        "返信の下書きです。内容を確かめて、承認してください（承認しても、まだ何も送られません）。",
+    ),
+    e(
+        "approval_cannot_show",
+        "本文をここでは正しく表示できないため、載せていません。「画面で直して承認」から、画面で読んで承認してください。",
+    ),
+    e(
+        "approval_hidden",
+        "見えない文字か、並びを変える文字が含まれているため、ここでは承認できません。今の画面でも、その文字は見分けられません。",
+    ),
+    e("approval_label", "このまま承認"),
+    e("approval_page_label", "画面で直して承認"),
+    e(
+        "approval_approved",
+        "承認しました。まだ何も送っていません。",
+    ),
+    e("approval_already", "この操作はもう受け付けています。"),
+    e(
+        "approval_changed",
+        "この下書きは表示した後に変わったため、承認しませんでした。新しい表示から承認してください。",
+    ),
+    e(
+        "approval_newer_source",
+        "元のメールが新しくなったため、この下書きは承認できません。",
+    ),
+    e(
+        "approval_gone",
+        "この下書きは、もう承認待ちではありません。",
+    ),
+    e(
+        "approval_not_written",
+        "記録に書けなかったため、承認していません。",
+    ),
+    e("approval_empty", "本文が空のため、承認していません。"),
+    e(
+        "approval_link",
+        "承認の画面です（1度だけ、この端末の中でだけ開けます）：",
+    ),
+    e(
+        "approval_link_forwarded",
+        "承認の画面です（1度だけ開けます。kureha が動いている端末か、そこへ SSH 転送をつないだ端末で開けます）：",
+    ),
+    e("approval_no_page", "承認の画面を開けません。"),
+    // The DMs of the send gate (`gate.rs`), and the answers to their presses.
+    e(
+        "send_offer",
+        "承認済みの返信を送信にできます。「送る」を押すと番号を付け、5分待ってから送信として記録します（その間は取り消せます）。今の kureha は記録するだけで、実際には誰にも送りません。",
+    ),
+    e("send_offer_refused", "この返信は送信にできません: "),
+    e("send_label", "送る"),
+    e("send_cancel_label", "取り消す"),
+    e(
+        "send_queued",
+        "送信 #{n} を受け付けました。5分後（{at} 以降）に送信として記録します（実際には送りません）。それまでは「取り消す」で止められます。",
+    ),
+    e(
+        "send_already",
+        "この承認の送信は、もう受け付けています（#{n}）。",
+    ),
+    e("send_closed", "止めている間は、送信を受け付けません。"),
+    e(
+        "send_not_live",
+        "承認がもう有効ではありません（下書きか元のメールが変わりました）。",
+    ),
+    e(
+        "send_new_recipient",
+        "元のやり取りにいない宛先が含まれています。",
+    ),
+    e("send_attachment", "添付があります。"),
+    e("send_link", "リンクが含まれています。"),
+    e("send_operation", "返信以外の送信は、まだ扱えません。"),
+    e("send_check", "検査が止めました。"),
+    e(
+        "send_warning",
+        "この返信には検査の警告があります。内容を確かめてから決めてください。",
+    ),
+    e(
+        "send_warning_how",
+        "「警告を承知で送る」を押すと番号を付け、5分待ってから送信として記録します（その間は取り消せます）。今の kureha は記録するだけで、実際には誰にも送りません。",
+    ),
+    e("send_anyway_label", "警告を承知で送る"),
+    e(
+        "send_too_many",
+        "検査の警告が多く、ここに表示しきれないため、送信にできません。",
+    ),
+    e(
+        "send_cancelled",
+        "送信 #{n} を取り消しました。記録も送信もしていません。",
+    ),
+    e(
+        "send_cancel_sent",
+        "送信 #{n} はもう送信として記録しました（実際には誰にも送っていません）。取り消せません。",
+    ),
+    e(
+        "send_cancel_unknown",
+        "送信 #{n} は、記録できたかどうか分かりません。取り消せません。",
+    ),
+    e(
+        "send_cancel_already",
+        "送信 #{n} はもう取り消されています。",
+    ),
+    e("send_cancel_none", "その送信は見つかりません。"),
+    e(
+        "send_not_written",
+        "記録に書けなかったため、受け付けていません。",
+    ),
+    e(
+        "send_told_unknown",
+        "送信 #{n} は、送信として記録できたかどうか分かりません。kureha はこれをやり直しません。今の kureha は実際には送らないため、相手には何も届いていません。`kureha sends` に載っていなければ、記録されていません。",
+    ),
+    e(
+        "send_told_stopped",
+        "送信 #{n} は、止める操作があったため取り消しました。記録も送信もしていません。",
+    ),
+    e(
+        "send_told_refused",
+        "送信 #{n} は取り消しました: {why} 記録も送信もしていません。",
+    ),
+    // Why no draft could be made (`draft.rs`).
+    e(
+        "draft_no_source",
+        "案件 {n} には、返信の下書きに使えるメールがありません。",
+    ),
+    e(
+        "draft_expired",
+        "案件 {n} の元のメールは本文の保存期間が過ぎたため、下書きを作れません。",
+    ),
+    e("draft_model", "下書きを作るモデルが答えませんでした。"),
+    e(
+        "draft_unreadable",
+        "モデルの答えが下書きの形式に合わなかったため、使いませんでした。",
+    ),
+    e(
+        "draft_method_forgotten",
+        "使った書き方が削除されたため、この下書きは使いませんでした。もう一度書き直します。",
+    ),
+    e(
+        "draft_source_forgotten",
+        "もとのメールが削除されたため、この下書きは使いませんでした。",
+    ),
+    e("draft_store", "下書きを記録に書けませんでした。"),
+    // The partner's notices (`notice.rs`), and the answers to their presses.
+    e("notice_useful_label", "役に立った"),
+    e("notice_unneeded_label", "不要だった"),
+    e("notice_recorded", "記録しました。"),
+    e("notice_already", "この通知への答えは、すでに記録済みです。"),
+    e(
+        "notice_failed",
+        "記録できませんでした。もう一度押してください。",
+    ),
+    e("notice_unknown", "この通知のボタンはもう使えません。"),
+    // What a sheet (`layout/sheet.rs`) adds to the sentences above: its state line and labels.
+    e("sheet_none", "（なし）"),
+    e("sheet_to", "**宛先** {to}"),
+    e("sheet_subject", "**件名** {subject}"),
+    e("sheet_body", "**本文**"),
+    e("sheet_draft", "🔵 承認待ち ・ AI が書いた返信の下書き"),
+    e("sheet_draft_footer", "承認しても、まだ何も送られません。"),
+    e("sheet_offer", "🔵 判断待ち ・ 承認済みの返信"),
+    e("sheet_offer_title", "この返信を送信にしますか？"),
+    e("sheet_warning", "🟠 検査の警告あり ・ 承認済みの返信"),
+    e("sheet_warning_title", "検査の警告があります"),
+    e("sheet_refused", "🟠 送信できません ・ 承認済みの返信"),
+    e("sheet_refused_title", "この返信は送信にできません"),
+    e("sheet_findings", "**検査が見つけたこと**"),
+    e("sheet_check", "・検査「{check}」"),
+    e("sheet_queued", "🟡 受付済み ・ 送信 #{n}"),
+    e("sheet_cancelled", "⚪ 取り消し済み ・ 送信 #{n}"),
+    e("sheet_unknown", "🟠 結果不明 ・ 送信 #{n}"),
+    e("sheet_sent", "⚪ 記録済み ・ 送信 #{n}"),
+    e("sheet_not_sent", "🟠 送信を受け付けていません"),
+    e("sheet_not_cancelled", "🟠 取り消していません"),
+    e("sheet_approved", "🟢 承認済み"),
+    e("sheet_not_approved", "🟠 承認していません"),
+    e("sheet_page", "🔵 承認の画面"),
+    e("sheet_no_page", "🟠 画面を開けません"),
+    e("sheet_dismissed", "⚪ 返信不要"),
+    e("sheet_not_dismissed", "🟠 返信不要にしていません"),
+    e("sheet_no_draft", "🟠 下書きなし"),
+    e("sheet_no_draft_title", "下書きを作れませんでした"),
+    e("sheet_partner", "🟣 AI の言葉（確かめていません）"),
+    e("sheet_partner_more", "ほか {n} 件"),
+    e(
+        "sheet_partner_answered",
+        "この知らせへの答えを受け取りました。",
+    ),
+    e("sheet_answered", "🟢 記録済み"),
+    e("sheet_not_answered", "🟠 記録していません"),
 ];
+
+/// The table's text `name`, found while the program is built: a name that is not in the table
+/// does not build.
+pub(super) const fn fixed(name: &str) -> &'static str {
+    const fn same(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < a.len() {
+            if a[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    let mut i = 0;
+    while i < TABLE.len() {
+        if same(TABLE[i].name.as_bytes(), name.as_bytes()) {
+            return TABLE[i].ja;
+        }
+        i += 1;
+    }
+    panic!("no text of that name")
+}
 
 /// The whole table, for tests and for anything that must walk it.
 pub fn table() -> &'static [Entry] {
@@ -891,22 +1108,6 @@ pub enum Text {
     LaterFailed,
     /// The label of the button that takes a mail off the needs-reply list (kureha#229).
     NoReplyLabel,
-    /// The answer to its press.
-    NoReplyDone,
-    /// A further line of that answer: the sends it cancelled.
-    NoReplyCancelled {
-        sends: String,
-    },
-    /// A further line of that answer: the sends already handed over.
-    NoReplySendLeft {
-        sends: String,
-    },
-    /// The answer to a press on a mail dismissed before.
-    NoReplyAlready,
-    /// The answer to a press on a mail that was answered or forgotten.
-    NoReplyGone,
-    /// The answer when the press could not be written down; the reason goes to the log.
-    NoReplyFailed,
     /// The first line of the DM that returns a put-off entry.
     ReturnedHead,
     /// The link that opens the localhost page, once; the page words ask for a new one.
@@ -980,12 +1181,6 @@ impl Text {
             Text::LaterGone => "later_gone",
             Text::LaterFailed => "later_failed",
             Text::NoReplyLabel => "no_reply_label",
-            Text::NoReplyDone => "no_reply_done",
-            Text::NoReplyCancelled { .. } => "no_reply_cancelled",
-            Text::NoReplySendLeft { .. } => "no_reply_send_left",
-            Text::NoReplyAlready => "no_reply_already",
-            Text::NoReplyGone => "no_reply_gone",
-            Text::NoReplyFailed => "no_reply_failed",
             Text::ReturnedHead => "returned_head",
             Text::PageLink { .. } => "page_link",
             Text::PageUnavailable => "page_unavailable",
@@ -1065,9 +1260,6 @@ impl Text {
             Text::SourceRecovered { pending } => vec![("pending", pending.to_string())],
             Text::Working => vec![("stop_words", stop_words_quoted())],
             Text::LaterMade { n, at } => vec![("n", n.to_string()), ("at", at.clone())],
-            Text::NoReplyCancelled { sends } | Text::NoReplySendLeft { sends } => {
-                vec![("sends", sends.clone())]
-            }
             _ => Vec::new(),
         }
     }
@@ -1087,8 +1279,13 @@ fn template(name: &str) -> &'static str {
 }
 
 fn fill(name: &str, holes: &[(&str, String)]) -> String {
+    filled(template(name), holes)
+}
+
+/// The template `ja` with its holes filled.
+pub(super) fn filled(ja: &str, holes: &[(&str, String)]) -> String {
     // One pass over the template: a value is never read again as a hole, whatever it holds.
-    let mut rest = template(name);
+    let mut rest = ja;
     let mut out = String::new();
     while let Some(open) = rest.find('{') {
         let Some(close) = rest[open..].find('}') else {

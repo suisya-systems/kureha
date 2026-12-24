@@ -21,6 +21,7 @@
 //! (`approval::offer`, sent again until Discord takes it); a refusal is told to the person once per matter and outcome, as a
 //! queued notice.
 
+use super::layout::{Dm, Kept, NoDraft};
 use super::{Bot, Discord};
 use crate::bot::mail_text;
 use crate::bot::model::{Children, Model, ModelError};
@@ -100,23 +101,20 @@ impl From<rusqlite::Error> for Refused {
 
 /// The fixed text for the person, in their language (Japanese).
 pub fn words(r: &Refused) -> String {
+    let (why, matter) = reason(r);
+    why.sentence(matter).plain()
+}
+
+/// The reason of `r` as a DM says it, and the matter it names (0 when it names none).
+fn reason(r: &Refused) -> (NoDraft, i64) {
     match r {
-        Refused::NoSource(m) => format!("案件 {m} には、返信の下書きに使えるメールがありません。"),
-        Refused::Expired(m) => {
-            format!("案件 {m} の元のメールは本文の保存期間が過ぎたため、下書きを作れません。")
-        }
-        Refused::Model(_) => "下書きを作るモデルが答えませんでした。".to_string(),
-        Refused::Unreadable(_) => {
-            "モデルの答えが下書きの形式に合わなかったため、使いませんでした。".to_string()
-        }
-        Refused::MethodForgotten => {
-            "使った書き方が削除されたため、この下書きは使いませんでした。もう一度書き直します。"
-                .to_string()
-        }
-        Refused::SourceForgotten => {
-            "もとのメールが削除されたため、この下書きは使いませんでした。".to_string()
-        }
-        Refused::Store(_) => "下書きを記録に書けませんでした。".to_string(),
+        Refused::NoSource(m) => (NoDraft::NoSource, *m),
+        Refused::Expired(m) => (NoDraft::Expired, *m),
+        Refused::Model(_) => (NoDraft::Model, 0),
+        Refused::Unreadable(_) => (NoDraft::Unreadable, 0),
+        Refused::MethodForgotten => (NoDraft::MethodForgotten, 0),
+        Refused::SourceForgotten => (NoDraft::SourceForgotten, 0),
+        Refused::Store(_) => (NoDraft::Store, 0),
     }
 }
 
@@ -529,7 +527,8 @@ fn to_draft(conn: &Connection) -> Result<Vec<i64>, crate::Error> {
 
 /// Records the refusal of matter `m` (`kind` is [`FAILED`] or [`REFUSED`]) and, when that matter
 /// was not yet told this outcome, queues the person's DM as a `notice` row with a [`TOLD`] event,
-/// all in one transaction. Returns the notice's id and text when one was queued. Nothing is
+/// all in one transaction. The row keeps the DM's layout data too, for a replay; a forget empties
+/// it with the text. Returns the notice's id and the DM when one was queued. Nothing is
 /// recorded or told when the matter is no longer open (the person dismissed or answered it,
 /// kureha#229) or a forget deleted it meanwhile, nor is a [`REFUSED`], which ends the tries, when
 /// a forget deleted one of the `rows` handed: the next pass tries again without it (kureha#190).
@@ -541,7 +540,7 @@ fn record_refusal(
     r: &Refused,
     detail: &str,
     now: Timestamp,
-) -> Result<Option<(i64, String)>, crate::Error> {
+) -> Result<Option<(i64, Dm)>, crate::Error> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let open: bool = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM matter WHERE account = ?1 AND id = ?2 AND state = 'open')",
@@ -577,9 +576,11 @@ fn record_refusal(
         words(r),
         super::awaited::escape_cut(&summary, SUMMARY_LIMIT)
     );
+    let (why, named) = reason(r);
+    let kept = Kept::no_draft(why, named, &summary);
     tx.execute(
-        "INSERT INTO notice (state, body, created_at) VALUES ('queued', ?1, ?2)",
-        params![text, now.to_string()],
+        "INSERT INTO notice (state, body, created_at, layout) VALUES ('queued', ?1, ?2, ?3)",
+        params![text, now.to_string(), kept.stored()],
     )?;
     let notice = tx.last_insert_rowid();
     store_event(
@@ -590,15 +591,18 @@ fn record_refusal(
         &format!("outcome={o} notice={notice}"),
     )?;
     tx.commit()?;
-    Ok(Some((notice, text)))
+    Ok(Some((notice, told_message(text, m, Some(&kept)))))
 }
 
-/// The DM of the refusal told for matter `matter`: its text, and the button that says the mail
-/// needs no reply (kureha#229).
-fn told_message(text: String, matter: i64) -> super::Outgoing {
+/// The DM of the refusal told for matter `matter`: its text, laid out when its data is there, and
+/// the button that says the mail needs no reply (kureha#229).
+fn told_message(text: String, matter: i64, kept: Option<&Kept>) -> Dm {
     let mut msg = super::Outgoing::composed(text);
     msg.buttons.push(super::dismiss::button(matter));
-    msg
+    match kept {
+        Some(kept) => Dm::drawn(msg, kept.sheet()),
+        None => msg.into(),
+    }
 }
 
 /// Notice `notice` with the text `text` as it was first queued, when it is a refusal's; `None`
@@ -607,7 +611,7 @@ pub(super) fn replayed(
     conn: &Connection,
     notice: i64,
     text: &str,
-) -> Result<Option<super::Outgoing>, crate::Error> {
+) -> Result<Option<Dm>, crate::Error> {
     let reference: Option<String> = conn
         .query_row(
             &format!(
@@ -618,9 +622,12 @@ pub(super) fn replayed(
             |r| r.get(0),
         )
         .optional()?;
-    Ok(reference
-        .and_then(|r| r.strip_prefix("matter@")?.parse().ok())
-        .map(|matter| told_message(text.to_string(), matter)))
+    let Some(matter) = reference.and_then(|r| r.strip_prefix("matter@")?.parse().ok()) else {
+        return Ok(None);
+    };
+    // One of an earlier version, or one that does not read, goes out as its plain text.
+    let kept = crate::store::notice_layout(conn, notice)?.and_then(|l| Kept::read(&l));
+    Ok(Some(told_message(text.to_string(), matter, kept.as_ref())))
 }
 
 fn store_event(
@@ -700,11 +707,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 Refused::Model(e) => (FAILED, model_reason(e)),
                 r => (REFUSED, format!("outcome={}", outcome(r))),
             };
-            if let Some((notice, text)) =
+            if let Some((notice, msg)) =
                 events.with_conn(|c| record_refusal(c, m, &rows, kind, &refusal, &detail, now))?
             {
                 pass.told += 1;
-                self.tell(&events, notice, told_message(text, m), now).await;
+                self.tell(&events, notice, msg, now).await;
             }
             if kind == FAILED {
                 break;
@@ -716,7 +723,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
     /// Hands a queued refusal notice to the outbox. With no DM channel it stays `queued` for the
     /// replay at the next start; refused by a closed gate (a stop), it is `dropped` as a stop
     /// drops the notices it finds queued.
-    async fn tell(&self, events: &EventLog, notice: i64, msg: super::Outgoing, now: Timestamp) {
+    async fn tell(&self, events: &EventLog, notice: i64, msg: Dm, now: Timestamp) {
         let Some(channel) = self.dm_channel().await else {
             return;
         };
