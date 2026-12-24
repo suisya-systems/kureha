@@ -99,6 +99,7 @@ const NO_RECORD: &str = "記録を読めませんでした。";
 const NOT_WRITTEN: &str = "記録に書けなかったため、何も変えていません。";
 const WAITING_DM: &str =
     "下書きの書き方の候補が{n}件、承認を待っています（1度だけ、この端末の中でだけ開けます）：";
+const WAITING_DM_FORWARDED: &str = "下書きの書き方の候補が{n}件、承認を待っています（1度だけ開けます。kureha が動いている端末か、そこへ SSH 転送をつないだ端末で開けます）：";
 
 fn method_ref(id: i64) -> String {
     format!("method@{id}")
@@ -515,17 +516,28 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 .line("the method link could not be sent: no DM channel");
             return;
         };
-        self.inner.outbox.enqueue(channel, link_dm(tokens, addr, n));
+        let forwarded = super::page::forwarded(&self.inner);
+        self.inner
+            .outbox
+            .enqueue(channel, link_dm(tokens, addr, n, forwarded));
     }
 }
 
-/// The DM with a fresh one-time link to the page, where `n` candidates wait.
-fn link_dm(tokens: &Tokens, addr: impl Display, n: i64) -> Outgoing {
+/// The DM with a fresh one-time link to the page, where `n` candidates wait; `forwarded` when
+/// the ports are fixed.
+fn link_dm(tokens: &Tokens, addr: impl Display, n: i64, forwarded: bool) -> Outgoing {
     let url = format!("http://{addr}/?t={}", tokens.issue());
-    Outgoing::composed(format!(
-        "{}{url}",
-        WAITING_DM.replace("{n}", &n.to_string())
-    ))
+    let words = if forwarded {
+        WAITING_DM_FORWARDED
+    } else {
+        WAITING_DM
+    };
+    Outgoing::composed(format!("{}{url}", words.replace("{n}", &n.to_string())))
+}
+
+/// The page's answer to a request with no token.
+pub(crate) fn refusal() -> String {
+    text(403, REFUSED).body
 }
 
 /// The page of each running bot, by its event log: where it listens and its tokens.
@@ -555,7 +567,10 @@ pub(super) async fn send_link<D: Discord, M: Model>(inner: &Inner<D, M>, channel
     };
     match events.with_conn(waiting) {
         Ok(0) => {}
-        Ok(n) => super::send_direct(inner, channel, link_dm(&tokens, addr, n)).await,
+        Ok(n) => {
+            let forwarded = super::page::forwarded(inner);
+            super::send_direct(inner, channel, link_dm(&tokens, addr, n, forwarded)).await
+        }
         Err(e) => inner
             .log
             .line(&format!("the methods could not be read: {e}")),
@@ -979,15 +994,10 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
     let Some(events) = bot.inner.events.clone() else {
         return;
     };
-    // The loopback listener is the read-only page's (`page::bind`); this module only answers.
-    let listener = match super::page::bind().await {
-        Ok(l) => l,
-        Err(e) => {
-            bot.inner
-                .log
-                .line(&format!("the methods page could not start: {e}"));
-            return;
-        }
+    // The loopback listener is the read-only page's (`page::open`); this module only answers.
+    let page = super::page::Page::Methods;
+    let Some(listener) = super::page::open(&bot, page, "the methods page").await else {
+        return;
     };
     let Ok(addr) = listener.local_addr() else {
         return;

@@ -58,6 +58,7 @@ pub const PROMPT_HEAD: &str =
 // The fixed text shown to the person, in their language (Japanese).
 const WAITING_DM: &str =
     "「あなたについて」に、確認待ちの項目が{n}件あります（1度だけ、この端末の中でだけ開けます）：";
+const WAITING_DM_FORWARDED: &str = "「あなたについて」に、確認待ちの項目が{n}件あります（1度だけ開けます。kureha が動いている端末か、そこへ SSH 転送をつないだ端末で開けます）：";
 
 /// What one pass did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,7 +366,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
             match self.dm_channel().await {
                 Some(channel) => {
                     let url = format!("http://{addr}/?t={}", tokens.issue());
-                    let text = format!("{}{url}", WAITING_DM.replace("{n}", &waiting.to_string()));
+                    let words = if super::page::forwarded(&self.inner) {
+                        WAITING_DM_FORWARDED
+                    } else {
+                        WAITING_DM
+                    };
+                    let text = format!("{}{url}", words.replace("{n}", &waiting.to_string()));
                     self.inner
                         .outbox
                         .enqueue(channel, Outgoing::model_answer(text));

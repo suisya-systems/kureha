@@ -186,6 +186,26 @@ const TABLE: &[Entry] = &[
     ),
     e("page_unavailable", "画面はいま開けません。"),
     e(
+        "page_link_forwarded",
+        "画面を開くリンクです（1度だけ開けます。kureha が動いている端末か、そこへ SSH 転送をつないだ端末で開けます。新しいリンクが要るときは{page_words}と送ってください）：{url}",
+    ),
+    e(
+        "page_port_taken",
+        "kureha の「{page}」の画面を開けません。127.0.0.1 の {port} 番は、ほかのプログラムが使っています。そのプログラムを止めるか、設定ファイルの KUREHA_PAGE_PORT を別の番号にして、kureha を再起動してください（パソコン側の転送の番号も合わせてください）。",
+    ),
+    e(
+        "page_port_taken_approval",
+        "kureha の「{page}」の画面を開けません。127.0.0.1 の {port} 番は、ほかのプログラムが使っています。そのプログラムを止めるか、設定ファイルの KUREHA_PAGE_PORT を別の番号にして、kureha を再起動してください（パソコン側の転送の番号も合わせてください）。下書きは引き続き DM でお届けします。「このまま承認」が付いた下書きは承認できます。付いていないもの（本文が長いなど）は、画面が開くようになるまで承認できません。",
+    ),
+    e(
+        "page_port_taken_proposals",
+        "kureha の「{page}」の画面を開けません。127.0.0.1 の {port} 番は、ほかのプログラムが使っています。そのプログラムを止めるか、設定ファイルの KUREHA_PAGE_PORT を別の番号にして、kureha を再起動してください（パソコン側の転送の番号も合わせてください）。直るまで、新しい項目の提案は止まります。",
+    ),
+    e(
+        "page_port_wrong",
+        "設定ファイルの KUREHA_PAGE_PORT を読めないため、画面は開きません。1024 から 49148 までの数字（ブラウザが使わせない番号を除く）を1つ書いて、kureha を再起動してください。`kureha doctor` でも確かめられます。下書きは引き続き DM でお届けします（「このまま承認」が付いていないものは、直るまで承認できません）。新しい項目の提案は、直るまで止まります。",
+    ),
+    e(
         "returned_line",
         "{part} #{id}   プロジェクト: {project}   タスク: {task}",
     ),
@@ -420,6 +440,27 @@ pub enum Text {
     },
     /// The answer to a page word when the page is not running.
     PageUnavailable,
+    /// [`Text::PageLink`] when `KUREHA_PAGE_PORT` is set, so another machine may open it.
+    PageLinkForwarded {
+        url: String,
+    },
+    /// The page's port is taken by another program (kureha#261).
+    PagePortTaken {
+        page: &'static str,
+        port: u16,
+    },
+    /// The same for the approval page, whose drafts still come by DM.
+    PagePortTakenApproval {
+        page: &'static str,
+        port: u16,
+    },
+    /// The same for a page whose proposals stop until it opens.
+    PagePortTakenProposals {
+        page: &'static str,
+        port: u16,
+    },
+    /// `KUREHA_PAGE_PORT` does not read.
+    PagePortWrong,
 }
 
 impl Text {
@@ -473,14 +514,24 @@ impl Text {
             Text::ReturnedHead => "returned_head",
             Text::PageLink { .. } => "page_link",
             Text::PageUnavailable => "page_unavailable",
+            Text::PageLinkForwarded { .. } => "page_link_forwarded",
+            Text::PagePortTaken { .. } => "page_port_taken",
+            Text::PagePortTakenApproval { .. } => "page_port_taken_approval",
+            Text::PagePortTakenProposals { .. } => "page_port_taken_proposals",
+            Text::PagePortWrong => "page_port_wrong",
         }
     }
 
     fn holes(&self) -> Vec<(&'static str, String)> {
         match self {
             Text::Closed => vec![("resume_words", resume_words_quoted())],
-            Text::PageLink { url } => {
+            Text::PageLink { url } | Text::PageLinkForwarded { url } => {
                 vec![("page_words", page_words_quoted()), ("url", url.clone())]
+            }
+            Text::PagePortTaken { page, port }
+            | Text::PagePortTakenApproval { page, port }
+            | Text::PagePortTakenProposals { page, port } => {
+                vec![("page", page.to_string()), ("port", port.to_string())]
             }
             Text::Stopped { cancelled, asked } => {
                 vec![

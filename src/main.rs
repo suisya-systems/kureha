@@ -51,7 +51,8 @@
 //! `KUREHA_MODEL_ENV` (variables passed to the model child, separated by commas, such as its
 //! CLI's credential: the child's `HOME` is a fresh folder of its own) and the token file
 //! (`KUREHA_DISCORD_TOKEN_FILE`, else `$XDG_CONFIG_HOME/kureha/discord-token`, which must be
-//! readable by its owner alone).
+//! readable by its owner alone). `KUREHA_PAGE_PORT` is the first of the four loopback ports the pages
+//! listen at; unset, the system picks them.
 //! After each timer read of the mail the bot asks the model which new threads need a reply and
 //! writes a matter for each (`bot::needs_reply`); the morning list names the open ones. It then
 //! has a draft written for each matter that has none (`bot::draft`) and offers it for approval.
@@ -380,6 +381,7 @@ fn run_bot() -> Result<(), Error> {
             Arc::new(StderrLog),
             events,
         );
+        bot.set_page_port(bot::config::page_port());
         bot.set_daily_cap(daily_cap);
         bot.set_mail_share(mail_daily_cap);
         bot.set_unreadable_limit(unreadable_limit);

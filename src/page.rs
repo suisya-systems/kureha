@@ -16,6 +16,7 @@
 //!
 //! The page's own texts are here, in the person's language (Japanese).
 
+use super::config::PagePort;
 use super::text::Text;
 use super::{Bot, Discord, Inner, Model, Outgoing, send_direct};
 use crate::Error;
@@ -352,7 +353,103 @@ fn read_page(db: &Path, now: Timestamp, zone: &TimeZone) -> Result<String, Error
 
 /// Binds the loopback interface on a port the system picks.
 pub async fn bind() -> Result<TcpListener, Error> {
-    Ok(TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?)
+    bind_at(0).await
+}
+
+/// Binds the loopback interface on `port`; 0 lets the system pick.
+pub async fn bind_at(port: u16) -> Result<TcpListener, Error> {
+    Ok(TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)).await?)
+}
+
+/// The four pages, in the order of their ports from `KUREHA_PAGE_PORT` on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Page {
+    Screen,
+    AboutYou,
+    Approval,
+    Methods,
+}
+
+impl Page {
+    pub(crate) const ALL: [Page; 4] = [Page::Screen, Page::AboutYou, Page::Approval, Page::Methods];
+
+    /// The page's port when the first of the four is `first`.
+    pub(crate) fn port(self, first: u16) -> u16 {
+        first + self as u16
+    }
+
+    /// The page's name, in the person's language.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Page::Screen => "画面",
+            Page::AboutYou => "あなたについて",
+            Page::Approval => "下書きの承認",
+            Page::Methods => "下書きの書き方",
+        }
+    }
+
+    /// The body with which the page refuses a request with no token: what `kureha doctor` knows
+    /// a page by. A refusal writes nothing.
+    pub(crate) fn refusal(self) -> String {
+        match self {
+            Page::Screen => Response::refused(403, REFUSED).body,
+            Page::AboutYou => super::about_you::refusal(),
+            Page::Approval => super::approval::refusal(),
+            Page::Methods => super::methods::refusal(),
+        }
+    }
+}
+
+/// Whether the person's links may be opened through a forwarding: the ports are fixed.
+pub(super) fn forwarded<D, M>(inner: &Inner<D, M>) -> bool {
+    matches!(*inner.page_port.lock().unwrap(), PagePort::At(_))
+}
+
+/// Binds `page` where the setting says. `None` when it cannot: a log line, and with the ports
+/// set a DM that says why. No other port is taken instead: its link would not open where the
+/// person looks. A setting that does not read is told once, by the screen page.
+pub(super) async fn open<D: Discord, M: Model>(
+    bot: &Bot<D, M>,
+    page: Page,
+    what: &str,
+) -> Option<TcpListener> {
+    let setting = *bot.inner.page_port.lock().unwrap();
+    let port = match setting {
+        PagePort::Unset => 0,
+        PagePort::At(first) => page.port(first),
+        PagePort::Wrong => {
+            if page == Page::Screen {
+                tell(bot, Text::PagePortWrong).await;
+            }
+            return None;
+        }
+    };
+    match bind_at(port).await {
+        Ok(listener) => Some(listener),
+        Err(e) => {
+            bot.inner.log.line(&format!("{what} could not start: {e}"));
+            if port != 0 {
+                let name = page.name();
+                let text = match page {
+                    Page::Screen => Text::PagePortTaken { page: name, port },
+                    Page::Approval => Text::PagePortTakenApproval { page: name, port },
+                    Page::AboutYou | Page::Methods => {
+                        Text::PagePortTakenProposals { page: name, port }
+                    }
+                };
+                tell(bot, text).await;
+            }
+            None
+        }
+    }
+}
+
+async fn tell<D: Discord, M: Model>(bot: &Bot<D, M>, text: Text) {
+    let line = text.render();
+    bot.inner.log.line(&line);
+    if let Some(channel) = bot.dm_channel().await {
+        bot.inner.outbox.enqueue(channel, Outgoing::fixed(text));
+    }
 }
 
 /// Serves requests from `listener` until the task is dropped.
@@ -413,24 +510,26 @@ fn fresh_url<D, M>(inner: &Inner<D, M>) -> Option<String> {
 /// Answers a page word: sends a fresh link in the DM, whatever the gate (no model is asked).
 pub(super) async fn send_link<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64) {
     let text = match fresh_url(&inner) {
-        Some(url) => Text::PageLink { url },
+        Some(url) => link_text(&inner, url),
         None => Text::PageUnavailable,
     };
     send_direct(&inner, channel, Outgoing::fixed(text)).await;
 }
 
+fn link_text<D, M>(inner: &Inner<D, M>, url: String) -> Text {
+    if forwarded(inner) {
+        Text::PageLinkForwarded { url }
+    } else {
+        Text::PageLink { url }
+    }
+}
+
 /// Runs the page for a bot: binds the loopback interface, hands the person one link in the DM and
-/// serves until dropped. A start that cannot bind or cannot send is a log line; the link can be
-/// asked for again with a page word.
+/// serves until dropped. A start that cannot send is a log line; the link can be asked for again
+/// with a page word. One that cannot bind is told by [`open`].
 pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
-    let listener = match bind().await {
-        Ok(l) => l,
-        Err(e) => {
-            bot.inner
-                .log
-                .line(&format!("the page could not start: {e}"));
-            return;
-        }
+    let Some(listener) = open(&bot, Page::Screen, "the page").await else {
+        return;
     };
     let Ok(addr) = listener.local_addr() else {
         return;
@@ -441,15 +540,19 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
         tokens: tokens.clone(),
     });
     let url = fresh_url(&bot.inner).expect("the link was just set");
-    match bot.dm_channel().await {
-        Some(channel) => {
-            let msg = Outgoing::fixed(Text::PageLink { url });
-            bot.inner.outbox.enqueue(channel, msg);
+    let zone = bot.inner.zone();
+    let hand = async {
+        match bot.dm_channel().await {
+            Some(channel) => {
+                let msg = Outgoing::fixed(link_text(&bot.inner, url));
+                bot.inner.outbox.enqueue(channel, msg);
+            }
+            None => bot
+                .inner
+                .log
+                .line("the page's link could not be sent: no DM channel"),
         }
-        None => bot
-            .inner
-            .log
-            .line("the page's link could not be sent: no DM channel"),
-    }
-    serve(listener, db, tokens, bot.inner.zone()).await;
+    };
+    // Served while the link is handed over, so that a request is answered from the bind on.
+    tokio::join!(serve(listener, db, tokens, zone), hand);
 }
