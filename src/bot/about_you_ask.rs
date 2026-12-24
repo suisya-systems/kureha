@@ -363,24 +363,17 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     |r| r.get(0),
                 )
             })?;
-            match self.dm_channel().await {
-                Some(channel) => {
-                    let url = format!("http://{addr}/?t={}", tokens.issue());
-                    let words = if super::page::forwarded(&self.inner) {
-                        WAITING_DM_FORWARDED
-                    } else {
-                        WAITING_DM
-                    };
-                    let text = format!("{}{url}", words.replace("{n}", &waiting.to_string()));
-                    self.inner
-                        .outbox
-                        .enqueue(channel, Outgoing::model_answer(text));
-                }
-                None => self
-                    .inner
-                    .log
-                    .line("the about-you link could not be sent: no DM channel"),
-            }
+            let url = format!("http://{addr}/?t={}", tokens.issue());
+            let words = if super::page::forwarded(&self.inner) {
+                WAITING_DM_FORWARDED
+            } else {
+                WAITING_DM
+            };
+            let text = format!("{}{url}", words.replace("{n}", &waiting.to_string()));
+            let msg = Outgoing::model_answer(text);
+            let turn = self.inner.outbox.supersede("about-you");
+            self.send_once(Some(turn), Arc::new(move || Some(msg.clone())))
+                .await;
         }
         Ok(Pass::Stored(stored))
     }

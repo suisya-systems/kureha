@@ -676,8 +676,9 @@ pub(super) async fn send_link<D: Discord, M: Model>(inner: &super::Inner<D, M>, 
 }
 
 /// Runs the page for a bot: binds the loopback interface, hands the person one link in the DM and
-/// serves until dropped. A start that cannot send is a log line; one that cannot bind is told by
-/// `page::open`, and then no proposal is asked for until a start that can.
+/// serves until dropped. While the DM cannot be opened the link waits and is sent once it can
+/// (`Bot::send_once`); a start that cannot bind is told by `page::open`, and then no proposal is
+/// asked for until a start that can.
 pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
     // The loopback listener is the read-only page's (`page::open`); this module only answers on it.
     let page = super::page::Page::AboutYou;
@@ -700,17 +701,17 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
         // The link is sent only when a row waits in state `proposed` or `confirmed`: nothing to
         // decide or correct, no DM.
         if proposals_waiting(&start_db) {
-            let url = format!("http://{addr}/?t={}", start_tokens.issue());
-            match bot.dm_channel().await {
-                Some(channel) => {
-                    let msg = Outgoing::model_answer(format!("{}{url}", dm_link(&bot.inner)));
-                    bot.inner.outbox.enqueue(channel, msg);
-                }
-                None => bot
-                    .inner
-                    .log
-                    .line("the about-you link could not be sent: no DM channel"),
-            }
+            let words = dm_link(&bot.inner);
+            let link_tokens = start_tokens.clone();
+            let build: super::outbox::Build = Arc::new(move || {
+                // Asked again when it is sent: nothing left to decide or correct, no DM.
+                proposals_waiting(&start_db).then(|| {
+                    let url = format!("http://{addr}/?t={}", link_tokens.issue());
+                    Outgoing::model_answer(format!("{words}{url}"))
+                })
+            });
+            let turn = bot.inner.outbox.supersede("about-you");
+            bot.send_once(Some(turn), build).await;
         }
         // kureha#142: the pass that asks the model for proposals hands out links to this page.
         tokio::spawn(super::about_you_ask::run(

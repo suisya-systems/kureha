@@ -457,9 +457,9 @@ fn tell<D: Discord, M: Model>(bot: &Bot<D, M>, text: Text) {
     bot.inner.log.line(&line);
     let bot = bot.clone();
     tokio::spawn(async move {
-        if let Some(channel) = bot.dm_channel().await {
-            bot.inner.outbox.enqueue(channel, Outgoing::fixed(text));
-        }
+        // No key: a port taken for two pages is told for each.
+        bot.send_once(None, Arc::new(move || Some(Outgoing::fixed(text.clone()))))
+            .await;
     });
 }
 
@@ -520,6 +520,8 @@ fn fresh_url<D, M>(inner: &Inner<D, M>) -> Option<String> {
 
 /// Answers a page word: sends a fresh link in the DM, whatever the gate (no model is asked).
 pub(super) async fn send_link<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64) {
+    // This link's token ends an earlier one, so the start's link, if it still waits, is dropped.
+    inner.outbox.supersede("screen");
     let text = match fresh_url(&inner) {
         Some(url) => link_text(&inner, url),
         None => Text::PageUnavailable,
@@ -536,8 +538,9 @@ fn link_text<D, M>(inner: &Inner<D, M>, url: String) -> Text {
 }
 
 /// Runs the page for a bot: binds the loopback interface, hands the person one link in the DM and
-/// serves until dropped. A start that cannot send is a log line; the link can be asked for again
-/// with a page word. One that cannot bind is told by [`open`].
+/// serves until dropped. While the DM cannot be opened the link waits and is sent once it can
+/// (`Bot::send_once`); it can also be asked for with a page word. One that cannot bind is told
+/// by [`open`].
 pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
     let Some(listener) = open(&bot, Page::Screen, "the page").await else {
         return;
@@ -546,24 +549,25 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
         return;
     };
     let tokens = Arc::new(Tokens::new());
+    // Taken before a page word can get a link: one that does ends the start's.
+    let turn = bot.inner.outbox.supersede("screen");
     *bot.inner.page.lock().unwrap() = Some(Link {
         addr,
         tokens: tokens.clone(),
     });
-    let url = fresh_url(&bot.inner).expect("the link was just set");
     let zone = bot.inner.zone();
-    let hand = async {
-        match bot.dm_channel().await {
-            Some(channel) => {
-                let msg = Outgoing::fixed(link_text(&bot.inner, url));
-                bot.inner.outbox.enqueue(channel, msg);
-            }
-            None => bot
-                .inner
-                .log
-                .line("the page's link could not be sent: no DM channel"),
-        }
-    };
+    let forwarded = forwarded(&bot.inner);
+    let link_tokens = tokens.clone();
+    // Issued when it is sent: a link asked for in the meantime replaces an earlier token.
+    let build: super::outbox::Build = Arc::new(move || {
+        let url = format!("http://{addr}/?t={}", link_tokens.issue());
+        Some(Outgoing::fixed(if forwarded {
+            Text::PageLinkForwarded { url }
+        } else {
+            Text::PageLink { url }
+        }))
+    });
+    let hand = bot.send_once(Some(turn), build);
     // Served while the link is handed over, so that a request is answered from the bind on.
     tokio::join!(serve(listener, db, tokens, zone), hand);
 }

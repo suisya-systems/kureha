@@ -517,6 +517,23 @@ impl<D: Discord, M: Model> Bot<D, M> {
         }
     }
 
+    /// Queues a DM kureha sends once, such as a page's link: now, or, when the DM cannot be
+    /// opened, when it can (`Outbox::enqueue_unopened`, which `build` is for). False when the gate
+    /// is closed, or a stop came since the call began. A link passes the `turn` it took before
+    /// (`Outbox::supersede`), and is dropped when a newer one of its page came since.
+    pub(super) async fn send_once(
+        &self,
+        turn: Option<super::outbox::Turn>,
+        build: super::outbox::Build,
+    ) -> bool {
+        let cancels = self.inner.outbox.cancels();
+        let channel = self.dm_channel().await;
+        let person = self.inner.config.person;
+        self.inner
+            .outbox
+            .enqueue_unopened(cancels, channel.is_none(), turn, person, None, build)
+    }
+
     /// Hands a queued notice to the outbox. One the closed gate refuses was cancelled by a stop
     /// that came after its row was written: its row is marked `dropped` at once, never left
     /// `queued` for a restart or a resume to send (kureha#166). Returns whether it was queued.
