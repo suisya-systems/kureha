@@ -286,10 +286,12 @@ pub fn other_place(path: &str) -> String {
 
 /// A pattern for every path that begins with `path` in any letter case. A file made later opens by
 /// `path` whatever case its maker used where the volume ignores case, and the sandbox matches the
-/// name it was made with. Only letters, digits, `/`, `-` and `_` stand for themselves; any other
-/// character is matched by any (a run of ones outside ASCII by any run), so nothing of a path can
-/// end the pattern or change its meaning. It refuses a little more than the path, never less.
+/// name it was made with. Nothing of a path can end the pattern or change its meaning: a mark
+/// stands for itself in a class of its own, the five that could not (`"`, `\`, `[`, `]`, `^`)
+/// are matched by any character, and a run outside ASCII by any such run. So it refuses a little
+/// more than the path, never less.
 fn any_case(path: &str) -> String {
+    const OUTSIDE_ASCII: &str = "[^ -~]+";
     let mut out = String::from("^");
     for c in path.chars() {
         match c {
@@ -297,9 +299,10 @@ fn any_case(path: &str) -> String {
                 out.extend(['[', c.to_ascii_uppercase(), c.to_ascii_lowercase(), ']']);
             }
             '0'..='9' | '/' | '-' | '_' => out.push(c),
-            c if c.is_ascii() => out.push('.'),
-            _ if out.ends_with(".+") => {}
-            _ => out.push_str(".+"),
+            '"' | '\\' | '[' | ']' | '^' => out.push('.'),
+            c if c.is_ascii() => out.extend(['[', c, ']']),
+            _ if out.ends_with(OUTSIDE_ASCII) => {}
+            _ => out.push_str(OUTSIDE_ASCII),
         }
     }
     out
@@ -319,9 +322,9 @@ mod tests {
 
     #[test]
     fn a_pattern_takes_any_letter_case_and_nothing_of_a_path_as_its_own() {
-        assert_eq!(any_case("/Ab-1_c.key"), "^/[Aa][Bb]-1_[Cc].[Kk][Ee][Yy]");
-        assert_eq!(any_case("/a\"b\\(c)[d]*"), "^/[Aa].[Bb]..[Cc]..[Dd]..");
-        assert_eq!(any_case("/鍵山/é k"), "^/.+/.+.[Kk]");
+        assert_eq!(any_case("/Ab-1_c.key"), "^/[Aa][Bb]-1_[Cc][.][Kk][Ee][Yy]");
+        assert_eq!(any_case("/a\"b\\(1)[2]^*"), "^/[Aa].[Bb].[(]1[)].2..[*]");
+        assert_eq!(any_case("/鍵山/é k"), "^/[^ -~]+/[^ -~]+[ ][Kk]");
     }
 
     #[test]

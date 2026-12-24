@@ -1,9 +1,11 @@
-//! kureha#272: two ways a key appears after the start that the names alone could miss. A real model
-//! child runs under the isolation; a control outside it shows that the key opens by its path.
+//! kureha#272: ways a key appears after the start that its name alone could miss, and what the rule
+//! for a key must leave as it was. A real model child runs under the isolation; a control outside it
+//! shows that a key opens by its path.
 
 use kureha::bot::isolate::Isolation;
 use kureha::bot::makiba_keys::MakibaKeys;
 use kureha::bot::{ChildModel, Children, Model};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -74,7 +76,51 @@ async fn a_key_made_in_another_letter_case_is_refused() {
     let isolation = start(&dir, &key);
     std::fs::create_dir(dir.join("Makiba")).unwrap();
     std::fs::write(dir.join("Makiba/Person.KEY"), "content-key").unwrap();
-    assert_refused(&isolation, &dir, &key).await;
     assert_refused(&isolation, &dir, &dir.join("Makiba/Person.KEY")).await;
+    // A volume can be made to heed letter case; the key's own path then opens nothing.
+    if key.exists() {
+        assert_refused(&isolation, &dir, &key).await;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The names around a key stay readable where the key's name has marks and letters of its own.
+#[tokio::test]
+async fn names_like_a_keys_stay_readable() {
+    let dir = fresh("key-names");
+    let isolation = start(&dir, &dir.join("鍵.key"));
+    std::fs::write(dir.join("鍵.key"), "content-key").unwrap();
+    assert_refused(&isolation, &dir, &dir.join("鍵.key")).await;
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = fresh("key-names-whole");
+    for name in ["personXkey", "plain"] {
+        std::fs::write(dir.join(name), "content-plain").unwrap();
+    }
+    for key in ["person.key", "鍵"] {
+        let isolation = start(&dir, &dir.join(key));
+        for name in ["personXkey", "plain"] {
+            let said = child_reads(&isolation, &dir.join(name)).await;
+            assert!(said.contains("content-plain status 0"), "{key}: {said}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_key_folder_this_user_may_not_enter_does_not_stop_the_start() {
+    let dir = fresh("key-folder-shut");
+    let folder = dir.join("makiba");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("else"), "e").unwrap();
+    let mode = |m| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(m)).unwrap();
+    for shut in [0o400, 0o000] {
+        mode(shut);
+        // Root enters any folder.
+        let entered = std::fs::metadata(folder.join("else")).is_ok();
+        let isolation = start(&dir, &folder.join("person.key"));
+        assert_eq!(isolation.protected_person_key().is_some(), entered);
+    }
+    mode(0o700);
     let _ = std::fs::remove_dir_all(&dir);
 }

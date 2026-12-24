@@ -21,15 +21,17 @@
 //!   user later: the start could not see it. The person key is then not held;
 //! - on a macOS volume that ignores letter case, a key made later under a name that differs from the
 //!   one looked for by more than the case of ASCII letters and still opens by it (the Kelvin sign
-//!   for a `k`);
+//!   for a `k`, or an accented letter written as two characters);
 //! - on Linux, a file or folder that was there at the start and is moved to a key's name, or to the
 //!   place of a key's folder, later: it keeps the reading it was granted at the start, and a folder
 //!   so moved gives it to the keys made in it too. The child itself can move nothing there;
 //! - a copy of a key elsewhere, and what a process of makiba holds in memory.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::fs::Metadata;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 /// The keys with a variable of their own, beside the person key when it is not set.
@@ -175,8 +177,12 @@ fn walk(path: &Path) -> io::Result<End> {
             at.pop();
             continue;
         }
-        let next = at.join(&part);
-        match std::fs::symlink_metadata(&next) {
+        let mut next = at.join(&part);
+        let found = std::fs::symlink_metadata(&next);
+        if let Ok(m) = &found {
+            next = at.join(as_listed(&at, &part, m));
+        }
+        match found {
             Ok(m) if m.is_symlink() => {
                 links += 1;
                 if links > MAX_LINKS {
@@ -228,6 +234,28 @@ fn walk(path: &Path) -> io::Result<End> {
         names,
         held: held && entered,
     })
+}
+
+/// The name the folder `dir` lists for what opens there as `name` (`m` is its metadata). A folder
+/// may ignore letter case, on Linux too, and the rules go by the listed names. `name` itself when
+/// it is listed, or when the folder cannot be listed.
+fn as_listed(dir: &Path, name: &OsStr, m: &Metadata) -> OsString {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return name.to_os_string();
+    };
+    let listed: Vec<OsString> = entries.flatten().map(|e| e.file_name()).collect();
+    if listed.iter().any(|n| n == name) {
+        return name.to_os_string();
+    }
+    let lower = |n: &OsStr| n.to_string_lossy().to_lowercase();
+    let same = |n: &&OsString| {
+        std::fs::symlink_metadata(dir.join(n))
+            .is_ok_and(|other| (other.dev(), other.ino()) == (m.dev(), m.ino()))
+    };
+    let mut same: Vec<&OsString> = listed.iter().filter(same).collect();
+    // Of several hard links, the one that differs in letter case.
+    same.sort_by_key(|n| lower(n) != lower(name));
+    same.first().map_or(name.to_os_string(), |n| (*n).clone())
 }
 
 /// `path` with the folders above it that exist spelled as the system spells them (macOS ignores
@@ -362,6 +390,32 @@ mod tests {
             MakibaKeys::default().resolve().unwrap(),
             KeyNames::default()
         );
+    }
+
+    // A folder that ignores letter case opens `makiba` where it lists `Makiba`. No test can make
+    // one on Linux, so the name that is not listed is given with the metadata it would open.
+    #[test]
+    fn a_name_is_taken_as_its_folder_lists_it() {
+        let dir = Scratch::new();
+        let d = &dir.0;
+        for name in ["Makiba", "other"] {
+            std::fs::create_dir(d.join(name)).unwrap();
+        }
+        let m = std::fs::symlink_metadata(d.join("Makiba")).unwrap();
+        for name in ["makiba", "Makiba"] {
+            assert_eq!(as_listed(d, name.as_ref(), &m), "Makiba");
+        }
+        assert_eq!(as_listed(&d.join("none"), "makiba".as_ref(), &m), "makiba");
+        // Two hard links: the one that differs in letter case only.
+        std::fs::write(d.join("a"), "k").unwrap();
+        std::fs::hard_link(d.join("a"), d.join("Key")).unwrap();
+        let m = std::fs::symlink_metadata(d.join("a")).unwrap();
+        assert_eq!(as_listed(d, "key".as_ref(), &m), "Key");
+        // The whole walk, where this volume ignores letter case.
+        if d.join("makiba").exists() {
+            let (names, _) = person(&d.join("makiba/person.key"));
+            assert_eq!(names, [d.join("Makiba/person.key")]);
+        }
     }
 
     #[test]

@@ -650,7 +650,8 @@ enum Kind {
     Other,
 }
 
-/// Opens `path` itself (not a link's target) for a rule. `None` when it went away meanwhile.
+/// Opens `path` itself (not a link's target) for a rule. `None` when it went away meanwhile, or
+/// when this user may list its folder but not enter it: it is then granted to nobody.
 fn open_path(path: &Path) -> io::Result<Option<(OwnedFd, Kind)>> {
     let c = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::other(format!("{}: NUL in path", path.display())))?;
@@ -664,7 +665,7 @@ fn open_path(path: &Path) -> io::Result<Option<(OwnedFd, Kind)>> {
     if fd < 0 {
         let e = io::Error::last_os_error();
         return match e.kind() {
-            io::ErrorKind::NotFound => Ok(None),
+            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => Ok(None),
             _ => Err(io::Error::other(format!("{}: {e}", path.display()))),
         };
     }
