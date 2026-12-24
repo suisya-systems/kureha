@@ -319,9 +319,13 @@ fn frame(colour: u32, parts: Vec<Value>) -> Value {
 
 /// A button's look, by what it does: stop, a cancel and a send over a warning are drawn as the
 /// ones to be careful with, the main act of a DM as the one that goes on, the page's link as a
-/// link, the rest plainly. Its label says it in words too. The one place that decides it.
+/// link, yes in green and no in red, the rest plainly. Its label says it in words too. The one
+/// place that decides it.
 pub(super) fn button_style(custom_id: &str) -> u8 {
     use super::{approval, gate, notice};
+    if let Some((yes, _)) = answer::parse(custom_id) {
+        return if yes { 3 } else { 4 };
+    }
     let is = |prefixes: &[&str]| prefixes.iter().any(|p| custom_id.starts_with(p));
     if custom_id == super::STOP_ID || is(&[gate::CANCEL_PREFIX, gate::ANYWAY_PREFIX]) {
         4
