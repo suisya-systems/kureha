@@ -302,6 +302,29 @@ impl Outbox {
         self.ready.notify_one();
     }
 
+    /// As [`Outbox::requeue`], for an item taken while it waited for the DM channel: its message
+    /// is built here, under the queue's lock, so never after a stop cancelled it (building a link
+    /// issues its token). One that is no longer due is dropped. While the gate is closed it stays
+    /// unbuilt, for the stop's cancel.
+    fn requeue_built(&self, mut item: Item, late: Late, channel: u64, generation: u64) {
+        let mut queue = self.queue.lock().unwrap();
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        if self.gate.is_open() {
+            let Some(msg) = (late.build)() else {
+                return;
+            };
+            item.channel = channel;
+            item.msg = msg;
+        } else {
+            item.late = Some(late);
+        }
+        queue.push_front(item);
+        drop(queue);
+        self.ready.notify_one();
+    }
+
     /// When the earliest waiting retry is due, if any.
     fn next_due(&self) -> Option<Instant> {
         self.queue
@@ -426,24 +449,29 @@ impl Outbox {
         true
     }
 
-    /// Queues a message the DM could not be opened for just now. The sender opens the DM with the
-    /// outbox's doubling waits (the first one already counted, so it waits before trying again),
-    /// then builds the message and sends it. A stop cancels it like any waiting send. A `key` of an
-    /// item already waiting keeps that item's place and waits, with this `build`. Returns false,
-    /// dropping it, when the gate is closed.
+    /// Queues a message that is built when the sender takes it, with the DM channel open. With
+    /// `waits`, the DM could not be opened just now: the sender tries again with the outbox's
+    /// doubling waits (the first one already counted), and a `key` of an item already waiting
+    /// keeps that item's place and waits, with this `build`. A stop cancels it like any waiting
+    /// send. Returns false, dropping it, when the gate is closed or a stop came since the caller
+    /// read `since` from [`Outbox::cancels`], also when a resume followed it.
     pub(super) fn enqueue_unopened(
         &self,
+        since: u64,
+        waits: bool,
         key: Option<&'static str>,
         person: u64,
         notice: Option<Notice>,
         build: Build,
     ) -> bool {
         let mut queue = self.queue.lock().unwrap();
-        if !self.gate.is_open() {
+        // Both checked under the queue's lock, which stop's cancel takes too.
+        if !self.gate.is_open() || self.generation.load(Ordering::SeqCst) != since {
             return false;
         }
         let late = Late { key, person, build };
-        if key.is_some()
+        if waits
+            && key.is_some()
             && let Some(waiting) = queue
                 .iter_mut()
                 .find(|i| i.late.as_ref().is_some_and(|l| l.key == key))
@@ -461,8 +489,8 @@ impl Outbox {
             stale: None,
             answer: None,
             offer: None,
-            attempts: 1,
-            due: Some(Instant::now() + DEFAULT_RETRY_DELAY),
+            attempts: u32::from(waits),
+            due: waits.then(|| Instant::now() + DEFAULT_RETRY_DELAY),
         });
         drop(queue);
         self.ready.notify_one();
@@ -803,11 +831,7 @@ pub(super) fn spawn_sender<D: Discord>(
                 match opened {
                     Ok(c) => {
                         *dm_channel.lock().unwrap() = Some(c);
-                        if let Some(msg) = (late.build)() {
-                            again.channel = c;
-                            again.msg = msg;
-                            outbox.requeue(again, generation);
-                        }
+                        outbox.requeue_built(again, late, c, generation);
                     }
                     Err(e) => {
                         log.line(&format!("could not open the DM: {e}"));
@@ -1092,5 +1116,75 @@ mod tests {
             outbox.cancel_all_notices(),
             (1, vec![(5, "pending-dm@x".to_string())])
         );
+    }
+
+    /// Opens the DM channel once `release` is notified.
+    #[derive(Default)]
+    struct SlowOpen {
+        opening: Notify,
+        release: Notify,
+    }
+
+    impl Discord for SlowOpen {
+        async fn send(&self, _: u64, _: Outgoing) -> Result<(), String> {
+            Ok(())
+        }
+        async fn open_dm(&self, user: u64) -> Result<u64, String> {
+            self.opening.notify_one();
+            self.release.notified().await;
+            Ok(user)
+        }
+        async fn respond(&self, _: &crate::bot::InteractionRef, _: Outgoing) -> Result<(), String> {
+            Ok(())
+        }
+        async fn defer(&self, _: &crate::bot::InteractionRef) -> Result<(), String> {
+            Ok(())
+        }
+        async fn followup(
+            &self,
+            _: &crate::bot::InteractionRef,
+            _: Outgoing,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct Quiet;
+    impl Log for Quiet {
+        fn line(&self, _: &str) {}
+    }
+
+    /// A link that a stop cancelled while its DM was being opened is never built: building it
+    /// issues a token, which would end the link the person asked for since (kureha#269).
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_link_is_not_built() {
+        let outbox = Arc::new(Outbox::new(Arc::new(Children::new())));
+        let discord = Arc::new(SlowOpen::default());
+        spawn_sender(
+            outbox.clone(),
+            discord.clone(),
+            Arc::new(Quiet),
+            None,
+            Arc::new(Mutex::new(Health::new())),
+            DmChannel::default(),
+        );
+        let built = Arc::new(AtomicU64::new(0));
+        let count = built.clone();
+        outbox.enqueue_unopened(
+            outbox.cancels(),
+            false,
+            None,
+            1,
+            None,
+            Arc::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                None
+            }),
+        );
+        discord.opening.notified().await;
+        outbox.cancel_all();
+        discord.release.notify_one();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(built.load(Ordering::SeqCst), 0);
     }
 }

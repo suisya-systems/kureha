@@ -480,10 +480,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
             if list.len() > told {
                 let cancels = self.inner.outbox.cancels();
                 // Opened once for all of them: not one try for each target.
-                let channel = self.dm_channel().await;
-                // A stop that came meanwhile cancels these too, also when a resume followed it.
-                let stopped = self.inner.outbox.cancels() != cancels;
-                for target in list.iter().skip(told).filter(|_| !stopped) {
+                let waits = self.dm_channel().await.is_none();
+                for target in list.iter().skip(told) {
                     let reference = format!("egress@{}", target.as_deref().unwrap_or("unreadable"));
                     let msg = Outgoing::composed(egress::refused_words(target.as_deref(), &hosts));
                     let notice = outbox::Notice {
@@ -491,19 +489,15 @@ impl<D: Discord, M: Model> Bot<D, M> {
                         id: None,
                         reference,
                     };
-                    match channel {
-                        Some(channel) => {
-                            self.inner.outbox.enqueue_notice(channel, msg, notice);
-                        }
-                        None => {
-                            self.inner.outbox.enqueue_unopened(
-                                None,
-                                self.inner.config.person,
-                                Some(notice),
-                                Arc::new(move || Some(msg.clone())),
-                            );
-                        }
-                    }
+                    // Refused, like the others, when a stop came since `cancels` was read.
+                    self.inner.outbox.enqueue_unopened(
+                        cancels,
+                        waits,
+                        None,
+                        self.inner.config.person,
+                        Some(notice),
+                        Arc::new(move || Some(msg.clone())),
+                    );
                 }
             }
             told = list.len();
