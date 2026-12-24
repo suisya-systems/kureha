@@ -691,10 +691,13 @@ impl Tokens {
     }
 }
 
+/// The page has forms, so its referrer policy is `same-origin`, here and in the header
+/// (`approval::to_bytes`): under `no-referrer` a browser posts them with `Origin: null`, which is
+/// refused.
 fn html(body: &str) -> String {
     format!(
         "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\">\
-         <meta name=\"referrer\" content=\"no-referrer\"><title>{TITLE}</title></head>\
+         <meta name=\"referrer\" content=\"same-origin\"><title>{TITLE}</title></head>\
          <body><h1>{TITLE}</h1>{body}</body></html>"
     )
 }
