@@ -95,7 +95,15 @@
   through the queue, so the stop, the gate and the row are asked again; `layout_refused` is
   written. `notice_message.form` keeps how Discord took the message, since a laid-out one can never
   be edited to plain text; `notice_message.shown` keeps its words for the page.
-- A `Discord` without layouts (the tests' stand-ins) gets the plain text of `notify::message`.
+- The morning list and the return of a put-off entry are laid out too (`src/bot/layout_morning.rs`,
+  kureha#273), by the same way out. The list has a frame for the pending entries, with what yes and
+  no lead to in a closed fold each, and one for the mail sections; the heading, the first row and
+  the "more" line of every mail section are set aside before the entries get their room. A returned
+  entry stands in the frame of a new one, in makiba's words from the last screen read in this run.
+  Its stored layout says which version it shows and whether the words are makiba's
+  (`own.Returned`); with no such words the frame says why and shows the record alone.
+- A `Discord` without layouts (the tests' stand-ins) gets the plain text of `notify::message`,
+  `notify::morning_message` or `returned_text`.
 
 ## The answer buttons (kureha#9)
 
@@ -250,11 +258,11 @@
   in a charset other than UTF-8 decodes only when it is all ASCII (such as ISO-2022-JP): the
   connector stores the message as UTF-8 with replacement characters, so other bytes are lost.
 - The needs-reply pass cuts the decoded text to 4000 characters; the draft executor hands it whole.
-- The morning list shows the open ones before the awaited section: `返信が必要なメール {n}件（…）`
-  and one line `・{subject} ({from}) — {M月D日}に受信` each, from the record only. A list with only
+- The morning list shows the open ones before the awaited section: `返信が必要なメール {n}件`
+  and the subject, the sender and the day of each, from the record only. A list with only
   these lines goes out, also when makiba cannot be read.
 - The morning list also names the mails kureha could not read and so did not judge (kureha#150),
-  between the needs-reply section and the awaited section: `読めずに判断できなかったメール {n}件（…）`
+  between the needs-reply section and the awaited section: `読めずに判断できなかったメール {n}件`
   and at most 5 lines of the same form (newest first), then `…ほか{N}件`. A thread counts while
   its newest message is not the person's, has a kept body, is at most 7 days old and its row has a
   `needs_reply_judged` event with `outcome=undecodable` (`needs_reply::undecodable_rows`), so it

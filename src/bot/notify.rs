@@ -164,12 +164,16 @@ impl AwaitedPart<'_> {
 /// kureha#101: with `view` `None` (makiba could not be read) or nothing left to list from it,
 /// the list is the awaited section alone; with both, the section comes after the entries and
 /// before the footer, in the characters the entries leave.
+///
+/// Its layout (kureha#273) is made from the same entries; the text is what a Discord without
+/// layouts shows.
 pub(super) fn morning_message(
     view: Option<&screen::View>,
     put_off: &std::collections::HashSet<i64>,
     marks: &BTreeMap<i64, String>,
     awaited: &AwaitedPart,
-) -> Option<(String, Vec<i64>)> {
+    now: Timestamp,
+) -> Option<(String, Vec<i64>, Layout)> {
     let items: Vec<_> = view
         .map(|v| {
             order::items(v)
@@ -182,9 +186,11 @@ pub(super) fn morning_message(
         if awaited.is_empty() {
             return None;
         }
-        return Some((awaited.sections(LIMIT), Vec::new()));
+        let layout = Layout::list(&[], marks, awaited, now);
+        return Some((awaited.sections(LIMIT), Vec::new(), layout));
     }
     let ranked = order::ranked(&items);
+    let layout = Layout::list(&ranked, marks, awaited, now);
     let ordered = ranked
         .iter()
         .any(|i| i.affects.is_some() || i.alone.is_some());
@@ -199,6 +205,7 @@ pub(super) fn morning_message(
         return Some((
             list_text(&ranked, head, &BTreeMap::new(), marks, LIMIT),
             ids,
+            layout,
         ));
     }
     let text = list_text(
@@ -213,7 +220,7 @@ pub(super) fn morning_message(
     let body = text.strip_suffix(&foot).unwrap_or(&text);
     let budget = LIMIT.saturating_sub(text.chars().count() + 1);
     let section = awaited.sections(budget);
-    Some((format!("{body}\n{section}{foot}"), ids))
+    Some((format!("{body}\n{section}{foot}"), ids, layout))
 }
 
 /// `head`, one line per ranked entry (with its "why now" and its stalled mark when given) and
@@ -283,6 +290,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 return Err(e);
             }
         };
+        self.saw(&view);
         self.source_read(source.name(), view.entries.len()).await;
         // The DM is opened before anything is recorded: when it cannot be opened nothing is
         // recorded, so the next read still sees the entries as new.
@@ -350,6 +358,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
         self.take_off_gone_buttons().await;
         self.redraw_cards().await;
         Ok(new)
+    }
+
+    /// Keeps `view` as the last screen read; every read of makiba that succeeds comes here, so
+    /// that a returned entry is not shown in words a later read no longer holds.
+    pub(super) fn saw(&self, view: &screen::View) {
+        *self.inner.last_view.lock().unwrap() = Some(view.clone());
     }
 
     /// Edits a sent DM whose entries are all gone, in the form Discord took it: a laid-out one
@@ -422,6 +436,17 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         let due = self.draw_gone(due).await;
         for d in due {
+            // An edit takes time, and the next one may name a mail forgotten meanwhile: its
+            // buttons stay then, as those of any emptied notice do.
+            match events.with_conn(|c| store::notice_has_text(c, d.notice_id)) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    let line = format!("could not read notice {} to edit it: {e}", d.notice_id);
+                    self.inner.log.line(&line);
+                    continue;
+                }
+            }
             let shown = match self.edit_gone(&d).await {
                 Ok(shown) => shown,
                 Err(e) => {
@@ -681,7 +706,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
             .and_then(Result::ok)
             .and_then(Result::ok)
             .and_then(|text| screen::read(&text).ok())
-            .map(|v| handed.current(&v));
+            .map(|v| {
+                self.saw(&v);
+                handed.current(&v)
+            });
         match current {
             Some(current) => why::shown(&answer, &handed.ids, &current),
             None => BTreeMap::new(),
