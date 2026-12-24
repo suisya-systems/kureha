@@ -583,7 +583,9 @@ impl Card {
         let title = Part::of(Some(&title), LAID.question);
         let rest_lines = rest.len();
         let rest = Part::of(Some(&rest.join("\n")), LAID.rest);
-        let whole = fitted(&title, "", LAID.question).whole
+        // A heading alone names the entry; it does not say what is asked.
+        let whole = question.lines().any(|l| !clean_line(l).is_empty())
+            && fitted(&title, "", LAID.question).whole
             && fitted(&rest, "> ", LAID.rest).whole
             && !title.is_empty();
         let reason = [&w.recommend, &w.why]
@@ -1141,6 +1143,13 @@ impl Layout {
         }
     }
 
+    /// Draws no answer button on the cards whose buttons carry one of `names`.
+    pub(super) fn take_buttons_of(&mut self, names: &[String]) {
+        for card in &mut self.cards {
+            card.buttons_off |= card.button.as_ref().is_some_and(|b| names.contains(b));
+        }
+    }
+
     /// Shows the latest press on the card whose buttons carry `name`.
     pub(super) fn show(&mut self, name: &str, press: Press) {
         let card = self
@@ -1497,24 +1506,35 @@ pub(super) fn smallest_gone(plain: Outgoing) -> Laid {
 }
 
 /// What a DM with answer buttons is edited to when its own layout cannot be used: what became of
-/// each press, and no buttons. `new`: how many entries it announced with buttons.
-pub(super) fn least(layout: Option<&Layout>, gone: bool, new: usize, plain: Outgoing) -> Laid {
+/// each press, how many entries still wait and how to answer them, and no buttons.
+pub(super) fn least(layout: Option<&Layout>, gone: bool, plain: Outgoing) -> Laid {
     let cards = layout.map_or(&[][..], |l| &l.cards);
-    let mut parts: Vec<Md> = cards
+    let closed: Vec<(&Card, &Press)> = cards
         .iter()
         .filter_map(|c| Some((c, c.closed()?)))
+        .collect();
+    if closed.is_empty() && gone {
+        return smallest_gone(plain);
+    }
+    let mut parts: Vec<Md> = closed
+        .iter()
         .flat_map(|(c, press)| {
             let mut lines = vec![c.state_line("answer_state_pressed", false, &PLAIN)];
             lines.extend(c.pressed(press));
             lines
         })
         .collect();
-    if parts.is_empty() && gone {
-        return smallest_gone(plain);
-    }
-    if parts.is_empty() {
-        let holes = vec![("n", Hole::N(layout.map_or(new, |l| l.new)))];
-        parts.push(Md::fixed("laid_unreadable", holes));
+    let waiting = layout.map(|l| l.new.saturating_sub(closed.len()));
+    if !gone && waiting != Some(0) {
+        let not_sent = |c: &Card| c.press.is_some() && c.closed().is_none();
+        if cards.iter().any(not_sent) {
+            parts.push(Md::word("answer_least_not_sent"));
+        }
+        parts.push(match waiting {
+            Some(n) => Md::fixed("answer_least_waiting", vec![("n", Hole::N(n))]),
+            None => Md::word("answer_least_unreadable"),
+        });
+        parts.push(Md::word("pending_footer").after("-# "));
     }
     Laid {
         components: json!([text_display(Md::lines(parts))]),
@@ -1721,7 +1741,7 @@ mod tests {
                 let heads = ["回答済み：", "に送っています", "は記録していません", "されたかどうか"];
                 let told = said.lines().filter(|l| heads.iter().any(|h| l.contains(h))).count();
                 prop_assert_eq!(told, closed, "{}", said);
-                let least = least(Some(&drawn), true, 1, plain());
+                let least = least(Some(&drawn), drawn.state != State::Waiting, plain());
                 check(&least.components)?;
             }
         }

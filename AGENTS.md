@@ -120,13 +120,16 @@
 - `pressed` -> `calling` -> a last state. The step to `calling` and the start of the command are
   under `gate_op`, after the live gate and the count of stops are compared with those at the press.
   `calling` is never tried again: after a crash or 60 s it is `unknown`. Only `not_sent` (makiba was
-  not called) gives the buttons back.
+  not called) gives the buttons back. A last state that cannot be written is tried until it is. A
+  press that arrives while the gate is closed is refused, also when a resume comes before Discord
+  took its acknowledgement.
 - A card's state is that of the latest press on its entry and version, on whichever card. The
   message is drawn from it by `answer::draw` alone, one edit at a time; `answer_card.drawn` says
   what Discord last took, so an edit that failed is made again after the next read.
 - A returned entry is offered buttons from the same screen read as its words (`View::offers`), and
-  not when `answer::may_press` says that a press on it stands. It is on two DMs then, so a press
-  draws every DM that is behind, not its own alone. The morning list has no answer buttons.
+  not when `answer::may_press` says that a press on it stands; the outbox asks that again just
+  before any DM with cards is sent. It is on two DMs then, so a press draws every DM that is
+  behind, not its own alone. The morning list has no answer buttons.
 - A DM names buttons only where it has some, and else the command (`Layout::how_to_answer`).
 
 ## The "why now" under a DM entry

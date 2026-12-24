@@ -439,7 +439,7 @@ const TABLE: &[Entry] = &[
     e("answer_taken_title", "回答済み：{answer}"),
     e(
         "answer_taken",
-        "{at}、この DM のボタンで回答しました。makiba に記録されています。",
+        "{at}、Discord のボタンで回答しました。makiba に記録されています。",
     ),
     e("answer_next", "**このあと**"),
     e("answer_refused_title", "回答は記録していません"),
@@ -470,6 +470,19 @@ const TABLE: &[Entry] = &[
     e(
         "answer_not_sent",
         "⚠️ 「{answer}」は送っていません。もう一度押せます。",
+    ),
+    // A DM whose own layout can no longer be shown.
+    e(
+        "answer_least_not_sent",
+        "⚠️ ボタンでの回答のうち、送っていないものがあります。",
+    ),
+    e(
+        "answer_least_waiting",
+        "この通知の判断待ちのうち、{n}件はボタンで回答されていません。内容をここに出せないため、`kureha order` で見てください。",
+    ),
+    e(
+        "answer_least_unreadable",
+        "この通知の内容と、ボタンでの回答の結果を、ここに出せません。まだ判断待ちのものは、`kureha order` で見られます。",
     ),
     e(
         "answer_no_buttons",

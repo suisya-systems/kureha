@@ -409,7 +409,7 @@ fn offers_in(output: &Value) -> BTreeMap<i64, Offer> {
             _ => false,
         };
         let by_button = times.get(&id) == Some(&1)
-            && version.is_some()
+            && version.as_ref().is_some_and(|v| !v.trim().is_empty())
             && line(lines.and_then(|l| l.get("yes")))
             && line(lines.and_then(|l| l.get("no")))
             && line(lines.and_then(|l| l.get("explain")))

@@ -1,6 +1,8 @@
 //! kureha#9: an entry that comes back after being put off has the yes and no buttons a new one has,
-//! by the same rules, and its two DMs never answer it twice. Discord and makiba are stand-ins; no
-//! test binds a port. The bot runs on tokio's paused clock.
+//! by the same rules, and its two DMs never answer it twice. And what the review of the buttons
+//! found: a press while stopped, a heading without a question, a refused edit, a result that could
+//! not be written. Discord and makiba are stand-ins; no test binds a port. The bot runs on tokio's
+//! paused clock.
 
 use jiff::civil::Time;
 use jiff::tz::TimeZone;
@@ -16,6 +18,7 @@ use kureha::store::{self, EventLog};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,6 +34,12 @@ const NONE: Vec<String> = Vec::new();
 struct StandIn {
     laid: Mutex<Vec<Value>>,
     replies: Mutex<Vec<String>>,
+    /// Does not answer any send.
+    down: AtomicBool,
+    /// Keeps acknowledgements waiting.
+    slow_acks: AtomicBool,
+    /// Refuses, as Discord does with a 400, an edit that has a frame.
+    refuse_frames: AtomicBool,
 }
 
 impl StandIn {
@@ -44,7 +53,9 @@ impl StandIn {
 
 impl Discord for StandIn {
     async fn send(&self, _: u64, msg: Outgoing) -> Result<(), String> {
-        panic!("a plain message: {msg:?}");
+        // The replies to "stop" and "resume" are plain; a DM about an entry never is, here.
+        assert!(msg.buttons.is_empty(), "a plain DM: {msg:?}");
+        Ok(())
     }
     async fn open_dm(&self, _: u64) -> Result<u64, String> {
         Ok(DM)
@@ -53,11 +64,19 @@ impl Discord for StandIn {
         self.send_laid_note(channel, msg).await.map(|_| ())
     }
     async fn send_laid_note(&self, _: u64, msg: Laid) -> Result<Option<u64>, LaidError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(LaidError::Failed("no answer".into()));
+        }
         let mut laid = self.laid.lock().unwrap();
         laid.push(msg.components);
         Ok(Some(laid.len() as u64))
     }
     async fn edit_laid(&self, _: u64, id: u64, msg: Laid) -> Result<(), LaidError> {
+        let framed = |p: &Value| p["type"] == 17;
+        let parts = msg.components.as_array().unwrap();
+        if self.refuse_frames.load(Ordering::SeqCst) && parts.iter().any(framed) {
+            return Err(LaidError::Refused("Invalid Form Body".into()));
+        }
         self.laid.lock().unwrap()[id as usize - 1] = msg.components;
         Ok(())
     }
@@ -68,6 +87,9 @@ impl Discord for StandIn {
         Ok(())
     }
     async fn acknowledge(&self, _: &InteractionRef) -> Result<(), String> {
+        while self.slow_acks.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         Ok(())
     }
     async fn followup(&self, _: &InteractionRef, msg: Outgoing) -> Result<(), String> {
@@ -257,7 +279,12 @@ impl Rig {
     }
 
     async fn press(&self, interaction: u64, id: &str) {
-        let pressed = self.bot.handle(Incoming::Button {
+        self.pressing(interaction, id).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+
+    fn pressing(&self, interaction: u64, id: &str) -> tokio::task::JoinHandle<()> {
+        self.bot.handle(Incoming::Button {
             author: PERSON,
             guild: None,
             channel: DM,
@@ -266,9 +293,17 @@ impl Rig {
                 token: "interaction-token".into(),
             },
             custom_id: id.into(),
-        });
-        pressed.await.unwrap();
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        })
+    }
+
+    async fn say(&self, text: &str) {
+        let said = Incoming::Message {
+            author: PERSON,
+            guild: None,
+            channel: DM,
+            text: text.into(),
+        };
+        self.bot.handle(said).await.unwrap();
     }
 
     /// Runs the promise loop for longer than an hour; returns the DM of the entry that came back.
@@ -525,6 +560,145 @@ async fn a_return_left_queued_loses_its_buttons_when_they_were_turned_off() {
             names_the_command(&again, "turned off");
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_return_not_yet_sent_when_the_first_dm_is_answered_goes_without_buttons() {
+    let rig = Rig::put_off("not-yet-sent").await;
+    *rig.makiba.exit.lock().unwrap() = 70;
+    rig.discord.down.store(true, Ordering::SeqCst);
+    let bot = rig.bot.clone();
+    let running = tokio::spawn(async move { bot.promise_loop().await });
+    tokio::time::sleep(Duration::from_secs(61 * 60)).await;
+    let queued = "SELECT count(*) FROM answer_card c JOIN notice n ON n.id = c.notice_id
+                  WHERE n.state = 'queued'";
+    let waits: i64 = rig.conn().query_row(queued, [], |r| r.get(0)).unwrap();
+    assert_eq!(waits, 1, "the return waits, with its card");
+
+    rig.press(900, &buttons(&rig.discord.now(1))[0]).await;
+    assert_eq!(rig.states(), ["unknown"]);
+    rig.discord.down.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(30 * 60)).await;
+    running.abort();
+
+    assert_eq!(rig.discord.sent(), 2);
+    names_the_command(&rig.discord.now(2), "pressed before it was sent");
+    // The next read shows there, too, what became of the press.
+    rig.read().await;
+    assert!(says(&rig.discord.now(2), "answer_unknown_title"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_press_while_stopped_is_refused_also_when_a_resume_comes_before_its_acknowledgement() {
+    let rig = Rig::of("while-stopped", asked("v1")).await;
+    let yes = buttons(&rig.discord.now(1))[0].clone();
+    rig.say("stop").await;
+    rig.discord.slow_acks.store(true, Ordering::SeqCst);
+    let pressed = rig.pressing(900, &yes);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    rig.say("resume").await;
+    assert!(rig.bot.children().is_open());
+    rig.discord.slow_acks.store(false, Ordering::SeqCst);
+    pressed.await.unwrap();
+
+    assert_eq!(rig.calls(), []);
+    assert_eq!(rig.states(), NONE);
+    let replies = rig.discord.replies.lock().unwrap().clone();
+    assert_eq!(replies.last().unwrap(), text_of("answer_gate_closed"));
+    // The buttons still work.
+    rig.press(901, &yes).await;
+    assert_eq!(rig.calls().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_heading_without_a_question_gets_no_buttons() {
+    for (name, question) in [
+        ("null", Value::Null),
+        ("blank", json!(" \n ")),
+        ("number", json!(1)),
+    ] {
+        let mut e = asked("v1");
+        e["heading"] = json!("設計の確認");
+        e["question"] = question.clone();
+        e["plain"]["question"] = question;
+        let rig = Rig::of(&format!("heading-{name}"), e).await;
+        names_the_command(&rig.discord.now(1), name);
+        rig.press(50, "kureha:later:1h:1").await;
+        names_the_command(&rig.returned().await, name);
+    }
+}
+
+#[test]
+fn a_blank_version_has_no_offer() {
+    for version in ["", " \n"] {
+        let model = answers(&[asked(version)]);
+        let text = json!({"interface": 3, "model": model}).to_string();
+        let offers = kureha::screen::offers(&text).unwrap();
+        assert!(!offers[&7].by_button, "{version:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_edit_whose_layout_is_refused_still_says_what_waits_and_how_to_answer() {
+    // One of two is answered.
+    let rig = Rig::of("refused-mixed", asked("v1")).await;
+    let mut other = asked("v1");
+    other["id"] = json!(8);
+    let mut third = other.clone();
+    third["id"] = json!(9);
+    third["stop_line"] = json!("transfer");
+    rig.show(&[asked("v1"), other, third]);
+    rig.read().await;
+    let ids = buttons(&rig.discord.now(2));
+    assert_eq!(ids.len(), 2, "of entry 8 alone");
+    rig.discord.refuse_frames.store(true, Ordering::SeqCst);
+    rig.press(900, &ids[0]).await;
+    let left = rig.discord.now(2);
+    assert!(says(&left, "answer_taken_title"), "{}", words(&left));
+    assert!(says(&left, "answer_least_waiting"), "{}", words(&left));
+    assert!(words(&left).contains("うち、1件"), "{}", words(&left));
+    names_the_command(&left, "mixed");
+
+    // The press was not sent.
+    let rig = Rig::of("refused-not-sent", asked("v1")).await;
+    *rig.makiba.model.lock().unwrap() = json!("not a model");
+    rig.discord.refuse_frames.store(true, Ordering::SeqCst);
+    rig.press(900, &buttons(&rig.discord.now(1))[0]).await;
+    assert_eq!(rig.states(), ["not_sent"]);
+    let left = rig.discord.now(1);
+    assert!(says(&left, "answer_least_not_sent"), "{}", words(&left));
+    names_the_command(&left, "not sent");
+
+    // Its stored layout does not read.
+    let rig = Rig::of("refused-unreadable", asked("v1")).await;
+    rig.conn()
+        .execute("UPDATE notice SET layout = '{}'", [])
+        .unwrap();
+    rig.press(900, &buttons(&rig.discord.now(1))[0]).await;
+    let left = rig.discord.now(1);
+    assert!(says(&left, "answer_least_unreadable"), "{}", words(&left));
+    names_the_command(&left, "unreadable");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_result_that_could_not_be_written_is_written_later_without_another_call() {
+    let rig = Rig::of("not-written", asked("v1")).await;
+    rig.conn()
+        .execute_batch(
+            "CREATE TRIGGER no_result BEFORE UPDATE ON person_action WHEN NEW.state = 'taken'
+             BEGIN SELECT RAISE(ABORT, 'the test refuses it'); END;",
+        )
+        .unwrap();
+    let pressed = rig.pressing(900, &buttons(&rig.discord.now(1))[0]);
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(rig.states(), ["calling"]);
+    assert!(says(&rig.discord.now(1), "answer_sending"));
+
+    rig.conn().execute_batch("DROP TRIGGER no_result").unwrap();
+    pressed.await.unwrap();
+    assert_eq!(rig.states(), ["taken"]);
+    assert_eq!(rig.calls().len(), 1);
+    assert!(says(&rig.discord.now(1), "answer_taken_title"));
 }
 
 #[tokio::test(start_paused = true)]

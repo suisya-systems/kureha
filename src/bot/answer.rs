@@ -285,6 +285,22 @@ pub fn may_press(conn: &Connection, entry_id: i64, version: &str) -> Result<bool
     Ok(last.is_none_or(|s| State::of(&s).reopens()))
 }
 
+/// The names of notice `notice`'s cards that no button may answer any more: a press on another DM
+/// of the entry came first. Asked just before the notice is sent.
+pub(super) fn pressed_before_sent(conn: &Connection, notice: i64) -> Result<Vec<String>, Error> {
+    let cards: Vec<(String, i64, String)> = conn
+        .prepare("SELECT name, entry_id, version FROM answer_card WHERE notice_id = ?1")?
+        .query_map([notice], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::new();
+    for (name, entry_id, version) in cards {
+        if !may_press(conn, entry_id, &version)? {
+            out.push(name);
+        }
+    }
+    Ok(out)
+}
+
 /// Writes a press down, when the gate and its card are open.
 fn begin(
     conn: &Connection,
@@ -550,8 +566,10 @@ pub(super) fn press<D: Discord, M: Model>(
         return None;
     };
     let (yes, name) = parse(custom_id)?;
-    // Read before anything waits: a stop that comes after the press ends it.
+    // Read before anything waits, the count first: a stop that comes after the press ends it, and
+    // a resume does not let through one that came while the gate was closed (`None`).
     let stops = inner.outbox.cancels();
+    let stops = inner.children.is_open().then_some(stops);
     let task = run(
         inner.clone(),
         interaction.clone(),
@@ -567,7 +585,7 @@ async fn run<D: Discord, M: Model>(
     interaction: InteractionRef,
     yes: bool,
     name: String,
-    stops: u64,
+    stops: Option<u64>,
 ) {
     // Discord tells the person that a press it could not hand over failed. Were the press acted
     // on all the same, they would press again.
@@ -591,15 +609,15 @@ async fn answer<D: Discord, M: Model>(
     interaction: u64,
     yes: bool,
     name: String,
-    stops: u64,
+    stops: Option<u64>,
 ) -> Option<&'static str> {
     let (Some(events), Some((makiba, person_key))) = (inner.events.clone(), inner.answering())
     else {
         return Some("answer_off");
     };
-    if !inner.children.is_open() {
+    let Some(stops) = stops.filter(|_| inner.children.is_open()) else {
         return Some("answer_gate_closed");
-    }
+    };
     let now = inner.now();
     let begun = on_conn(&events, move |c| begin(c, &name, interaction, yes, now)).await;
     let action = match begun {
@@ -635,12 +653,17 @@ async fn answer<D: Discord, M: Model>(
     };
     let (state, exit) = carry(inner, &events, makiba, call, stops).await;
     let (id, now) = (action.id, inner.now());
-    let written = on_conn(&events, move |c| settle(c, id, state, exit, now)).await;
-    if let Err(e) = written {
+    // Until it is written, the DM says that the answer is being sent and no other press is taken.
+    // So it is tried until it is; after a restart `on_start` ends the press. makiba is not called
+    // again by either.
+    let mut wait = Duration::from_millis(100);
+    while let Err(e) = on_conn(&events, move |c| settle(c, id, state, exit, now)).await {
         let state = state.name();
         inner.log.line(&format!(
-            "could not write that press {id} ended as {state}: {e}"
+            "could not write that press {id} ended as {state}, trying again: {e}"
         ));
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(Duration::from_secs(60));
     }
     let _ = sending.await;
     draw(inner, action.notice).await;
@@ -816,7 +839,7 @@ pub(super) async fn draw<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice:
         Some(shown) => shown,
         // Whatever is wrong with its layout, no card goes on saying what is no longer so.
         None => {
-            let msg = layout::least(layout.as_ref(), message.gone, message.cards.len(), plain);
+            let msg = layout::least(layout.as_ref(), message.gone, plain);
             let shown = layout::readable(&msg.components);
             if let Err(e) = inner.discord.edit_laid(channel, id, msg).await {
                 inner.log.line(&format!("could not edit a card: {e}"));

@@ -257,10 +257,12 @@ off, add `KUREHA_ANSWER_BUTTONS=on` to the settings file and restart kureha. It 
 
 A merge never gets buttons, nor does one of makiba's own stops that lets a file out or gives an
 agent more. What the secretary asks you does, and there a yes can go far: to a design it may let
-tests be edited, to a hold it may let work go on to a merge. A question that could have buttons
-shows none in four cases, and the DM then names the command as before:
+tests be edited, to a hold it may let work go on to a merge. Where makiba's data on a question is
+missing or not known to kureha, or Discord refuses the layout of a DM, there are no buttons. A
+question that could have them shows none in these cases too. The DM then names the command as before:
 
-1. It has no frame of its own in the DM: a DM frames at most three new entries.
+1. It has no frame of its own in the DM: a DM frames at most three new entries, and none whose
+   number two of makiba's lists share.
 2. The question, or what yes or no leads to, was too long to show whole.
 3. kureha could not protect makiba's person key from the AI at its start, for one because makiba's
    folder (`~/.config/makiba`) was not there; the log says so at the start. Make the folder, then
