@@ -1204,7 +1204,8 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
             pages.push((k, addr.to_string(), tokens.clone()));
         }
     }
-    let start = async {
+    // In a task of its own, so that a wait for the database or for Discord holds no request up.
+    tokio::spawn(async move {
         let now = bot.inner.now();
         let ready = events.with_conn(|c| {
             void_stale(c, now)?;
@@ -1225,28 +1226,24 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
                 .log
                 .line(&format!("the drafts to approve could not be read: {e}")),
         }
+    });
+    let Some(listener) = listener else {
+        return;
     };
-    let serve = async {
-        let Some(listener) = listener else {
-            return;
+    loop {
+        let Ok((stream, peer)) = listener.accept().await else {
+            continue;
         };
-        loop {
-            let Ok((stream, peer)) = listener.accept().await else {
-                continue;
-            };
-            let loopback = peer.ip().to_canonical().is_loopback();
-            let (db, tokens) = (db.clone(), tokens.clone());
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    answer(stream, loopback, &db, &tokens),
-                )
-                .await;
-            });
-        }
-    };
-    // Served from the bind on, while the start's work runs.
-    tokio::join!(serve, start);
+        let loopback = peer.ip().to_canonical().is_loopback();
+        let (db, tokens) = (db.clone(), tokens.clone());
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                answer(stream, loopback, &db, &tokens),
+            )
+            .await;
+        });
+    }
 }
 
 #[cfg(test)]

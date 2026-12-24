@@ -690,11 +690,14 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
         tokens: tokens.clone(),
         db: db.clone(),
     });
-    let start = async {
+    let zone = bot.inner.zone();
+    let (start_db, start_tokens) = (db.clone(), tokens.clone());
+    // In a task of its own, so that a wait for the database or for Discord holds no request up.
+    tokio::spawn(async move {
         // The link is sent only when a row waits in state `proposed` or `confirmed`: nothing to
         // decide or correct, no DM.
-        if proposals_waiting(&db) {
-            let url = format!("http://{addr}/?t={}", tokens.issue());
+        if proposals_waiting(&start_db) {
+            let url = format!("http://{addr}/?t={}", start_tokens.issue());
             match bot.dm_channel().await {
                 Some(channel) => {
                     let msg = Outgoing::model_answer(format!("{}{url}", dm_link(&bot.inner)));
@@ -709,29 +712,24 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
         // kureha#142: the pass that asks the model for proposals hands out links to this page.
         tokio::spawn(super::about_you_ask::run(
             bot.clone(),
-            tokens.clone(),
+            start_tokens,
             addr.to_string(),
         ));
-    };
-    let zone = bot.inner.zone();
-    let serve = async {
-        loop {
-            let Ok((stream, peer)) = listener.accept().await else {
-                continue;
-            };
-            let loopback = peer.ip().to_canonical().is_loopback();
-            let (db, tokens, zone) = (db.clone(), tokens.clone(), zone.clone());
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    answer(stream, loopback, &db, &tokens, &zone),
-                )
-                .await;
-            });
-        }
-    };
-    // Served from the bind on, while the start's link is handed over.
-    tokio::join!(serve, start);
+    });
+    loop {
+        let Ok((stream, peer)) = listener.accept().await else {
+            continue;
+        };
+        let loopback = peer.ip().to_canonical().is_loopback();
+        let (db, tokens, zone) = (db.clone(), tokens.clone(), zone.clone());
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                answer(stream, loopback, &db, &tokens, &zone),
+            )
+            .await;
+        });
+    }
 }
 
 #[cfg(test)]
