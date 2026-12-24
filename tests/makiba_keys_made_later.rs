@@ -88,21 +88,23 @@ async fn a_key_made_in_another_letter_case_is_refused() {
 #[tokio::test]
 async fn names_like_a_keys_stay_readable() {
     let dir = fresh("key-names");
-    let isolation = start(&dir, &dir.join("鍵.key"));
-    std::fs::write(dir.join("鍵.key"), "content-key").unwrap();
-    assert_refused(&isolation, &dir, &dir.join("鍵.key")).await;
-    let _ = std::fs::remove_dir_all(&dir);
-
-    let dir = fresh("key-names-whole");
-    for name in ["personXkey", "plain"] {
+    let others = ["personXkey", "資料.txt", "資料.key"];
+    for name in others {
         std::fs::write(dir.join(name), "content-plain").unwrap();
     }
-    for key in ["person.key", "鍵"] {
-        let isolation = start(&dir, &dir.join(key));
-        for name in ["personXkey", "plain"] {
+    for key in ["person.key", "鍵", "鍵.key"] {
+        let key = dir.join(key);
+        let isolation = start(&dir, &key);
+        std::fs::write(&key, "content-key").unwrap();
+        assert_refused(&isolation, &dir, &key).await;
+        for name in others {
             let said = child_reads(&isolation, &dir.join(name)).await;
-            assert!(said.contains("content-plain status 0"), "{key}: {said}");
+            assert!(
+                said.contains("content-plain status 0"),
+                "{key:?} {name}: {said}"
+            );
         }
+        std::fs::remove_file(&key).unwrap();
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

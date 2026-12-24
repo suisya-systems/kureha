@@ -21,7 +21,7 @@
 //! - a program that needs a system service or a `sysctl` the profile does not name, or that
 //!   starts a sandbox of its own: it may fail, and then it fails closed.
 
-use super::makiba_keys::MakibaKeys;
+use super::makiba_keys::{MakibaKeys, settled};
 use super::netns::ChildSide;
 use super::seatbelt::{self, Protected, SANDBOX_EXEC};
 use super::workroot::{
@@ -159,8 +159,10 @@ impl Isolation {
     ) -> Result<Isolation, Error> {
         let (db, others, keys) = (db.to_path_buf(), others.to_vec(), keys.clone());
         let (protected, root, person_key) = within(PREPARE_DEADLINE, move || {
-            let keys = keys.resolve()?;
-            let protected = Protected::resolve(&db, &others)?.with_keys(&keys.names)?;
+            let (keys, protected) = settled(
+                || keys.resolve(),
+                |keys| Protected::resolve(&db, &others)?.with_keys(&keys.names),
+            )?;
             protected.refuse_second_links()?;
             let mut root = WorkRoot::make()?;
             // The profile goes by real paths, and the temp folder is behind a link.

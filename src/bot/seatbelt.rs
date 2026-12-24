@@ -232,12 +232,20 @@ impl Protected {
         for (i, key) in self.keys.iter().enumerate() {
             // Taken by `with_keys`, so it is text.
             let key = key.to_string_lossy();
-            out.push_str(&format!(
-                "\n  (prefix (param \"KEY{i}\")) (prefix (param \"KEY{i}_DATA\"))\
-                 \n  (regex #\"{}\") (regex #\"{}\")",
-                any_case(&key),
-                any_case(&other_place(&key)),
-            ));
+            for (name, path) in [
+                (format!("KEY{i}"), key.to_string()),
+                (format!("KEY{i}_DATA"), other_place(&key)),
+            ] {
+                let pattern = format!("(regex #\"{}\")", any_case(&path));
+                out.push_str(&format!("\n  (prefix (param \"{name}\"))"));
+                match exact_part(&path) {
+                    "" => out.push_str(&format!(" {pattern}")),
+                    exact if exact == path => {}
+                    _ => out.push_str(&format!(
+                        " (require-all (prefix (param \"{name}_EXACT\")) {pattern})"
+                    )),
+                }
+            }
         }
         out.push_str(")\n");
         out
@@ -255,6 +263,15 @@ impl Protected {
                 let p = text(p)?;
                 out.push((format!("{kind}{i}"), p.to_string()));
                 out.push((format!("{kind}{i}_DATA"), other_place(p)));
+            }
+        }
+        for (i, key) in self.keys.iter().enumerate() {
+            let key = text(key)?;
+            for (name, path) in [("", key.to_string()), ("_DATA", other_place(key))] {
+                let exact = exact_part(&path);
+                if !exact.is_empty() && exact != path {
+                    out.push((format!("KEY{i}{name}_EXACT"), exact.to_string()));
+                }
             }
         }
         Ok(out)
@@ -282,6 +299,13 @@ pub fn other_place(path: &str) -> String {
         Some(rest) if rest.starts_with('/') => rest.to_string(),
         _ => format!("{DATA_VOLUME}{path}"),
     }
+}
+
+/// `path` up to its last character outside ASCII, which the profile matches as it is written: a
+/// pattern cannot name such a character, and would refuse every name with one in its place.
+fn exact_part(path: &str) -> &str {
+    let end = path.char_indices().rfind(|(_, c)| !c.is_ascii());
+    end.map_or("", |(at, c)| &path[..at + c.len_utf8()])
 }
 
 /// A pattern for every path that begins with `path` in any letter case. A file made later opens by
@@ -327,6 +351,39 @@ mod tests {
         assert_eq!(any_case("/鍵山/é k"), "^/[^ -~]+/[^ -~]+[ ][Kk]");
     }
 
+    // Up to its last character outside ASCII a key's path is matched as written, by a parameter.
+    #[test]
+    fn a_key_outside_ascii_refuses_no_other_name() {
+        for (path, exact) in [("/a/b", ""), ("/a/鍵", "/a/鍵"), ("/鍵/é/k", "/鍵/é")] {
+            assert_eq!(exact_part(path), exact);
+        }
+        let keys = Protected {
+            dbs: Vec::new(),
+            files: Vec::new(),
+            keys: ["/a/鍵", "/鍵/k"].map(PathBuf::from).into(),
+        };
+        let profile = keys.profile();
+        let rule = "\n  (prefix (param \"KEY0\"))\
+                    \n  (prefix (param \"KEY0_DATA\"))\
+                    \n  (prefix (param \"KEY1\")) \
+                    (require-all (prefix (param \"KEY1_EXACT\")) (regex #\"^/[^ -~]+/[Kk]\"))\
+                    \n  (prefix (param \"KEY1_DATA\")) \
+                    (require-all (prefix (param \"KEY1_DATA_EXACT\")) (regex #\"^/";
+        assert!(profile.contains(rule), "{profile}");
+        let params = keys.params(Path::new("/own")).unwrap();
+        let exact: Vec<_> = params
+            .iter()
+            .filter(|(k, _)| k.ends_with("_EXACT"))
+            .collect();
+        assert_eq!(
+            exact,
+            [
+                &("KEY1_EXACT".to_string(), "/鍵".to_string()),
+                &("KEY1_DATA_EXACT".to_string(), other_place("/鍵")),
+            ]
+        );
+    }
+
     #[test]
     fn keys_are_denied_by_name_in_the_last_rule_and_change_nothing_else() {
         let dir = std::env::temp_dir().join(format!("kureha-seatbelt-{}", std::process::id()));
@@ -343,8 +400,8 @@ mod tests {
             let p = p.to_str().unwrap();
             let (here, twin) = (any_case(p), any_case(&other_place(p)));
             format!(
-                "\n  (prefix (param \"KEY{i}\")) (prefix (param \"KEY{i}_DATA\"))\
-                 \n  (regex #\"{here}\") (regex #\"{twin}\")"
+                "\n  (prefix (param \"KEY{i}\")) (regex #\"{here}\")\
+                 \n  (prefix (param \"KEY{i}_DATA\")) (regex #\"{twin}\")"
             )
         });
         let added: String = added.collect();

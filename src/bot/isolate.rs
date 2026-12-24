@@ -30,7 +30,7 @@
 //! made later in a folder above a protected file is refused to the child; a file open for
 //! writing before the child started would stay writable, but none is handed to it.
 
-use super::makiba_keys::MakibaKeys;
+use super::makiba_keys::{MakibaKeys, settled};
 pub(super) use super::workroot::wait_within;
 use super::workroot::{
     NOT_ENFORCED, NOT_IN_TIME, OWN_FOLDER_NOT_WRITABLE, PREPARE_DEADLINE, PROOF_DEADLINE,
@@ -276,10 +276,14 @@ impl Isolation {
         let (ruleset, root, person_key) = within(PREPARE_DEADLINE, move || {
             let root = WorkRoot::make()?;
             let mounts = Mounts::read()?;
-            let keys = keys.resolve()?;
-            let (mut policy, proof) = Policy::new(abi, &db, &others, &mounts)?;
-            policy.add_names(&keys.names, &mounts);
-            let ruleset = policy.ruleset(&root.path)?;
+            let (keys, (ruleset, proof)) = settled(
+                || keys.resolve(),
+                |keys| {
+                    let (mut policy, proof) = Policy::new(abi, &db, &others, &mounts)?;
+                    policy.add_names(&keys.names, &mounts);
+                    Ok((policy.ruleset(&root.path)?, proof))
+                },
+            )?;
             prove_in(abi, &ruleset, &root.path, &proof, &keys.openable()?)?;
             Ok((ruleset, root, keys.person))
         })

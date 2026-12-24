@@ -21,7 +21,8 @@
 //!   user later: the start could not see it. The person key is then not held;
 //! - on a macOS volume that ignores letter case, a key made later under a name that differs from the
 //!   one looked for by more than the case of ASCII letters and still opens by it (the Kelvin sign
-//!   for a `k`, or an accented letter written as two characters);
+//!   for a `k`, or an accented letter written as two characters), or by the case of a letter before
+//!   a character outside ASCII in a part of the path that was not there at the start;
 //! - on Linux, a file or folder that was there at the start and is moved to a key's name, or to the
 //!   place of a key's folder, later: it keeps the reading it was granted at the start, and a folder
 //!   so moved gives it to the keys made in it too. The child itself can move nothing there;
@@ -88,6 +89,28 @@ impl MakibaKeys {
         }
         Ok(out)
     }
+}
+
+/// The most times the rules are built while the keys' folders change under them.
+const MAX_BUILDS: usize = 5;
+
+/// Builds the rules for the names `resolve` gives, and again while the names differ after the
+/// building: a folder made meanwhile may be listed under another letter case than the one looked
+/// for, and would be granted.
+pub(super) fn settled<T>(
+    mut resolve: impl FnMut() -> io::Result<KeyNames>,
+    mut build: impl FnMut(&KeyNames) -> io::Result<T>,
+) -> io::Result<(KeyNames, T)> {
+    let mut names = resolve()?;
+    for _ in 0..MAX_BUILDS {
+        let built = build(&names)?;
+        let now = resolve()?;
+        if now == names {
+            return Ok((names, built));
+        }
+        names = now;
+    }
+    Err(io::Error::from(io::ErrorKind::ResourceBusy))
 }
 
 /// The names to protect, by paths with no link in them.
@@ -448,6 +471,45 @@ mod tests {
         symlink("b", d.join("a")).unwrap();
         symlink("a", d.join("b")).unwrap();
         assert!(walk(&d.join("a")).is_err());
+    }
+
+    // A link stands for a folder that ignores letter case: both change where the key's path leads.
+    #[test]
+    fn rules_are_built_again_when_the_way_to_a_key_changes_meanwhile() {
+        let dir = Scratch::new();
+        let d = &dir.0;
+        std::fs::create_dir(d.join("real")).unwrap();
+        let keys = MakibaKeys {
+            person: Some(d.join("makiba/person.key")),
+            others: Vec::new(),
+        };
+        let mut built = Vec::new();
+        let (names, last) = settled(
+            || keys.resolve(),
+            |names| {
+                if built.is_empty() {
+                    symlink("real", d.join("makiba"))?;
+                }
+                built.push(names.names.clone());
+                Ok(built.len())
+            },
+        )
+        .unwrap();
+        assert_eq!(last, 2);
+        assert_eq!(built[0], [d.join("makiba/person.key")].into());
+        assert_eq!(built[1], [d.join("real/person.key")].into());
+        assert_eq!(names.person, Some(d.join("real/person.key")));
+
+        // One that never settles is refused.
+        let mut n = 0;
+        let changing = || {
+            n += 1;
+            Ok(KeyNames {
+                names: [PathBuf::from(format!("/k{n}"))].into(),
+                person: None,
+            })
+        };
+        assert!(settled(changing, |_| Ok(())).is_err());
     }
 
     // An error that says neither "not there" nor "not yours" is given, not taken for no key.
