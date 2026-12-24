@@ -512,7 +512,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
     async fn send_method_link(&self, tokens: &Tokens, addr: impl Display, n: i64) {
         let forwarded = super::page::forwarded(&self.inner);
         let msg = link_dm(tokens, addr, n, forwarded);
-        self.send_once(Some("methods"), Arc::new(move || Some(msg.clone())))
+        let turn = self.inner.outbox.supersede("methods");
+        self.send_once(Some(turn), Arc::new(move || Some(msg.clone())))
             .await;
     }
 }

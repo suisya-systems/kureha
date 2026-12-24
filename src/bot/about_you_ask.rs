@@ -371,7 +371,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
             };
             let text = format!("{}{url}", words.replace("{n}", &waiting.to_string()));
             let msg = Outgoing::model_answer(text);
-            self.send_once(Some("about-you"), Arc::new(move || Some(msg.clone())))
+            let turn = self.inner.outbox.supersede("about-you");
+            self.send_once(Some(turn), Arc::new(move || Some(msg.clone())))
                 .await;
         }
         Ok(Pass::Stored(stored))

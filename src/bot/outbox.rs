@@ -91,14 +91,15 @@ pub(super) type Build = Arc<dyn Fn() -> Option<Outgoing> + Send + Sync>;
 /// An item that waits for the person's DM channel (see [`Outbox::enqueue_unopened`]).
 #[derive(Clone)]
 struct Late {
-    /// The page a link is for: once a newer link of it is queued or handed out, this item is
-    /// obsolete, so that one link goes per start and none ends a newer one's token.
-    key: Option<&'static str>,
-    /// Which link of its key this is (see [`Outbox::supersede`]).
-    turn: u64,
+    /// For a link, its turn: once a newer link of its page is queued or handed out, this item
+    /// is obsolete, so that one link goes per start and none ends a newer one's token.
+    turn: Option<Turn>,
     person: u64,
     build: Build,
 }
+
+/// The page a link is for, and which of its links it is (see [`Outbox::supersede`]).
+pub(super) type Turn = (&'static str, u64);
 
 /// The person's DM channel, once opened; the bot and the sender share it.
 pub(super) type DmChannel = Arc<Mutex<Option<u64>>>;
@@ -253,24 +254,19 @@ impl Outbox {
         }
     }
 
-    /// A newer link of `key` is being queued or handed out: every earlier one that still waits
-    /// for the DM channel is obsolete, also one whose opening is under way. To be called before
-    /// the newer link's token is issued.
-    pub(super) fn supersede(&self, key: &'static str) {
+    /// Takes the next turn of `key`, for a newer link: every earlier one that still waits for
+    /// the DM channel is obsolete, also one whose opening is under way. To be called before the
+    /// first wait on the way to the queue, and before the newer link is handed out.
+    pub(super) fn supersede(&self, key: &'static str) -> Turn {
         let _queue = self.queue.lock().unwrap();
-        self.next_turn(key);
-    }
-
-    fn next_turn(&self, key: &'static str) -> u64 {
         let mut turns = self.turns.lock().unwrap();
         let turn = turns.entry(key).or_default();
         *turn += 1;
-        *turn
+        (key, *turn)
     }
 
-    fn superseded(&self, late: &Late) -> bool {
-        late.key
-            .is_some_and(|key| self.turns.lock().unwrap().get(key) != Some(&late.turn))
+    fn superseded(&self, turn: Option<Turn>) -> bool {
+        turn.is_some_and(|(key, turn)| self.turns.lock().unwrap().get(key) != Some(&turn))
     }
 
     /// The rows of the notices being sent now. Their send's result is not known: a stop leaves
@@ -298,7 +294,7 @@ impl Outbox {
             Some(Instant::now() + DEFAULT_RETRY_DELAY * (1u32 << (item.attempts - 1).min(6)));
         let mut queue = self.queue.lock().unwrap();
         if self.generation.load(Ordering::SeqCst) != generation
-            || item.late.as_ref().is_some_and(|l| self.superseded(l))
+            || item.late.as_ref().is_some_and(|l| self.superseded(l.turn))
         {
             return;
         }
@@ -336,7 +332,7 @@ impl Outbox {
     /// unbuilt, for the stop's cancel.
     fn requeue_built(&self, mut item: Item, late: Late, channel: u64, generation: u64) {
         let mut queue = self.queue.lock().unwrap();
-        if self.generation.load(Ordering::SeqCst) != generation || self.superseded(&late) {
+        if self.generation.load(Ordering::SeqCst) != generation || self.superseded(late.turn) {
             return;
         }
         if self.gate.is_open() {
@@ -479,36 +475,40 @@ impl Outbox {
 
     /// Queues a message that is built when the sender takes it, with the DM channel open. With
     /// `waits`, the DM could not be opened just now: the sender tries again with the outbox's
-    /// doubling waits (the first one already counted). A `key` of an item already waiting keeps
-    /// that item's place with this `build`, so that one goes: with its waits, or at once when
-    /// the DM has opened since. A stop cancels it like any waiting
-    /// send. Returns false, dropping it, when the gate is closed or a stop came since the caller
+    /// doubling waits (the first one already counted). A link carries the `turn` its caller
+    /// took; one of a page whose link already waits keeps that item's place with this `build`,
+    /// so that one goes: with its waits, or at once when the DM has opened since. A stop cancels
+    /// it like any waiting send. Returns false, dropping it, when the gate is closed, a newer
+    /// link of its page was queued or handed out since its turn, or a stop came since the caller
     /// read `since` from [`Outbox::cancels`], also when a resume followed it.
     pub(super) fn enqueue_unopened(
         &self,
         since: u64,
         waits: bool,
-        key: Option<&'static str>,
+        turn: Option<Turn>,
         person: u64,
         notice: Option<Notice>,
         build: Build,
     ) -> bool {
         let mut queue = self.queue.lock().unwrap();
-        // Both checked under the queue's lock, which stop's cancel takes too.
-        if !self.gate.is_open() || self.generation.load(Ordering::SeqCst) != since {
+        // All checked under the queue's lock, which stop's cancel and `supersede` take too.
+        if !self.gate.is_open()
+            || self.generation.load(Ordering::SeqCst) != since
+            || self.superseded(turn)
+        {
             return false;
         }
-        let turn = key.map_or(0, |key| self.next_turn(key));
         let late = Late {
-            key,
             turn,
             person,
             build,
         };
-        if key.is_some()
-            && let Some(waiting) = queue
-                .iter_mut()
-                .find(|i| i.late.as_ref().is_some_and(|l| l.key == key))
+        if let Some((key, _)) = turn
+            && let Some(waiting) = queue.iter_mut().find(|i| {
+                i.late
+                    .as_ref()
+                    .is_some_and(|l| l.turn.is_some_and(|t| t.0 == key))
+            })
         {
             waiting.late = Some(late);
             if !waits {
@@ -1165,9 +1165,11 @@ mod tests {
         let link = |text: &'static str| -> Build {
             Arc::new(move || Some(Outgoing::composed(text.to_string())))
         };
-        assert!(outbox.enqueue_unopened(0, true, Some("k"), 1, None, link("old")));
+        let turn = Some(outbox.supersede("k"));
+        assert!(outbox.enqueue_unopened(0, true, turn, 1, None, link("old")));
         assert!(outbox.pop().is_none());
-        assert!(outbox.enqueue_unopened(0, false, Some("k"), 1, None, link("new")));
+        let turn = Some(outbox.supersede("k"));
+        assert!(outbox.enqueue_unopened(0, false, turn, 1, None, link("new")));
         assert_eq!(outbox.len(), 1);
         let (item, _) = outbox.pop().expect("due now");
         assert_eq!((item.late.unwrap().build)().unwrap().text, "new");
@@ -1238,15 +1240,64 @@ mod tests {
                     None
                 })
             };
-            outbox.enqueue_unopened(0, false, Some("k"), 1, None, link("old"));
+            let turn = Some(outbox.supersede("k"));
+            outbox.enqueue_unopened(0, false, turn, 1, None, link("old"));
             discord.opening.notified().await;
-            outbox.enqueue_unopened(0, false, Some("k"), 1, None, link("new"));
+            let turn = Some(outbox.supersede("k"));
+            outbox.enqueue_unopened(0, false, turn, 1, None, link("new"));
             discord.release.notify_one();
             tokio::time::sleep(Duration::from_secs(1)).await;
             discord.release.notify_one();
             tokio::time::sleep(Duration::from_secs(3600)).await;
             assert_eq!(*built.lock().unwrap(), ["new"], "refuse={refuse}");
             assert_eq!(outbox.len(), 0, "refuse={refuse}");
+        }
+    }
+
+    struct NoModel;
+
+    impl crate::bot::Model for NoModel {
+        async fn ask(
+            &self,
+            _: &Arc<Children>,
+            _: String,
+        ) -> Result<String, crate::bot::ModelError> {
+            panic!("no model is asked");
+        }
+    }
+
+    /// A link handed out while the start's link still waits for the first opening of the DM
+    /// drops the start's one, whether that opening then succeeds or fails.
+    #[tokio::test(start_paused = true)]
+    async fn a_page_word_during_the_first_opening_drops_the_starts_link() {
+        for refuse in [false, true] {
+            let discord = Arc::new(SlowOpen::default());
+            discord.refuse.store(refuse, Ordering::SeqCst);
+            let config = crate::bot::Config {
+                person: 1,
+                defer_after: Duration::from_secs(3),
+                stop_limit: Duration::from_secs(5),
+            };
+            let bot = crate::bot::Bot::new(config, discord.clone(), NoModel, Arc::new(Quiet));
+            let built = Arc::new(AtomicU64::new(0));
+            let count = built.clone();
+            let starting = bot.clone();
+            let start = tokio::spawn(async move {
+                let build: Build = Arc::new(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    None
+                });
+                let turn = starting.outbox().supersede("screen");
+                starting.send_once(Some(turn), build).await
+            });
+            discord.opening.notified().await;
+            bot.outbox().supersede("screen");
+            discord.release.notify_one();
+            start.await.unwrap();
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            discord.release.notify_one();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(built.load(Ordering::SeqCst), 0, "refuse={refuse}");
         }
     }
 

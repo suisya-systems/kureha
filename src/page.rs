@@ -549,6 +549,8 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
         return;
     };
     let tokens = Arc::new(Tokens::new());
+    // Taken before a page word can get a link: one that does ends the start's.
+    let turn = bot.inner.outbox.supersede("screen");
     *bot.inner.page.lock().unwrap() = Some(Link {
         addr,
         tokens: tokens.clone(),
@@ -565,7 +567,7 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
             Text::PageLink { url }
         }))
     });
-    let hand = bot.send_once(Some("screen"), build);
+    let hand = bot.send_once(Some(turn), build);
     // Served while the link is handed over, so that a request is answered from the bind on.
     tokio::join!(serve(listener, db, tokens, zone), hand);
 }

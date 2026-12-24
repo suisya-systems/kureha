@@ -710,7 +710,8 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
                     Outgoing::model_answer(format!("{words}{url}"))
                 })
             });
-            bot.send_once(Some("about-you"), build).await;
+            let turn = bot.inner.outbox.supersede("about-you");
+            bot.send_once(Some(turn), build).await;
         }
         // kureha#142: the pass that asks the model for proposals hands out links to this page.
         tokio::spawn(super::about_you_ask::run(

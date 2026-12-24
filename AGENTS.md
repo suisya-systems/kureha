@@ -381,6 +381,8 @@
   `Bot::send_once`: when the DM cannot be opened it waits in the outbox, in memory, with the
   outbox's doubling waits, and a stop cancels it (kureha#269). A sender that asks its record again
   later (a notice with a row, a health or connector DM) needs no such path.
+- A link takes its turn (`Outbox::supersede`) before its first wait and before the page can hand
+  one out: a waiting link whose page has a newer turn is dropped.
 - Through an SSH forwarding the peer is loopback too, so the peer check says nothing about which
   machine the person is at; the token and the nonces are what stop others.
 
