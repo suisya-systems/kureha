@@ -108,7 +108,8 @@
   body with one is drawn again with its marks first, and approved when it is sent back unchanged.
   While the page's text field holds one that is approved nowhere, its form has a button (`take_out`,
   kureha#291) that takes all of those out of what the person has in the field and shows the rest
-  there again; it never reaches `approve` and writes nothing.
+  there again; it never reaches `approve` and changes no approval and no draft (the answer is
+  counted as an act of the person, as every page is).
 - What a check found stands in a text of its own, and is kept nowhere: the gate stores no layout,
   and only a sheet with `page` (the partner's) has its words kept in `notice_message.shown`.
   `notice.layout` holds a refusal to draft and a partner's notice (`sheet::Kept`), told apart from

@@ -1428,6 +1428,7 @@ fn list_page(db: &Path, tokens: &Tokens, lead: &str, kept: Option<Kept>) -> Resu
         if approved.is_some() {
             out.push_str(&format!("<p>{IS_APPROVED}</p>"));
         }
+        let holds = approved.is_some();
         let (what, shown) = match (kept, approved) {
             // A kept text that is the approved one is called so.
             (Some(k), Some(approved)) if k.text == line_breaks(&approved) => {
@@ -1448,6 +1449,9 @@ fn list_page(db: &Path, tokens: &Tokens, lead: &str, kept: Option<Kept>) -> Resu
                 "<p>{what}</p><p style=\"white-space:pre-wrap\">{}</p>",
                 marks(&shown, Place::Body)
             ));
+        } else if holds && what == EDITED_TEXT {
+            // The page has just said that the draft is approved: not with this text.
+            out.push_str(&format!("<p>{what}</p>"));
         }
         // The HTML parser drops one line break right after `<textarea>`: the form writes one
         // there, so that a body's own first line break is kept.
