@@ -757,7 +757,7 @@ pub(super) async fn draw<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice:
     });
     // Put-off buttons stay while the DM has an entry that waits for the person.
     let plain = match &layout {
-        Some(l) if l.waits() => later::with_buttons(message.body.clone(), notice),
+        Some(l) if l.still_waits() => later::with_buttons(message.body.clone(), notice),
         _ => Outgoing::composed(message.body.clone()),
     };
     let (channel, id) = (message.channel, message.id);
@@ -806,7 +806,7 @@ pub(super) async fn draw<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice:
 }
 
 /// Whether notice `notice` has answer cards.
-pub(super) fn has_cards(conn: &Connection, notice: i64) -> Result<bool, Error> {
+fn has_cards(conn: &Connection, notice: i64) -> Result<bool, Error> {
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM answer_card WHERE notice_id = ?1)",
         [notice],
@@ -839,6 +839,26 @@ impl<D: Discord, M: Model> Bot<D, M> {
     /// Whether buttons may be shown.
     pub(super) fn offers_answers(&self) -> bool {
         self.inner.answering().is_some()
+    }
+
+    /// Edits those of `due`, the DMs whose entries are gone, that have answer buttons: only here is
+    /// the state of their cards known. Returns the others.
+    pub(super) async fn draw_gone(&self, due: Vec<store::GoneButtons>) -> Vec<store::GoneButtons> {
+        let Some(events) = self.inner.events.clone() else {
+            return due;
+        };
+        let mut others = Vec::new();
+        for d in due {
+            let id = d.notice_id;
+            let cards = d.laid == Some(true)
+                && matches!(on_conn(&events, move |c| has_cards(c, id)).await, Ok(true));
+            if cards {
+                draw(&self.inner, id).await;
+            } else {
+                others.push(d);
+            }
+        }
+        others
     }
 
     /// Makes the edits again that Discord did not take, or that a killed run left.

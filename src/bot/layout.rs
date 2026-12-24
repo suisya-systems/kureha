@@ -9,9 +9,11 @@
 //! [`Outside`], which escapes them; every other word is an entry of the text table. [`Md`] takes
 //! nothing else, so words from outside make no heading, link, button or label of kureha's.
 
-use super::answer::{self, Press, State as Pressing};
 use super::event::{Button, Outgoing};
-use super::text;
+use super::{
+    answer::{self, Press, State as Pressing},
+    text,
+};
 use crate::order::Item;
 use crate::screen::Offer;
 use crate::store::{AnswerCard, Observed};
@@ -459,6 +461,9 @@ struct Card {
     /// The random name its yes and no buttons carry (kureha#9); `None`: it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     button: Option<String>,
+    /// The buttons are off now: it shows none.
+    #[serde(skip)]
+    buttons_off: bool,
     /// The latest press on them. Never stored here: `person_action` holds it.
     #[serde(skip)]
     press: Option<Press>,
@@ -488,9 +493,6 @@ pub struct Layout {
     /// Whether the entries are ranked by what they unblock, not only by age.
     ordered: bool,
     cards: Vec<Card>,
-    /// The answer buttons are off: no card shows them now.
-    #[serde(skip)]
-    no_buttons: bool,
 }
 
 /// A laid-out message as it goes to Discord, and what a Discord without layouts shows instead.
@@ -624,6 +626,7 @@ impl Card {
             alone: item.alone,
             why: Part::of(why.map(clean_heading).as_deref(), LAID.why),
             button: None,
+            buttons_off: false,
             press: None,
         }
     }
@@ -632,6 +635,11 @@ impl Card {
     fn shows_all(&self) -> bool {
         let line = |part: &Part| part.is_empty() || fitted(part, "> ", LAID.reason).whole;
         self.framed && self.whole && line(&self.if_yes) && line(&self.if_no)
+    }
+
+    /// The name its buttons carry, while they may be shown.
+    fn open_button(&self) -> Option<&str> {
+        self.button.as_deref().filter(|_| !self.buttons_off)
     }
 
     /// The latest press, when it closed the card.
@@ -918,8 +926,8 @@ impl Card {
         parts
     }
 
-    /// The entry's frame while it waits; `answers`: this DM has answer buttons.
-    fn waiting(&self, ranked: bool, room: Room, buttons: bool, answers: bool) -> Value {
+    /// The entry's frame while it waits.
+    fn waiting(&self, ranked: bool, room: Room) -> Value {
         if let Some(press) = self.closed() {
             return self.answered(press);
         }
@@ -935,9 +943,9 @@ impl Card {
             separator(),
             text_display(Md::lines(leads)),
         ];
-        match self.button.as_deref().filter(|_| buttons) {
+        match self.open_button() {
             Some(name) => parts.extend(self.answer_buttons(name)),
-            None if answers => {
+            None if room.answers => {
                 parts.push(text_display(Md::word("answer_no_buttons")));
             }
             None => {}
@@ -1050,6 +1058,8 @@ struct Room {
     why: bool,
     /// The units of a background.
     background: usize,
+    /// The DM has answer buttons, so a frame without them says so.
+    answers: bool,
 }
 
 impl Layout {
@@ -1090,7 +1100,6 @@ impl Layout {
                 .iter()
                 .any(|i| i.affects.is_some() || i.alone.is_some()),
             cards,
-            no_buttons: false,
         }
     }
 
@@ -1119,7 +1128,9 @@ impl Layout {
 
     /// Draws no answer button: they are off now.
     pub(super) fn take_buttons_off(&mut self) {
-        self.no_buttons = true;
+        for card in &mut self.cards {
+            card.buttons_off = true;
+        }
     }
 
     /// Shows the latest press on the card whose buttons carry `name`.
@@ -1134,7 +1145,7 @@ impl Layout {
     }
 
     /// Whether an entry it announced still waits for the person, as far as the DM knows.
-    pub(super) fn waits(&self) -> bool {
+    pub(super) fn still_waits(&self) -> bool {
         let closed = self.cards.iter().filter(|c| c.closed().is_some()).count();
         self.state == State::Waiting && closed < self.new
     }
@@ -1156,8 +1167,8 @@ impl Layout {
 
     /// How many of `framed` show answer buttons.
     fn buttons_in(&self, framed: &[&Card]) -> usize {
-        let shown = |c: &&&Card| c.button.is_some() && c.closed().is_none();
-        framed.iter().filter(shown).count() * usize::from(!self.no_buttons)
+        let shown = |c: &&&Card| c.open_button().is_some() && c.closed().is_none();
+        framed.iter().filter(shown).count()
     }
 
     /// As it is stored.
@@ -1222,6 +1233,7 @@ impl Layout {
             original,
             why,
             background,
+            answers: self.buttons_in(framed) > 0,
         };
         let mut tries = vec![room(true, true, BACKGROUND_LEAST)];
         if last {
@@ -1328,16 +1340,8 @@ impl Layout {
             parts.extend(self.gone_rest(framed.len()).map(text_display));
             return parts;
         }
-        let how = self.how_to_answer(framed);
-        // Once nothing in it waits, "new" and "now" would no longer be so.
-        let head = how.as_ref().map(|_| self.head(!framed.is_empty()));
-        let mut parts: Vec<Value> = head.map(text_display).into_iter().collect();
-        let answers = self.buttons_in(framed) > 0;
-        parts.extend(
-            framed
-                .iter()
-                .map(|c| c.waiting(self.total > 1, room, !self.no_buttons, answers)),
-        );
+        let mut parts = vec![text_display(self.head(!framed.is_empty()))];
+        parts.extend(framed.iter().map(|c| c.waiting(self.total > 1, room)));
         let others = self.others(framed);
         let count = self.total - framed.len();
         if count > 0 {
@@ -1368,7 +1372,13 @@ impl Layout {
             parts.push(text_display(self.later()));
             parts.extend(button_rows(buttons));
         }
-        parts.extend(how.map(text_display));
+        match self.how_to_answer(framed) {
+            Some(how) => parts.push(text_display(how)),
+            // Nothing in it waits: the "new" and "now" of its head are no longer so.
+            None => {
+                parts.remove(0);
+            }
+        }
         parts
     }
 

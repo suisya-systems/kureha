@@ -11,7 +11,7 @@ use super::health::HealthDm;
 use super::layout::{self, Dm, LaidError, Laying, Layout};
 use super::outbox::{Notice, NoticeKind};
 use super::text::{Text, pending_line, with_why};
-use super::{Bot, Discord, Model, ModelError, Outgoing, answer, later, why};
+use super::{Bot, Discord, Model, ModelError, Outgoing, later, why};
 use super::{awaited, needs_reply};
 use crate::{Error, order, screen, store};
 use jiff::Timestamp;
@@ -420,18 +420,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 return;
             }
         };
+        let due = self.draw_gone(due).await;
         for d in due {
-            // One with answer buttons is drawn where the state of its cards is known.
-            if d.laid == Some(true) {
-                let (ev, id) = (events.clone(), d.notice_id);
-                let cards =
-                    tokio::task::spawn_blocking(move || ev.with_conn(|c| answer::has_cards(c, id)))
-                        .await;
-                if matches!(cards, Ok(Ok(true))) {
-                    answer::draw(&self.inner, d.notice_id).await;
-                    continue;
-                }
-            }
             let shown = match self.edit_gone(&d).await {
                 Ok(shown) => shown,
                 Err(e) => {

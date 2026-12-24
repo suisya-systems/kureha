@@ -275,10 +275,6 @@ struct Inner<D, M> {
     page_port: Mutex<config::PagePort>,
     /// makiba's person key, when the start protected it from the model children (kureha#272).
     person_key: Mutex<Option<std::path::PathBuf>>,
-    /// The makiba the answer buttons answer at; `None` while they are off (kureha#9).
-    answers: Mutex<Option<Arc<dyn answer::Makiba>>>,
-    /// Held across the edit of a DM with answer buttons, so that its edits go out one by one.
-    drawing: tokio::sync::Mutex<()>,
     /// Where the localhost page listens and the tokens it hands out, once it runs (kureha#133).
     page: Mutex<Option<page::Link>>,
     /// Where the about-you page listens, once it runs, so a page word can issue a link to it
@@ -286,6 +282,10 @@ struct Inner<D, M> {
     about_you: Mutex<Option<about_you::Link>>,
     /// The checks the send gate runs on each path (kureha#176).
     checks: Mutex<checks::Checks>,
+    /// The makiba the answer buttons answer at; `None` while they are off (kureha#9).
+    answers: Mutex<Option<Arc<dyn answer::Makiba>>>,
+    /// Held across the edit of a DM with answer buttons, so that its edits go out one by one.
+    drawing: tokio::sync::Mutex<()>,
 }
 
 impl<D, M> Inner<D, M> {
@@ -527,11 +527,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 handover_model: Mutex::new(None),
                 page_port: Mutex::new(config::PagePort::Unset),
                 person_key: Mutex::new(None),
-                answers: Mutex::new(None),
-                drawing: tokio::sync::Mutex::new(()),
                 page: Mutex::new(None),
                 about_you: Mutex::new(None),
                 checks: Mutex::new(checks::Checks::program()),
+                answers: Mutex::new(None),
+                drawing: tokio::sync::Mutex::new(()),
             }),
         }
     }
