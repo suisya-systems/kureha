@@ -382,11 +382,14 @@ impl Layout {
     }
 
     /// The DM of one entry with `text`, the explanation of it that the person asked for; `why` is
-    /// the model's "why now" of it.
-    pub(in crate::bot) fn explained(item: &Item, text: &str, why: Option<&str>) -> Layout {
+    /// the model's "why now" of it. `None` when nothing of `text` can be shown.
+    pub(in crate::bot) fn explained(item: &Item, text: &str, why: Option<&str>) -> Option<Layout> {
         let mut card = Card::of(1, item, true, true, why);
         card.explanation = Part::of(Some(text), EXPLANATION);
-        Layout {
+        if card.explanation.is_empty() {
+            return None;
+        }
+        Some(Layout {
             form: FORM,
             state: State::Waiting,
             new: 1,
@@ -395,7 +398,7 @@ impl Layout {
             ordered: false,
             cards: vec![card],
             own: Some(Own::Explained),
-        }
+        })
     }
 
     /// The heading and the line above the put-off buttons of a DM of one entry: a returned one, or

@@ -1177,7 +1177,7 @@ impl Card {
     }
 
     /// The entry's frame once a press closed it: its question and what became of the press.
-    fn answered(&self, press: &Press) -> Value {
+    fn answered(&self, press: &Press, room: Room) -> Value {
         let (state, colour) = match press.state {
             Pressing::Pressed | Pressing::Calling => ("answer_state_sending", SENDING),
             Pressing::Taken => ("answer_state_taken", TAKEN),
@@ -1186,16 +1186,24 @@ impl Card {
         };
         let mut top = vec![self.state_line(state, false, &LAID)];
         top.extend(self.question(&LAID));
-        let parts = vec![
+        let mut parts = vec![
             text_display(Md::lines(top)),
             separator(),
             text_display(Md::lines(self.pressed(press))),
         ];
+        // It comes once, so it stays; it may also come after a yes or no that failed.
+        parts.extend(folds(Vec::from_iter(self.explanation(room))));
         frame(colour, parts)
     }
 
-    /// The words on a request for more explanation that brought none yet.
+    /// The words on a request for more explanation that brought none yet, on a message that has the
+    /// card's buttons.
     fn asked(&self) -> Vec<Md> {
+        self.asked_where(self.open_explain().is_some())
+    }
+
+    /// The same; `again`: the message has the button to ask again.
+    fn asked_where(&self, again: bool) -> Vec<Md> {
         let Some(Asking::Asked { state, at }) = &self.asking else {
             return Vec::new();
         };
@@ -1207,7 +1215,7 @@ impl Card {
             Pressing::RefusedGone | Pressing::RefusedDenied | Pressing::RefusedTooOld => {
                 Md::word("explain_refused")
             }
-            Pressing::NotSent if self.open_explain().is_some() => Md::word("explain_not_sent"),
+            Pressing::NotSent if again => Md::word("explain_not_sent"),
             Pressing::NotSent => Md::word("explain_not_sent_off"),
             Pressing::Unknown => Md::fixed("explain_unknown", at()),
         }]
@@ -1258,7 +1266,7 @@ impl Card {
     /// The entry's frame while it waits.
     fn waiting(&self, ranked: bool, room: Room) -> Value {
         if let Some(press) = self.closed() {
-            return self.answered(press);
+            return self.answered(press, room);
         }
         if self.moved() {
             return self.elsewhere();
@@ -1312,7 +1320,7 @@ impl Card {
     fn gone(&self, at: &str, room: Room) -> Value {
         // What became of the person's own press says more, and stays.
         if let Some(press) = self.closed() {
-            return self.answered(press);
+            return self.answered(press, room);
         }
         let mut parts = vec![text_display(self.gone_top(at, &LAID))];
         if let Some(press) = &self.press {
@@ -1986,7 +1994,7 @@ pub(super) fn least(layout: Option<&Layout>, gone: bool, plain: Outgoing) -> Lai
     for card in cards.iter().filter(|c| c.closed().is_none() && !gone) {
         let words = match card.moved() {
             true => vec![Md::word("explain_newer")],
-            false => card.asked(),
+            false => card.asked_where(false),
         };
         if !words.is_empty() {
             parts.push(card.state_line("explain_state", false, &PLAIN));
@@ -2295,6 +2303,54 @@ mod tests {
                 assert!(gone.stand_in(Vec::new()).text.contains("残っていません"));
             }
         }
+    }
+
+    /// It is brought once, so nothing that becomes of a yes or no takes it off (kureha#276).
+    #[test]
+    fn an_explanation_stays_on_its_card_whatever_became_of_a_yes_or_no() {
+        let entry = item(1, "answer", "x");
+        assert_eq!(Layout::explained(&entry, "\u{202e}\u{200b} \n", None), None);
+        for state in Pressing::ALL {
+            let mut layout = Layout::explained(&entry, "理由は二つあります。", None).unwrap();
+            let offer = Offer {
+                version: Some("v".into()),
+                by_button: true,
+                by_pin: false,
+            };
+            let cards = layout.offer(&BTreeMap::from([(1, offer)]));
+            let at = "12月24日 14:05".into();
+            let press = Press {
+                state,
+                yes: true,
+                at,
+            };
+            layout.show(&cards[0].name, press);
+            for drawn in [layout.gone("12月24日 15:10".into()), layout] {
+                let said = readable(&drawn.laid(plain()).components);
+                assert!(said.contains("理由は二つあります。"), "{state:?}: {said}");
+            }
+        }
+    }
+
+    /// The smallest edit has no buttons, so it names none to press again.
+    #[test]
+    fn the_smallest_edit_asks_for_no_second_press_for_an_explanation() {
+        let mut layout = alone(item(1, "answer", "x"), &BTreeMap::new());
+        layout.cards[0].explain = Some("5f0c".into());
+        let asking = Asking::Asked {
+            state: Pressing::NotSent,
+            at: "12月24日 14:05".into(),
+        };
+        layout.show_asking("5f0c", asking);
+        let said = |components: &Value| components.to_string();
+        let whole = said(&layout.laid(plain()).components);
+        assert!(whole.contains(&Md::word("explain_not_sent").0), "{whole}");
+        let least = said(&least(Some(&layout), false, plain()).components);
+        assert!(!least.contains(&Md::word("explain_not_sent").0), "{least}");
+        assert!(
+            least.contains(&Md::word("explain_not_sent_off").0),
+            "{least}"
+        );
     }
 
     #[test]

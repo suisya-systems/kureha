@@ -348,7 +348,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 let item = items.iter().find(|i| entry.is(&i.pending))?;
                 let (_, text) = view.explains.get(&entry.id)?.explained.as_ref()?;
                 let why = why.get(&entry.id).map(String::as_str);
-                let mut layout = Layout::explained(item, text, why);
+                let mut layout = Layout::explained(item, text, why)?;
                 let cards = layout.offer_all(&offers, &explains);
                 let body = store::NoticeBody {
                     text: layout.stand_in(Vec::new()).text,
