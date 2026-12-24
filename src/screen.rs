@@ -11,9 +11,10 @@
 use crate::Error;
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -104,6 +105,8 @@ pub struct View {
     pub entries: Vec<Pending>,
     /// `ready.not_ready`; `None` when `ready` or its `not_ready` is absent or not a list.
     pub not_ready: Option<Vec<NotReady>>,
+    /// Its answer entries, by id, as [`offers`] tells of them.
+    pub offers: BTreeMap<i64, Offer>,
 }
 
 impl Pending {
@@ -347,7 +350,74 @@ pub fn read(text: &str) -> Result<View, Error> {
                 })
                 .collect()
         });
-    Ok(View { entries, not_ready })
+    Ok(View {
+        entries,
+        not_ready,
+        offers: offers_in(&serde_json::from_str(text)?),
+    })
+}
+
+/// What the screen says of one of its answer entries, for the yes and no buttons (kureha#9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offer {
+    /// `None` when the entry states no text version.
+    pub version: Option<String>,
+    /// Whether a button may carry the person's yes or no to it.
+    pub by_button: bool,
+}
+
+/// The stops of makiba's own whose question a button may answer. A `stop_line` that is null is a
+/// question that is none of makiba's stops, and may be answered too; any other one lets something
+/// through or gives an agent more, and gets no button, also one that is new.
+const BUTTON_STOPS: &[&str] = &["ended", "budget", "decision", "starved_project"];
+
+/// The answer entries of one `makiba screen model` output, by id. It is read from the lists as
+/// makiba gives them, not from [`read`]'s entries: one that has no version is dropped there, and
+/// would no longer show that its id is shared. A field that is missing or of another type is
+/// never taken for null.
+pub fn offers(text: &str) -> Result<BTreeMap<i64, Offer>, Error> {
+    Ok(read(text)?.offers)
+}
+
+fn offers_in(output: &Value) -> BTreeMap<i64, Offer> {
+    let model = output.get("model");
+    let list = |v: Option<&Value>| v.and_then(Value::as_array).cloned().unwrap_or_default();
+    let answers = list(
+        model
+            .and_then(|m| m.get("answers"))
+            .and_then(|a| a.get("entries")),
+    );
+    let merges = list(model.and_then(|m| m.get("merges")));
+    let by_hand = list(model.and_then(|m| m.get("hand_merges")));
+    let id_of = |e: &Value| e.get("id").and_then(Value::as_i64);
+    let mut times: BTreeMap<i64, usize> = BTreeMap::new();
+    for id in [&answers, &merges, &by_hand]
+        .into_iter()
+        .flatten()
+        .filter_map(id_of)
+    {
+        *times.entry(id).or_default() += 1;
+    }
+    let offer = |e: &Value| {
+        let id = id_of(e)?;
+        let version = text_of(e.get("version"));
+        let lines = e.get("lines");
+        let line = |v: Option<&Value>| stated(v).is_some();
+        let stop = match e.get("stop_line") {
+            Some(Value::Null) => true,
+            Some(Value::String(s)) => BUTTON_STOPS.contains(&s.as_str()),
+            _ => false,
+        };
+        let by_button = times.get(&id) == Some(&1)
+            && version.as_ref().is_some_and(|v| !v.trim().is_empty())
+            && line(lines.and_then(|l| l.get("yes")))
+            && line(lines.and_then(|l| l.get("no")))
+            && line(lines.and_then(|l| l.get("explain")))
+            && e.get("shell").is_some_and(Value::is_null)
+            && stop;
+        Some((id, Offer { version, by_button }))
+    };
+    answers.iter().filter_map(offer).collect()
 }
 
 fn text_of(value: Option<&Value>) -> Option<String> {
@@ -370,75 +440,105 @@ pub fn read_command(program: &str, deadline: Duration) -> Result<String, Error> 
     let end = Instant::now() + deadline;
     // A binary that is being written or replaced (an upgrade, a test's stand-in) answers
     // "text file busy" for a moment: try again until the deadline instead of failing the read.
-    let mut child = loop {
-        let spawned = Command::new(program)
-            .args(["screen", "model"])
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
-        match spawned {
+    let run = loop {
+        match Run::start(Command::new(program).args(["screen", "model"]), end) {
             Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < end => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             other => break other?,
         }
     };
-    let (tx, rx) = mpsc::channel();
-    // Not joined: a reader that a leftover descendant keeps blocked must not hold us.
-    fn collect<R: Read + Send + 'static>(
-        which: Pipe,
-        pipe: Option<R>,
-        tx: mpsc::Sender<(Pipe, Vec<u8>)>,
-    ) {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut bytes);
-            }
-            let _ = tx.send((which, bytes));
-        });
-    }
-    collect(Pipe::Out, child.stdout.take(), tx.clone());
-    collect(Pipe::Err, child.stderr.take(), tx);
-
-    // The deadline is checked before an exit is accepted, so a child that finished after it is
-    // late. The exit is only observed (not reaped) until its group has been killed, so the
-    // group id cannot have been reused.
-    loop {
-        if Instant::now() >= end {
-            kill_group(&child);
-            let _ = child.wait();
-            return Err(timed_out(deadline));
-        }
-        if has_exited(&child) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    // A descendant of the group may still hold the pipes: end it, then reap the leader.
-    kill_group(&child);
-    let status = child.wait()?;
-    let (mut out, mut err) = (None, None);
-    while out.is_none() || err.is_none() {
-        let left = end.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(left) {
-            Ok((Pipe::Out, bytes)) => out = Some(bytes),
-            Ok((Pipe::Err, bytes)) => err = Some(bytes),
-            Err(_) => return Err(timed_out(deadline)),
-        }
-    }
-    if Instant::now() > end {
+    let Some(ended) = run.finish()? else {
         return Err(timed_out(deadline));
-    }
-    let (out, err) = (out.unwrap_or_default(), err.unwrap_or_default());
-    if !status.success() {
+    };
+    if !ended.status.success() {
         return Err(Error::Command(
-            String::from_utf8_lossy(&err).trim().to_string(),
+            String::from_utf8_lossy(&ended.err).trim().to_string(),
         ));
     }
-    String::from_utf8(out).map_err(|e| Error::Command(e.to_string()))
+    String::from_utf8(ended.out).map_err(|e| Error::Command(e.to_string()))
+}
+
+/// How a command that ended before its deadline ended.
+pub(crate) struct Ended {
+    pub(crate) status: ExitStatus,
+    pub(crate) out: Vec<u8>,
+    pub(crate) err: Vec<u8>,
+}
+
+/// A command started in a process group of its own, which is killed and reaped at `end`.
+pub(crate) struct Run {
+    child: Child,
+    pipes: mpsc::Receiver<(Pipe, Vec<u8>)>,
+    end: Instant,
+}
+
+impl Run {
+    /// Starts `command` with its output collected; an error means that it did not start.
+    pub(crate) fn start(command: &mut Command, end: Instant) -> std::io::Result<Run> {
+        let mut child = command
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let (tx, pipes) = mpsc::channel();
+        // Not joined: a reader that a leftover descendant keeps blocked must not hold us.
+        fn collect<R: Read + Send + 'static>(
+            which: Pipe,
+            pipe: Option<R>,
+            tx: mpsc::Sender<(Pipe, Vec<u8>)>,
+        ) {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_end(&mut bytes);
+                }
+                let _ = tx.send((which, bytes));
+            });
+        }
+        collect(Pipe::Out, child.stdout.take(), tx.clone());
+        collect(Pipe::Err, child.stderr.take(), tx);
+        Ok(Run { child, pipes, end })
+    }
+
+    /// Waits for its end; `None` when the deadline passed first, whatever came late.
+    pub(crate) fn finish(mut self) -> std::io::Result<Option<Ended>> {
+        // The deadline is checked before an exit is accepted, so a child that finished after it
+        // is late. The exit is only observed (not reaped) until its group has been killed, so
+        // the group id cannot have been reused.
+        loop {
+            if Instant::now() >= self.end {
+                kill_group(&self.child);
+                let _ = self.child.wait();
+                return Ok(None);
+            }
+            if has_exited(&self.child) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // A descendant of the group may still hold the pipes: end it, then reap the leader.
+        kill_group(&self.child);
+        let status = self.child.wait()?;
+        let (mut out, mut err) = (None, None);
+        while out.is_none() || err.is_none() {
+            let left = self.end.saturating_duration_since(Instant::now());
+            match self.pipes.recv_timeout(left) {
+                Ok((Pipe::Out, bytes)) => out = Some(bytes),
+                Ok((Pipe::Err, bytes)) => err = Some(bytes),
+                Err(_) => return Ok(None),
+            }
+        }
+        if Instant::now() > self.end {
+            return Ok(None);
+        }
+        Ok(Some(Ended {
+            status,
+            out: out.unwrap_or_default(),
+            err: err.unwrap_or_default(),
+        }))
+    }
 }
 
 #[derive(Clone, Copy)]

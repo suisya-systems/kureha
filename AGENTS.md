@@ -10,6 +10,8 @@
 
 - kureha reads makiba only through `makiba screen model`, never makiba's database or files. At the
   start it opens makiba's key files for the isolation's proof, and reads nothing of them (below).
+  The one other command it runs is `makiba answer`, for a press of the person ("The answer
+  buttons").
 - The output is `{"interface": N, "model": {...}}`. kureha reads interface 3 only and refuses any other
   (interface 2 included), and an output with no `"model"` part, saying which it got and which it
   reads (`src/error.rs`).
@@ -139,6 +141,46 @@
   5 seconds for those before it.
 - The "working" note keeps the form Discord took it in, so that the edit that takes its stop button
   off is one Discord accepts; a refused edit is made once more in its smallest form.
+
+## The answer buttons (kureha#9)
+
+- With `KUREHA_ANSWER_BUTTONS=on` the frame of a new or a returned entry carries yes and no buttons.
+  A press runs `makiba answer <id> <yes|no> --shown <version>` as the person. `src/bot/answer.rs`
+  alone writes `person_action` and builds that command, from a button event; a test scans `src/`
+  for both.
+- Which entries: `screen::offers`, on makiba's raw lists (an entry `screen::read` drops can still
+  share an id), and `Layout::offer` (a frame of its own; the question and the yes and no lines
+  whole; a heading that says more than the question does not stand for it). A `stop_line` it does not know, or a field that is missing, means no buttons. Both
+  conditions of the entry are asked again at the press. None without `Bot::protected_person_key`.
+- A button names its card by a random name (`answer_card`), never by a row number or an entry id:
+  after a database is replaced an old button must find nothing.
+- `pressed` -> `calling` -> a last state. The step to `calling` and the start of the command are
+  under `gate_op`, after the live gate and the count of stops are compared with those at the press.
+  `calling` is never tried again: after a crash or 60 s it is `unknown`. Only `not_sent` (makiba was
+  not called) gives the buttons back. A last state that cannot be written is tried until it is, and
+  no press is taken before what an earlier run left was ended (`Inner::answers_ended`). A press that
+  arrives while the gate is closed is refused, also when a resume comes before Discord
+  took its acknowledgement. A stop counts from its arrival (`stop::start`), not from when Discord
+  takes its acknowledgement or the gate closes. It is too late once `answer::start_unless_stopped`
+  has started makiba; the DM then says what became of the answer. The process's own
+  shutdown counts as a stop that is never over, since a resume can open the gate meanwhile.
+- What became of a press is said whether or not buttons may be shown now, also `not_sent`, and also
+  once the entry is gone. A DM shows the buttons only in a run that can use them: the end `:off` of
+  `answer_card.drawn` (`answer::drawn_now`) has it drawn again, once, when that changes and
+  one of its entries still waits. These edits are made beside the reads and the presses
+  (`answer::draw_others`): a read waits 5 s for them at most, and a press for one at a time.
+- A card's state is that of the latest press on its entry and version, on whichever card. The
+  message is drawn from it by `answer::draw` alone, one edit at a time; `answer_card.drawn` says
+  what Discord last took, so an edit that failed is made again after the next read.
+- A returned entry is offered buttons from the same screen read as its words (`View::offers`), and
+  not when `answer::may_press` says that a press on it stands; the outbox asks that again just
+  before any DM with cards is sent (`answer::before_send`). It is on two DMs then, so a press draws
+  every DM that is behind, not its own alone. The morning list has no answer buttons.
+- `answer::before_send` also gives the cards new names for each send: Discord may have taken an
+  earlier one that kureha does not know of and never edits, so its buttons must find nothing. For
+  the same reason a press counts only on a DM that `answer::message` finds: `sent`, laid out, with a
+  known message, not emptied by a forget.
+- A DM names buttons only where it has some, and else the command (`Layout::how_to_answer`).
 
 ## The "why now" under a DM entry
 

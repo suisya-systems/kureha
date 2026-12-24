@@ -411,6 +411,17 @@ pub fn page_port() -> PagePort {
     var("KUREHA_PAGE_PORT").map_or(PagePort::Unset, |v| parse_page_port(&v.to_string_lossy()))
 }
 
+/// `KUREHA_ANSWER_BUTTONS`: whether the DM offers yes and no buttons that answer at makiba. Only
+/// `on` turns them on; an `Err` holds another value that was set, which leaves them off.
+pub fn answer_buttons() -> Result<bool, String> {
+    match var("KUREHA_ANSWER_BUTTONS") {
+        None => Ok(false),
+        Some(v) if v == "on" => Ok(true),
+        Some(v) if v == "off" => Ok(false),
+        Some(v) => Err(v.to_string_lossy().into_owned()),
+    }
+}
+
 fn var(k: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(k).filter(|v| !v.is_empty())
 }

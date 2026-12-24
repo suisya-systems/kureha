@@ -192,6 +192,16 @@ impl Discord for SerenityDiscord {
             .map_err(|e| e.to_string())
     }
 
+    async fn acknowledge(&self, interaction: &InteractionRef) -> Result<(), String> {
+        CreateInteractionResponse::Acknowledge
+            .execute(
+                &*self.http,
+                (InteractionId::new(interaction.id), &interaction.token),
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     async fn followup(&self, interaction: &InteractionRef, msg: Outgoing) -> Result<(), String> {
         self.ensure_application_id().await?;
         followup_body(&msg)

@@ -12,6 +12,7 @@ pub mod about_you;
 pub mod about_you_ask;
 #[path = "../gate/amounts.rs"]
 pub mod amounts;
+pub mod answer;
 pub mod approval;
 pub mod awaited;
 pub mod bound;
@@ -172,7 +173,16 @@ pub trait Discord: Send + Sync + 'static {
         &self,
         interaction: &InteractionRef,
     ) -> impl Future<Output = Result<(), String>> + Send;
-    /// Sends the answer to an interaction acknowledged with [`Discord::defer`].
+    /// Acknowledges a button press with nothing new to see: its message is edited later. The
+    /// default is [`Discord::defer`].
+    fn acknowledge(
+        &self,
+        interaction: &InteractionRef,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        self.defer(interaction)
+    }
+    /// Sends the answer to an interaction acknowledged with [`Discord::defer`] or
+    /// [`Discord::acknowledge`].
     fn followup(
         &self,
         interaction: &InteractionRef,
@@ -300,6 +310,15 @@ struct Inner<D, M> {
     about_you: Mutex<Option<about_you::Link>>,
     /// The checks the send gate runs on each path (kureha#176).
     checks: Mutex<checks::Checks>,
+    /// The makiba the answer buttons answer at; `None` while they are off (kureha#9).
+    answers: Mutex<Option<Arc<dyn answer::Makiba>>>,
+    /// Held across the edit of a DM with answer buttons, so that its edits go out one by one.
+    drawing: tokio::sync::Mutex<()>,
+    /// Set while every such DM that is behind is drawn; `true` when it is to be done once more.
+    redrawing: Mutex<Option<bool>>,
+    /// Whether the presses an earlier run left on their way were ended; none is taken before.
+    answers_ended: tokio::sync::Mutex<bool>,
+    stops: stop::Stops,
 }
 
 impl<D, M> Inner<D, M> {
@@ -504,6 +523,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             daily.seed_mail(cap::mail_calls_today(events));
         }
         let children = Arc::new(Children::new());
+        let mut answers_ended = true;
         // The gate a stop closed stays closed across a restart, until the person's resume word.
         // A gate row that cannot be read is taken as closed.
         if let Some(events) = &events {
@@ -518,6 +538,14 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     ));
                     children.set_open(false);
                 }
+            }
+            // Before any press: what is still on its way was left by an earlier run.
+            let left = events.with_conn(|c| answer::on_start(c, jiff::Timestamp::now()));
+            answers_ended = left.is_ok();
+            if let Err(e) = left {
+                log.line(&format!(
+                    "could not end the answer presses of an earlier run: {e}"
+                ));
             }
         }
         // Every send of the bot, its outbox's too, goes through the one bound on length.
@@ -564,6 +592,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 page: Mutex::new(None),
                 about_you: Mutex::new(None),
                 checks: Mutex::new(checks::Checks::program()),
+                answers: Mutex::new(None),
+                drawing: tokio::sync::Mutex::new(()),
+                redrawing: Mutex::new(None),
+                answers_ended: tokio::sync::Mutex::new(answers_ended),
+                stops: stop::Stops::default(),
             }),
         }
     }
@@ -640,12 +673,13 @@ impl<D: Discord, M: Model> Bot<D, M> {
             .or_else(|| approval::press(&inner, &ev))
             .or_else(|| gate::press(&inner, &ev))
             .or_else(|| dismiss::press(&inner, &ev))
+            .or_else(|| answer::press(&inner, &ev))
         {
             return task;
         }
         match ev {
             Incoming::Message { channel, text, .. } if is_stop_word(&text) => {
-                tokio::spawn(stop::run(inner, stop::Origin::Channel(channel)))
+                stop::start(inner, stop::Origin::Channel(channel))
             }
             Incoming::Message { channel, text, .. } if is_resume_word(&text) => {
                 tokio::spawn(resume::run(inner, channel))
@@ -661,9 +695,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 interaction,
                 custom_id,
                 ..
-            } if custom_id == STOP_ID => {
-                tokio::spawn(stop::run(inner, stop::Origin::Interaction(interaction)))
-            }
+            } if custom_id == STOP_ID => stop::start(inner, stop::Origin::Interaction(interaction)),
             Incoming::Button {
                 interaction,
                 custom_id,
@@ -693,6 +725,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
 
     /// Stops every model process and closes the gate; for the process's own shutdown.
     pub async fn shutdown(&self) -> Stopped {
+        self.inner.stops.shut_down();
         self.inner
             .children
             .stop_all(self.inner.config.stop_limit)

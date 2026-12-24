@@ -384,6 +384,13 @@ fn run_bot() -> Result<(), Error> {
             events,
         );
         bot.set_protected_person_key(person_key);
+        match bot::config::answer_buttons() {
+            Ok(true) => {
+                bot.set_answer_buttons(Some(Arc::new(bot::answer::MakibaCommand::new())));
+            }
+            Ok(false) => {}
+            Err(v) => eprintln!("kureha bot: KUREHA_ANSWER_BUTTONS is {v:?}, not `on`: no buttons"),
+        }
         bot.set_page_port(bot::config::page_port());
         bot.set_daily_cap(daily_cap);
         bot.set_mail_share(mail_daily_cap);

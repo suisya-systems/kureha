@@ -118,6 +118,12 @@ impl<D: Discord> Discord for Bounded<D> {
     ) -> impl Future<Output = Result<(), String>> + Send {
         self.0.defer(interaction)
     }
+    fn acknowledge(
+        &self,
+        interaction: &InteractionRef,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        self.0.acknowledge(interaction)
+    }
     fn followup(
         &self,
         interaction: &InteractionRef,

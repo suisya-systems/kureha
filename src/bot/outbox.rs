@@ -86,8 +86,9 @@ enum NoteState {
     Sent(SentNote),
 }
 
-/// How long the edit that ends a note may take, with the waits Discord's rate limits ask for.
-const EDIT_WAIT: Duration = Duration::from_secs(60);
+/// How long the edit that ends a note, or shows an answer, may take, with the waits Discord's rate
+/// limits ask for.
+pub(super) const EDIT_WAIT: Duration = Duration::from_secs(60);
 
 /// A note as Discord took it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -973,7 +974,7 @@ pub(super) fn spawn_sender<D: Discord>(
                 turn,
                 channel,
                 msg,
-                laying,
+                mut laying,
                 note,
                 notice,
                 health: dm,
@@ -1099,7 +1100,14 @@ pub(super) fn spawn_sender<D: Discord>(
                 // process, drops the row of a DM that can hold text of the forgotten mail
                 // (kureha#205). When the row cannot be read the DM waits like a failed send.
                 if let (Some(Notice { id: Some(id), .. }), Some(events)) = (&notice, &events) {
-                    match events.with_conn(|c| crate::store::notice_queued(c, *id)) {
+                    let ready = events.with_conn(|c| {
+                        if let Laying::Laid(layout) = &mut laying {
+                            super::answer::before_send(c, *id, layout)?;
+                        }
+                        crate::store::notice_queued(c, *id)
+                    });
+                    again.laying = laying.clone();
+                    match ready {
                         Ok(true) => {}
                         Ok(false) => continue,
                         Err(e) => {

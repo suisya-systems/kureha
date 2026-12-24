@@ -241,6 +241,37 @@ is emptied `KUREHA_BODY_DAYS` after it was read.
   writing while one waits. The links open only on the machine kureha runs on, unless you follow
   "Opening the pages from another machine".
 
+### Answering makiba from the DM
+
+By default a makiba entry is answered only with `makiba answer` in your own shell. To get the
+buttons `はい` and `いいえ` on the DM of a new entry, and of one that comes back after you put it
+off, add `KUREHA_ANSWER_BUTTONS=on` to the settings file and restart kureha. It needs a makiba whose
+`makiba answer` knows `--shown`.
+
+- A press answers at once, as you, with your own makiba key, and kureha cannot take it back. The DM
+  says when makiba has recorded it. If the question changed after the DM, nothing is sent.
+- If makiba's reply is lost, the DM says that the result is not known, and kureha does not send it
+  again: look with `makiba answer`.
+- Whoever holds your Discord account can press these buttons too, until you stop the service on the
+  machine itself. Leave them off if that is too much.
+
+A merge never gets buttons, nor does one of makiba's own stops that lets a file out or gives an
+agent more. What the secretary asks you does, and there a yes can go far: to a design it may let
+tests be edited, to a hold it may let work go on to a merge. Where makiba's data on a question is
+missing or not known to kureha, or Discord refuses the layout of a DM, there are no buttons. A
+question that could have them shows none in these cases too. The DM then names the command as before:
+
+1. It has no frame of its own in the DM: a DM frames at most three new entries, and none whose
+   number two of makiba's lists share.
+2. The question, or what yes or no leads to, was too long to show whole, or makiba did not say it.
+3. kureha could not protect makiba's person key from the AI at its start, for one because makiba's
+   folder (`~/.config/makiba`) was not there; the log says so at the start. Make the folder, then
+   start kureha again.
+4. It comes back after being put off, and kureha does not have makiba's own words of it now, or you
+   already pressed a button for this same question. A press the DM calls not sent does not count.
+
+The morning list has no such buttons.
+
 ### Opening the pages from another machine
 
 The page links point at `127.0.0.1`. To open them on another machine of yours (here a Windows PC,
@@ -283,6 +314,7 @@ network could then reach the pages.
 
 Send the DM `stop`, `停止`, `止めて` or `ストップ` (the whole message), or press the stop button.
 kureha kills every running model call, cancels every waiting send and answers no more model work.
+An answer to makiba you pressed is not sent either, unless it was already on its way.
 To open it again, send `resume` or `再開`. A restart does not resume it. To end the service:
 `systemctl --user stop kureha.service`, or on macOS the `launchctl bootout` line that
 `kureha service uninstall` prints.
@@ -330,6 +362,7 @@ All are optional.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `KUREHA_PAGE_PORT` | the system picks | First of the four ports on `127.0.0.1` the pages listen at (screen, about you, approval, ways of writing), 1024 to 49148 and none a browser refuses; see "Opening the pages from another machine" |
+| `KUREHA_ANSWER_BUTTONS` | off | `on` puts yes and no buttons on the DM of a makiba entry; see "Answering makiba from the DM" |
 | `KUREHA_LIST_TIMES` | `09:00` | Morning list times, `HH:MM` separated by commas |
 | `KUREHA_TIME_ZONE` | the system's | IANA name, such as `Asia/Tokyo` |
 | `KUREHA_NON_URGENT_CAP` | 3 | Morning lists and returns of put-off entries a day |

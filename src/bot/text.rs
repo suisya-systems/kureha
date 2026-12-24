@@ -398,6 +398,118 @@ const TABLE: &[Entry] = &[
     e("laid_mail_received", "{at}に受信"),
     e("laid_mail_sent", "{at}に送信、{days}日待ち"),
     e("laid_mail_more", "…ほか{n}件"),
+    // The yes and no buttons of an entry (`answer.rs`, drawn by `layout.rs`).
+    e("answer_state_sending", "⏳ makiba の返事待ち"),
+    e("answer_state_taken", "✅ 回答済み"),
+    e("answer_state_refused", "↩️ 回答は未記録"),
+    e("answer_state_unknown", "❓ 結果が不明"),
+    e("answer_state_pressed", "ボタンでの回答"),
+    e(
+        "answer_sending_title",
+        "「{answer}」を makiba に送っています",
+    ),
+    e(
+        "answer_sending",
+        "記録されたことを、まだ確認できていません。結果はここに出ます。",
+    ),
+    e("answer_taken_title", "回答済み：{answer}"),
+    e(
+        "answer_taken",
+        "{at}、Discord のボタンで回答しました。makiba に記録されています。",
+    ),
+    e("answer_next", "**このあと**"),
+    e("answer_refused_title", "回答は記録していません"),
+    e(
+        "answer_refused_changed",
+        "この DM のあとで、質問の内容が変わりました。今の内容は、あなた自身のシェルで確かめられます：`makiba answer`",
+    ),
+    e(
+        "answer_refused_gone",
+        "makiba は今、この回答を受け付けません。もう回答されたか、取り下げられたか、「はい」にできなくなった可能性があります。あなた自身のシェルで確かめてください：`makiba answer`",
+    ),
+    e(
+        "answer_refused_denied",
+        "makiba は、ここからの回答を受け付けませんでした。あなた自身のシェルで回答してください：`makiba answer`",
+    ),
+    e(
+        "answer_refused_too_old",
+        "この makiba は古く、ボタンでの回答に対応していません。あなた自身のシェルで回答してください：`makiba answer`",
+    ),
+    e(
+        "answer_unknown_title",
+        "「{answer}」が記録されたかどうか、わかりません",
+    ),
+    e(
+        "answer_unknown",
+        "{at} に押しましたが、makiba の返事を受け取れませんでした。kureha からは送り直しません。まだ判断待ちかどうかを、あなた自身のシェルで確かめてください：`makiba answer`",
+    ),
+    e(
+        "answer_not_sent",
+        "⚠️ 「{answer}」は送っていません。もう一度押せます。",
+    ),
+    // The same where the buttons are off by now, and where the entry is gone.
+    e(
+        "answer_not_sent_off",
+        "⚠️ 前に押した「{answer}」は送っていません。回答は、あなた自身のシェルでの `makiba answer` で行います。",
+    ),
+    e(
+        "answer_not_sent_gone",
+        "⚠️ 前に押した「{answer}」は送っていません。",
+    ),
+    // A DM whose own layout can no longer be shown.
+    e(
+        "answer_least_not_sent",
+        "⚠️ ボタンでの回答のうち、送っていないものがあります。",
+    ),
+    e(
+        "answer_least_waiting",
+        "この通知の判断待ちのうち、{n}件はボタンで回答されていません。内容をここに出せないため、`kureha order` で見てください。",
+    ),
+    e(
+        "answer_least_unreadable",
+        "この通知の内容と、ボタンでの回答の結果を、ここに出せません。まだ判断待ちのものは、`kureha order` で見られます。",
+    ),
+    e(
+        "answer_no_buttons",
+        "🔒 この判断待ちには、ボタンがありません。回答は、あなた自身のシェルでの `makiba answer` で行います。",
+    ),
+    e(
+        "answer_footer",
+        "「はい」「いいえ」のボタンは、押すとすぐ makiba に送られ、取り消せません。あなた自身のシェルでの `makiba answer` でも回答できます。",
+    ),
+    e(
+        "answer_footer_mixed",
+        "「はい」「いいえ」のボタンは、押すとすぐ makiba に送られ、取り消せません。ボタンのない判断待ちは、ここからは回答できません。回答は、あなた自身のシェルでの `makiba answer` で行います。",
+    ),
+    e(
+        "answer_footer_others",
+        "ほかの判断待ちは、ここからは回答できません。回答は、あなた自身のシェルでの `makiba answer` で行います。",
+    ),
+    e(
+        "answer_off",
+        "回答は送っていません。ボタンでの回答は、いま使えない設定です。あなた自身のシェルでの `makiba answer` で回答してください。",
+    ),
+    e(
+        "answer_gate_closed",
+        "回答は送っていません。kureha は停止しています。再び開くには「resume」か「再開」と送り、そのあとでもう一度押してください。",
+    ),
+    e(
+        "answer_no_card",
+        "回答は送っていません。このボタンは、いまの kureha の記録にありません。同じ通知が2つ届いているときは、新しいほうのボタンを使ってください。または、あなた自身のシェルでの `makiba answer` で回答してください。",
+    ),
+    e(
+        "answer_card_closed",
+        "この判断待ちのボタンは、もう押されています。この回答は送っていません。",
+    ),
+    e(
+        "answer_not_yet_sent",
+        "回答は送っていません。この通知が届いたことを、kureha がまだ記録していません。少し待ってから、もう一度押してください。同じ通知がもう一度届いたら、新しいほうのボタンを使ってください。あなた自身のシェルでの `makiba answer` でも回答できます。",
+    ),
+    e(
+        "answer_failed",
+        "記録に書けなかったため、回答は送っていません。詳細は kureha のログにあります。",
+    ),
+    // The returned entry (`layout_morning.rs`).
     e(
         "laid_returned_head",
         "**⏰ 後回しにした判断待ちの時間になりました**",
