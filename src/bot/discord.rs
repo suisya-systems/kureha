@@ -11,7 +11,7 @@ use serenity::all::{
     ButtonStyle, ChannelId, Context, CreateActionRow, CreateAllowedMentions, CreateButton,
     CreateInteractionResponse, CreateInteractionResponseFollowup, CreateInteractionResponseMessage,
     CreateMessage, EditMessage, EventHandler, GatewayIntents, Http, Interaction, InteractionId,
-    Message, MessageId,
+    InteractionResponseFlags, Message, MessageFlags, MessageId,
 };
 use serenity::builder::Builder;
 use std::sync::Arc;
@@ -123,8 +123,12 @@ impl Discord for SerenityDiscord {
             .map_err(laid_error)
     }
 
+    // No plain message (this, `send_note`, `respond`, `followup`) lets Discord draw a link's
+    // preview: it is a box with a coloured edge, made of a stranger's words, and a frame is to be
+    // kureha's own word (kureha#275).
     async fn send(&self, channel: u64, msg: Outgoing) -> Result<(), String> {
         let builder = CreateMessage::new()
+            .flags(MessageFlags::SUPPRESS_EMBEDS)
             .content(msg.text.clone())
             .components(rows(&msg));
         ChannelId::new(channel)
@@ -145,6 +149,7 @@ impl Discord for SerenityDiscord {
     // A layout's plain stand-in is sent and edited by these two: they mention no one either.
     async fn send_note(&self, channel: u64, msg: Outgoing) -> Result<Option<u64>, String> {
         let builder = CreateMessage::new()
+            .flags(MessageFlags::SUPPRESS_EMBEDS)
             .content(msg.text.clone())
             .allowed_mentions(CreateAllowedMentions::new())
             .components(rows(&msg));
@@ -168,10 +173,7 @@ impl Discord for SerenityDiscord {
     }
 
     async fn respond(&self, interaction: &InteractionRef, msg: Outgoing) -> Result<(), String> {
-        let message = CreateInteractionResponseMessage::new()
-            .content(msg.text.clone())
-            .components(rows(&msg));
-        CreateInteractionResponse::Message(message)
+        CreateInteractionResponse::Message(response(&msg))
             .execute(
                 &*self.http,
                 (InteractionId::new(interaction.id), &interaction.token),
@@ -192,14 +194,43 @@ impl Discord for SerenityDiscord {
 
     async fn followup(&self, interaction: &InteractionRef, msg: Outgoing) -> Result<(), String> {
         self.ensure_application_id().await?;
-        CreateInteractionResponseFollowup::new()
-            .content(msg.text.clone())
-            .components(rows(&msg))
+        followup_body(&msg)
             .execute(&*self.http, (None, &interaction.token))
             .await
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
+
+    async fn followup_laid(
+        &self,
+        interaction: &InteractionRef,
+        msg: Laid,
+    ) -> Result<(), LaidError> {
+        self.ensure_application_id()
+            .await
+            .map_err(LaidError::Failed)?;
+        self.http
+            .create_followup_message(&interaction.token, &laid_body(&msg), Vec::new())
+            .await
+            .map(|_| ())
+            .map_err(laid_error)
+    }
+}
+
+/// The plain answer to an interaction.
+fn response(msg: &Outgoing) -> CreateInteractionResponseMessage {
+    CreateInteractionResponseMessage::new()
+        .flags(InteractionResponseFlags::SUPPRESS_EMBEDS)
+        .content(msg.text.clone())
+        .components(rows(msg))
+}
+
+/// The plain answer to a deferred interaction.
+fn followup_body(msg: &Outgoing) -> CreateInteractionResponseFollowup {
+    CreateInteractionResponseFollowup::new()
+        .flags(MessageFlags::SUPPRESS_EMBEDS)
+        .content(msg.text.clone())
+        .components(rows(msg))
 }
 
 struct Handler<M: Model> {
@@ -257,4 +288,22 @@ pub async fn run<M: Model>(token: Token, bot: Bot<SerenityDiscord, M>) -> Result
     };
     bot.shutdown().await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A warning can name a mail's subject, and that a stranger's address.
+    #[test]
+    fn an_answer_to_a_button_goes_with_no_link_preview() {
+        let msg = Outgoing::model_answer("「https://evil.example/a」は送信待ちです。");
+        for body in [
+            serde_json::to_value(response(&msg)).unwrap(),
+            serde_json::to_value(followup_body(&msg)).unwrap(),
+        ] {
+            assert_eq!(body["flags"], 1 << 2, "{body}");
+            assert_eq!(body["content"], msg.text);
+        }
+    }
 }

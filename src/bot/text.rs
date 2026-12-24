@@ -59,7 +59,7 @@ const TABLE: &[Entry] = &[
     e("already_open", "ゲートはすでに開いています。"),
     e(
         "resumed",
-        "ゲートを開きました。停止で取り消した送信は{sends}件（うち保留一覧のDM {notices}件）、停止を依頼したモデルのプロセスは{calls}件でした。取り消した送信は、停止のときに記録できなかったとお伝えしたものを除き、送りません。",
+        "再開しました。停止で取り消した送信は{sends}件（うち保留一覧のDM {notices}件）、停止を依頼したモデルのプロセスは{calls}件でした。取り消した送信は、停止のときに記録できなかったとお伝えしたものを除き、送りません。",
     ),
     e(
         "resume_failed",
@@ -422,6 +422,174 @@ const TABLE: &[Entry] = &[
         "laid_returned_unreadable",
         "後回しにした判断待ちの時間になりました。内容をここに出せないため、`kureha order` で見てください。",
     ),
+    // What kureha says itself, laid out (`layout/said.rs`): the state lines first.
+    e("say_unread", "🔴 読めていません ・ {what}"),
+    e("say_back", "🟢 元に戻りました ・ {what}"),
+    e("say_check", "🟡 確かめてください ・ {what}"),
+    e("say_cap", "🟡 上限に達しました ・ {what}"),
+    e("say_failed_what", "🔴 失敗しました ・ {what}"),
+    e("say_unused", "🟡 使っていません ・ {what}"),
+    e("say_closed_page", "🔴 開けません ・ {what}"),
+    e("say_can_open", "🔵 開けます ・ {what}"),
+    e(
+        "say_refused_host",
+        "🟡 接続を断りました ・ モデルのネットワーク",
+    ),
+    e("say_stopped", "🔴 停止中 ・ ゲートは閉じています"),
+    e("say_open", "🟢 動いています ・ ゲートは開いています"),
+    e("say_unsaved", "🟡 記録できませんでした ・ 停止"),
+    e("say_working", "🔵 処理中"),
+    e("say_over", "⚪ 終わりました"),
+    e("say_failed", "🔴 終わりました"),
+    e("say_mail", "メール"),
+    e("say_model", "モデル"),
+    e("say_model_calls", "モデルの呼び出し"),
+    e("say_money", "モデルの利用額"),
+    e("say_checks", "下書きの検査"),
+    e("say_screen", "画面"),
+    e("say_about_you", "あなたについて"),
+    e("say_methods", "下書きの書き方"),
+    e("say_nothing", "何も書かれていません"),
+    e("say_working_on", "回答を作っています…"),
+    e(
+        "say_working_stop",
+        "停止ボタンか、{stop_words}と送ると、全て停止できます。",
+    ),
+    e("say_closed", "いまは回答できません"),
+    e("say_stop_cancelled", "取り消した待機中の送信：**{n}件**"),
+    e(
+        "say_stop_asked",
+        "停止を依頼したモデルのプロセス：**{n}件**",
+    ),
+    e(
+        "say_stop_left",
+        "終了をまだ確認できていないモデルのプロセス：**{n}件**",
+    ),
+    e("say_pids", "そのプロセスの番号（pid）：{pids}"),
+    e("say_reopen", "再び開くには{resume_words}と送ってください。"),
+    e("say_resumed", "再開しました。"),
+    e("say_resumed_head", "**停止で止めたもの**"),
+    e(
+        "say_resumed_sends",
+        "取り消した送信：**{sends}件**（うち、お知らせの DM **{notices}件**）",
+    ),
+    e(
+        "say_resumed_never",
+        "取り消した送信は、停止のときに記録できなかったとお伝えしたものを除き、送りません。",
+    ),
+    e("say_resume_failed", "再開できませんでした"),
+    e("say_no_answer", "回答を作れませんでした"),
+    e("say_cap_title", "今日は、もう回答できません"),
+    e(
+        "say_cap_calls",
+        "今日のモデル呼び出しの上限（**{cap}回**）に達しました。",
+    ),
+    e(
+        "say_cap_reset",
+        "上限は明日の0時（この端末のローカル時刻）にリセットされます。",
+    ),
+    e(
+        "say_unread_makiba",
+        "makiba を{minutes}分以上読めていません",
+    ),
+    e(
+        "say_unread_makiba_means",
+        "判断待ちが増えていても、気づけない状態です。",
+    ),
+    e(
+        "say_unread_mail",
+        "メールフォルダを{minutes}分以上読めていません",
+    ),
+    e(
+        "say_unread_mail_means",
+        "返信待ちを見落とすかもしれません。",
+    ),
+    e("say_error", "**kureha が受け取ったエラー**"),
+    e(
+        "say_unread_next",
+        "また読めるようになったら、お知らせします。",
+    ),
+    e("say_back_makiba", "makiba をまた読めるようになりました"),
+    e("say_back_pending", "いまの判断待ちは **{n}件** です。"),
+    e("say_stale", "「{connector}」を、しばらく読めていません"),
+    e("say_stale_at", "最後に読めたのは **{at}** です。"),
+    e("say_silent", "新しいメールが届いていません"),
+    e("say_silent_since", "**{at}** から、届いていません。"),
+    e(
+        "say_silent_check",
+        "メールを取ってくるプログラムを確認してください。",
+    ),
+    e("say_silent_back", "新しいメールがまた届きました"),
+    e("say_money_title", "モデルの呼び出しを止めました"),
+    e("say_check_unused", "使っていない検査があります"),
+    e("say_check_in_use", "検査をまた使っています"),
+    e("say_host_title", "許可していないホストへの接続を断りました"),
+    e(
+        "say_host_tried",
+        "モデルの子プロセスが、つなごうとしたホスト：",
+    ),
+    e("say_host_unnamed", "名前として読めない宛先"),
+    e(
+        "say_host_add",
+        "モデルのサインインの更新などに要るホストなら、`KUREHA_MODEL_API_HOSTS` に足してください。",
+    ),
+    e("say_hosts", "いま許可しているホスト：{hosts}"),
+    e("say_port", "kureha の「{page}」の画面を開けません"),
+    e(
+        "say_port_taken",
+        "127.0.0.1 の **{port}番** は、ほかのプログラムが使っています。",
+    ),
+    e(
+        "say_port_fix",
+        "**直すには**\n1. そのプログラムを止めるか、設定ファイルの `KUREHA_PAGE_PORT` を別の番号にする\n2. kureha を再起動する",
+    ),
+    e(
+        "say_port_forward",
+        "番号を変えるときは、パソコン側の転送の番号も合わせてください。",
+    ),
+    e(
+        "say_port_until_drafts",
+        "**直るまで、下書きは**：引き続き DM でお届けします。「このまま承認」が付いたものは承認できます。付いていないもの（本文が長いなど）は、承認できません。",
+    ),
+    e(
+        "say_port_until_proposals",
+        "**直るまで、新しい項目の提案は**：止まります。",
+    ),
+    e(
+        "say_port_wrong",
+        "設定ファイルの `KUREHA_PAGE_PORT` を読めません",
+    ),
+    e(
+        "say_port_wrong_fix",
+        "画面は開きません。\n**直すには**\n1. 1024 から 49148 までの数字（ブラウザが使わせない番号を除く）を1つ書く\n2. kureha を再起動する\n`kureha doctor` でも確かめられます。",
+    ),
+    e("say_link", "画面を開くリンク"),
+    e("say_link_about_you", "「あなたについて」を開くリンク"),
+    e("say_link_methods", "「下書きの書き方」を開くリンク"),
+    e("say_waits", "**待っているもの：**{what}"),
+    e("say_waits_pending", "判断待ち {n}件"),
+    e("say_waits_none", "判断待ちはありません"),
+    e("say_waits_list", "判断待ちの一覧"),
+    e("say_waits_rows", "確認待ちの項目 {n}件"),
+    e("say_waits_about_you", "「あなたについて」の項目"),
+    e(
+        "say_waits_confirmed",
+        "確認待ちの項目はありません（確認済みの項目を直せます）",
+    ),
+    e("say_waits_methods", "承認待ちの候補 {n}件"),
+    e(
+        "say_link_here",
+        "**開ける場所：**kureha が動いている端末の中だけ",
+    ),
+    e(
+        "say_link_forwarded",
+        "**開ける場所：**kureha が動いている端末か、そこへ SSH 転送をつないだ端末",
+    ),
+    e("say_link_once", "**開ける回数：**1度だけ"),
+    e(
+        "say_link_new",
+        "新しいリンクが要るときは{page_words}と送ってください。",
+    ),
 ];
 
 /// The whole table, for tests and for anything that must walk it.
@@ -448,7 +616,7 @@ pub fn is_stop_word(text: &str) -> bool {
 }
 
 /// The stop words as the busy note shows them: each in its own corner brackets.
-fn stop_words_quoted() -> String {
+pub(super) fn stop_words_quoted() -> String {
     STOP_WORDS.iter().map(|w| format!("「{w}」")).collect()
 }
 
@@ -464,7 +632,7 @@ pub fn is_resume_word(text: &str) -> bool {
 }
 
 /// The resume words as the stop replies name them: 「resume」か「再開」.
-fn resume_words_quoted() -> String {
+pub(super) fn resume_words_quoted() -> String {
     RESUME_WORDS
         .iter()
         .map(|w| format!("「{w}」"))
@@ -484,7 +652,7 @@ pub fn is_page_word(text: &str) -> bool {
 }
 
 /// The page words as the link's text names them: 「screen」か「画面」.
-fn page_words_quoted() -> String {
+pub(super) fn page_words_quoted() -> String {
     PAGE_WORDS
         .iter()
         .map(|w| format!("「{w}」"))

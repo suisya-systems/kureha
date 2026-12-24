@@ -8,6 +8,8 @@
 //! Words from outside (makiba's texts, names, the model's "why now") reach a message only as an
 //! [`Outside`], which escapes them; every other word is an entry of the text table. [`Md`] takes
 //! nothing else, so words from outside make no heading, link, button or label of kureha's.
+//!
+//! What kureha says itself, notices and replies, is laid out in [`said`].
 
 #[path = "layout_morning.rs"]
 pub(super) mod reminders;
@@ -19,6 +21,8 @@ use crate::store::Observed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) mod said;
 
 /// Discord's limits of one message with components.
 const TEXT_LIMIT: usize = 4000;
@@ -512,8 +516,30 @@ pub(super) enum Laying {
     #[default]
     Plain,
     Laid(Box<Layout>),
+    /// What kureha says itself (kureha#275).
+    Said(Box<said::Said>),
     /// As the plain stand-in of a layout that Discord refused or that does not read.
     StandIn,
+}
+
+impl Laying {
+    /// The laid-out message, with the buttons of `plain`; `None` for one without a layout.
+    pub(super) fn laid(&self, plain: Outgoing) -> Option<Laid> {
+        match self {
+            Laying::Laid(layout) => Some(layout.laid(plain)),
+            Laying::Said(said) => Some(said.laid(plain)),
+            Laying::Plain | Laying::StandIn => None,
+        }
+    }
+
+    /// The plain message that goes in place of a layout Discord refused.
+    pub(super) fn stand_in(&self, buttons: Vec<Button>) -> Option<Outgoing> {
+        match self {
+            Laying::Laid(layout) => Some(layout.stand_in(buttons)),
+            Laying::Said(said) => Some(said.stand_in(buttons)),
+            Laying::Plain | Laying::StandIn => None,
+        }
+    }
 }
 
 /// A message with its layout, if it has one.

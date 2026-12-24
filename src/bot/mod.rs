@@ -66,6 +66,7 @@ mod outbox;
 #[path = "../page.rs"]
 pub mod page;
 pub mod readiness;
+mod replies;
 mod resume;
 pub mod seatbelt;
 pub mod sender;
@@ -87,6 +88,7 @@ pub use notify::{MakibaSource, Source, message as pending_message};
 pub use outbox::{AtStart, NoticeKind, Outbox};
 
 use crate::store::{self, EventLog};
+use layout::said;
 use text::{Text, is_resume_word, is_stop_word};
 
 use std::future::Future;
@@ -176,6 +178,17 @@ pub trait Discord: Send + Sync + 'static {
         interaction: &InteractionRef,
         msg: Outgoing,
     ) -> impl Future<Output = Result<(), String>> + Send;
+    /// As [`Discord::followup`], for a laid-out message. The default sends its plain text.
+    fn followup_laid(
+        &self,
+        interaction: &InteractionRef,
+        msg: Laid,
+    ) -> impl Future<Output = Result<(), LaidError>> + Send {
+        async move {
+            let sent = self.followup(interaction, msg.plain).await;
+            sent.map_err(LaidError::Failed)
+        }
+    }
 }
 
 /// Where the bot writes what it ignored or could not send.
@@ -539,20 +552,22 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 let waits = self.dm_channel().await.is_none();
                 for target in list.iter().skip(told) {
                     let reference = format!("egress@{}", target.as_deref().unwrap_or("unreadable"));
-                    let msg = Outgoing::composed(egress::refused_words(target.as_deref(), &hosts));
+                    let plain =
+                        Outgoing::composed(egress::refused_words(target.as_deref(), &hosts));
+                    let msg = said::refused_host(target.as_deref(), &hosts, plain);
                     let notice = outbox::Notice {
                         kind: NoticeKind::RefusedHost,
                         id: None,
                         reference,
                     };
                     // Refused, like the others, when a stop came since `cancels` was read.
-                    self.inner.outbox.enqueue_unopened(
+                    self.inner.outbox.enqueue_made(
                         cancels,
                         waits,
                         None,
                         self.inner.config.person,
                         Some(notice),
-                        Arc::new(move || Some(msg.clone())),
+                        outbox::Made::dm(move || Some(msg.clone())),
                     );
                 }
             }
@@ -650,8 +665,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
 async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, text: String) {
     // A message at a closed gate is refused before any record: it is not part of a conversation
     // kureha takes part in.
-    if !inner.children.is_open() {
-        send_direct(&inner, channel, Outgoing::fixed(Text::Closed)).await;
+    if tell_closed(&inner, channel).await {
         return;
     }
     // What the person said is recorded and the prompt built from the turns before it, by the
@@ -687,7 +701,7 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
     let result = tokio::select! {
         r = &mut ask => r,
         _ = tokio::time::sleep(inner.config.defer_after) => {
-            note = inner.outbox.enqueue_note(channel, Outgoing::fixed_with_stop(Text::Working));
+            note = inner.outbox.enqueue_note(channel, said::fixed(Text::Working));
             ask.await
         }
     };
@@ -704,7 +718,7 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
         }
         Err(ModelError::GateClosed) => {
             pending.none();
-            send_direct(&inner, channel, Outgoing::fixed(Text::Closed)).await;
+            tell_closed(&inner, channel).await;
             Text::NoteStopped
         }
         Err(ModelError::Stopped) => {
@@ -716,7 +730,7 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
             pending.none();
             inner
                 .outbox
-                .enqueue(channel, Outgoing::fixed(Text::CapReached { cap }));
+                .enqueue_dm(channel, said::fixed(Text::CapReached { cap }));
             Text::NoteFailed
         }
         Err(ModelError::TimedOut) => {
@@ -725,7 +739,7 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
             inner.log.line("model timed out");
             inner
                 .outbox
-                .enqueue(channel, Outgoing::fixed(Text::ModelFailed));
+                .enqueue_dm(channel, said::fixed(Text::ModelFailed));
             Text::NoteFailed
         }
         Err(ModelError::Failed(reason)) => {
@@ -735,23 +749,23 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
             inner.log.line(&format!("model failed: {reason}"));
             inner
                 .outbox
-                .enqueue(channel, Outgoing::fixed(Text::ModelFailed));
+                .enqueue_dm(channel, said::fixed(Text::ModelFailed));
             Text::NoteFailed
         }
     };
     if let Some(note) = note
-        && let Some((channel, id)) = inner.outbox.end_note(note, end.clone())
+        && let Some(sent) = inner.outbox.end_note(note, end.clone())
     {
         // Its own task: stop aborts this work task, and the edit that removes the button, already
         // taken off the outbox's list, must still be made.
         let inner = inner.clone();
-        let _ = tokio::spawn(async move { edit_ended(&inner, channel, id, end).await }).await;
+        let _ = tokio::spawn(async move { edit_ended(&inner, sent, end).await }).await;
     }
 }
 
 /// Edits a sent note to show the end of its work, without any button.
-async fn edit_ended<D: Discord, M: Model>(inner: &Inner<D, M>, channel: u64, id: u64, text: Text) {
-    if let Err(e) = inner.discord.edit(channel, id, Outgoing::fixed(text)).await {
+async fn edit_ended<D: Discord, M: Model>(inner: &Inner<D, M>, note: outbox::SentNote, text: Text) {
+    if let Err(e) = note.end(inner.discord.as_ref(), text).await {
         inner.log.line(&format!("edit failed: {e}"));
     }
 }
@@ -760,9 +774,10 @@ async fn edit_ended<D: Discord, M: Model>(inner: &Inner<D, M>, channel: u64, id:
 const MESSAGE_LIMIT: usize = 2000;
 
 /// The messages an answer goes out as, in order: parts of at most [`MESSAGE_LIMIT`] characters,
-/// none carrying a button: an answer is finished work.
+/// none carrying a button: an answer is finished work. They have no frame, and a link in them that
+/// hides its address shows it.
 fn answer_parts(answer: &str) -> Vec<Outgoing> {
-    let chars: Vec<char> = answer.chars().collect();
+    let chars: Vec<char> = said::links_written_out(answer).chars().collect();
     let mut parts: Vec<Outgoing> = chars
         .chunks(MESSAGE_LIMIT)
         .map(|c| Outgoing::model_answer(c.iter().collect::<String>()))
@@ -773,8 +788,65 @@ fn answer_parts(answer: &str) -> Vec<Outgoing> {
     parts
 }
 
-async fn send_direct<D: Discord, M: Model>(inner: &Inner<D, M>, channel: u64, msg: Outgoing) {
-    if let Err(e) = inner.discord.send(channel, msg).await {
+/// How long an answer sent past the outbox waits for Discord to take its layout.
+const LAID_WAIT: Duration = Duration::from_secs(3);
+
+/// Sends a stop's answer, and any other that a stop must not hold back: past the outbox, the gate
+/// and any retry. A layout that Discord refuses, fails to
+/// take or does not answer for in [`LAID_WAIT`] goes at once as its plain stand-in, so that a stop
+/// is answered whatever is wrong with the layout. Discord may have taken a layout it did not
+/// answer for; the person then gets the same words twice.
+async fn answer_past_stop<D: Discord, M: Model>(
+    inner: &Inner<D, M>,
+    to: &stop::Origin,
+    msg: layout::Dm,
+) -> Result<(), String> {
+    let layout::Dm { mut plain, laying } = msg;
+    if let Some(laid) = laying.laid(plain.clone()) {
+        let send = async {
+            match to {
+                stop::Origin::Channel(channel) => inner.discord.send_laid(*channel, laid).await,
+                stop::Origin::Interaction(i) => inner.discord.followup_laid(i, laid).await,
+            }
+        };
+        let why = match tokio::time::timeout(LAID_WAIT, send).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "no answer in time".to_string(),
+        };
+        inner.log.line(&format!(
+            "a layout was not taken, sent as plain text: {why}"
+        ));
+        if let Some(stand_in) = laying.stand_in(std::mem::take(&mut plain.buttons)) {
+            plain = stand_in;
+        }
+    }
+    match to {
+        stop::Origin::Channel(channel) => inner.discord.send(*channel, plain).await,
+        stop::Origin::Interaction(i) => inner.discord.followup(i, plain).await,
+    }
+}
+
+/// Tells the person that the gate is closed; false, saying nothing, when it is not, or no longer:
+/// after a resume the words would be untrue.
+async fn tell_closed<D: Discord, M: Model>(inner: &Inner<D, M>, channel: u64) -> bool {
+    let closed = || (!inner.children.is_open()).then(|| said::fixed(Text::Closed));
+    let Some((turn, dm)) = inner.outbox.replies.turn_for(closed) else {
+        return false;
+    };
+    send_direct(inner, turn, channel, dm).await;
+    true
+}
+
+/// One reply past the outbox, once its `turn` comes.
+async fn send_direct<D: Discord, M: Model>(
+    inner: &Inner<D, M>,
+    mut turn: replies::Turn,
+    channel: u64,
+    msg: layout::Dm,
+) {
+    turn.come().await;
+    if let Err(e) = answer_past_stop(inner, &stop::Origin::Channel(channel), msg).await {
         inner.log.line(&format!("send failed: {e}"));
     }
 }

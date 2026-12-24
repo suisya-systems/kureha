@@ -262,7 +262,8 @@ fn admitted(
 }
 
 /// Queues the person's DM for each check of `checks` whose state they were not told: a `notice`
-/// row and a [`TOLD`] event, all in one transaction. Returns each notice's id and text.
+/// row and a [`TOLD`] event, all in one transaction. Returns each notice's id and text, and whether
+/// it says that the check is in use again.
 ///
 /// An event counts while its notice is queued or sent; one whose notice was dropped (a stop, a
 /// restart) was never told. Each reason is told once until "in use again" is told, which starts
@@ -272,7 +273,7 @@ pub(super) fn tell_unused(
     conn: &Connection,
     checks: &Checks,
     now: Timestamp,
-) -> Result<Vec<(i64, String)>, Error> {
+) -> Result<Vec<(i64, String, bool)>, Error> {
     let mut out = Vec::new();
     if checks.iter().next().is_none() {
         return Ok(out);
@@ -309,7 +310,7 @@ pub(super) fn tell_unused(
         let notice = tx.last_insert_rowid();
         let detail = format!("state={state} notice={notice}");
         store::append(&tx, now, TOLD, &reference, &detail)?;
-        out.push((notice, text));
+        out.push((notice, text, state == IN_USE));
     }
     tx.commit()?;
     Ok(out)
