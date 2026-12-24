@@ -478,9 +478,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
         loop {
             let list = refused.borrow_and_update().clone();
             if list.len() > told {
+                let cancels = self.inner.outbox.cancels();
                 // Opened once for all of them: not one try for each target.
                 let channel = self.dm_channel().await;
-                for target in list.iter().skip(told) {
+                // A stop that came meanwhile cancels these too, also when a resume followed it.
+                let stopped = self.inner.outbox.cancels() != cancels;
+                for target in list.iter().skip(told).filter(|_| !stopped) {
                     let reference = format!("egress@{}", target.as_deref().unwrap_or("unreadable"));
                     let msg = Outgoing::composed(egress::refused_words(target.as_deref(), &hosts));
                     let notice = outbox::Notice {

@@ -519,13 +519,19 @@ impl<D: Discord, M: Model> Bot<D, M> {
 
     /// Queues a DM kureha sends once, such as a page's link: now, or, when the DM cannot be
     /// opened, when it can (`Outbox::enqueue_unopened`, which `build` is for). False when the gate
-    /// is closed.
+    /// is closed, or a stop came while the DM was being opened.
     pub(super) async fn send_once(
         &self,
         key: Option<&'static str>,
         build: super::outbox::Build,
     ) -> bool {
-        match self.dm_channel().await {
+        let cancels = self.inner.outbox.cancels();
+        let channel = self.dm_channel().await;
+        // A stop that came meanwhile cancels this one too, also when a resume followed it.
+        if self.inner.outbox.cancels() != cancels {
+            return false;
+        }
+        match channel {
             Some(channel) => match build() {
                 Some(msg) => self.inner.outbox.enqueue(channel, msg),
                 None => true,

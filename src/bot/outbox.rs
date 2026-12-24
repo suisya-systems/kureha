@@ -253,6 +253,12 @@ impl Outbox {
         self.flying.lock().unwrap().iter().copied().collect()
     }
 
+    /// How many stops have cancelled the queue: a caller that waits before it queues reads it
+    /// before and after, and queues nothing when a stop came between.
+    pub(super) fn cancels(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
     /// Puts a notice, health DM, stale-connector DM or approval DM whose send failed back at the head of the queue, to be sent
     /// again after a wait that doubles with each failure. It stays in the queue, so a stop's
     /// cancel counts and drops it like any waiting send, and a closed gate holds it back. A send
