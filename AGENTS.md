@@ -142,7 +142,8 @@
   no press is taken before what an earlier run left was ended (`Inner::answers_ended`). A press that
   arrives while the gate is closed is refused, also when a resume comes before Discord
   took its acknowledgement. A stop counts from its arrival (`stop::start`), not from when Discord
-  takes its acknowledgement or the gate closes.
+  takes its acknowledgement or the gate closes. It is too late once `answer::start_unless_stopped`
+  has started makiba; the DM then says what became of the answer.
 - A card's state is that of the latest press on its entry and version, on whichever card. The
   message is drawn from it by `answer::draw` alone, one edit at a time; `answer_card.drawn` says
   what Discord last took, so an edit that failed is made again after the next read.
@@ -152,7 +153,8 @@
   every DM that is behind, not its own alone. The morning list has no answer buttons.
 - `answer::before_send` also gives the cards new names for each send: Discord may have taken an
   earlier one that kureha does not know of and never edits, so its buttons must find nothing. For
-  the same reason a press counts only on a DM that is `sent` with a known message.
+  the same reason a press counts only on a DM that `answer::message` finds: `sent`, laid out, with a
+  known message, not emptied by a forget.
 - A DM names buttons only where it has some, and else the command (`Layout::how_to_answer`).
 
 ## The "why now" under a DM entry

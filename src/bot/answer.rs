@@ -11,6 +11,7 @@
 
 use super::later;
 use super::layout::{self, LaidError, Layout};
+use super::outbox::EDIT_WAIT;
 use super::text;
 use super::{Bot, Discord, Incoming, Inner, InteractionRef, Model, Outgoing};
 use crate::Error;
@@ -262,7 +263,7 @@ struct Action {
 enum Begun {
     Pressed(Action),
     GateClosed,
-    /// No card has this name, or its DM was dropped.
+    /// No card has this name, or its DM was dropped or emptied.
     NoCard,
     /// The DM is not yet written down as sent: it was pressed at once, or Discord took it and
     /// reported a failure.
@@ -349,13 +350,13 @@ fn begin(
     if !open {
         return Ok(Begun::GateClosed);
     }
-    // Only on a DM whose message is known: Discord can take one and report it as failed, and that
-    // copy could never be edited to show the result.
+    // Only on a DM that `message` finds, so that the result can be shown: Discord can take one and
+    // report it as failed, and a forget can empty one.
     let card: Option<(i64, i64, i64, String)> = tx
         .query_row(
             "SELECT c.id, c.notice_id, c.entry_id, c.version FROM answer_card c
-             JOIN notice n ON n.id = c.notice_id AND n.state = 'sent'
-             JOIN notice_message m ON m.notice_id = c.notice_id
+             JOIN notice n ON n.id = c.notice_id AND n.state = 'sent' AND n.body <> ''
+             JOIN notice_message m ON m.notice_id = c.notice_id AND m.form = 'laid'
              WHERE c.name = ?1",
             [name],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
@@ -760,6 +761,22 @@ async fn draw_others<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice: Opt
     }
 }
 
+/// Writes the press as being sent and starts makiba; `None` when a stop came first. This is the
+/// one place after which a stop is too late: `stopped` is asked last, since a stop can arrive while
+/// the write waits for another process's, and from the start of makiba on the answer has gone. The
+/// DM then says what became of it, stopped or not.
+fn start_unless_stopped(
+    events: &EventLog,
+    makiba: &dyn Makiba,
+    call: &Call,
+    stopped: impl Fn() -> bool,
+) -> Result<Option<std::io::Result<Box<dyn Running>>>, Error> {
+    if !events.with_conn(|c| calling(c, call.action))? || stopped() {
+        return Ok(None);
+    }
+    Ok(Some(makiba.start(call)))
+}
+
 /// Reads the screen again and, when the entry is as it was shown, calls makiba, once.
 async fn carry<D: Discord, M: Model>(
     inner: &Arc<Inner<D, M>>,
@@ -800,11 +817,10 @@ async fn carry<D: Discord, M: Model>(
         return (State::NotSent, None);
     }
     let (events, asked) = (events.clone(), inner.clone());
-    let started = tokio::task::spawn_blocking(move || match events.with_conn(|c| calling(c, id)) {
-        // Asked again: a stop can arrive while the write waits for another process's.
-        Ok(true) if stops_now(&asked) == stops => Ok(Some(makiba.start(&call))),
-        Ok(_) => Ok(None),
-        Err(e) => Err(e),
+    let started = tokio::task::spawn_blocking(move || {
+        start_unless_stopped(&events, makiba.as_ref(), &call, || {
+            stops_now(&asked) != stops
+        })
     })
     .await;
     drop(op);
@@ -887,7 +903,7 @@ pub(super) async fn draw<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice:
     if let Some(layout) = &layout {
         let msg = layout.laid(plain.clone());
         let shown = layout::readable(&msg.components);
-        match inner.discord.edit_laid(channel, id, msg).await {
+        match edit(inner, channel, id, msg).await {
             Ok(()) => edited = Some(shown),
             Err(LaidError::Failed(e)) => {
                 inner.log.line(&format!("could not edit a card: {e}"));
@@ -912,7 +928,7 @@ pub(super) async fn draw<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice:
         None => {
             let msg = layout::least(layout.as_ref(), message.gone, plain);
             let shown = layout::readable(&msg.components);
-            if let Err(e) = inner.discord.edit_laid(channel, id, msg).await {
+            if let Err(e) = edit(inner, channel, id, msg).await {
                 inner.log.line(&format!("could not edit a card: {e}"));
                 return;
             }
@@ -925,6 +941,19 @@ pub(super) async fn draw<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice:
             .log
             .line(&format!("could not write what notice {notice} shows: {e}"));
     }
+}
+
+/// One edit; one that Discord does not answer for is given up, since every other DM waits for it,
+/// and made again after the next read.
+async fn edit<D: Discord, M: Model>(
+    inner: &Inner<D, M>,
+    channel: u64,
+    id: u64,
+    msg: super::Laid,
+) -> Result<(), LaidError> {
+    tokio::time::timeout(EDIT_WAIT, inner.discord.edit_laid(channel, id, msg))
+        .await
+        .unwrap_or_else(|_| Err(LaidError::Failed("no answer in time".into())))
 }
 
 /// Whether notice `notice` has answer cards.

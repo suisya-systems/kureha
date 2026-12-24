@@ -86,8 +86,9 @@ enum NoteState {
     Sent(SentNote),
 }
 
-/// How long the edit that ends a note may take, with the waits Discord's rate limits ask for.
-const EDIT_WAIT: Duration = Duration::from_secs(60);
+/// How long the edit that ends a note, or shows an answer, may take, with the waits Discord's rate
+/// limits ask for.
+pub(super) const EDIT_WAIT: Duration = Duration::from_secs(60);
 
 /// A note as Discord took it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

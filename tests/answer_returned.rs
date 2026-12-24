@@ -48,6 +48,8 @@ struct StandIn {
     slow_defers: AtomicBool,
     /// Refuses, as Discord does with a 400, an edit that has a frame.
     refuse_frames: AtomicBool,
+    /// Never answers an edit that is asked for while this is on.
+    hangs_edits: AtomicBool,
 }
 
 impl StandIn {
@@ -92,6 +94,9 @@ impl Discord for StandIn {
         Ok(Some(id))
     }
     async fn edit_laid(&self, _: u64, id: u64, msg: Laid) -> Result<(), LaidError> {
+        if self.hangs_edits.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         let framed = |p: &Value| p["type"] == 17;
         let parts = msg.components.as_array().unwrap();
         if self.refuse_frames.load(Ordering::SeqCst) && parts.iter().any(framed) {
@@ -798,6 +803,37 @@ async fn a_dm_queued_twice_has_buttons_that_work_whichever_copy_goes() {
     assert_eq!(rig.discord.sent(), 2);
     rig.press(900, &buttons(&rig.discord.now(2))[0]).await;
     assert_eq!(rig.states(), ["taken"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_edit_that_discord_never_answers_holds_back_neither_the_record_nor_the_next_edit() {
+    let rig = Rig::of("edit-hangs", asked("v1")).await;
+    rig.discord.hangs_edits.store(true, Ordering::SeqCst);
+    let pressed = rig.pressing(900, &buttons(&rig.discord.now(1))[0]);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(rig.states(), ["taken"]);
+
+    rig.discord.hangs_edits.store(false, Ordering::SeqCst);
+    let ends = tokio::time::timeout(Duration::from_secs(600), async {
+        pressed.await.unwrap();
+        rig.read().await;
+    });
+    ends.await.expect("the edits after it are made");
+    assert!(says(&rig.discord.now(1), "answer_taken_title"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dm_that_a_forget_emptied_answers_nothing() {
+    let rig = Rig::of("emptied", asked("v1")).await;
+    let yes = buttons(&rig.discord.now(1))[0].clone();
+    // As `kureha forget` leaves it: no edit could show the result there.
+    rig.conn()
+        .execute_batch("UPDATE notice SET body = '', layout = NULL WHERE id = 1")
+        .unwrap();
+    rig.press(900, &yes).await;
+    assert_eq!((rig.calls(), rig.states()), (vec![], NONE));
+    let replies = rig.discord.replies.lock().unwrap().clone();
+    assert_eq!(replies, [text_of("answer_no_card")]);
 }
 
 #[tokio::test(start_paused = true)]
