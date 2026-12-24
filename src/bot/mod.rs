@@ -188,7 +188,7 @@ struct Inner<D, M> {
     /// The work tasks in flight; stop aborts them. Finished ones are dropped as new ones come.
     work: Mutex<Vec<AbortHandle>>,
     /// The person's DM channel, once opened.
-    dm: Mutex<Option<u64>>,
+    dm: outbox::DmChannel,
     /// Where the notice sends, failures and stops are written down, when kureha keeps a log.
     events: Option<Arc<EventLog>>,
     /// The day's cap of model calls and how many were taken today.
@@ -419,12 +419,14 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let discord = Arc::new(bound::Bounded(discord));
         let outbox = Arc::new(Outbox::new(children.clone()));
         let health = Arc::new(Mutex::new(health::Health::new()));
+        let dm = outbox::DmChannel::default();
         outbox::spawn_sender(
             outbox.clone(),
             discord.clone(),
             log.clone(),
             events.clone(),
             health.clone(),
+            dm.clone(),
         );
         Bot {
             inner: Arc::new(Inner {
@@ -435,7 +437,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 children,
                 outbox,
                 work: Mutex::new(Vec::new()),
-                dm: Mutex::new(None),
+                dm,
                 events,
                 cap: Arc::new(Mutex::new(daily)),
                 gate_op: tokio::sync::Mutex::new(()),
@@ -467,27 +469,39 @@ impl<D: Discord, M: Model> Bot<D, M> {
     /// Tells the person, once per target in this run, what a model child's relay refused
     /// (kureha#155), naming the allowed `hosts`, so that a host the model needs (its sign-in
     /// renewal, say) shows at once rather than as calls that keep failing. The DM is a notice
-    /// without a row: the outbox sends it again until Discord takes it. A target refused while
-    /// the gate is closed, or with no DM channel, is not told in this run.
+    /// without a row: the outbox sends it again until Discord takes it, and waits for the DM
+    /// channel when it cannot be opened. A target refused while the gate is closed is not told in
+    /// this run.
     pub async fn egress_loop(&self, hosts: Vec<String>) {
         let mut refused = self.inner.children.watch_refused();
         let mut told = 0usize;
         loop {
             let list = refused.borrow_and_update().clone();
-            for target in list.iter().skip(told) {
-                let Some(channel) = self.dm_channel().await else {
-                    continue;
-                };
-                let reference = format!("egress@{}", target.as_deref().unwrap_or("unreadable"));
-                self.inner.outbox.enqueue_notice(
-                    channel,
-                    Outgoing::composed(egress::refused_words(target.as_deref(), &hosts)),
-                    outbox::Notice {
+            if list.len() > told {
+                // Opened once for all of them: not one try for each target.
+                let channel = self.dm_channel().await;
+                for target in list.iter().skip(told) {
+                    let reference = format!("egress@{}", target.as_deref().unwrap_or("unreadable"));
+                    let msg = Outgoing::composed(egress::refused_words(target.as_deref(), &hosts));
+                    let notice = outbox::Notice {
                         kind: NoticeKind::RefusedHost,
                         id: None,
                         reference,
-                    },
-                );
+                    };
+                    match channel {
+                        Some(channel) => {
+                            self.inner.outbox.enqueue_notice(channel, msg, notice);
+                        }
+                        None => {
+                            self.inner.outbox.enqueue_unopened(
+                                None,
+                                self.inner.config.person,
+                                Some(notice),
+                                Arc::new(move || Some(msg.clone())),
+                            );
+                        }
+                    }
+                }
             }
             told = list.len();
             if refused.changed().await.is_err() {

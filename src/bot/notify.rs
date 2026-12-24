@@ -517,6 +517,26 @@ impl<D: Discord, M: Model> Bot<D, M> {
         }
     }
 
+    /// Queues a DM kureha sends once, such as a page's link: now, or, when the DM cannot be
+    /// opened, when it can (`Outbox::enqueue_unopened`, which `build` is for). False when the gate
+    /// is closed.
+    pub(super) async fn send_once(
+        &self,
+        key: Option<&'static str>,
+        build: super::outbox::Build,
+    ) -> bool {
+        match self.dm_channel().await {
+            Some(channel) => match build() {
+                Some(msg) => self.inner.outbox.enqueue(channel, msg),
+                None => true,
+            },
+            None => self
+                .inner
+                .outbox
+                .enqueue_unopened(key, self.inner.config.person, None, build),
+        }
+    }
+
     /// Hands a queued notice to the outbox. One the closed gate refuses was cancelled by a stop
     /// that came after its row was written: its row is marked `dropped` at once, never left
     /// `queued` for a restart or a resume to send (kureha#166). Returns whether it was queued.

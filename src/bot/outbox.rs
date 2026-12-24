@@ -84,7 +84,25 @@ enum NoteState {
     Sent(u64, u64),
 }
 
+/// Builds the message of an item that waits for the DM channel, once the channel opens: a link
+/// is issued then, so that the one the person gets works. `None` when it is no longer due.
+pub(super) type Build = Arc<dyn Fn() -> Option<Outgoing> + Send + Sync>;
+
+/// An item that waits for the person's DM channel (see [`Outbox::enqueue_unopened`]).
+#[derive(Clone)]
+struct Late {
+    /// A later item of the same key takes this one's place, so that one link goes per start.
+    key: Option<&'static str>,
+    person: u64,
+    build: Build,
+}
+
+/// The person's DM channel, once opened; the bot and the sender share it.
+pub(super) type DmChannel = Arc<Mutex<Option<u64>>>;
+
 struct Item {
+    /// Set while the item waits for the DM channel to open; `msg` is then not yet built.
+    late: Option<Late>,
     channel: u64,
     msg: Outgoing,
     note: Option<NoteToken>,
@@ -308,6 +326,7 @@ impl Outbox {
             return true;
         }
         queue.push_back(Item {
+            late: None,
             channel,
             msg,
             note: None,
@@ -357,6 +376,7 @@ impl Outbox {
             return true;
         }
         queue.push_back(Item {
+            late: None,
             channel,
             msg,
             note: None,
@@ -383,6 +403,7 @@ impl Outbox {
             return false;
         }
         queue.push_back(Item {
+            late: None,
             channel: channel.unwrap_or(UNOPENED),
             msg,
             note: None,
@@ -399,6 +420,49 @@ impl Outbox {
         true
     }
 
+    /// Queues a message the DM could not be opened for just now. The sender opens the DM with the
+    /// outbox's doubling waits (the first one already counted, so it waits before trying again),
+    /// then builds the message and sends it. A stop cancels it like any waiting send. A `key` of an
+    /// item already waiting keeps that item's place and waits, with this `build`. Returns false,
+    /// dropping it, when the gate is closed.
+    pub(super) fn enqueue_unopened(
+        &self,
+        key: Option<&'static str>,
+        person: u64,
+        notice: Option<Notice>,
+        build: Build,
+    ) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        if !self.gate.is_open() {
+            return false;
+        }
+        let late = Late { key, person, build };
+        if key.is_some()
+            && let Some(waiting) = queue
+                .iter_mut()
+                .find(|i| i.late.as_ref().is_some_and(|l| l.key == key))
+        {
+            waiting.late = Some(late);
+            return true;
+        }
+        queue.push_back(Item {
+            late: Some(late),
+            channel: UNOPENED,
+            msg: Outgoing::composed(String::new()),
+            note: None,
+            notice,
+            health: None,
+            stale: None,
+            answer: None,
+            offer: None,
+            attempts: 1,
+            due: Some(Instant::now() + DEFAULT_RETRY_DELAY),
+        });
+        drop(queue);
+        self.ready.notify_one();
+        true
+    }
+
     /// Queues a message for a channel; returns false, dropping it, when the gate is closed.
     /// The work path sends through this; so may a test.
     pub fn enqueue(&self, channel: u64, msg: Outgoing) -> bool {
@@ -409,6 +473,7 @@ impl Outbox {
             return false;
         }
         queue.push_back(Item {
+            late: None,
             channel,
             msg,
             note: None,
@@ -439,6 +504,7 @@ impl Outbox {
             return false;
         }
         queue.push_back(Item {
+            late: None,
             channel,
             msg,
             note: None,
@@ -472,6 +538,7 @@ impl Outbox {
             return false;
         }
         queue.push_back(Item {
+            late: None,
             channel,
             msg,
             note: None,
@@ -505,6 +572,7 @@ impl Outbox {
             token
         };
         queue.push_back(Item {
+            late: None,
             channel,
             msg,
             note: Some(token),
@@ -663,6 +731,7 @@ pub(super) fn spawn_sender<D: Discord>(
     log: Arc<dyn Log>,
     events: Option<Arc<EventLog>>,
     health: Arc<Mutex<Health>>,
+    dm_channel: DmChannel,
 ) {
     let log_for = events.clone();
     let event = move |kind: &str, reference: &str, detail: &str| {
@@ -692,6 +761,7 @@ pub(super) fn spawn_sender<D: Discord>(
                 id: item.notice.as_ref().and_then(|n| n.id),
             };
             let Item {
+                late,
                 channel,
                 msg,
                 note,
@@ -703,6 +773,44 @@ pub(super) fn spawn_sender<D: Discord>(
                 attempts,
                 due,
             } = item;
+            // An item that waits for the DM channel: once it opens, the message is built and
+            // queued again with the channel, so that all that is asked before a send is asked.
+            if let Some(late) = late {
+                let known = *dm_channel.lock().unwrap();
+                let opened = match known {
+                    Some(c) => Ok(c),
+                    None => discord.open_dm(late.person).await,
+                };
+                let mut again = Item {
+                    late: None,
+                    channel,
+                    msg,
+                    note,
+                    notice,
+                    health: dm,
+                    stale,
+                    answer,
+                    offer,
+                    attempts,
+                    due,
+                };
+                match opened {
+                    Ok(c) => {
+                        *dm_channel.lock().unwrap() = Some(c);
+                        if let Some(msg) = (late.build)() {
+                            again.channel = c;
+                            again.msg = msg;
+                            outbox.requeue(again, generation);
+                        }
+                    }
+                    Err(e) => {
+                        log.line(&format!("could not open the DM: {e}"));
+                        again.late = Some(late);
+                        outbox.retry(again, generation);
+                    }
+                }
+                continue;
+            }
             // A DM about a connector goes only while it is still due: the told mark is asked
             // here, the last point before Discord.
             if let (Some(stale), Some(events)) = (&stale, &events)
@@ -727,6 +835,7 @@ pub(super) fn spawn_sender<D: Discord>(
                 .unwrap_or_else(|| "reply".to_string());
             let Some(token) = note else {
                 let mut again = Item {
+                    late: None,
                     channel,
                     msg: msg.clone(),
                     note: None,
