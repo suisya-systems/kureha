@@ -79,8 +79,9 @@ screen for an irreversible act. An approval is bound to the content it was given
 
 One exception, accepted by the person (kureha#9): a yes or no to a makiba entry is a Discord button
 though it cannot be taken back once makiba has passed it on. It is bound to the version shown, is
-off until the person turns it on at the machine, and is never offered on a merge or on one of
-makiba's own stops that lets something out or gives an agent more.
+off until the person turns it on at the machine, and is never offered on a merge. On one of makiba's
+own stops that lets something out or gives an agent more it is offered only for the stops named in
+the code, and only with a PIN that the person set at the machine (kureha#277).
 
 Approvals and the track record are written only from the person's operation (a Discord button or
 the screen). The AI can write neither. An "about you" row becomes real only when the person has

@@ -186,6 +186,27 @@
   known message, not emptied by a forget.
 - A DM names buttons only where it has some, and else the command (`Layout::how_to_answer`).
 
+## The PIN for an answer (kureha#277)
+
+- `screen::PIN_STOPS` names the stops whose entries ask for the PIN. A null `stop_line` and those of
+  `screen::BUTTON_STOPS` take one press; any other one has no buttons. An entry that asks for the PIN
+  must also hold no unknown field, say in `plain` what it says itself, and be drawn whole and just
+  as written (`Card::shows_all`, `layout::drawn_as_written`). `transfer` and `read_path` are on the
+  list from their words alone, with no capture yet. Add another line only with a capture of its
+  entry, and never one of a merge.
+- `answer::carry` decides from the screen read at the press whether the PIN is needed, never from
+  the button: only `pin.rs` can make the `pin::Right` it asks for.
+- `src/bot/pin.rs` alone writes `answer_pin`. A try is counted on disk before the PIN is compared,
+  and answered after its result is written; `Inner::pin_try` is held meanwhile. `locked_at` alone is
+  the lock. A fifth try that a kill left is made the lock by whoever next holds `pin_try`.
+- The lock is asked in `before_send` at each send. It takes the buttons off the copy that is sent,
+  not off the layout that is kept, so they come back after `kureha pin unlock`.
+- The PIN lives in `pin::Typed`, whose `Debug` shows nothing. Never put it, or the text it came
+  from, in a log line, an event, an error or a prompt.
+- Install no `tracing` subscriber and no backend of the `log` crate: serenity writes a payload it
+  cannot read to them, and that of a form holds the PIN. `tests/answer_pin.rs` checks that there is
+  none.
+
 ## The "why now" under a DM entry
 
 - The pending-list DM makes one model call (`KUREHA_MODEL`, 20 s limit, `src/bot/why.rs`). The

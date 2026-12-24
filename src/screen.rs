@@ -364,12 +364,82 @@ pub struct Offer {
     pub version: Option<String>,
     /// Whether a button may carry the person's yes or no to it.
     pub by_button: bool,
+    /// Whether a button may, once the person has typed the PIN (kureha#277). Never true together
+    /// with `by_button`.
+    pub by_pin: bool,
 }
 
 /// The stops of makiba's own whose question a button may answer. A `stop_line` that is null is a
 /// question that is none of makiba's stops, and may be answered too; any other one lets something
 /// through or gives an agent more, and gets no button, also one that is new.
 const BUTTON_STOPS: &[&str] = &["ended", "budget", "decision", "starved_project"];
+
+/// The stops that let something through and that a button may answer with the PIN: their question
+/// names in its first line all that a yes lets through (`transfer`: the file, its size and the
+/// task; `read_path`: the project and the path). Not here, and so answered by the command alone:
+/// those whose details stand below the question (`admit`, `push_gate`, `local_proof`, `auto_mode`,
+/// `tests`, `tracked_write`, `gate`), of which no capture shows the shape yet; `pause` and
+/// `deps_fetch`, which ask for something at the machine; `test_first`, whose words were not seen.
+const PIN_STOPS: &[&str] = &["transfer", "read_path"];
+
+/// The fields of an answer entry as makiba 0.8.1 writes them, and those of its `plain`. One that
+/// is not here may say something of the question that the DM does not show.
+const KNOWN: &[&str] = &[
+    "age_s",
+    "asked_at",
+    "background",
+    "explain",
+    "heading",
+    "id",
+    "if_no",
+    "if_yes",
+    "issue",
+    "lines",
+    "original",
+    "plain",
+    "project",
+    "question",
+    "range_id",
+    "recommend",
+    "recommended_answer",
+    "row",
+    "shell",
+    "stop_kind",
+    "stop_line",
+    "summary",
+    "task_id",
+    "version",
+    "why",
+];
+const KNOWN_PLAIN: &[&str] = &[
+    "background",
+    "if_no",
+    "if_yes",
+    "question",
+    "recommend",
+    "why",
+];
+
+/// Whether every field of `object` that is not null is one of `known`.
+fn only(object: &Value, known: &[&str]) -> bool {
+    object.as_object().is_some_and(|o| {
+        o.iter()
+            .all(|(key, value)| value.is_null() || known.contains(&key.as_str()))
+    })
+}
+
+/// Whether the DM, which shows the words of `plain`, asks what the entry itself asks: `plain`
+/// states the question and what yes and no lead to, each as the entry's own text in the same
+/// place. No field is there that kureha does not know.
+fn says_itself(e: &Value) -> bool {
+    let Some(plain) = e.get("plain") else {
+        return false;
+    };
+    let same = |key: &str| stated(plain.get(key)).is_some() && e.get(key) == plain.get(key);
+    only(e, KNOWN)
+        && only(plain, KNOWN_PLAIN)
+        && ["question", "if_yes", "if_no"].into_iter().all(same)
+}
 
 /// The answer entries of one `makiba screen model` output, by id. It is read from the lists as
 /// makiba gives them, not from [`read`]'s entries: one that has no version is dropped there, and
@@ -403,19 +473,26 @@ fn offers_in(output: &Value) -> BTreeMap<i64, Offer> {
         let version = text_of(e.get("version"));
         let lines = e.get("lines");
         let line = |v: Option<&Value>| stated(v).is_some();
-        let stop = match e.get("stop_line") {
-            Some(Value::Null) => true,
-            Some(Value::String(s)) => BUTTON_STOPS.contains(&s.as_str()),
-            _ => false,
+        let (press, pin) = match e.get("stop_line") {
+            Some(Value::Null) => (true, false),
+            Some(Value::String(s)) => (
+                BUTTON_STOPS.contains(&s.as_str()),
+                PIN_STOPS.contains(&s.as_str()),
+            ),
+            _ => (false, false),
         };
-        let by_button = times.get(&id) == Some(&1)
+        let open = times.get(&id) == Some(&1)
             && version.as_ref().is_some_and(|v| !v.trim().is_empty())
             && line(lines.and_then(|l| l.get("yes")))
             && line(lines.and_then(|l| l.get("no")))
             && line(lines.and_then(|l| l.get("explain")))
-            && e.get("shell").is_some_and(Value::is_null)
-            && stop;
-        Some((id, Offer { version, by_button }))
+            && e.get("shell").is_some_and(Value::is_null);
+        let offer = Offer {
+            version,
+            by_button: open && press,
+            by_pin: open && pin && !press && says_itself(e),
+        };
+        Some((id, offer))
     };
     answers.iter().filter_map(offer).collect()
 }

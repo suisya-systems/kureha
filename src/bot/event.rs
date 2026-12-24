@@ -1,5 +1,6 @@
 //! The values the bot core reads and writes, free of any Discord library type.
 
+use super::pin::Typed;
 use super::text::Text;
 
 /// An event from Discord, as the adapter hands it to the bot.
@@ -20,26 +21,55 @@ pub enum Incoming {
         interaction: InteractionRef,
         custom_id: String,
     },
+    /// A form that a button press opened, sent back (kureha#277). `guild` is `None` for a DM.
+    Form {
+        author: u64,
+        guild: Option<u64>,
+        channel: u64,
+        interaction: InteractionRef,
+        custom_id: String,
+        /// What was typed into it; it prints as `<redacted>`.
+        typed: Typed,
+    },
 }
 
 impl Incoming {
     pub fn author(&self) -> u64 {
         match self {
-            Incoming::Message { author, .. } | Incoming::Button { author, .. } => *author,
+            Incoming::Message { author, .. }
+            | Incoming::Button { author, .. }
+            | Incoming::Form { author, .. } => *author,
         }
     }
 
     pub fn guild(&self) -> Option<u64> {
         match self {
-            Incoming::Message { guild, .. } | Incoming::Button { guild, .. } => *guild,
+            Incoming::Message { guild, .. }
+            | Incoming::Button { guild, .. }
+            | Incoming::Form { guild, .. } => *guild,
         }
     }
 
     pub fn channel(&self) -> u64 {
         match self {
-            Incoming::Message { channel, .. } | Incoming::Button { channel, .. } => *channel,
+            Incoming::Message { channel, .. }
+            | Incoming::Button { channel, .. }
+            | Incoming::Form { channel, .. } => *channel,
         }
     }
+}
+
+/// A form with one field that a button press opens. Its words are kureha's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Form {
+    pub custom_id: String,
+    pub title: String,
+    pub label: String,
+    /// What the empty field shows.
+    pub hint: String,
+    /// The fewest and the most characters it takes.
+    pub least: u16,
+    pub most: u16,
 }
 
 /// What is needed to answer an interaction: its id and its own short-lived token (not the

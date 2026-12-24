@@ -6,8 +6,8 @@
 //! so a restart rebuilds it; at the time, an entry still pending comes back as a DM of its own,
 //! with the same two buttons, and with those that answer it as a new one has (kureha#9).
 
+use super::layout::Layout;
 use super::layout::reminders::{Reminder, from_row};
-use super::layout::{Laying, Layout};
 use super::outbox::{Notice, NoticeKind};
 use super::text::{Text, returned_text};
 use super::{Bot, Button, Discord, Inner, InteractionRef, Model, Outgoing};
@@ -319,13 +319,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 reference: row.reference,
             };
             let plain = with_buttons(row.body, row.id);
-            let mut msg = from_row(plain, row.layout.as_deref(), Reminder::Return);
-            // One an earlier run queued, when the buttons were on.
-            if let Laying::Laid(layout) = &mut msg.laying
-                && !self.offers_answers()
-            {
-                layout.take_buttons_off();
-            }
+            // Whether its answer buttons go with it is asked at the send.
+            let msg = from_row(plain, row.layout.as_deref(), Reminder::Return);
             if !self.enqueue_or_drop(channel, msg, notice).await {
                 return true;
             }

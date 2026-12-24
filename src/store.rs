@@ -270,6 +270,22 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX IF NOT EXISTS person_action_entry ON person_action (entry_id, version);
     CREATE UNIQUE INDEX IF NOT EXISTS person_action_once ON person_action (entry_id, version)
         WHERE state IN ('pressed', 'calling', 'taken', 'unknown');",
+    // kureha#277: the PIN that answers an entry which lets something through, as a salted hash of
+    // `rounds` rounds (`bot/pin.rs` alone writes it). At most one row, never deleted. `wrong`: the
+    // tries since the last right one; `locked_at`, and it alone, says that the answer buttons are
+    // off; `notice_id`: the DM that tells of it. As above, `account` is in no key and a database
+    // put back to an older version may have the table.
+    "CREATE TABLE IF NOT EXISTS answer_pin (
+        id        INTEGER PRIMARY KEY AUTOINCREMENT,
+        account   INTEGER NOT NULL,
+        salt      BLOB NOT NULL,
+        hash      BLOB NOT NULL,
+        rounds    INTEGER NOT NULL,
+        set_at    TEXT NOT NULL,
+        wrong     INTEGER NOT NULL,
+        locked_at TEXT,
+        notice_id INTEGER
+    );",
 ];
 
 /// The version whose migration adds the columns of a laid-out DM.
@@ -1789,7 +1805,8 @@ pub struct QueuedNotice {
 /// `Bot::money_loop` alone sends (`bot/money.rs`); so are the send gate's offers, cancel buttons
 /// and outcome notices, and its notices of checks not in use, which the gate alone makes again at
 /// a start (`gate/gate.rs`): sent from here they would lose their buttons or go twice, and a
-/// cancel button's `sent_at` starts a window.
+/// cancel button's `sent_at` starts a window; so is the DM that the answer buttons were turned off
+/// by wrong PINs, which `Bot::pin_loop` alone sends (`bot/pin.rs`).
 pub fn queued_notices(conn: &Connection) -> Result<Vec<QueuedNotice>, Error> {
     let mut stmt = conn.prepare(
         "SELECT id, body, created_at FROM notice WHERE state = 'queued'
@@ -1802,6 +1819,7 @@ pub fn queued_notices(conn: &Connection) -> Result<Vec<QueuedNotice>, Error> {
                         WHERE kind = 'notice_queued' AND \"ref\" LIKE 'partner-notice@%')
          AND id NOT IN (SELECT CAST(substr(\"ref\", instr(\"ref\", '#') + 1) AS INTEGER) FROM event
                         WHERE kind = 'money_cap_told')
+         AND id NOT IN (SELECT notice_id FROM answer_pin WHERE notice_id IS NOT NULL)
          ORDER BY id",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -1866,6 +1884,21 @@ pub fn open(path: &Path) -> Result<Connection, Error> {
     let mut conn = Connection::open(path)?;
     migrate(&mut conn)?;
     Ok(conn)
+}
+
+/// As [`open`], but creates nothing: `None` when there is no record of kureha's at `path`.
+pub fn open_existing(path: &Path) -> Result<Option<Connection>, Error> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+    let mut conn = Connection::open_with_flags(path, flags)?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version == 0 {
+        return Ok(None);
+    }
+    migrate(&mut conn)?;
+    Ok(Some(conn))
 }
 
 fn migrate(conn: &mut Connection) -> Result<(), Error> {

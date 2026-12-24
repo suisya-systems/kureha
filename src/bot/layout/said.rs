@@ -389,6 +389,14 @@ fn told(said: Said, plain: Outgoing) -> Dm {
     said.line(Md(body.0)).dm(plain)
 }
 
+/// Wrong PINs turned the answer buttons off (kureha#277).
+pub(in crate::bot) fn locked(plain: Outgoing) -> Dm {
+    Said::new(Tone::Trouble, Md::word("answer_locked_state"))
+        .title(Md::word("answer_locked_title"))
+        .word("answer_locked")
+        .dm(plain)
+}
+
 /// A money cap; the row's text names the period and the cap.
 pub(in crate::bot) fn money_cap(plain: Outgoing) -> Dm {
     let said = Said::new(Tone::Caution, about("say_cap", md("say_money")))
@@ -590,6 +598,7 @@ mod tests {
         out.push(silence(&Silence::Back { since: at }, &zone, plain()));
         out.push(refused_host(Some(&long()), &[long()], plain()));
         out.push(refused_host(None, &[long()], plain()));
+        out.push(locked(plain()));
         out.push(money_cap(plain()));
         out.push(check(true, plain()));
         out.push(check(false, plain()));

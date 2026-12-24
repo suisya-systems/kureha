@@ -255,9 +255,10 @@ off, add `KUREHA_ANSWER_BUTTONS=on` to the settings file and restart kureha. It 
 - Whoever holds your Discord account can press these buttons too, until you stop the service on the
   machine itself. Leave them off if that is too much.
 
-A merge never gets buttons, nor does one of makiba's own stops that lets a file out or gives an
-agent more. What the secretary asks you does, and there a yes can go far: to a design it may let
-tests be edited, to a hold it may let work go on to a merge. Where makiba's data on a question is
+A merge never gets buttons. One of makiba's own stops that lets a file out or gives an agent more
+gets none either, but for two that ask for a PIN once you have set one (below). What the secretary
+asks you has them without a PIN, and there a yes can go far: to a design it may let tests be edited,
+to a hold it may let work go on to a merge. Where makiba's data on a question is
 missing or not known to kureha, or Discord refuses the layout of a DM, there are no buttons. A
 question that could have them shows none in these cases too. The DM then names the command as before:
 
@@ -271,6 +272,36 @@ question that could have them shows none in these cases too. The DM then names t
    already pressed a button for this same question. A press the DM calls not sent does not count.
 
 The morning list has no such buttons.
+
+#### Answering with a PIN
+
+Two of makiba's own stops can be answered from the DM with a PIN: copying a file you handed over to
+a task (`transfer`), and letting the workers of a project read a path (`read_path`). Set the PIN in
+a terminal of the machine kureha runs on:
+
+```
+kureha pin set      # 6 to 20 digits, typed twice, not shown; also changes it
+kureha pin unlock   # turns the answer buttons on again after five wrong PINs
+```
+
+Entries that arrive after it have the buttons `はい（PIN）` and `いいえ（PIN）`, which open a form
+for the PIN. Every other stop, and one of these two whose words kureha cannot show whole and exactly
+as makiba wrote them, names the command as before.
+
+- Five wrong PINs in a row turn off all answer buttons, also those without a PIN, and a DM tells
+  you. Only `kureha pin unlock` or `kureha pin set` at the machine turns them on again.
+- No DM sets, changes or shows the PIN. A DM of nothing but 6 or more digits is not recorded and not
+  given to the AI while a PIN is set, since it may be the PIN typed in the wrong place.
+- kureha keeps the PIN only as a salted, slow hash in its record.
+
+What a PIN does not cover:
+
+- Discord carries the form and shows the digits while you type. Whoever learns the PIN and holds
+  your Discord account can answer.
+- A program that already runs as you on the machine can change the record or run these commands.
+- A short PIN can be found from a stolen copy of the record by trying them all. More digits help.
+- After each right PIN of yours somebody else has four more tries. Each leaves a reply in the DM.
+- Whoever holds your Discord account can turn the buttons off with five wrong PINs.
 
 ### Opening the pages from another machine
 
