@@ -227,8 +227,15 @@ const ACTING: &[&str] = &[
 const SIGNS: &[&str] = &["♀\u{fe0f}", "♂\u{fe0f}"];
 
 /// How many characters the joined emoji at the start of `text` has, if one of the lists is there
-/// as a whole. A joiner before it or behind it is no part of it.
+/// as a whole. A joiner before it or behind it is no part of it; a skin tone right behind it is
+/// its last person's, and makes it another emoji, which is on no list.
 fn joined_emoji(text: &[char]) -> Option<usize> {
+    let tone = |i: usize| matches!(text.get(i), Some('\u{1f3fb}'..='\u{1f3ff}'));
+    listed_emoji(text).filter(|length| !tone(*length))
+}
+
+/// The listed emoji that `text` starts with, whatever stands behind it.
+fn listed_emoji(text: &[char]) -> Option<usize> {
     let starts = |text: &[char], entry: &str| {
         let entry = entry.chars().map(|c| if c == '+' { '\u{200d}' } else { c });
         let length = entry.clone().count();
@@ -945,6 +952,11 @@ mod tests {
             "👩\u{200c}💻",
             "👩🏽🏽\u{200d}💻",
             "👩\u{200d}⚕",
+            // A skin tone behind a listed one makes another, which is not on the list.
+            "👩\u{200d}❤\u{fe0f}\u{200d}👨🏻",
+            "👨\u{200d}👩\u{200d}👧🏽",
+            "🧑\u{200d}🤝\u{200d}🧑🏿",
+            "👩🏽\u{200d}💻🏽",
             // A joiner between letters, whether it changes them or not.
             "١\u{200c}٢",
             "د\u{200c}ه",
