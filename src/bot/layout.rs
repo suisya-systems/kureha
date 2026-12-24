@@ -309,16 +309,10 @@ fn frame(colour: u32, parts: Vec<Value>) -> Value {
     json!({"type": 17, "accent_color": colour, "components": parts})
 }
 
-/// A button's look, by what it does: stop is drawn as the one that ends things, yes in green, no
-/// in red, the put-off buttons plainly. Its label says it in words too. The one place that
-/// decides it.
+/// A button's look, by what it does: stop is drawn as the one that ends things, the put-off
+/// buttons plainly. Its label says it in words too. The one place that decides it.
 pub(super) fn button_style(custom_id: &str) -> u8 {
-    match answer::parse(custom_id) {
-        Some((true, _)) => 3,
-        Some((false, _)) => 4,
-        None if custom_id == super::STOP_ID => 4,
-        None => 2,
-    }
+    if custom_id == super::STOP_ID { 4 } else { 2 }
 }
 
 fn button_rows(buttons: &[Button]) -> Vec<Value> {
