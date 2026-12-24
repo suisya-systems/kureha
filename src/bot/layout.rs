@@ -1043,6 +1043,19 @@ impl Card {
         })
     }
 
+    /// The start of the explanation, for a message without folds; empty without one.
+    fn explanation_plain(&self) -> Vec<Md> {
+        if self.explanation.is_empty() {
+            return Vec::new();
+        }
+        let shown = fitted(&self.explanation, "> ", EXPLANATION_PLAIN);
+        let mut out = vec![Md::word("explain_plain"), Md::quoted(shown.text)];
+        if !shown.whole {
+            out.push(Md::word("explain_cut").after("-# "));
+        }
+        out
+    }
+
     /// The explanation, the background and the original, folded, and the words on what is not here.
     fn folded(&self, room: Room) -> (Vec<Folded>, Vec<Md>) {
         let (mut items, mut said) = (Vec::from_iter(self.explanation(room)), Vec::new());
@@ -1222,14 +1235,16 @@ impl Card {
     }
 
     /// The entry's frame once a newer DM has it.
-    fn elsewhere(&self) -> Value {
+    fn elsewhere(&self, room: Room) -> Value {
         let mut top = vec![self.state_line("explain_state_newer", false, &LAID)];
         top.extend(self.question(&LAID));
-        let parts = vec![
+        let mut parts = vec![
             text_display(Md::lines(top)),
             separator(),
             text_display(Md::word("explain_newer")),
         ];
+        // An earlier one that this DM brought: the newer DM has only its own.
+        parts.extend(folds(Vec::from_iter(self.explanation(room))));
         frame(OVER, parts)
     }
 
@@ -1269,7 +1284,7 @@ impl Card {
             return self.answered(press, room);
         }
         if self.moved() {
-            return self.elsewhere();
+            return self.elsewhere(room);
         }
         let mut top = vec![self.state_line("laid_waiting", ranked, &LAID)];
         top.extend(self.question(&LAID));
@@ -1891,7 +1906,10 @@ impl Layout {
     fn plain_text(&self, framed: &[&Card], listed: usize, later: bool) -> String {
         let mut parts = Vec::new();
         if let State::Gone(at) = &self.state {
-            parts.extend(framed.iter().map(|c| c.gone_top(at, &PLAIN)));
+            for c in framed {
+                parts.push(c.gone_top(at, &PLAIN));
+                parts.extend(c.explanation_plain());
+            }
             parts.extend(self.gone_rest(framed.len()));
             return Md::lines(parts).0;
         }
@@ -1906,14 +1924,7 @@ impl Layout {
             parts.extend(c.recommendation(&PLAIN));
             parts.extend(c.consequences(&PLAIN));
             parts.extend(c.checks(&PLAIN));
-            if !c.explanation.is_empty() {
-                let shown = fitted(&c.explanation, "> ", EXPLANATION_PLAIN);
-                parts.push(Md::word("explain_plain"));
-                parts.push(Md::quoted(shown.text));
-                if !shown.whole {
-                    parts.push(Md::word("explain_cut").after("-# "));
-                }
-            }
+            parts.extend(c.explanation_plain());
             if !c.background.is_empty() {
                 parts.push(c.background_left_out());
             }
@@ -1977,7 +1988,10 @@ pub(super) fn least(layout: Option<&Layout>, gone: bool, plain: Outgoing) -> Lai
         .collect();
     let not_sent = |c: &Card| c.press.is_some() && c.closed().is_none();
     let unsent = cards.iter().any(not_sent);
-    if layout.is_some() && closed.is_empty() && gone && !unsent {
+    // The explanation comes once, so no edit takes it off.
+    let explained: Vec<Md> = cards.iter().flat_map(Card::explanation_plain).collect();
+    let all_gone = closed.is_empty() && gone;
+    if layout.is_some() && all_gone && !unsent && explained.is_empty() {
         return smallest_gone(plain);
     }
     let mut parts: Vec<Md> = closed
@@ -2001,10 +2015,11 @@ pub(super) fn least(layout: Option<&Layout>, gone: bool, plain: Outgoing) -> Lai
             parts.extend(words);
         }
     }
+    parts.extend(explained);
     let done = cards.iter().filter(|c| c.done()).count();
     let waiting = layout.map(|l| l.new.saturating_sub(done));
     match waiting {
-        Some(_) if gone && unsent => parts.push(Md::word("laid_gone_all")),
+        Some(_) if all_gone || (gone && unsent) => parts.push(Md::word("laid_gone_all")),
         Some(n) if n > 0 && !gone => {
             parts.push(Md::fixed("answer_least_waiting", vec![("n", Hole::N(n))]));
             parts.push(Md::word("pending_footer").after("-# "));
@@ -2305,29 +2320,53 @@ mod tests {
         }
     }
 
-    /// It is brought once, so nothing that becomes of a yes or no takes it off (kureha#276).
+    /// It is brought once, so no edit of its message takes it off: not with the result of a yes or
+    /// no, not once a newer DM has the entry or makiba has it no longer, and not in the forms that
+    /// go when Discord refuses a layout (kureha#276).
     #[test]
-    fn an_explanation_stays_on_its_card_whatever_became_of_a_yes_or_no() {
+    fn an_explanation_stays_on_its_card_whatever_became_of_the_entry() {
+        let text = "理由は二つあります。";
         let entry = item(1, "answer", "x");
         assert_eq!(Layout::explained(&entry, "\u{202e}\u{200b} \n", None), None);
-        for state in Pressing::ALL {
-            let mut layout = Layout::explained(&entry, "理由は二つあります。", None).unwrap();
-            let offer = Offer {
-                version: Some("v".into()),
-                by_button: true,
-                by_pin: false,
-            };
-            let cards = layout.offer(&BTreeMap::from([(1, offer)]));
+        let mut fresh = Layout::explained(&entry, text, None).unwrap();
+        let offer = Offer {
+            version: Some("v".into()),
+            by_button: true,
+            by_pin: false,
+        };
+        let name = &fresh.offer(&BTreeMap::from([(1, offer)]))[0].name;
+        let mut moved = fresh.clone();
+        moved.show_asking(name, Asking::Newer);
+        assert!(moved.cards[0].moved());
+        let mut layouts = vec![moved];
+        layouts.extend(Pressing::ALL.map(|state| {
+            let mut layout = fresh.clone();
             let at = "12月24日 14:05".into();
-            let press = Press {
-                state,
-                yes: true,
-                at,
-            };
-            layout.show(&cards[0].name, press);
-            for drawn in [layout.gone("12月24日 15:10".into()), layout] {
-                let said = readable(&drawn.laid(plain()).components);
-                assert!(said.contains("理由は二つあります。"), "{state:?}: {said}");
+            let yes = true;
+            layout.show(name, Press { state, yes, at });
+            layout
+        }));
+        layouts.push(fresh);
+        for waiting in layouts {
+            for drawn in [waiting.gone("12月24日 15:10".into()), waiting] {
+                let gone = drawn.state != State::Waiting;
+                let least = least(Some(&drawn), gone, plain()).components;
+                check(&least).unwrap();
+                let nothing_left = Md::word("laid_gone_all").0;
+                let untouched = drawn.cards[0].closed().is_none();
+                assert_eq!(
+                    least.to_string().contains(&nothing_left),
+                    gone && untouched,
+                    "{least}"
+                );
+                let forms = [
+                    readable(&drawn.laid(plain()).components),
+                    drawn.stand_in(Vec::new()).text,
+                    readable(&least),
+                ];
+                for form in forms {
+                    assert!(form.contains(text), "{drawn:?}: {form}");
+                }
             }
         }
     }

@@ -409,7 +409,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             let shown = layout::readable_text(&msg.text);
             return discord.edit(channel, id, msg).await.map(|()| Some(shown));
         }
-        if let Some(gone) = gone {
+        if let Some(gone) = &gone {
             let msg = gone.laid(same.clone());
             let shown = layout::readable(&msg.components);
             match discord.edit_laid(channel, id, msg).await {
@@ -429,7 +429,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
             }
         }
         // Whatever is wrong with its layout, the buttons go.
-        let msg = layout::smallest_gone(same);
+        let msg = match &gone {
+            Some(gone) => layout::least(Some(gone), true, same),
+            None => layout::smallest_gone(same),
+        };
         let shown = layout::readable(&msg.components);
         let edited = discord.edit_laid(channel, id, msg).await;
         edited.map(|()| Some(shown)).map_err(|e| e.to_string())
