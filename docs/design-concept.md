@@ -77,6 +77,11 @@ you" proposals.
 Only the person's own act writes an approval: a Discord button for a revocable kind, or the local
 screen for an irreversible act. An approval is bound to the content it was given for.
 
+One exception, accepted by the person (kureha#9): a yes or no to a makiba entry is a Discord button
+though it cannot be taken back once makiba has passed it on. It is bound to the version shown, is
+off until the person turns it on at the machine, and is never offered on a merge or on one of
+makiba's own stops that lets something out or gives an agent more.
+
 Approvals and the track record are written only from the person's operation (a Discord button or
 the screen). The AI can write neither. An "about you" row becomes real only when the person has
 confirmed it on the screen; the AI writes proposals only.

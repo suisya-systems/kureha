@@ -236,6 +236,40 @@ const MIGRATIONS: &[&str] = &[
     // edited; `notice_message.shown`, its words as Discord last took them, for the page.
     // `add_layout_columns` adds them after this (empty) SQL.
     "SELECT 1;",
+    // kureha#9: the person's yes or no by a button (`bot/answer.rs`, which alone writes the rows
+    // of `person_action`). `answer_card`: an entry that a DM offers the buttons on, under a random
+    // `name` that its buttons carry, with the version shown; `drawn` is the state its message
+    // shows, so that an edit Discord did not take is made again. `person_action`: one press. The
+    // second index allows one for an entry and version that is on its way, taken, or of which
+    // nobody knows. Neither row is ever deleted. `account` is in no key or index: a test drops it
+    // from every table. IF NOT EXISTS: a test puts a database back to an older version with these
+    // tables still in it.
+    "CREATE TABLE IF NOT EXISTS answer_card (
+        id        INTEGER PRIMARY KEY AUTOINCREMENT,
+        account   INTEGER NOT NULL,
+        name      TEXT NOT NULL UNIQUE,
+        notice_id INTEGER NOT NULL,
+        entry_id  INTEGER NOT NULL,
+        version   TEXT NOT NULL,
+        drawn     TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS answer_card_notice ON answer_card (notice_id);
+    CREATE TABLE IF NOT EXISTS person_action (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        account     INTEGER NOT NULL,
+        interaction INTEGER NOT NULL UNIQUE,
+        card_id     INTEGER NOT NULL,
+        entry_id    INTEGER NOT NULL,
+        version     TEXT NOT NULL,
+        answer      TEXT NOT NULL,
+        pressed_at  TEXT NOT NULL,
+        state       TEXT NOT NULL,
+        exit_code   INTEGER,
+        result_at   TEXT
+    );
+    CREATE INDEX IF NOT EXISTS person_action_entry ON person_action (entry_id, version);
+    CREATE UNIQUE INDEX IF NOT EXISTS person_action_once ON person_action (entry_id, version)
+        WHERE state IN ('pressed', 'calling', 'taken', 'unknown');",
 ];
 
 /// The version whose migration adds the columns of a laid-out DM.
@@ -942,7 +976,8 @@ impl EventLog {
     /// Writes the gate closed. A stop calls this. In the same transaction every send waiting in
     /// its undo window is cancelled (kureha#105, `bot::gate::cancel_waiting`) and counted in
     /// `dropped_sends`, so that no send waits behind a closed gate, whatever happens before the
-    /// stop is done; returns how many were cancelled.
+    /// stop is done; returns how many were cancelled. A press on an answer button that has not
+    /// reached makiba's command yet ends in it too (kureha#9).
     pub fn gate_closed(&self) -> Result<usize, Error> {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn.transaction()?;
@@ -951,6 +986,7 @@ impl EventLog {
             return Err(Error::Command("no gate row".into()));
         }
         let cancelled = crate::bot::gate::cancel_waiting(&tx, Timestamp::now())?;
+        crate::bot::answer::end_pressed(&tx, Timestamp::now())?;
         tx.execute(
             "UPDATE gate SET dropped_sends = dropped_sends + ?1 WHERE id = 1",
             params![cancelled as i64],
@@ -1912,8 +1948,31 @@ pub fn record_and_queue(
     body: impl FnOnce(usize) -> String,
 ) -> Result<(usize, Option<Queued>), Error> {
     record_and_queue_laid(conn, entries, observed_at, durable, detail, |new| {
-        (body(new.len()), None)
+        NoticeBody {
+            text: body(new.len()),
+            ..NoticeBody::default()
+        }
     })
+}
+
+/// What a notice about pending entries says, as it is to be stored.
+#[derive(Debug, Default)]
+pub struct NoticeBody {
+    pub text: String,
+    pub layout: Option<String>,
+    /// The entries it offers the answer buttons on (kureha#9).
+    pub cards: Vec<AnswerCard>,
+}
+
+/// `answer_card.drawn` of a card shown as it was sent, with its buttons.
+pub const DRAWN_OPEN: &str = "open";
+
+/// An entry with answer buttons, by the random name its buttons carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerCard {
+    pub name: String,
+    pub entry_id: i64,
+    pub version: String,
 }
 
 /// What a new observation is of. Two of makiba's lists can share an id, so the id alone does not
@@ -1932,15 +1991,14 @@ impl Observed {
 }
 
 /// As [`record_and_queue`], for a notice with a layout: `body` is given each new observation, the
-/// same ones the notice names, and returns the notice's text and its layout as it is to be
-/// stored.
+/// same ones the notice names, and returns what is to be stored.
 pub fn record_and_queue_laid(
     conn: &mut Connection,
     entries: &[Pending],
     observed_at: Timestamp,
     durable: bool,
     detail: impl FnOnce(usize) -> String,
-    body: impl FnOnce(&[Observed]) -> (String, Option<String>),
+    body: impl FnOnce(&[Observed]) -> NoticeBody,
 ) -> Result<(usize, Option<Queued>), Error> {
     let tx = conn.transaction()?;
     let new = record_in(&tx, entries, observed_at)?;
@@ -1962,7 +2020,11 @@ pub fn record_and_queue_laid(
                 )
             })
             .collect::<Result<_, _>>()?;
-        let (body, layout) = body(&observed);
+        let NoticeBody {
+            text: body,
+            layout,
+            cards,
+        } = body(&observed);
         let reference = notice_ref(observed_at);
         let id = if durable {
             tx.execute(
@@ -1975,6 +2037,13 @@ pub fn record_and_queue_laid(
                 tx.execute(
                     "INSERT INTO notice_entry (notice_id, observation_id) VALUES (?1, ?2)",
                     params![id, obs],
+                )?;
+            }
+            for card in &cards {
+                tx.execute(
+                    "INSERT INTO answer_card (account, name, notice_id, entry_id, version, drawn)
+                     VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+                    params![card.name, id, card.entry_id, card.version, DRAWN_OPEN],
                 )?;
             }
             Some(id)

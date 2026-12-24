@@ -334,6 +334,91 @@ const TABLE: &[Entry] = &[
         "laid_gone_all",
         "この通知の新しい判断待ちは、もう makiba に残っていません。",
     ),
+    // The yes and no buttons of an entry (`answer.rs`, drawn by `layout.rs`).
+    e("answer_state_sending", "⏳ makiba の返事待ち"),
+    e("answer_state_taken", "✅ 回答済み"),
+    e("answer_state_refused", "↩️ 回答は未記録"),
+    e("answer_state_unknown", "❓ 結果が不明"),
+    e("answer_state_pressed", "ボタンでの回答"),
+    e(
+        "answer_sending_title",
+        "「{answer}」を makiba に送っています",
+    ),
+    e(
+        "answer_sending",
+        "まだ記録されていません。結果はここに出ます。",
+    ),
+    e("answer_taken_title", "回答済み：{answer}"),
+    e(
+        "answer_taken",
+        "{at}、この DM のボタンで回答しました。makiba に記録されています。",
+    ),
+    e("answer_next", "**このあと**"),
+    e("answer_refused_title", "回答は記録していません"),
+    e(
+        "answer_refused_changed",
+        "この DM のあとで、質問の内容が変わりました。今の内容は、あなた自身のシェルで確かめられます：`makiba answer`",
+    ),
+    e(
+        "answer_refused_gone",
+        "makiba は今、この回答を受け付けません。もう回答されたか、取り下げられたか、「はい」にできなくなった可能性があります。あなた自身のシェルで確かめてください：`makiba answer`",
+    ),
+    e(
+        "answer_refused_denied",
+        "makiba は、ここからの回答を受け付けませんでした。あなた自身のシェルで回答してください：`makiba answer`",
+    ),
+    e(
+        "answer_refused_too_old",
+        "この makiba は古く、ボタンでの回答に対応していません。あなた自身のシェルで回答してください：`makiba answer`",
+    ),
+    e(
+        "answer_unknown_title",
+        "「{answer}」が記録されたかどうか、わかりません",
+    ),
+    e(
+        "answer_unknown",
+        "{at} に押しましたが、makiba の返事を受け取れませんでした。kureha からは送り直しません。まだ判断待ちかどうかを、あなた自身のシェルで確かめてください：`makiba answer`",
+    ),
+    e(
+        "answer_not_sent",
+        "⚠️ 「{answer}」は送っていません。もう一度押せます。",
+    ),
+    e(
+        "answer_no_buttons",
+        "🔒 この判断待ちには、ボタンがありません。回答は、あなた自身のシェルでの `makiba answer` で行います。",
+    ),
+    e(
+        "answer_footer",
+        "「はい」「いいえ」のボタンは、押すとすぐ makiba に送られ、取り消せません。あなた自身のシェルでの `makiba answer` でも回答できます。",
+    ),
+    e(
+        "answer_footer_mixed",
+        "「はい」「いいえ」のボタンは、押すとすぐ makiba に送られ、取り消せません。ボタンのない判断待ちは、ここからは回答できません。回答は、あなた自身のシェルでの `makiba answer` で行います。",
+    ),
+    e(
+        "answer_footer_others",
+        "ほかの判断待ちは、ここからは回答できません。回答は、あなた自身のシェルでの `makiba answer` で行います。",
+    ),
+    e(
+        "answer_off",
+        "回答は送っていません。ボタンでの回答は、いま使えない設定です。あなた自身のシェルでの `makiba answer` で回答してください。",
+    ),
+    e(
+        "answer_gate_closed",
+        "回答は送っていません。kureha は停止しています。再び開くには「resume」か「再開」と送り、そのあとでもう一度押してください。",
+    ),
+    e(
+        "answer_no_card",
+        "回答は送っていません。このボタンは、いまの kureha の記録にありません。あなた自身のシェルでの `makiba answer` で回答してください。",
+    ),
+    e(
+        "answer_card_closed",
+        "この判断待ちのボタンは、もう押されています。この回答は送っていません。",
+    ),
+    e(
+        "answer_failed",
+        "記録に書けなかったため、回答は送っていません。詳細は kureha のログにあります。",
+    ),
 ];
 
 /// The whole table, for tests and for anything that must walk it.

@@ -10,6 +10,8 @@
 
 - kureha reads makiba only through `makiba screen model`, never makiba's database or files. At the
   start it opens makiba's key files for the isolation's proof, and reads nothing of them (below).
+  The one other command it runs is `makiba answer`, for a press of the person ("The answer
+  buttons").
 - The output is `{"interface": N, "model": {...}}`. kureha reads interface 3 only and refuses any other
   (interface 2 included), and an output with no `"model"` part, saying which it got and which it
   reads (`src/error.rs`).
@@ -94,6 +96,26 @@
   written. `notice_message.form` keeps how Discord took the message, since a laid-out one can never
   be edited to plain text; `notice_message.shown` keeps its words for the page.
 - A `Discord` without layouts (the tests' stand-ins) gets the plain text of `notify::message`.
+
+## The answer buttons (kureha#9)
+
+- With `KUREHA_ANSWER_BUTTONS=on` a new entry's frame carries yes and no buttons. A press runs
+  `makiba answer <id> <yes|no> --shown <version>` as the person. `src/bot/answer.rs` alone writes
+  `person_action` and builds that command, from a button event; a test scans `src/` for both.
+- Which entries: `screen::offers`, on makiba's raw lists (an entry `screen::read` drops can still
+  share an id), and `Layout::offer` (a frame of its own; the question and the yes and no lines
+  whole). A `stop_line` it does not know, or a field that is missing, means no buttons. Both
+  conditions of the entry are asked again at the press. None without `Bot::protected_person_key`.
+- A button names its card by a random name (`answer_card`), never by a row number or an entry id:
+  after a database is replaced an old button must find nothing.
+- `pressed` -> `calling` -> a last state. The step to `calling` and the start of the command are
+  under `gate_op`, after the live gate and the count of stops are compared with those at the press.
+  `calling` is never tried again: after a crash or 60 s it is `unknown`. Only `not_sent` (makiba was
+  not called) gives the buttons back.
+- A card's state is that of the latest press on its entry and version, on whichever card. The
+  message is drawn from it by `answer::draw` alone, one edit at a time; `answer_card.drawn` says
+  what Discord last took, so an edit that failed is made again after the next read.
+- A DM names buttons only where it has some, and else the command (`Layout::how_to_answer`).
 
 ## The "why now" under a DM entry
 

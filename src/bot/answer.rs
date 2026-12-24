@@ -1,0 +1,890 @@
+//! The yes and no buttons on a makiba entry's DM (kureha#9). A press answers the entry at makiba as
+//! the person, for the one version the DM showed, and never twice.
+//!
+//! One press: it is acknowledged; written down as `pressed`; makiba's screen is read again, and a
+//! changed or gone entry is not called about; under the lock a stop takes, the row becomes
+//! `calling` and `makiba answer` is started; its exit decides the last state. The message shows
+//! the state of the row alone, and an edit Discord did not take is made again after the next read.
+//!
+//! This file alone writes `person_action` and builds the arguments of the answer command, from a
+//! button event that passed the filter on the person's id. No model's words reach either.
+
+use super::later;
+use super::layout::{self, LaidError, Layout};
+use super::text;
+use super::{Bot, Discord, Incoming, Inner, InteractionRef, Model, Outgoing};
+use crate::Error;
+use crate::screen::{self, Offer};
+use crate::store::{self, EventLog};
+use jiff::Timestamp;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::task::JoinHandle;
+
+/// The prefix of an answer button's custom id: `kureha:answer:<yes|no>:<card name>`.
+const PREFIX: &str = "kureha:answer:";
+
+/// How long one `makiba answer` may take before it is killed and its result is unknown.
+pub const ANSWER_DEADLINE: Duration = Duration::from_secs(60);
+
+/// What makiba writes before its reason when the entry is no longer in the version shown. Its
+/// exit alone (7) also stands for other reasons.
+const NOT_OPEN: &str = "ANSWER_VERSION_NOT_OPEN: ";
+
+fn word(yes: bool) -> &'static str {
+    if yes { "yes" } else { "no" }
+}
+
+/// The custom id of the yes or no button of the card `name`.
+pub(super) fn button_id(yes: bool, name: &str) -> String {
+    format!("{PREFIX}{}:{name}", word(yes))
+}
+
+/// The answer and the card's name a custom id carries, if it is an answer button's.
+pub(super) fn parse(custom_id: &str) -> Option<(bool, &str)> {
+    let (answer, name) = custom_id.strip_prefix(PREFIX)?.split_once(':')?;
+    match answer {
+        "yes" => Some((true, name)),
+        "no" => Some((false, name)),
+        _ => None,
+    }
+}
+
+// ---- makiba
+
+/// One answer, as makiba is asked to record it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    pub entry_id: i64,
+    pub yes: bool,
+    /// The version the person was shown.
+    pub version: String,
+    /// The number of the press, `person_action.id`.
+    pub action: i64,
+    /// makiba's person key, as this start protected it.
+    pub person_key: PathBuf,
+}
+
+/// How an answer command ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    /// `None` for a signal, or an end that came too late.
+    pub exit: Option<i32>,
+    /// What it wrote to its standard error.
+    pub said: String,
+}
+
+/// A started answer command.
+pub trait Running: Send {
+    /// Waits for its end, within its deadline.
+    fn finish(self: Box<Self>) -> Outcome;
+}
+
+/// makiba as a press uses it.
+pub trait Makiba: Send + Sync + 'static {
+    /// The output of `makiba screen model`.
+    fn screen(&self) -> Result<String, Error>;
+    /// Starts the answer command. An error means that it did not start at all.
+    fn start(&self, call: &Call) -> std::io::Result<Box<dyn Running>>;
+}
+
+/// The `makiba` on this machine.
+pub struct MakibaCommand {
+    program: Vec<OsString>,
+    deadline: Duration,
+}
+
+impl MakibaCommand {
+    pub fn new() -> Self {
+        Self::with(vec!["makiba".into()], ANSWER_DEADLINE)
+    }
+
+    /// The same for another program with its first arguments; for tests against a stand-in.
+    pub fn with(program: Vec<OsString>, deadline: Duration) -> Self {
+        MakibaCommand { program, deadline }
+    }
+
+    /// The one command a press may run.
+    fn command(&self, call: &Call) -> Command {
+        let mut command = Command::new(&self.program[0]);
+        command
+            .args(&self.program[1..])
+            .arg("answer")
+            .arg(call.entry_id.to_string())
+            .arg(word(call.yes))
+            .arg("--shown")
+            .arg(&call.version)
+            .arg("--control")
+            .arg(format!("kureha DM button, action {}", call.action))
+            // With an actor named, makiba would take the answer as someone else's.
+            .env_remove("MAKIBA_ACTOR")
+            .env("MAKIBA_PERSON_KEY", &call.person_key);
+        command
+    }
+}
+
+impl Default for MakibaCommand {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Makiba for MakibaCommand {
+    fn screen(&self) -> Result<String, Error> {
+        screen::read_from_makiba()
+    }
+
+    fn start(&self, call: &Call) -> std::io::Result<Box<dyn Running>> {
+        let end = Instant::now() + self.deadline;
+        let run = screen::Run::start(&mut self.command(call), end)?;
+        Ok(Box::new(Started(run)))
+    }
+}
+
+struct Started(screen::Run);
+
+impl Running for Started {
+    fn finish(self: Box<Self>) -> Outcome {
+        match self.0.finish() {
+            Ok(Some(ended)) => Outcome {
+                exit: ended.status.code(),
+                said: String::from_utf8_lossy(&ended.err).trim().to_string(),
+            },
+            Ok(None) => Outcome {
+                exit: None,
+                said: "no answer before the deadline".into(),
+            },
+            Err(e) => Outcome {
+                exit: None,
+                said: e.to_string(),
+            },
+        }
+    }
+}
+
+// ---- the states
+
+/// `person_action.state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// Written down; makiba's command has not been started.
+    Pressed,
+    /// The command is being started, or runs.
+    Calling,
+    /// makiba said that it recorded the answer.
+    Taken,
+    RefusedChanged,
+    RefusedGone,
+    RefusedDenied,
+    RefusedTooOld,
+    /// makiba was not called: the buttons come back.
+    NotSent,
+    /// Called, and nobody knows whether makiba recorded it. It is never called again.
+    Unknown,
+}
+
+impl State {
+    pub const ALL: [State; 9] = [
+        State::Pressed,
+        State::Calling,
+        State::Taken,
+        State::RefusedChanged,
+        State::RefusedGone,
+        State::RefusedDenied,
+        State::RefusedTooOld,
+        State::NotSent,
+        State::Unknown,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            State::Pressed => "pressed",
+            State::Calling => "calling",
+            State::Taken => "taken",
+            State::RefusedChanged => "refused_changed",
+            State::RefusedGone => "refused_gone",
+            State::RefusedDenied => "refused_denied",
+            State::RefusedTooOld => "refused_too_old",
+            State::NotSent => "not_sent",
+            State::Unknown => "unknown",
+        }
+    }
+
+    /// A name this kureha does not know is a press of which it knows nothing.
+    fn of(name: &str) -> State {
+        let known = State::ALL.into_iter().find(|s| s.name() == name);
+        known.unwrap_or(State::Unknown)
+    }
+
+    /// Whether the card may be pressed again: only makiba's not having been called allows it.
+    pub(super) fn reopens(self) -> bool {
+        self == State::NotSent
+    }
+}
+
+/// The state an ended answer command leaves.
+pub fn state_of(outcome: &Outcome) -> State {
+    match outcome.exit {
+        Some(0) => State::Taken,
+        Some(7) if outcome.said.contains(NOT_OPEN) => State::RefusedChanged,
+        Some(3 | 5 | 7) => State::RefusedGone,
+        Some(4) => State::RefusedDenied,
+        // makibad refuses an argument it does not know, and records nothing.
+        Some(2) => State::RefusedTooOld,
+        _ => State::Unknown,
+    }
+}
+
+/// The latest press on a card, as its message shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Press {
+    pub(super) state: State,
+    pub(super) yes: bool,
+    /// When it was pressed, as the person reads it.
+    pub(super) at: String,
+}
+
+// ---- the rows
+
+/// A press that was written down.
+struct Action {
+    id: i64,
+    notice: i64,
+    entry_id: i64,
+    version: String,
+}
+
+enum Begun {
+    Pressed(Action),
+    GateClosed,
+    /// No card has this name.
+    NoCard,
+    /// The card, or its entry in another DM, was answered or is being answered.
+    Closed {
+        notice: i64,
+    },
+    /// The same interaction, delivered again.
+    Repeated,
+}
+
+/// Writes a press down, when the gate and its card are open.
+fn begin(
+    conn: &Connection,
+    name: &str,
+    interaction: u64,
+    yes: bool,
+    now: Timestamp,
+) -> Result<Begun, Error> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let repeated: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM person_action WHERE interaction = ?1)",
+        [interaction as i64],
+        |r| r.get(0),
+    )?;
+    if repeated {
+        return Ok(Begun::Repeated);
+    }
+    let open: bool = tx.query_row("SELECT open FROM gate WHERE id = 1", [], |r| r.get(0))?;
+    if !open {
+        return Ok(Begun::GateClosed);
+    }
+    let card: Option<(i64, i64, i64, String)> = tx
+        .query_row(
+            "SELECT id, notice_id, entry_id, version FROM answer_card WHERE name = ?1",
+            [name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((card, notice, entry_id, version)) = card else {
+        return Ok(Begun::NoCard);
+    };
+    let last: Option<String> = tx
+        .query_row(
+            "SELECT state FROM person_action WHERE entry_id = ?1 AND version = ?2
+             ORDER BY id DESC LIMIT 1",
+            params![entry_id, version],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if last.is_some_and(|s| !State::of(&s).reopens()) {
+        return Ok(Begun::Closed { notice });
+    }
+    // The index refuses a second one for the entry and version, whichever card it is on.
+    let written = tx.execute(
+        "INSERT OR IGNORE INTO person_action
+             (account, interaction, card_id, entry_id, version, answer, pressed_at, state)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, 'pressed')",
+        params![
+            interaction as i64,
+            card,
+            entry_id,
+            version,
+            word(yes),
+            now.to_string()
+        ],
+    )?;
+    if written == 0 {
+        return Ok(Begun::Closed { notice });
+    }
+    let id = tx.last_insert_rowid();
+    tx.commit()?;
+    Ok(Begun::Pressed(Action {
+        id,
+        notice,
+        entry_id,
+        version,
+    }))
+}
+
+/// Moves a press on to `calling`, while the stored gate is open and no stop has ended it.
+fn calling(conn: &Connection, id: i64) -> Result<bool, Error> {
+    let moved = conn.execute(
+        "UPDATE person_action SET state = 'calling'
+         WHERE id = ?1 AND state = 'pressed' AND (SELECT open FROM gate WHERE id = 1) = 1",
+        [id],
+    )?;
+    Ok(moved == 1)
+}
+
+/// Writes the last state of a press; one that a stop ended keeps the state the stop gave it.
+fn settle(
+    conn: &Connection,
+    id: i64,
+    state: State,
+    exit: Option<i32>,
+    now: Timestamp,
+) -> Result<(), Error> {
+    conn.execute(
+        "UPDATE person_action SET state = ?2, exit_code = ?3, result_at = ?4
+         WHERE id = ?1 AND state IN ('pressed', 'calling')",
+        params![id, state.name(), exit, now.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Ends every press that has not reached makiba's command: a stop calls it in the transaction
+/// that closes the gate. A command that runs is left to end.
+pub fn end_pressed(conn: &Connection, now: Timestamp) -> Result<usize, Error> {
+    Ok(conn.execute(
+        "UPDATE person_action SET state = 'not_sent', result_at = ?1 WHERE state = 'pressed'",
+        [now.to_string()],
+    )?)
+}
+
+/// What an earlier run left on its way: a press not called about is not sent, and one that was
+/// is unknown. Neither is called about again.
+pub(super) fn on_start(conn: &Connection, now: Timestamp) -> Result<(), Error> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    end_pressed(&tx, now)?;
+    tx.execute(
+        "UPDATE person_action SET state = 'unknown', result_at = ?1 WHERE state = 'calling'",
+        [now.to_string()],
+    )?;
+    Ok(tx.commit()?)
+}
+
+/// The state of a card as it is written in `answer_card.drawn`: the latest press on its entry in
+/// its version, also one on another card of them, or open.
+const DRAWN: &str = "coalesce((SELECT a.id || ':' || a.state FROM person_action a
+     WHERE a.entry_id = c.entry_id AND a.version = c.version ORDER BY a.id DESC LIMIT 1), 'open')";
+
+/// Whether notice `n` announced entries of which none is present any more.
+const GONE: &str = "(EXISTS (SELECT 1 FROM notice_entry WHERE notice_id = n.id)
+     AND NOT EXISTS (SELECT 1 FROM notice_entry ne
+         JOIN observation o ON o.id = ne.observation_id
+         JOIN present p ON p.source_id = o.source_id
+         WHERE ne.notice_id = n.id))";
+
+struct CardRow {
+    name: String,
+    drawn: String,
+    now: String,
+    /// The state, the answer and the time of its latest press.
+    press: Option<(State, bool, Option<Timestamp>)>,
+}
+
+/// A laid-out DM with answer cards, as it is and as it was last drawn.
+struct Message {
+    channel: u64,
+    id: u64,
+    body: String,
+    layout: Option<String>,
+    gone: bool,
+    buttons_off: bool,
+    cards: Vec<CardRow>,
+}
+
+impl Message {
+    fn is_behind(&self) -> bool {
+        self.cards.iter().any(|c| c.drawn != c.now) || (self.gone && !self.buttons_off)
+    }
+}
+
+/// Notice `notice`'s message; `None` when it has no answer card, is not known to be sent, went
+/// out as plain text (which offers no answer), or was emptied by a forget.
+fn message(conn: &Connection, notice: i64) -> Result<Option<Message>, Error> {
+    let cards = conn
+        .prepare(&format!(
+            "SELECT c.name, c.drawn, {DRAWN}, l.state, l.answer, l.pressed_at
+             FROM answer_card c LEFT JOIN person_action l ON l.id =
+                 (SELECT max(id) FROM person_action
+                  WHERE entry_id = c.entry_id AND version = c.version)
+             WHERE c.notice_id = ?1 ORDER BY c.id"
+        ))?
+        .query_map([notice], |r| {
+            let state: Option<String> = r.get(3)?;
+            let answer: Option<String> = r.get(4)?;
+            let at: Option<String> = r.get(5)?;
+            Ok(CardRow {
+                name: r.get(0)?,
+                drawn: r.get(1)?,
+                now: r.get(2)?,
+                press: state.map(|s| {
+                    let at = at.and_then(|t| t.parse().ok());
+                    (State::of(&s), answer.as_deref() == Some("yes"), at)
+                }),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if cards.is_empty() {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT m.channel, m.message_id, n.body, n.layout, {GONE}, m.buttons_off
+                 FROM notice_message m JOIN notice n ON n.id = m.notice_id
+                 WHERE n.id = ?1 AND n.state = 'sent' AND n.body <> '' AND m.form = 'laid'"
+            ),
+            [notice],
+            |r| {
+                Ok(Message {
+                    channel: r.get::<_, i64>(0)? as u64,
+                    id: r.get::<_, i64>(1)? as u64,
+                    body: r.get(2)?,
+                    layout: r.get(3)?,
+                    gone: r.get(4)?,
+                    buttons_off: r.get(5)?,
+                    cards,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// The notices with a card whose message does not show its state.
+fn behind(conn: &Connection) -> Result<Vec<i64>, Error> {
+    let rows = conn
+        .prepare(&format!(
+            "SELECT DISTINCT c.notice_id FROM answer_card c
+             JOIN notice_message m ON m.notice_id = c.notice_id AND m.form = 'laid'
+             WHERE c.drawn <> {DRAWN} ORDER BY c.notice_id"
+        ))?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+/// Writes down what the message of `notice` shows now.
+fn drawn(conn: &Connection, notice: i64, message: &Message, shown: &str) -> Result<(), Error> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    for card in &message.cards {
+        tx.execute(
+            "UPDATE answer_card SET drawn = ?2 WHERE name = ?1",
+            params![card.name, card.now],
+        )?;
+    }
+    // A forget that emptied the words meanwhile is not undone.
+    tx.execute(
+        "UPDATE notice_message SET buttons_off = ?2, shown = ?3
+         WHERE notice_id = ?1 AND (SELECT body FROM notice WHERE id = ?1) <> ''",
+        params![notice, message.gone, shown],
+    )?;
+    Ok(tx.commit()?)
+}
+
+// ---- the press
+
+/// Runs `f` on the event log's connection, off the runtime.
+async fn on_conn<T: Send + 'static>(
+    events: &Arc<EventLog>,
+    f: impl FnOnce(&Connection) -> Result<T, Error> + Send + 'static,
+) -> Result<T, String> {
+    let events = events.clone();
+    match tokio::task::spawn_blocking(move || events.with_conn(f)).await {
+        Ok(r) => r.map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+impl<D, M> Inner<D, M> {
+    /// makiba and the key to answer with; `None` while no button may be offered or acted on.
+    fn answering(&self) -> Option<(Arc<dyn Makiba>, PathBuf)> {
+        let makiba = self.answers.lock().unwrap().clone()?;
+        let key = self.person_key.lock().unwrap().clone()?;
+        Some((makiba, key))
+    }
+}
+
+/// Takes a press on an answer button; `None` for any other event.
+pub(super) fn press<D: Discord, M: Model>(
+    inner: &Arc<Inner<D, M>>,
+    ev: &Incoming,
+) -> Option<JoinHandle<()>> {
+    let Incoming::Button {
+        interaction,
+        custom_id,
+        ..
+    } = ev
+    else {
+        return None;
+    };
+    let (yes, name) = parse(custom_id)?;
+    // Read before anything waits: a stop that comes after the press ends it.
+    let stops = inner.outbox.cancels();
+    let task = run(
+        inner.clone(),
+        interaction.clone(),
+        yes,
+        name.to_string(),
+        stops,
+    );
+    Some(tokio::spawn(task))
+}
+
+async fn run<D: Discord, M: Model>(
+    inner: Arc<Inner<D, M>>,
+    interaction: InteractionRef,
+    yes: bool,
+    name: String,
+    stops: u64,
+) {
+    // Discord tells the person that a press it could not hand over failed. Were the press acted
+    // on all the same, they would press again.
+    if let Err(e) = inner.discord.acknowledge(&interaction).await {
+        let line = format!("an answer press was not acknowledged, nothing was done: {e}");
+        inner.log.line(&line);
+        return;
+    }
+    let Some(reply) = answer(&inner, interaction.id, yes, name, stops).await else {
+        return;
+    };
+    let msg = Outgoing::composed(text::laid(reply, &[]));
+    if let Err(e) = inner.discord.followup(&interaction, msg).await {
+        inner.log.line(&format!("answer reply failed: {e}"));
+    }
+}
+
+/// Carries a press out; returns the text entry to reply with when it was not even written down.
+async fn answer<D: Discord, M: Model>(
+    inner: &Arc<Inner<D, M>>,
+    interaction: u64,
+    yes: bool,
+    name: String,
+    stops: u64,
+) -> Option<&'static str> {
+    let (Some(events), Some((makiba, person_key))) = (inner.events.clone(), inner.answering())
+    else {
+        return Some("answer_off");
+    };
+    if !inner.children.is_open() {
+        return Some("answer_gate_closed");
+    }
+    let now = inner.now();
+    let begun = on_conn(&events, move |c| begin(c, &name, interaction, yes, now)).await;
+    let action = match begun {
+        Ok(Begun::Pressed(action)) => action,
+        Ok(Begun::GateClosed) => return Some("answer_gate_closed"),
+        Ok(Begun::NoCard) => return Some("answer_no_card"),
+        Ok(Begun::Closed { notice }) => {
+            draw(inner, notice).await;
+            return Some("answer_card_closed");
+        }
+        Ok(Begun::Repeated) => return None,
+        Err(e) => {
+            inner
+                .log
+                .line(&format!("could not write an answer press down: {e}"));
+            return Some("answer_failed");
+        }
+    };
+    // Beside the work: a slow edit delays no answer. The last one waits for it.
+    let sending = {
+        let (inner, notice) = (inner.clone(), action.notice);
+        tokio::spawn(async move { draw(&inner, notice).await })
+    };
+    let call = Call {
+        entry_id: action.entry_id,
+        yes,
+        version: action.version.clone(),
+        action: action.id,
+        person_key,
+    };
+    let (state, exit) = carry(inner, &events, makiba, call, stops).await;
+    let (id, now) = (action.id, inner.now());
+    let written = on_conn(&events, move |c| settle(c, id, state, exit, now)).await;
+    if let Err(e) = written {
+        let state = state.name();
+        inner.log.line(&format!(
+            "could not write that press {id} ended as {state}: {e}"
+        ));
+    }
+    let _ = sending.await;
+    draw(inner, action.notice).await;
+    None
+}
+
+/// Reads the screen again and, when the entry is as it was shown, calls makiba, once.
+async fn carry<D: Discord, M: Model>(
+    inner: &Arc<Inner<D, M>>,
+    events: &Arc<EventLog>,
+    makiba: Arc<dyn Makiba>,
+    call: Call,
+    stops: u64,
+) -> (State, Option<i32>) {
+    let id = call.action;
+    let log = |line: String| inner.log.line(&format!("answer press {id}: {line}"));
+    let reader = makiba.clone();
+    let read =
+        tokio::task::spawn_blocking(move || reader.screen().and_then(|t| screen::offers(&t)))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()));
+    let offers: BTreeMap<i64, Offer> = match read {
+        Ok(offers) => offers,
+        Err(e) => {
+            log(format!("makiba could not be read, not sent: {e}"));
+            return (State::NotSent, None);
+        }
+    };
+    match offers.get(&call.entry_id) {
+        None => return (State::RefusedGone, None),
+        Some(o) if o.version.as_deref() != Some(call.version.as_str()) => {
+            return (State::RefusedChanged, None);
+        }
+        Some(o) if !o.by_button => return (State::RefusedGone, None),
+        Some(_) => {}
+    }
+
+    // A stop holds this lock while it closes the gate, so it comes before the command starts, and
+    // ends the press, or after. The live gate and the count of stops also hold back a press whose
+    // stop could not write the gate, when a resume followed it.
+    let op = inner.gate_op.lock().await;
+    if !inner.children.is_open() || inner.outbox.cancels() != stops {
+        return (State::NotSent, None);
+    }
+    let events = events.clone();
+    let started = tokio::task::spawn_blocking(move || match events.with_conn(|c| calling(c, id)) {
+        Ok(true) => Ok(Some(makiba.start(&call))),
+        Ok(false) => Ok(None),
+        Err(e) => Err(e),
+    })
+    .await;
+    drop(op);
+    let running = match started {
+        Ok(Ok(Some(Ok(running)))) => running,
+        Ok(Ok(Some(Err(e)))) => {
+            log(format!("makiba did not start: {e}"));
+            return (State::NotSent, None);
+        }
+        Ok(Ok(None)) => return (State::NotSent, None),
+        Ok(Err(e)) => {
+            log(format!("could not be written as being sent, not sent: {e}"));
+            return (State::NotSent, None);
+        }
+        Err(e) => {
+            log(format!("not known whether makiba was called: {e}"));
+            return (State::Unknown, None);
+        }
+    };
+    match tokio::task::spawn_blocking(move || running.finish()).await {
+        Ok(outcome) => {
+            let state = state_of(&outcome);
+            if state != State::Taken {
+                let Outcome { exit, said } = &outcome;
+                log(format!("{} (exit {exit:?}): {said}", state.name()));
+            }
+            (state, outcome.exit)
+        }
+        Err(e) => {
+            log(format!("makiba's result was lost: {e}"));
+            (State::Unknown, None)
+        }
+    }
+}
+
+// ---- the message
+
+/// Edits the DM of `notice` to show the state of its cards, when it does not. One at a time, and
+/// each reads the rows itself, so an older state never replaces a newer one.
+pub(super) async fn draw<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice: i64) {
+    let Some(events) = inner.events.clone() else {
+        return;
+    };
+    let _one = inner.drawing.lock().await;
+    let message = match on_conn(&events, move |c| message(c, notice)).await {
+        Ok(Some(m)) if m.is_behind() => m,
+        Ok(_) => return,
+        Err(e) => {
+            inner
+                .log
+                .line(&format!("could not read the cards of notice {notice}: {e}"));
+            return;
+        }
+    };
+    let zone = inner.zone();
+    let layout = message.layout.as_deref().and_then(Layout::read).map(|l| {
+        let mut l = if message.gone {
+            l.gone(later::local(inner.now(), &zone))
+        } else {
+            l
+        };
+        if inner.answering().is_none() {
+            l.take_buttons_off();
+        }
+        for card in &message.cards {
+            if let Some((state, yes, at)) = card.press {
+                let at = at.map(|t| later::local(t, &zone)).unwrap_or_default();
+                l.show(&card.name, Press { state, yes, at });
+            }
+        }
+        l
+    });
+    // Put-off buttons stay while the DM has an entry that waits for the person.
+    let plain = match &layout {
+        Some(l) if l.waits() => later::with_buttons(message.body.clone(), notice),
+        _ => Outgoing::composed(message.body.clone()),
+    };
+    let (channel, id) = (message.channel, message.id);
+    let mut edited = None;
+    if let Some(layout) = &layout {
+        let msg = layout.laid(plain.clone());
+        let shown = layout::readable(&msg.components);
+        match inner.discord.edit_laid(channel, id, msg).await {
+            Ok(()) => edited = Some(shown),
+            Err(LaidError::Failed(e)) => {
+                inner.log.line(&format!("could not edit a card: {e}"));
+                return;
+            }
+            Err(LaidError::Refused(e)) => {
+                inner
+                    .log
+                    .line(&format!("the layout of an edit was refused: {e}"));
+                let reference = format!("notice@{notice}");
+                let ev = events.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    ev.record(store::kind::LAYOUT_REFUSED, &reference, "")
+                })
+                .await;
+            }
+        }
+    }
+    let shown = match edited {
+        Some(shown) => shown,
+        // Whatever is wrong with its layout, no card goes on saying what is no longer so.
+        None => {
+            let msg = layout::least(layout.as_ref(), message.gone, message.cards.len(), plain);
+            let shown = layout::readable(&msg.components);
+            if let Err(e) = inner.discord.edit_laid(channel, id, msg).await {
+                inner.log.line(&format!("could not edit a card: {e}"));
+                return;
+            }
+            shown
+        }
+    };
+    let written = on_conn(&events, move |c| drawn(c, notice, &message, &shown)).await;
+    if let Err(e) = written {
+        inner
+            .log
+            .line(&format!("could not write what notice {notice} shows: {e}"));
+    }
+}
+
+/// Whether notice `notice` has answer cards.
+pub(super) fn has_cards(conn: &Connection, notice: i64) -> Result<bool, Error> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM answer_card WHERE notice_id = ?1)",
+        [notice],
+        |r| r.get(0),
+    )?)
+}
+
+impl<D: Discord, M: Model> Bot<D, M> {
+    /// Turns the answer buttons on, with the makiba they answer at (default off). To be set after
+    /// the person key: without a protected one no entry gets buttons.
+    pub fn set_answer_buttons(&self, makiba: Option<Arc<dyn Makiba>>) {
+        if makiba.is_some() && self.protected_person_key().is_none() {
+            self.inner.log.line(
+                "the answer buttons are on, but makiba's person key was not protected at this \
+                 start, so no DM gets them",
+            );
+        }
+        *self.inner.answers.lock().unwrap() = makiba;
+    }
+
+    /// What of `text`, a screen that was read, the DM may offer buttons on; nothing while they
+    /// are off.
+    pub(super) fn offers(&self, text: &str) -> BTreeMap<i64, Offer> {
+        if self.inner.events.is_none() || self.inner.answering().is_none() {
+            return BTreeMap::new();
+        }
+        screen::offers(text).unwrap_or_default()
+    }
+
+    /// Whether buttons may be shown.
+    pub(super) fn offers_answers(&self) -> bool {
+        self.inner.answering().is_some()
+    }
+
+    /// Makes the edits again that Discord did not take, or that a killed run left.
+    pub(super) async fn redraw_cards(&self) {
+        let Some(events) = self.inner.events.clone() else {
+            return;
+        };
+        match on_conn(&events, behind).await {
+            Ok(notices) => {
+                for notice in notices {
+                    draw(&self.inner, notice).await;
+                }
+            }
+            Err(e) => {
+                let line = format!("could not read the cards to draw again: {e}");
+                self.inner.log.line(&line);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_button_id_reads_back_and_others_do_not() {
+        for yes in [true, false] {
+            let id = button_id(yes, "5f0c");
+            assert_eq!(parse(&id), Some((yes, "5f0c")));
+        }
+        for other in [
+            "kureha:stop",
+            "kureha:answer:maybe:5f0c",
+            "kureha:answer:yes",
+        ] {
+            assert_eq!(parse(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn every_state_reads_back_and_an_unknown_name_never_reopens_a_card() {
+        for state in State::ALL {
+            assert_eq!(State::of(state.name()), state);
+        }
+        assert_eq!(State::of("later"), State::Unknown);
+        assert!(DRAWN.contains(&format!("'{}'", store::DRAWN_OPEN)));
+    }
+}

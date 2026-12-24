@@ -12,6 +12,7 @@ pub mod about_you;
 pub mod about_you_ask;
 #[path = "../gate/amounts.rs"]
 pub mod amounts;
+pub mod answer;
 pub mod approval;
 pub mod awaited;
 pub mod bound;
@@ -170,7 +171,16 @@ pub trait Discord: Send + Sync + 'static {
         &self,
         interaction: &InteractionRef,
     ) -> impl Future<Output = Result<(), String>> + Send;
-    /// Sends the answer to an interaction acknowledged with [`Discord::defer`].
+    /// Acknowledges a button press with nothing new to see: its message is edited later. The
+    /// default is [`Discord::defer`].
+    fn acknowledge(
+        &self,
+        interaction: &InteractionRef,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        self.defer(interaction)
+    }
+    /// Sends the answer to an interaction acknowledged with [`Discord::defer`] or
+    /// [`Discord::acknowledge`].
     fn followup(
         &self,
         interaction: &InteractionRef,
@@ -265,6 +275,10 @@ struct Inner<D, M> {
     page_port: Mutex<config::PagePort>,
     /// makiba's person key, when the start protected it from the model children (kureha#272).
     person_key: Mutex<Option<std::path::PathBuf>>,
+    /// The makiba the answer buttons answer at; `None` while they are off (kureha#9).
+    answers: Mutex<Option<Arc<dyn answer::Makiba>>>,
+    /// Held across the edit of a DM with answer buttons, so that its edits go out one by one.
+    drawing: tokio::sync::Mutex<()>,
     /// Where the localhost page listens and the tokens it hands out, once it runs (kureha#133).
     page: Mutex<Option<page::Link>>,
     /// Where the about-you page listens, once it runs, so a page word can issue a link to it
@@ -465,6 +479,13 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     children.set_open(false);
                 }
             }
+            // Before any press: what is still on its way was left by an earlier run.
+            let left = events.with_conn(|c| answer::on_start(c, jiff::Timestamp::now()));
+            if let Err(e) = left {
+                log.line(&format!(
+                    "could not end the answer presses of an earlier run: {e}"
+                ));
+            }
         }
         // Every send of the bot, its outbox's too, goes through the one bound on length.
         let discord = Arc::new(bound::Bounded(discord));
@@ -506,6 +527,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 handover_model: Mutex::new(None),
                 page_port: Mutex::new(config::PagePort::Unset),
                 person_key: Mutex::new(None),
+                answers: Mutex::new(None),
+                drawing: tokio::sync::Mutex::new(()),
                 page: Mutex::new(None),
                 about_you: Mutex::new(None),
                 checks: Mutex::new(checks::Checks::program()),
@@ -583,6 +606,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             .or_else(|| approval::press(&inner, &ev))
             .or_else(|| gate::press(&inner, &ev))
             .or_else(|| dismiss::press(&inner, &ev))
+            .or_else(|| answer::press(&inner, &ev))
         {
             return task;
         }

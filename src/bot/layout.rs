@@ -9,10 +9,12 @@
 //! [`Outside`], which escapes them; every other word is an entry of the text table. [`Md`] takes
 //! nothing else, so words from outside make no heading, link, button or label of kureha's.
 
+use super::answer::{self, Press, State as Pressing};
 use super::event::{Button, Outgoing};
 use super::text;
 use crate::order::Item;
-use crate::store::Observed;
+use crate::screen::Offer;
+use crate::store::{AnswerCard, Observed};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +40,9 @@ const BACKGROUND_LEAST: usize = 300;
 
 const WAITING: u32 = 0x58_65F2;
 const OVER: u32 = 0x80_848E;
+const SENDING: u32 = 0xF1_C40F;
+const TAKEN: u32 = 0x57_F287;
+const UNKNOWN: u32 = 0xE6_7E22;
 
 /// The most a text takes, escaped, in UTF-16 units (never fewer than its characters, whichever
 /// of the two Discord counts).
@@ -295,10 +300,16 @@ fn frame(colour: u32, parts: Vec<Value>) -> Value {
     json!({"type": 17, "accent_color": colour, "components": parts})
 }
 
-/// A button's look, by what it does: stop is drawn as the one that ends things, the put-off
-/// buttons plainly. Its label says it in words too. The one place that decides it.
+/// A button's look, by what it does: stop is drawn as the one that ends things, yes in green, no
+/// in red, the put-off buttons plainly. Its label says it in words too. The one place that
+/// decides it.
 pub(super) fn button_style(custom_id: &str) -> u8 {
-    if custom_id == super::STOP_ID { 4 } else { 2 }
+    match answer::parse(custom_id) {
+        Some((true, _)) => 3,
+        Some((false, _)) => 4,
+        None if custom_id == super::STOP_ID => 4,
+        None => 2,
+    }
 }
 
 fn button_rows(buttons: &[Button]) -> Vec<Value> {
@@ -445,6 +456,12 @@ struct Card {
     alone: Option<usize>,
     /// The model's words, which nothing checked.
     why: Part,
+    /// The random name its yes and no buttons carry (kureha#9); `None`: it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    button: Option<String>,
+    /// The latest press on them. Never stored here: `person_action` holds it.
+    #[serde(skip)]
+    press: Option<Press>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -471,6 +488,9 @@ pub struct Layout {
     /// Whether the entries are ranked by what they unblock, not only by age.
     ordered: bool,
     cards: Vec<Card>,
+    /// The answer buttons are off: no card shows them now.
+    #[serde(skip)]
+    no_buttons: bool,
 }
 
 /// A laid-out message as it goes to Discord, and what a Discord without layouts shows instead.
@@ -603,7 +623,20 @@ impl Card {
             affects: item.affects,
             alone: item.alone,
             why: Part::of(why.map(clean_heading).as_deref(), LAID.why),
+            button: None,
+            press: None,
         }
+    }
+
+    /// Whether its frame shows all that a yes or a no is given to.
+    fn shows_all(&self) -> bool {
+        let line = |part: &Part| part.is_empty() || fitted(part, "> ", LAID.reason).whole;
+        self.framed && self.whole && line(&self.if_yes) && line(&self.if_no)
+    }
+
+    /// The latest press, when it closed the card.
+    fn closed(&self) -> Option<&Press> {
+        self.press.as_ref().filter(|p| !p.state.reopens())
     }
 
     fn is_answer(&self) -> bool {
@@ -808,8 +841,88 @@ impl Card {
         out
     }
 
-    /// The entry's frame while it waits.
-    fn waiting(&self, ranked: bool, room: Room) -> Value {
+    /// The words on a press, its heading first.
+    fn pressed(&self, press: &Press) -> Vec<Md> {
+        let answer = || {
+            let name = if press.yes { "laid_yes" } else { "laid_no" };
+            vec![("answer", Hole::Md(Md::word(name)))]
+        };
+        let at = || vec![("at", Hole::Md(Md(press.at.clone())))];
+        let refused = |name| {
+            vec![
+                Md::word("answer_refused_title").after("### "),
+                Md::word(name),
+            ]
+        };
+        match press.state {
+            Pressing::Pressed | Pressing::Calling => vec![
+                Md::fixed("answer_sending_title", answer()).after("### "),
+                Md::word("answer_sending"),
+            ],
+            Pressing::Taken => {
+                let mut out = vec![
+                    Md::fixed("answer_taken_title", answer()).after("### "),
+                    Md::fixed("answer_taken", at()),
+                ];
+                let next = if press.yes { &self.if_yes } else { &self.if_no };
+                if !next.is_empty() {
+                    out.push(Md::word("answer_next"));
+                    out.push(quoted(next, LAID.reason));
+                }
+                out
+            }
+            Pressing::RefusedChanged => refused("answer_refused_changed"),
+            Pressing::RefusedGone => refused("answer_refused_gone"),
+            Pressing::RefusedDenied => refused("answer_refused_denied"),
+            Pressing::RefusedTooOld => refused("answer_refused_too_old"),
+            Pressing::NotSent => vec![Md::fixed("answer_not_sent", answer())],
+            Pressing::Unknown => vec![
+                Md::fixed("answer_unknown_title", answer()).after("### "),
+                Md::fixed("answer_unknown", at()),
+            ],
+        }
+    }
+
+    /// The entry's frame once a press closed it: its question and what became of the press.
+    fn answered(&self, press: &Press) -> Value {
+        let (state, colour) = match press.state {
+            Pressing::Pressed | Pressing::Calling => ("answer_state_sending", SENDING),
+            Pressing::Taken => ("answer_state_taken", TAKEN),
+            Pressing::Unknown => ("answer_state_unknown", UNKNOWN),
+            _ => ("answer_state_refused", OVER),
+        };
+        let mut top = vec![self.state_line(state, false, &LAID)];
+        top.extend(self.question(&LAID));
+        let parts = vec![
+            text_display(Md::lines(top)),
+            separator(),
+            text_display(Md::lines(self.pressed(press))),
+        ];
+        frame(colour, parts)
+    }
+
+    /// The yes and no buttons, and that an earlier press on them was not sent.
+    fn answer_buttons(&self, name: &str) -> Vec<Value> {
+        let mut parts = Vec::new();
+        if let Some(press) = &self.press {
+            parts.push(text_display(Md::lines(self.pressed(press))));
+        }
+        let button = |yes, label| Button {
+            custom_id: answer::button_id(yes, name),
+            label: Md::word(label).0,
+        };
+        parts.extend(button_rows(&[
+            button(true, "laid_yes"),
+            button(false, "laid_no"),
+        ]));
+        parts
+    }
+
+    /// The entry's frame while it waits; `answers`: this DM has answer buttons.
+    fn waiting(&self, ranked: bool, room: Room, buttons: bool, answers: bool) -> Value {
+        if let Some(press) = self.closed() {
+            return self.answered(press);
+        }
         let mut top = vec![self.state_line("laid_waiting", ranked, &LAID)];
         top.extend(self.question(&LAID));
         top.extend(self.recommendation(&LAID));
@@ -822,6 +935,13 @@ impl Card {
             separator(),
             text_display(Md::lines(leads)),
         ];
+        match self.button.as_deref().filter(|_| buttons) {
+            Some(name) => parts.extend(self.answer_buttons(name)),
+            None if answers => {
+                parts.push(text_display(Md::word("answer_no_buttons")));
+            }
+            None => {}
+        }
         parts.extend(folds(items));
         if !under.is_empty() {
             parts.push(text_display(Md::lines(under)));
@@ -841,6 +961,10 @@ impl Card {
 
     /// The entry's frame once makiba no longer has it.
     fn gone(&self, at: &str, room: Room) -> Value {
+        // What became of the person's own press says more, and stays.
+        if let Some(press) = self.closed() {
+            return self.answered(press);
+        }
         let mut parts = vec![text_display(self.gone_top(at, &LAID))];
         let (items, said) = self.folded(room);
         parts.extend(folds(items));
@@ -966,7 +1090,74 @@ impl Layout {
                 .iter()
                 .any(|i| i.affects.is_some() || i.alone.is_some()),
             cards,
+            no_buttons: false,
         }
+    }
+
+    /// Gives the answer buttons to each entry that `offers` allows them and whose frame shows the
+    /// question and what yes and no lead to whole. Returns them, to be stored with the notice.
+    pub(super) fn offer(&mut self, offers: &BTreeMap<i64, Offer>) -> Vec<AnswerCard> {
+        let mut given = Vec::new();
+        for card in &mut self.cards {
+            let offer = offers.get(&card.id).filter(|o| o.by_button);
+            let Some(version) = offer.and_then(|o| o.version.clone()) else {
+                continue;
+            };
+            if !card.is_answer() || !card.shows_all() {
+                continue;
+            }
+            let name = super::approval::random_hex();
+            card.button = Some(name.clone());
+            given.push(AnswerCard {
+                name,
+                entry_id: card.id,
+                version,
+            });
+        }
+        given
+    }
+
+    /// Draws no answer button: they are off now.
+    pub(super) fn take_buttons_off(&mut self) {
+        self.no_buttons = true;
+    }
+
+    /// Shows the latest press on the card whose buttons carry `name`.
+    pub(super) fn show(&mut self, name: &str, press: Press) {
+        let card = self
+            .cards
+            .iter_mut()
+            .find(|c| c.button.as_deref() == Some(name));
+        if let Some(card) = card {
+            card.press = Some(press);
+        }
+    }
+
+    /// Whether an entry it announced still waits for the person, as far as the DM knows.
+    pub(super) fn waits(&self) -> bool {
+        let closed = self.cards.iter().filter(|c| c.closed().is_some()).count();
+        self.state == State::Waiting && closed < self.new
+    }
+
+    /// The words on how to answer, for a DM with `framed` in frames: they name the buttons only
+    /// where there are some, and say of which entries. `None` when no entry waits.
+    fn how_to_answer(&self, framed: &[&Card]) -> Option<Md> {
+        let closed = framed.iter().filter(|c| c.closed().is_some()).count();
+        let with = self.buttons_in(framed);
+        let name = match (with, self.total - closed - with) {
+            (0, 0) => return None,
+            (0, _) if closed == 0 => "pending_footer",
+            (0, _) => "answer_footer_others",
+            (_, 0) => "answer_footer",
+            _ => "answer_footer_mixed",
+        };
+        Some(Md::word(name).after("-# "))
+    }
+
+    /// How many of `framed` show answer buttons.
+    fn buttons_in(&self, framed: &[&Card]) -> usize {
+        let shown = |c: &&&Card| c.button.is_some() && c.closed().is_none();
+        framed.iter().filter(shown).count() * usize::from(!self.no_buttons)
     }
 
     /// As it is stored.
@@ -1137,8 +1328,16 @@ impl Layout {
             parts.extend(self.gone_rest(framed.len()).map(text_display));
             return parts;
         }
-        let mut parts = vec![text_display(self.head(!framed.is_empty()))];
-        parts.extend(framed.iter().map(|c| c.waiting(self.total > 1, room)));
+        let how = self.how_to_answer(framed);
+        // Once nothing in it waits, "new" and "now" would no longer be so.
+        let head = how.as_ref().map(|_| self.head(!framed.is_empty()));
+        let mut parts: Vec<Value> = head.map(text_display).into_iter().collect();
+        let answers = self.buttons_in(framed) > 0;
+        parts.extend(
+            framed
+                .iter()
+                .map(|c| c.waiting(self.total > 1, room, !self.no_buttons, answers)),
+        );
         let others = self.others(framed);
         let count = self.total - framed.len();
         if count > 0 {
@@ -1169,7 +1368,7 @@ impl Layout {
             parts.push(text_display(self.later()));
             parts.extend(button_rows(buttons));
         }
-        parts.push(text_display(Md::word("pending_footer").after("-# ")));
+        parts.extend(how.map(text_display));
         parts
     }
 
@@ -1251,6 +1450,32 @@ pub(super) fn smallest_gone(plain: Outgoing) -> Laid {
     Laid {
         components: json!([text_display(Md::word("laid_gone_all"))]),
         plain,
+    }
+}
+
+/// What a DM with answer buttons is edited to when its own layout cannot be used: what became of
+/// each press, and no buttons. `new`: how many entries it announced with buttons.
+pub(super) fn least(layout: Option<&Layout>, gone: bool, new: usize, plain: Outgoing) -> Laid {
+    let cards = layout.map_or(&[][..], |l| &l.cards);
+    let mut parts: Vec<Md> = cards
+        .iter()
+        .filter_map(|c| Some((c, c.closed()?)))
+        .flat_map(|(c, press)| {
+            let mut lines = vec![c.state_line("answer_state_pressed", false, &PLAIN)];
+            lines.extend(c.pressed(press));
+            lines
+        })
+        .collect();
+    if parts.is_empty() && gone {
+        return smallest_gone(plain);
+    }
+    if parts.is_empty() {
+        let holes = vec![("n", Hole::N(layout.map_or(new, |l| l.new)))];
+        parts.push(Md::fixed("laid_unreadable", holes));
+    }
+    Laid {
+        components: json!([text_display(Md::lines(parts))]),
+        plain: Outgoing::composed(plain.text),
     }
 }
 
@@ -1417,6 +1642,44 @@ mod tests {
                 prop_assert!(units(&layout.stand_in(buttons()).text) <= PLAIN_LIMIT);
                 let stored = layout.stored().unwrap();
                 prop_assert_eq!(Layout::read(&stored), Some(layout));
+            }
+        }
+
+        /// With the answer buttons, in each state of a press; a card that was closed keeps its
+        /// frame, or nothing would say what became of the press.
+        #[test]
+        fn a_dm_with_answer_buttons_keeps_discords_limits(
+            text in "(?s).{0,120}", times in 1usize..4, count in 1i64..6, state in 0usize..9,
+            pressed in 0usize..3, switched_off in any::<bool>(),
+        ) {
+            let text = text.repeat(times);
+            let items: Vec<Item> = (1..=count).map(|id| item(id, "answer", &text)).collect();
+            let offer = |i: &Item| {
+                (i.pending.id, Offer { version: Some("v".into()), by_button: true })
+            };
+            let mut layout = Layout::pending(&items, &seen(&items), &BTreeMap::new());
+            let cards = layout.offer(&items.iter().map(offer).collect());
+            let read = Layout::read(&layout.stored().unwrap());
+            prop_assert_eq!(read.as_ref(), Some(&layout));
+            let state = Pressing::ALL[state];
+            for card in cards.iter().take(pressed) {
+                let at = "12月24日 14:05".into();
+                layout.show(&card.name, Press { state, yes: true, at });
+            }
+            if switched_off {
+                layout.take_buttons_off();
+            }
+            let closed = layout.cards.iter().filter(|c| c.closed().is_some()).count();
+            for drawn in [layout.gone("12月24日 15:10".into()), layout] {
+                let components = drawn.laid(plain()).components;
+                check(&components)?;
+                let said = readable(&components);
+                // One line of these in each frame of a closed card.
+                let heads = ["回答済み：", "に送っています", "は記録していません", "されたかどうか"];
+                let told = said.lines().filter(|l| heads.iter().any(|h| l.contains(h))).count();
+                prop_assert_eq!(told, closed, "{}", said);
+                let least = least(Some(&drawn), true, 1, plain());
+                check(&least.components)?;
             }
         }
 

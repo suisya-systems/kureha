@@ -1,16 +1,17 @@
 //! The first job (kureha#13): when makiba has a new pending entry, DM the person the ordered
 //! pending list, once per new observation.
 //!
-//! The message goes to the person's DM only and says that answers stay `makiba answer` in the
-//! person's own shell. kureha only reads makiba's screen; nothing is answered or approved from
-//! here. Its only buttons put the entries it announces off (kureha#44, `later.rs`), and only a
-//! bot with an event log, which can keep that promise, shows them.
+//! The message goes to the person's DM only and says how each entry is answered: with
+//! `makiba answer` in the person's own shell or, where the person turned them on and the entry
+//! allows it, with its yes and no buttons (kureha#9, `answer.rs`). Nothing is answered from here.
+//! Its other buttons put the entries it announces off (kureha#44, `later.rs`), and only a bot
+//! with an event log, which can keep that promise, shows them.
 
 use super::health::HealthDm;
 use super::layout::{self, Dm, LaidError, Laying, Layout};
 use super::outbox::{Notice, NoticeKind};
 use super::text::{Text, pending_line, with_why};
-use super::{Bot, Discord, Model, ModelError, Outgoing, later, why};
+use super::{Bot, Discord, Model, ModelError, Outgoing, answer, later, why};
 use super::{awaited, needs_reply};
 use crate::{Error, order, screen, store};
 use jiff::Timestamp;
@@ -267,7 +268,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             .await
             .map_err(|e| Error::Command(e.to_string()))
             .and_then(|r| r)
-            .and_then(|text| screen::read(&text));
+            .and_then(|text| Ok((screen::read(&text)?, self.offers(&text))));
         // What `kureha week` counts as the time the source was unreadable: a durable event on
         // each change, beside (not instead of) the in-memory health marks below, which decide
         // when the person is told.
@@ -275,8 +276,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
             let readable = read.is_ok();
             let _ = tokio::task::spawn_blocking(move || events.source_read(readable)).await;
         }
-        let view = match read {
-            Ok(view) => view,
+        let (view, offers) = match read {
+            Ok(read) => read,
             Err(e) => {
                 self.source_failed(source.name(), &e).await;
                 return Err(e);
@@ -315,10 +316,15 @@ impl<D: Discord, M: Model> Bot<D, M> {
             |new| format!("{new} new observation(s), to channel {channel}"),
             |new| {
                 let ranked = order::ranked(&order::items(&view));
-                let layout = Layout::pending(&ranked, new, &why);
+                let mut layout = Layout::pending(&ranked, new, &why);
+                let cards = layout.offer(&offers);
                 let stored = layout.stored();
                 laying = Laying::Laid(Box::new(layout));
-                (message_with(&view, new.len(), &why).text, stored)
+                store::NoticeBody {
+                    text: message_with(&view, new.len(), &why).text,
+                    layout: stored,
+                    cards,
+                }
             },
         )?;
         if let Some(q) = queued {
@@ -342,6 +348,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         }
         // A read that recorded `gone` may have left a sent DM with nothing for its buttons.
         self.take_off_gone_buttons().await;
+        self.redraw_cards().await;
         Ok(new)
     }
 
@@ -414,6 +421,17 @@ impl<D: Discord, M: Model> Bot<D, M> {
             }
         };
         for d in due {
+            // One with answer buttons is drawn where the state of its cards is known.
+            if d.laid == Some(true) {
+                let (ev, id) = (events.clone(), d.notice_id);
+                let cards =
+                    tokio::task::spawn_blocking(move || ev.with_conn(|c| answer::has_cards(c, id)))
+                        .await;
+                if matches!(cards, Ok(Ok(true))) {
+                    answer::draw(&self.inner, d.notice_id).await;
+                    continue;
+                }
+            }
             let shown = match self.edit_gone(&d).await {
                 Ok(shown) => shown,
                 Err(e) => {
@@ -474,10 +492,15 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 match store::notice_layout(conn, q.id)? {
                     None => plain.into(),
                     Some(stored) => match Layout::read(&stored) {
-                        Some(layout) => Dm {
-                            plain,
-                            laying: Laying::Laid(Box::new(layout)),
-                        },
+                        Some(mut layout) => {
+                            if !self.offers_answers() {
+                                layout.take_buttons_off();
+                            }
+                            Dm {
+                                plain,
+                                laying: Laying::Laid(Box::new(layout)),
+                            }
+                        }
                         None => layout::unreadable(entries, plain.buttons),
                     },
                 }
