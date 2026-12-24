@@ -175,7 +175,8 @@ fn crate_holds_no_network_send_path() {
             "tokio",
             "serenity",
             "schemars",
-            "encoding_rs"
+            "encoding_rs",
+            "ring"
         ],
         "a dependency was added: check it holds no way to send"
     );

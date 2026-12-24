@@ -754,6 +754,7 @@ dependencies = [
  "jiff",
  "libc",
  "proptest",
+ "ring",
  "rusqlite",
  "schemars",
  "serde",
