@@ -1,0 +1,60 @@
+{
+ "_captured": "makiba 0.8.1, makiba screen model, 2026-12-24; a throwaway entry of the trial of kureha#9; cut to answers and merges",
+ "interface": 3,
+ "model": {
+  "merges": [],
+  "answers": {
+   "entries": [
+    {
+     "age_s": 1339,
+     "asked_at": "2026-12-24T06:56:26.923Z",
+     "background": "kureha#9 trial A: throwaway entry, nothing follows from its answer\nTrial entry of kureha#9.",
+     "explain": {
+      "asked": null,
+      "explained": null,
+      "waiting": false
+     },
+     "heading": "質問 · 保留中の項目への回答を、表示された内容に紐づくDiscordのボタンで行えるようにする",
+     "id": 1877,
+     "if_no": "何も起きません。",
+     "if_yes": "何も起きません。",
+     "issue": null,
+     "lines": {
+      "explain": "makiba answer 1877 explain",
+      "no": "makiba answer 1877 no",
+      "yes": "makiba answer 1877 yes"
+     },
+     "original": "The person answers a makiba pending entry with a Discord button, bound to the version that was shown",
+     "plain": {
+      "background": null,
+      "if_no": "何も起きません。",
+      "if_yes": "何も起きません。",
+      "question": "kureha#9 の試し（2回目の文）です。回答しないでください。",
+      "recommend": "推奨はありません。",
+      "why": "試しのためです。"
+     },
+     "project": "kureha",
+     "question": "kureha#9 の試し（2回目の文）です。回答しないでください。",
+     "range_id": null,
+     "recommend": "推奨はありません。",
+     "recommended_answer": null,
+     "row": {
+      "age_words": "22 分",
+      "bar": null,
+      "detail": "kureha · answer-buttons-9 · 質問",
+      "state": "needs_you",
+      "state_words": "判断待ち",
+      "title": "保留中の項目への回答を、表示された内容に紐づくDiscordのボタンで行えるようにする"
+     },
+     "shell": null,
+     "stop_kind": null,
+     "stop_line": null,
+     "summary": "届いた連絡に対して、Discordのボタンで「はい」か「いいえ」を選べるようになります。押したときに表示されていた内容だけが承認として扱われ、その後に内容が変わっていた場合は送られず、ボタンも消えます。",
+     "task_id": "answer-buttons-9",
+     "version": "0e1d6688ce35254d",
+     "why": "試しのためです。"
+    }
+   ]
+  }
+ }
+}
