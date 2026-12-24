@@ -15,8 +15,8 @@
 mod sheet;
 
 pub(super) use sheet::{
-    About, Finding, Hole as SheetHole, Kept, NoDraft, Sentence, Sheet, State as SheetState,
-    draft_hides,
+    About, Finding, Hole as SheetHole, Kept, NoDraft, Place, Sentence, Sheet, State as SheetState,
+    code, draft_hides, hidden_in, may_stay,
 };
 
 #[path = "layout_morning.rs"]

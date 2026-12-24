@@ -100,6 +100,12 @@
 - A draft's DM has the approve button only when its plain text and its frame both show subject,
   recipients and body whole, with no hidden or direction character; one predicate
   (`approval::dm_text`) decides for both.
+- Which characters are hidden is decided by `hidden_in` (`src/bot/layout/sheet.rs`) alone, for the
+  DM and the approval page. The page draws each as a mark with its code. `approval::approve` holds
+  the rule for every way of asking (kureha#281): with one in the subject, the recipients or the
+  body, only a form that says it showed the marks (field `marked`) approves, and only when each is
+  on the list `may_stay` (joiners and variant selectors). Any other is approved nowhere. An edited
+  body with one is drawn again with its marks first, and approved when it is sent back unchanged.
 - What a check found stands in a text of its own, and is kept nowhere: the gate stores no layout,
   and only a sheet with `page` (the partner's) has its words kept in `notice_message.shown`.
   `notice.layout` holds a refusal to draft and a partner's notice (`sheet::Kept`), told apart from
