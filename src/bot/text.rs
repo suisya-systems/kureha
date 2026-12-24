@@ -619,6 +619,14 @@ const TABLE: &[Entry] = &[
         "approval_hidden_fixed",
         "件名か宛先に、見えない文字か、並びを変える文字（{codes}）があり、この画面では直せないため、承認できません。",
     ),
+    e(
+        "approval_taken_out",
+        "承認できない文字を{n}個取り除きました（{codes}）。この操作では、何も承認していません。承認する前に、本文を読んでください。",
+    ),
+    e(
+        "approval_none_to_take",
+        "取り除く文字はありませんでした。この操作では、何も承認していません。",
+    ),
     e("approval_label", "このまま承認"),
     e("approval_page_label", "画面で直して承認"),
     e(

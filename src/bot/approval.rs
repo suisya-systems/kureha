@@ -97,6 +97,8 @@ const NOT_WRITTEN: &str = fixed("approval_not_written");
 const UNMARKED: &str = fixed("approval_unmarked");
 const HIDDEN_LEFT: &str = fixed("approval_hidden_left");
 const LOOK_AGAIN: &str = fixed("approval_look_again");
+const TAKEN_OUT: &str = fixed("approval_taken_out");
+const NONE_TO_TAKE: &str = fixed("approval_none_to_take");
 const HIDDEN_FIXED: &str = fixed("approval_hidden_fixed");
 const LINK: &str = fixed("approval_link");
 const NO_PAGE: &str = fixed("approval_no_page");
@@ -110,9 +112,12 @@ const IS_APPROVED: &str = "承認済みです。直して承認し直すと、�
 const APPROVE_EDITED: &str = "この内容で承認";
 const MARKS: &str = "色の付いた「U+…」は、そこにある見えない文字か、並びを変える文字の番号です。";
 const MARKS_STAY: &str = "承認すると、この文字も入ったまま承認されます。";
-const MARKS_GO: &str = "本文にこの文字（{codes}）があるため、このままでは承認できません。取り除いてから「この内容で承認」を押してください。";
+const MARKS_GO: &str = "本文にこの文字（{codes}）があるため、このままでは承認できません。上の「承認できない文字を取り除く」を押すと、欄の本文からまとめて取り除けます（押しても、承認はされません）。";
+const MARKS_GONE: &str = "元の下書きにはこの文字（{codes}）があるため、元のままでは承認できません。上の欄の本文には、もうありません。";
+const TAKE_OUT_LABEL: &str = "承認できない文字を取り除く";
 const APPROVED_TEXT: &str = "承認済みの本文:";
 const EDITED_TEXT: &str = "直した本文（まだ承認していません）:";
+const DRAFT_TEXT: &str = "元の下書き:";
 const REFUSED: &str = "このページは開けません。DMのボタンから、新しいリンクを受け取ってください。";
 const BAD_REQUEST: &str = "この操作は受け付けられません。";
 const EMPTY: &str = fixed("approval_empty");
@@ -1056,6 +1061,54 @@ fn marks(s: &str, place: Place) -> String {
     out + &escape(&s[from..])
 }
 
+/// The characters of a body that are approved nowhere, each with the byte it starts at.
+fn barred_in(body: &str) -> Vec<(usize, char)> {
+    let mut found = layout::hidden_in(body, Place::Body);
+    found.retain(|(_, c)| !layout::may_stay(*c));
+    found
+}
+
+/// `text` without its characters that are approved nowhere, and those characters. Its line breaks
+/// are LF, so none of them hides or bares another: one pass finds all.
+fn take_out(text: &str) -> (String, Vec<char>) {
+    let mut left = String::new();
+    let mut from = 0;
+    let mut taken = Vec::new();
+    for (at, c) in barred_in(text) {
+        left.push_str(&text[from..at]);
+        from = at + c.len_utf8();
+        taken.push(c);
+    }
+    (left + &text[from..], taken)
+}
+
+/// `s` without U+0000, of which the HTML parser makes a U+FFFD in a `textarea`. The line breaks go
+/// first, so that a CR and an LF on its two sides stay two.
+fn without_nul(s: String) -> String {
+    if s.contains('\0') {
+        line_breaks(&s).replace('\0', "")
+    } else {
+        s
+    }
+}
+
+/// What the person wrote, where no form is drawn for it: in a field to copy it from exactly, and
+/// above that with its marks when it has any.
+fn to_copy(text: &str) -> String {
+    let text = without_nul(text.to_string());
+    let marked = if layout::hidden_in(&text, Place::Body).is_empty() {
+        String::new()
+    } else {
+        let marked = marks(&text, Place::Body);
+        format!("<p style=\"white-space:pre-wrap\">{marked}</p>")
+    };
+    format!(
+        "<p>{EDITED_TEXT}</p>{marked}\
+         <textarea readonly rows=\"12\" cols=\"80\">\n{}</textarea>",
+        escape(&text)
+    )
+}
+
 /// The page has forms, so its referrer policy, here and in [`to_bytes`], is `same-origin`: under
 /// `no-referrer` a browser posts them with `Origin: null`, which is refused. The address, with its
 /// token, still goes to no other site.
@@ -1129,9 +1182,27 @@ pub(super) fn form_value(body: &str, key: &str) -> Option<String> {
         .and_then(decode)
 }
 
+/// The form field of the button that takes the characters that are approved nowhere out of the body.
+const TAKE_OUT: &str = "take_out";
+
+/// Whether the form is a press of that button; `None` when it has the field in any other shape than
+/// the button's, which is neither that press nor an approval.
+fn asks_to_take_out(form: &str) -> Option<bool> {
+    let mut values = form.split('&').filter_map(|kv| {
+        let (key, value) = kv.split_once('=').unwrap_or((kv, ""));
+        (decode(key).as_deref() == Some(TAKE_OUT)).then_some(value)
+    });
+    match (values.next(), values.next()) {
+        (None, _) => Some(false),
+        (Some("1"), None) => Some(true),
+        _ => None,
+    }
+}
+
 /// Answers one request from a peer that is (`loopback`) or is not on the loopback: the peer,
 /// host and origin first; then `GET /?t=<token>` (the list, which writes nothing) or
-/// `POST /approve` with `id`, the form's nonce and, for an edit, `body`.
+/// `POST /approve` with `id`, the form's nonce and, for an edit, `body`; with `take_out` it
+/// approves nothing and writes nothing.
 pub fn respond(
     db: &Path,
     tokens: &Tokens,
@@ -1200,9 +1271,17 @@ fn post(db: &Path, tokens: &Tokens, request: &str, now: Timestamp) -> Response {
         return text(400, BAD_REQUEST);
     };
     let posted = form_value(body, "body");
+    let to_take_out = match (asks_to_take_out(body), &posted) {
+        (Some(false), _) => None,
+        (Some(true), Some(posted)) => Some(posted),
+        _ => return text(400, BAD_REQUEST),
+    };
     let Some(drawn) = tokens.spend(&nonce, id) else {
         return text(403, REFUSED);
     };
+    if let Some(posted) = to_take_out {
+        return taken_out(db, tokens, id, posted);
+    }
     let by = match form_value(body, MARKED) {
         Some(_) => By::MarkedScreen(&drawn),
         None => By::Screen,
@@ -1219,7 +1298,11 @@ fn post(db: &Path, tokens: &Tokens, request: &str, now: Timestamp) -> Response {
     let (status, lead) = match done {
         Ok(o) => {
             if let Outcome::Unmarked | Outcome::HiddenLeft(_) | Outcome::LookAgain(_) = o {
-                kept = posted.as_deref().map(|text| (id, line_breaks(text)));
+                kept = posted.as_deref().map(|text| Kept {
+                    draft: id,
+                    text: line_breaks(text),
+                    taken_out: false,
+                });
             }
             let status = match o {
                 Outcome::Approved => 200,
@@ -1238,17 +1321,47 @@ fn post(db: &Path, tokens: &Tokens, request: &str, now: Timestamp) -> Response {
     }
 }
 
+/// The text the person wrote for a draft, which the page goes on showing.
+struct Kept {
+    draft: i64,
+    text: String,
+    /// It is what [`taken_out`] left.
+    taken_out: bool,
+}
+
+/// Answers the press that takes the characters that are approved nowhere out of `posted`, the text
+/// in the field of draft `id`: the page again, with what is left in the field, to be read and then
+/// approved by the button that is there for it. Nothing is approved or written here (kureha#291).
+fn taken_out(db: &Path, tokens: &Tokens, id: i64, posted: &str) -> Response {
+    let (left, taken) = take_out(&line_breaks(posted));
+    let lead = if taken.is_empty() {
+        Sentence::word(NONE_TO_TAKE)
+    } else {
+        let n = i64::try_from(taken.len()).unwrap_or(i64::MAX);
+        let holes = vec![("n", SheetHole::N(n)), ("codes", SheetHole::Codes(taken))];
+        Sentence::of(TAKEN_OUT, holes)
+    };
+    let kept = Kept {
+        draft: id,
+        text: left.clone(),
+        taken_out: true,
+    };
+    let lead = format!("<p>{}</p>", escape(&lead.plain()));
+    match list_page(db, tokens, &lead, Some(kept)) {
+        Ok(body) => Response { status: 200, body },
+        Err(_) => Response {
+            status: 500,
+            body: html(&format!("<p>{NO_RECORD}</p>{}", to_copy(&left))),
+        },
+    }
+}
+
 /// The drafts of open matters (the newest of each), each with an edit form and an as-is form
 /// carrying their own one-time nonces; the as-is form only where the body has no character that is
-/// approved nowhere, and neither where the subject or the recipients have one. The edit form of
-/// the draft that `kept` names holds the text there. Read through a read-only handle: a draw
-/// writes nothing.
-fn list_page(
-    db: &Path,
-    tokens: &Tokens,
-    lead: &str,
-    kept: Option<(i64, String)>,
-) -> Result<String, Error> {
+/// approved nowhere, and neither where the subject or the recipients have one. The edit form has
+/// the button that takes such characters out while its field holds one. The edit form of the draft
+/// that `kept` names holds the text there. Read through a read-only handle: a draw writes nothing.
+fn list_page(db: &Path, tokens: &Tokens, lead: &str, kept: Option<Kept>) -> Result<String, Error> {
     let conn = Connection::open_with_flags(
         db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1265,11 +1378,21 @@ fn list_page(
         .collect::<Result<_, _>>()?;
     let mut out = format!("{lead}<p>{INTRO}</p>");
     let mut any = false;
+    let mut kept_shown = false;
     for id in ids {
         let Some(cur) = current(&conn, id)? else {
             continue;
         };
         any = true;
+        let kept = kept.as_ref().filter(|k| k.draft == id);
+        kept_shown |= kept.is_some();
+        // Two texts stand one above the other after a press that took characters out.
+        let draft_text = match kept {
+            Some(Kept {
+                taken_out: true, ..
+            }) => format!("<p>{DRAFT_TEXT}</p>"),
+            _ => String::new(),
+        };
         let subject = cur.subject.as_deref().unwrap_or(NO_SUBJECT);
         out.push_str(&format!(
             "<section><h2>{SUBJECT}{}</h2><p>{TO}{}</p>",
@@ -1292,14 +1415,11 @@ fn list_page(
         };
         if let Some(why) = refused {
             // No form is drawn: what the person wrote is shown, to be copied.
-            if let Some((_, text)) = kept.as_ref().filter(|(of, _)| *of == id) {
-                out.push_str(&format!(
-                    "<p>{EDITED_TEXT}</p><p style=\"white-space:pre-wrap\">{}</p>",
-                    marks(text, Place::Body)
-                ));
+            if let Some(kept) = kept {
+                out.push_str(&to_copy(&kept.text));
             }
             out.push_str(&format!(
-                "<p style=\"white-space:pre-wrap\">{drawn}</p><p>{}</p></section>",
+                "{draft_text}<p style=\"white-space:pre-wrap\">{drawn}</p><p>{}</p></section>",
                 escape(&why)
             ));
             continue;
@@ -1308,13 +1428,19 @@ fn list_page(
         if approved.is_some() {
             out.push_str(&format!("<p>{IS_APPROVED}</p>"));
         }
-        let (what, shown) = match (&kept, approved) {
-            (Some((of, text)), _) if *of == id => (EDITED_TEXT, text.clone()),
-            (_, Some(approved)) => (APPROVED_TEXT, approved),
-            _ => ("", cur.body.clone()),
+        let (what, shown) = match (kept, approved) {
+            // A kept text that is the approved one is called so.
+            (Some(k), Some(approved)) if k.text == line_breaks(&approved) => {
+                (APPROVED_TEXT, approved)
+            }
+            (Some(k), _) => (EDITED_TEXT, k.text.clone()),
+            (None, Some(approved)) => (APPROVED_TEXT, approved),
+            (None, None) => ("", cur.body.clone()),
         };
         // A `textarea` holds no mark, and the draft's body below is not this text.
-        if shown != cur.body && !layout::hidden_in(&shown, Place::Body).is_empty() {
+        let of_its_own = !what.is_empty() && shown != cur.body;
+        let shown = without_nul(shown);
+        if of_its_own && !layout::hidden_in(&shown, Place::Body).is_empty() {
             if !any_hidden {
                 out.push_str(&format!("<p>{MARKS}</p>"));
             }
@@ -1326,19 +1452,29 @@ fn list_page(
         // The HTML parser drops one line break right after `<textarea>`: the form writes one
         // there, so that a body's own first line break is kept.
         let edit = tokens.nonce_for(id, &cur, &shown, false);
+        let field_barred = !barred_in(&line_breaks(&shown)).is_empty();
+        let take_out = if field_barred {
+            format!(
+                "<p><button type=\"submit\" name=\"{TAKE_OUT}\" value=\"1\">{TAKE_OUT_LABEL}\
+                 </button></p>"
+            )
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
             "<form method=\"post\" action=\"/approve\" data-kind=\"edit\" data-draft=\"{id}\">\
              <input type=\"hidden\" name=\"id\" value=\"{id}\">\
              <input type=\"hidden\" name=\"n\" value=\"{edit}\">\
              <input type=\"hidden\" name=\"{MARKED}\" value=\"1\">\
              <textarea name=\"body\" rows=\"12\" cols=\"80\">\n{}</textarea>\
-             <p><button type=\"submit\">{APPROVE_EDITED}</button></p></form>",
+             {take_out}<p><button type=\"submit\">{APPROVE_EDITED}</button></p></form>",
             escape(&shown),
         ));
         if !barred.body.is_empty() {
+            let why = if field_barred { MARKS_GO } else { MARKS_GONE };
             out.push_str(&format!(
-                "<p style=\"white-space:pre-wrap\">{drawn}</p><p>{}</p></section>",
-                escape(&naming(MARKS_GO, &barred.body).plain())
+                "{draft_text}<p style=\"white-space:pre-wrap\">{drawn}</p><p>{}</p></section>",
+                escape(&naming(why, &barred.body).plain())
             ));
             continue;
         }
@@ -1346,7 +1482,7 @@ fn list_page(
         let stay = if any_hidden { MARKS_STAY } else { "" };
         out.push_str(&format!(
             "<form method=\"post\" action=\"/approve\" data-kind=\"as-is\" data-draft=\"{id}\">\
-             <p style=\"white-space:pre-wrap\">{drawn}</p>\
+             {draft_text}<p style=\"white-space:pre-wrap\">{drawn}</p>\
              <input type=\"hidden\" name=\"id\" value=\"{id}\">\
              <input type=\"hidden\" name=\"n\" value=\"{as_is}\">\
              <input type=\"hidden\" name=\"{MARKED}\" value=\"1\">\
@@ -1355,6 +1491,9 @@ fn list_page(
     }
     if !any {
         out.push_str(&format!("<p>{NONE}</p>"));
+    }
+    if let Some(kept) = kept.filter(|_| !kept_shown) {
+        out.push_str(&format!("<p>{GONE}</p>{}", to_copy(&kept.text)));
     }
     Ok(html(&out))
 }
