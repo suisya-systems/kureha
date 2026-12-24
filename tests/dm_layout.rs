@@ -772,7 +772,10 @@ async fn an_answer_and_a_merge_with_one_id_have_no_frame() {
     assert!(whole.contains("この通知の新しい判断待ち 2件を"), "{whole}");
     rig.press(&buttons(&sent)[0].0).await;
     let said = rig.double.followups();
-    assert!(said.len() == 1 && said[0].starts_with("2件を"), "{said:?}");
+    assert!(
+        said.len() == 1 && said[0].starts_with("⏰ 判断待ち2件を"),
+        "{said:?}"
+    );
     let waiting = "SELECT count(*) FROM promise WHERE state = 'waiting'";
     assert_eq!(rig.count(waiting), 2);
 }
