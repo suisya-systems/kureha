@@ -451,8 +451,9 @@ impl Outbox {
 
     /// Queues a message that is built when the sender takes it, with the DM channel open. With
     /// `waits`, the DM could not be opened just now: the sender tries again with the outbox's
-    /// doubling waits (the first one already counted), and a `key` of an item already waiting
-    /// keeps that item's place and waits, with this `build`. A stop cancels it like any waiting
+    /// doubling waits (the first one already counted). A `key` of an item already waiting keeps
+    /// that item's place with this `build`, so that one goes: with its waits, or at once when
+    /// the DM has opened since. A stop cancels it like any waiting
     /// send. Returns false, dropping it, when the gate is closed or a stop came since the caller
     /// read `since` from [`Outbox::cancels`], also when a resume followed it.
     pub(super) fn enqueue_unopened(
@@ -470,13 +471,17 @@ impl Outbox {
             return false;
         }
         let late = Late { key, person, build };
-        if waits
-            && key.is_some()
+        if key.is_some()
             && let Some(waiting) = queue
                 .iter_mut()
                 .find(|i| i.late.as_ref().is_some_and(|l| l.key == key))
         {
             waiting.late = Some(late);
+            if !waits {
+                waiting.due = None;
+                drop(queue);
+                self.ready.notify_one();
+            }
             return true;
         }
         queue.push_back(Item {
@@ -1116,6 +1121,22 @@ mod tests {
             outbox.cancel_all_notices(),
             (1, vec![(5, "pending-dm@x".to_string())])
         );
+    }
+
+    /// A link of a key that waits gives way to the next of that key, also one queued once the
+    /// DM opened: one goes, and at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_link_is_replaced_once_the_dm_opens() {
+        let outbox = Outbox::new(Arc::new(Children::new()));
+        let link = |text: &'static str| -> Build {
+            Arc::new(move || Some(Outgoing::composed(text.to_string())))
+        };
+        assert!(outbox.enqueue_unopened(0, true, Some("k"), 1, None, link("old")));
+        assert!(outbox.pop().is_none());
+        assert!(outbox.enqueue_unopened(0, false, Some("k"), 1, None, link("new")));
+        assert_eq!(outbox.len(), 1);
+        let (item, _) = outbox.pop().expect("due now");
+        assert_eq!((item.late.unwrap().build)().unwrap().text, "new");
     }
 
     /// Opens the DM channel once `release` is notified.
