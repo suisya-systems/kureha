@@ -147,6 +147,7 @@ tests/answer_returned.rs
 tests/dm_layout.rs
 tests/dm_layout_morning.rs
 tests/dm_layout_morning_delivery.rs
+tests/explain.rs
 tests/screen_interface3.rs
 tests/screen_shape.rs
 #
