@@ -108,67 +108,137 @@ enum Place {
     Body,
 }
 
-/// Whether `c` is an emoji, or a sign that a selector makes one.
-fn is_emoji(c: &char) -> bool {
+/// Whether `c` is a sign that is drawn as text until U+FE0F makes it an emoji (Unicode's `Emoji`
+/// without `Emoji_Presentation`). Behind any other sign that selector changes nothing.
+fn takes_emoji_selector(c: char) -> bool {
     matches!(c, '\u{a9}' | '\u{ae}' | '\u{203c}' | '\u{2049}' | '\u{2122}' | '\u{2139}'
-        | '\u{2194}'..='\u{2199}' | '\u{21a9}' | '\u{21aa}' | '\u{231a}' | '\u{231b}'
-        | '\u{2328}' | '\u{23cf}' | '\u{23e9}'..='\u{23f3}' | '\u{23f8}'..='\u{23fa}'
-        | '\u{24c2}' | '\u{25aa}' | '\u{25ab}' | '\u{25b6}' | '\u{25c0}'
-        | '\u{25fb}'..='\u{25fe}' | '\u{2600}'..='\u{2604}' | '\u{260e}' | '\u{2611}'
-        | '\u{2614}' | '\u{2615}' | '\u{2618}' | '\u{261d}' | '\u{2620}' | '\u{2622}'
-        | '\u{2623}' | '\u{2626}' | '\u{262a}' | '\u{262e}' | '\u{262f}'
-        | '\u{2638}'..='\u{263a}' | '\u{2640}' | '\u{2642}' | '\u{2648}'..='\u{2653}'
+        | '\u{2194}'..='\u{2199}' | '\u{21a9}' | '\u{21aa}' | '\u{2328}' | '\u{23cf}'
+        | '\u{23ed}'..='\u{23ef}' | '\u{23f1}' | '\u{23f2}' | '\u{23f8}'..='\u{23fa}'
+        | '\u{24c2}' | '\u{25aa}' | '\u{25ab}' | '\u{25b6}' | '\u{25c0}' | '\u{25fb}'
+        | '\u{25fc}' | '\u{2600}'..='\u{2604}' | '\u{260e}' | '\u{2611}' | '\u{2618}'
+        | '\u{261d}' | '\u{2620}' | '\u{2622}' | '\u{2623}' | '\u{2626}' | '\u{262a}'
+        | '\u{262e}' | '\u{262f}' | '\u{2638}'..='\u{263a}' | '\u{2640}' | '\u{2642}'
         | '\u{265f}' | '\u{2660}' | '\u{2663}' | '\u{2665}' | '\u{2666}' | '\u{2668}'
-        | '\u{267b}' | '\u{267e}' | '\u{267f}' | '\u{2692}'..='\u{2697}' | '\u{2699}'
-        | '\u{269b}' | '\u{269c}' | '\u{26a0}' | '\u{26a1}' | '\u{26a7}' | '\u{26aa}'
-        | '\u{26ab}' | '\u{26b0}' | '\u{26b1}' | '\u{26bd}' | '\u{26be}' | '\u{26c4}'
-        | '\u{26c5}' | '\u{26c8}' | '\u{26ce}' | '\u{26cf}' | '\u{26d1}' | '\u{26d3}'
-        | '\u{26d4}' | '\u{26e9}' | '\u{26ea}' | '\u{26f0}'..='\u{26f5}'
-        | '\u{26f7}'..='\u{26fa}' | '\u{26fd}' | '\u{2702}' | '\u{2705}'
-        | '\u{2708}'..='\u{270d}' | '\u{270f}' | '\u{2712}' | '\u{2714}' | '\u{2716}'
-        | '\u{271d}' | '\u{2721}' | '\u{2728}' | '\u{2733}' | '\u{2734}' | '\u{2744}'
-        | '\u{2747}' | '\u{274c}' | '\u{274e}' | '\u{2753}'..='\u{2755}' | '\u{2757}'
-        | '\u{2763}' | '\u{2764}' | '\u{2795}'..='\u{2797}' | '\u{27a1}' | '\u{27b0}'
-        | '\u{27bf}' | '\u{2934}' | '\u{2935}' | '\u{2b05}'..='\u{2b07}' | '\u{2b1b}'
-        | '\u{2b1c}' | '\u{2b50}' | '\u{2b55}' | '\u{3030}' | '\u{303d}' | '\u{3297}'
-        | '\u{3299}' | '\u{1f004}' | '\u{1f0cf}' | '\u{1f170}' | '\u{1f171}' | '\u{1f17e}'
-        | '\u{1f17f}' | '\u{1f18e}' | '\u{1f191}'..='\u{1f19a}' | '\u{1f1e6}'..='\u{1f1ff}'
-        | '\u{1f201}' | '\u{1f202}' | '\u{1f21a}' | '\u{1f22f}' | '\u{1f232}'..='\u{1f23a}'
-        | '\u{1f250}' | '\u{1f251}' | '\u{1f300}'..='\u{1f64f}' | '\u{1f680}'..='\u{1f6ff}'
-        | '\u{1f7e0}'..='\u{1f7eb}' | '\u{1f7f0}' | '\u{1f90c}'..='\u{1f9ff}'
-        | '\u{1fa70}'..='\u{1faff}')
+        | '\u{267b}' | '\u{267e}' | '\u{2692}' | '\u{2694}'..='\u{2697}' | '\u{2699}'
+        | '\u{269b}' | '\u{269c}' | '\u{26a0}' | '\u{26a7}' | '\u{26b0}' | '\u{26b1}'
+        | '\u{26c8}' | '\u{26cf}' | '\u{26d1}' | '\u{26d3}' | '\u{26e9}' | '\u{26f0}'
+        | '\u{26f1}' | '\u{26f4}' | '\u{26f7}'..='\u{26f9}' | '\u{2702}' | '\u{2708}'
+        | '\u{2709}' | '\u{270c}' | '\u{270d}' | '\u{270f}' | '\u{2712}' | '\u{2714}'
+        | '\u{2716}' | '\u{271d}' | '\u{2721}' | '\u{2733}' | '\u{2734}' | '\u{2744}'
+        | '\u{2747}' | '\u{2763}' | '\u{2764}' | '\u{27a1}' | '\u{2934}' | '\u{2935}'
+        | '\u{2b05}'..='\u{2b07}' | '\u{3030}' | '\u{303d}' | '\u{3297}' | '\u{3299}'
+        | '\u{1f170}' | '\u{1f171}' | '\u{1f17e}' | '\u{1f17f}' | '\u{1f202}' | '\u{1f237}'
+        | '\u{1f321}' | '\u{1f324}'..='\u{1f32c}' | '\u{1f336}' | '\u{1f37d}' | '\u{1f396}'
+        | '\u{1f397}' | '\u{1f399}'..='\u{1f39b}' | '\u{1f39e}' | '\u{1f39f}'
+        | '\u{1f3cb}'..='\u{1f3ce}' | '\u{1f3d4}'..='\u{1f3df}' | '\u{1f3f3}' | '\u{1f3f5}'
+        | '\u{1f3f7}' | '\u{1f43f}' | '\u{1f441}' | '\u{1f4fd}' | '\u{1f549}' | '\u{1f54a}'
+        | '\u{1f56f}' | '\u{1f570}' | '\u{1f573}'..='\u{1f579}' | '\u{1f587}'
+        | '\u{1f58a}'..='\u{1f58d}' | '\u{1f590}' | '\u{1f5a5}' | '\u{1f5a8}' | '\u{1f5b1}'
+        | '\u{1f5b2}' | '\u{1f5bc}' | '\u{1f5c2}'..='\u{1f5c4}' | '\u{1f5d1}'..='\u{1f5d3}'
+        | '\u{1f5dc}'..='\u{1f5de}' | '\u{1f5e1}' | '\u{1f5e3}' | '\u{1f5e8}' | '\u{1f5ef}'
+        | '\u{1f5f3}' | '\u{1f5fa}' | '\u{1f6cb}' | '\u{1f6cd}'..='\u{1f6cf}'
+        | '\u{1f6e0}'..='\u{1f6e5}' | '\u{1f6e9}' | '\u{1f6f0}' | '\u{1f6f3}')
+}
+
+/// Whether U+200D makes one emoji of `left` and `right`, as in Unicode's joined emoji. Between
+/// any other two it shows nothing.
+fn joins_emoji(left: char, right: char) -> bool {
+    let grown = |c| matches!(c, '👨' | '👩' | '🧑');
+    let person = |c| grown(c) || matches!(c, '👦' | '👧' | '🧒');
+    match right {
+        '♀' | '♂' => matches!(left, '\u{26f9}' | '\u{1f3c3}' | '\u{1f3c4}'
+            | '\u{1f3ca}'..='\u{1f3cc}' | '\u{1f46e}'..='\u{1f471}' | '\u{1f473}' | '\u{1f477}'
+            | '\u{1f481}' | '\u{1f482}' | '\u{1f486}' | '\u{1f487}' | '\u{1f575}'
+            | '\u{1f645}'..='\u{1f647}' | '\u{1f64b}' | '\u{1f64d}' | '\u{1f64e}' | '\u{1f6a3}'
+            | '\u{1f6b4}'..='\u{1f6b6}' | '\u{1f926}' | '\u{1f935}' | '\u{1f937}'..='\u{1f939}'
+            | '\u{1f93c}'..='\u{1f93e}' | '\u{1f9b8}' | '\u{1f9b9}' | '\u{1f9cd}'..='\u{1f9cf}'
+            | '\u{1f9d4}' | '\u{1f9d6}'..='\u{1f9df}'),
+        '⚕' | '⚖' | '✈' | '🌾' | '🍳' | '🍼' | '🎄' | '🎓' | '🎤' | '🎨' | '🏫' | '🏭' | '💻'
+        | '💼' | '🔧' | '🔬' | '🚀' | '🚒' | '🤝' | '🦯' | '🦼' | '🦽' | '🦰' | '🦱' | '🦲'
+        | '🦳' | '❤' => grown(left),
+        '👨' | '👩' | '🧑' => person(left) || matches!(left, '❤' | '💋' | '🤝'),
+        '👦' | '👧' | '🧒' => person(left),
+        '💋' => left == '❤',
+        '🔥' => matches!(left, '❤' | '🐦'),
+        '🩹' => left == '❤',
+        '🌈' | '⚧' => left == '🏳',
+        '☠' => left == '🏴',
+        '🦺' => left == '🐕',
+        '⬛' => matches!(left, '🐈' | '🐦'),
+        '❄' => left == '🐻',
+        '🗨' => left == '👁',
+        '🌫' => left == '😶',
+        '💨' => left == '😮',
+        '💫' => left == '😵',
+        _ => false,
+    }
+}
+
+/// Whether `joiner` (U+200C or U+200D) changes how the letters around it are drawn: either behind
+/// a virama, and U+200C between two Arabic letters that would join (RFC 5892, appendix A).
+fn shapes_letters(left: char, joiner: char, right: char) -> bool {
+    let virama = matches!(
+        left,
+        '\u{94d}'
+            | '\u{9cd}'
+            | '\u{a4d}'
+            | '\u{acd}'
+            | '\u{b4d}'
+            | '\u{bcd}'
+            | '\u{c4d}'
+            | '\u{ccd}'
+            | '\u{d4d}'
+            | '\u{dca}'
+    );
+    let joins_on = |c: char| {
+        matches!(c, '\u{626}' | '\u{628}' | '\u{62a}'..='\u{62e}' | '\u{633}'..='\u{63f}'
+            | '\u{641}'..='\u{647}' | '\u{649}' | '\u{64a}' | '\u{66e}' | '\u{66f}'
+            | '\u{678}'..='\u{687}' | '\u{69a}'..='\u{6bf}' | '\u{6c1}' | '\u{6c2}'
+            | '\u{6cc}' | '\u{6ce}' | '\u{6d0}' | '\u{6d1}')
+    };
+    let joined = |c: char| {
+        joins_on(c)
+            || matches!(c, '\u{622}'..='\u{625}' | '\u{627}' | '\u{629}' | '\u{62f}'..='\u{632}'
+                | '\u{648}' | '\u{671}'..='\u{673}' | '\u{675}'..='\u{677}'
+                | '\u{688}'..='\u{699}' | '\u{6c0}' | '\u{6c3}'..='\u{6cb}' | '\u{6cd}'
+                | '\u{6cf}' | '\u{6d2}' | '\u{6d3}' | '\u{6d5}')
+    };
+    (virama && right.is_alphabetic()) || (joiner == '\u{200c}' && joins_on(left) && joined(right))
 }
 
 /// Whether `s` has a character that shows nothing, or that turns the order of others, so that
-/// what is read is not what is recorded. Line breaks and tabs are none in a body; a joiner is
-/// none between two emoji, and in a body also between two letters of a script that joins; a
-/// selector is none right behind a sign it can shape: an emoji, a keycap's digit, or an
-/// ideograph, whose variants Japanese names use. Whether a font knows that very variant is not
-/// known here.
+/// what is read is not what is recorded. Line breaks and tabs are none in a body. A joiner or a
+/// selector is none only where it changes what is drawn: [`joins_emoji`], [`shapes_letters`] (in
+/// a body), [`takes_emoji_selector`], a keycap, and the variant of an ideograph, which Japanese
+/// names use. What is not known to be seen counts as hidden; whether the person's font draws such
+/// a variant or joined emoji in its own way is not known here.
 fn hides(s: &str, place: Place) -> bool {
     let chars: Vec<char> = s.chars().collect();
-    let emoji = is_emoji;
     let ideograph = |c: &char| {
         matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'
             | '\u{20000}'..='\u{3ffff}')
     };
-    let joining = |c: &char| matches!(c, '\u{600}'..='\u{dff}' | '\u{fb50}'..='\u{fdff}');
-    // The character a selector or a joiner at `i` stands behind, selectors left out.
-    let before = |i: usize| chars[..i].iter().rev().find(|c| **c != '\u{fe0f}');
+    // The emoji a joiner at `i` stands behind, without its selector or skin tone.
+    let emoji_before = |i: usize| {
+        let mut before = chars[..i].iter().rev();
+        before.find(|c| !matches!(c, '\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}'))
+    };
     chars.iter().enumerate().any(|(i, c)| match c {
         '\n' | '\t' => place == Place::Line,
         '\r' => place == Place::Line || chars.get(i + 1) != Some(&'\n'),
         '\u{200d}' | '\u{200c}' => {
-            let between = |f: &dyn Fn(&char) -> bool| {
-                before(i).is_some_and(f) && chars.get(i + 1).is_some_and(f)
+            let (Some(emoji), Some(right)) = (emoji_before(i), chars.get(i + 1)) else {
+                return true;
             };
-            let emoji = *c == '\u{200d}' && between(&emoji);
-            !emoji && (place == Place::Line || !between(&joining))
+            let joined = *c == '\u{200d}' && joins_emoji(*emoji, *right);
+            let shaped = place == Place::Body && shapes_letters(chars[i - 1], *c, *right);
+            !joined && !shaped
         }
-        '\u{fe0e}' | '\u{fe0f}' => {
+        '\u{fe0f}' => {
             let keycap = chars.get(i + 1) == Some(&'\u{20e3}');
-            let shaped = |c: &char| emoji(c) || (keycap && matches!(c, '0'..='9' | '#' | '*'));
-            i == 0 || !shaped(&chars[i - 1])
+            let shaped =
+                |c: char| takes_emoji_selector(c) || (keycap && matches!(c, '0'..='9' | '#' | '*'));
+            i == 0 || !shaped(chars[i - 1])
         }
         '\u{e0100}'..='\u{e01ef}' => i == 0 || !ideograph(&chars[i - 1]),
         '\u{ad}'
@@ -186,7 +256,7 @@ fn hides(s: &str, place: Place) -> bool {
         | '\u{2060}'..='\u{206f}'
         | '\u{2800}'
         | '\u{3164}'
-        | '\u{fe00}'..='\u{fe0d}'
+        | '\u{fe00}'..='\u{fe0e}'
         | '\u{feff}'
         | '\u{ffa0}'
         | '\u{fff0}'..='\u{fffb}'
@@ -788,6 +858,9 @@ mod tests {
             "👩\u{200d}👩\u{200d}👧 と ❤\u{fe0f}\u{200d}🔥",
             "1\u{fe0f}\u{20e3} 葛\u{e0100}",
             "می\u{200c}خواهم",
+            "क्\u{200d}ष",
+            "👩🏽\u{200d}⚕\u{fe0f} 🏳\u{fe0f}\u{200d}🌈 🤷🏻\u{200d}♂\u{fe0f} 👨\u{200d}💻",
+            "👩\u{200d}❤\u{fe0f}\u{200d}💋\u{200d}👨 👁\u{fe0f}\u{200d}🗨\u{fe0f}",
         ] {
             assert!(!hides(shown, Place::Body), "{shown:?}");
         }
@@ -812,6 +885,16 @@ mod tests {
             "a\u{e01f0}",
             "a\u{e0080}",
             "a\u{1bca0}",
+            // No emoji, one that a selector does not change, and two that do not join.
+            "\u{1f322}\u{fe0f}",
+            "😀\u{fe0f}",
+            "❤\u{fe0e}",
+            "😀\u{200d}😀",
+            // Joiners where nothing joins: digits, a letter that never joins on, no virama.
+            "١\u{200c}٢",
+            "د\u{200c}ه",
+            "م\u{200d}ن",
+            "क\u{200c}ष",
         ] {
             assert!(hides(hidden, Place::Body), "{hidden:?}");
             assert!(hides(hidden, Place::Line), "{hidden:?}");
