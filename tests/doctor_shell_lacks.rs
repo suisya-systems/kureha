@@ -82,11 +82,38 @@ fn about_the_shell(out: &str, what: &str) {
     );
 }
 
+/// Whether this host can apply the model child's network bound; where `CI` is set, it must.
+#[cfg(target_os = "linux")]
+fn bound_applies(test: &str) -> bool {
+    common::namespace_gate(test)
+}
+
+/// Whether this host can apply the model child's network bound; where `CI` is set, it must. On
+/// macOS the bound takes a loopback listener, and `sandbox-exec` running `perl`: both are tried
+/// here, not through the program's code.
+#[cfg(not(target_os = "linux"))]
+fn bound_applies(test: &str) -> bool {
+    let listens = std::net::TcpListener::bind("127.0.0.1:0").is_ok();
+    // A test fixture: the script does nothing and ends by itself.
+    #[allow(clippy::disallowed_methods)]
+    let sandboxes = Command::new("/usr/bin/sandbox-exec")
+        .args(["-p", "(version 1)(allow default)", "--"])
+        .args(["/usr/bin/perl", "-e", "1"])
+        .status()
+        .is_ok_and(|s| s.success());
+    let applies = listens && sandboxes;
+    assert!(
+        applies || !common::ci_set(std::env::var_os("CI").as_deref()),
+        "{test} cannot be left out in CI: listens {listens}, sandboxes {sandboxes}"
+    );
+    applies
+}
+
 #[test]
 fn a_filled_settings_file_exits_zero_in_a_bare_shell() {
     // The model's network bound is applied too. Where this host cannot apply it (never in CI),
     // the model line alone fails, and with it the command.
-    let bound = common::namespace_gate("a_filled_settings_file_exits_zero_in_a_bare_shell");
+    let bound = bound_applies("a_filled_settings_file_exits_zero_in_a_bare_shell");
     let d = home("filled");
     let (out, ok) = doctor(&d, &settings(&d), &[]);
     assert_eq!(ok, bound, "{out}");

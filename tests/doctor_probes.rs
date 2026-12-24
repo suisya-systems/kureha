@@ -96,7 +96,11 @@ fn a_multiline_failure_stays_on_one_line() {
     );
     let _ = std::fs::remove_dir_all(&dir);
     let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines.len(), 8, "{out}");
+    // macOS always has a `service` line, and it fails here: the home has no settings file.
+    let service = usize::from(cfg!(target_os = "macos"));
+    assert_eq!(lines.len(), 8 + service, "{out}");
+    let service_fails = lines.iter().filter(|l| l.starts_with("FAIL service:"));
+    assert_eq!(service_fails.count(), service, "{out}");
     assert!(
         lines
             .iter()
