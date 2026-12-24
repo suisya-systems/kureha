@@ -520,6 +520,8 @@ fn fresh_url<D, M>(inner: &Inner<D, M>) -> Option<String> {
 
 /// Answers a page word: sends a fresh link in the DM, whatever the gate (no model is asked).
 pub(super) async fn send_link<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64) {
+    // This link's token ends an earlier one, so the start's link, if it still waits, is dropped.
+    inner.outbox.supersede("screen");
     let text = match fresh_url(&inner) {
         Some(url) => link_text(&inner, url),
         None => Text::PageUnavailable,

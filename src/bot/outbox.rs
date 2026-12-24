@@ -91,8 +91,11 @@ pub(super) type Build = Arc<dyn Fn() -> Option<Outgoing> + Send + Sync>;
 /// An item that waits for the person's DM channel (see [`Outbox::enqueue_unopened`]).
 #[derive(Clone)]
 struct Late {
-    /// A later item of the same key takes this one's place, so that one link goes per start.
+    /// The page a link is for: once a newer link of it is queued or handed out, this item is
+    /// obsolete, so that one link goes per start and none ends a newer one's token.
     key: Option<&'static str>,
+    /// Which link of its key this is (see [`Outbox::supersede`]).
+    turn: u64,
     person: u64,
     build: Build,
 }
@@ -219,6 +222,8 @@ pub struct Outbox {
     /// The rows of the notices being sent now: taken from the queue, Discord's answer not yet
     /// written. A stop leaves them as they are (see [`Outbox::in_flight`]).
     flying: Mutex<std::collections::HashSet<i64>>,
+    /// The turn of the newest link of each key. Taken after the queue's lock, never before.
+    turns: Mutex<HashMap<&'static str, u64>>,
 }
 
 /// Takes a notice's row out of [`Outbox::in_flight`] when its send is over.
@@ -244,7 +249,28 @@ impl Outbox {
             gate,
             generation: AtomicU64::new(0),
             flying: Mutex::new(std::collections::HashSet::new()),
+            turns: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// A newer link of `key` is being queued or handed out: every earlier one that still waits
+    /// for the DM channel is obsolete, also one whose opening is under way. To be called before
+    /// the newer link's token is issued.
+    pub(super) fn supersede(&self, key: &'static str) {
+        let _queue = self.queue.lock().unwrap();
+        self.next_turn(key);
+    }
+
+    fn next_turn(&self, key: &'static str) -> u64 {
+        let mut turns = self.turns.lock().unwrap();
+        let turn = turns.entry(key).or_default();
+        *turn += 1;
+        *turn
+    }
+
+    fn superseded(&self, late: &Late) -> bool {
+        late.key
+            .is_some_and(|key| self.turns.lock().unwrap().get(key) != Some(&late.turn))
     }
 
     /// The rows of the notices being sent now. Their send's result is not known: a stop leaves
@@ -271,7 +297,9 @@ impl Outbox {
         item.due =
             Some(Instant::now() + DEFAULT_RETRY_DELAY * (1u32 << (item.attempts - 1).min(6)));
         let mut queue = self.queue.lock().unwrap();
-        if self.generation.load(Ordering::SeqCst) != generation {
+        if self.generation.load(Ordering::SeqCst) != generation
+            || item.late.as_ref().is_some_and(|l| self.superseded(l))
+        {
             return;
         }
         // The same health DM queued meanwhile has the fresher text: it replaces this one.
@@ -308,7 +336,7 @@ impl Outbox {
     /// unbuilt, for the stop's cancel.
     fn requeue_built(&self, mut item: Item, late: Late, channel: u64, generation: u64) {
         let mut queue = self.queue.lock().unwrap();
-        if self.generation.load(Ordering::SeqCst) != generation {
+        if self.generation.load(Ordering::SeqCst) != generation || self.superseded(&late) {
             return;
         }
         if self.gate.is_open() {
@@ -470,7 +498,13 @@ impl Outbox {
         if !self.gate.is_open() || self.generation.load(Ordering::SeqCst) != since {
             return false;
         }
-        let late = Late { key, person, build };
+        let turn = key.map_or(0, |key| self.next_turn(key));
+        let late = Late {
+            key,
+            turn,
+            person,
+            build,
+        };
         if key.is_some()
             && let Some(waiting) = queue
                 .iter_mut()
@@ -1144,6 +1178,8 @@ mod tests {
     struct SlowOpen {
         opening: Notify,
         release: Notify,
+        /// Whether the first opening fails.
+        refuse: std::sync::atomic::AtomicBool,
     }
 
     impl Discord for SlowOpen {
@@ -1153,6 +1189,9 @@ mod tests {
         async fn open_dm(&self, user: u64) -> Result<u64, String> {
             self.opening.notify_one();
             self.release.notified().await;
+            if self.refuse.swap(false, Ordering::SeqCst) {
+                return Err("refused".to_string());
+            }
             Ok(user)
         }
         async fn respond(&self, _: &crate::bot::InteractionRef, _: Outgoing) -> Result<(), String> {
@@ -1173,6 +1212,42 @@ mod tests {
     struct Quiet;
     impl Log for Quiet {
         fn line(&self, _: &str) {}
+    }
+
+    /// A link whose DM is being opened when a newer one of its key is queued is never built,
+    /// whether that opening then succeeds or fails.
+    #[tokio::test(start_paused = true)]
+    async fn a_link_being_opened_gives_way_to_a_newer_one() {
+        for refuse in [false, true] {
+            let outbox = Arc::new(Outbox::new(Arc::new(Children::new())));
+            let discord = Arc::new(SlowOpen::default());
+            discord.refuse.store(refuse, Ordering::SeqCst);
+            spawn_sender(
+                outbox.clone(),
+                discord.clone(),
+                Arc::new(Quiet),
+                None,
+                Arc::new(Mutex::new(Health::new())),
+                DmChannel::default(),
+            );
+            let built = Arc::new(Mutex::new(Vec::new()));
+            let link = |text: &'static str| -> Build {
+                let built = built.clone();
+                Arc::new(move || {
+                    built.lock().unwrap().push(text);
+                    None
+                })
+            };
+            outbox.enqueue_unopened(0, false, Some("k"), 1, None, link("old"));
+            discord.opening.notified().await;
+            outbox.enqueue_unopened(0, false, Some("k"), 1, None, link("new"));
+            discord.release.notify_one();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            discord.release.notify_one();
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            assert_eq!(*built.lock().unwrap(), ["new"], "refuse={refuse}");
+            assert_eq!(outbox.len(), 0, "refuse={refuse}");
+        }
     }
 
     /// A link that a stop cancelled while its DM was being opened is never built: building it
