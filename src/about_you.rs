@@ -667,8 +667,10 @@ pub(super) async fn send_link<D: Discord, M: Model>(inner: &super::Inner<D, M>, 
         if !proposals_waiting(&link.db) {
             return;
         }
-        // Under this lock, which each issue for a page word takes: the newest link comes last.
-        let turn = inner.replies.turn();
+        // This link's token ends an earlier one: a queued link that is not out yet is dropped, and
+        // under this lock, which each issue for a page word takes, the newest link comes last.
+        inner.outbox.supersede("about-you");
+        let turn = inner.outbox.replies.turn();
         let url = format!("http://{}/?t={}", link.addr, link.tokens.issue());
         let dm = link_dm(&link.db, super::page::forwarded(inner), &url);
         (turn, dm)

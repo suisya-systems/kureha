@@ -466,22 +466,33 @@ pub(in crate::bot) fn link(waits: Waits, forwarded: bool, url: &str, plain: Stri
         .dm(Outgoing::composed(plain))
 }
 
+/// Whether an address with a scheme (`https:`) begins `target`, the only kind Discord opens. `<`
+/// can stand before one and `\` in one; what does not show is passed over.
+fn has_scheme(target: &str) -> bool {
+    let word: String = target
+        .trim_start()
+        .chars()
+        .take_while(|c| !c.is_whitespace() && *c != ')')
+        .filter(|c| c.is_ascii_graphic() && !"<\\".contains(*c))
+        .collect();
+    word.split_once(':').is_some_and(|(scheme, rest)| {
+        let of_scheme = |c: char| c.is_ascii_alphanumeric() || "+.-".contains(c);
+        !rest.is_empty()
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme.chars().all(of_scheme)
+    })
+}
+
 /// `answer` with every link that hides its address made one that shows it: `[text](address)`
 /// becomes `[text] (address)`, which Discord does not read as a link's text. The space goes
-/// wherever an address could follow, in code too, so that nothing hangs on reading the
-/// answer's formatting exactly as Discord does. Everything else stays as it is.
+/// wherever an address follows, in code too, so that nothing hangs on reading the answer's
+/// formatting exactly as Discord does. Everything else stays as it is.
 pub(in crate::bot) fn links_written_out(answer: &str) -> String {
     let (mut out, mut rest) = (String::with_capacity(answer.len()), answer);
     while let Some(i) = rest.find("](") {
         let (head, tail) = rest.split_at(i + 1);
         out.push_str(head);
-        let hides = tail[1..]
-            .trim_start()
-            .chars()
-            .take_while(|c| !c.is_whitespace() && *c != ')')
-            // An address has a scheme; `<` and `\` can stand before or in one.
-            .any(|c| ":/\\<%&".contains(c));
-        if hides {
+        if has_scheme(&tail[1..]) {
             out.push(' ');
         }
         rest = tail;
@@ -630,6 +641,13 @@ mod tests {
                 "**b** `f[i](x, y)` https://z",
             ),
             ("](", "]("),
+            ("[a](\\<HTTPS\\:\\/\\/x)", "[a] (\\<HTTPS\\:\\/\\/x)"),
+            ("[a](\u{200b}https://x)", "[a] (\u{200b}https://x)"),
+            // Not addresses.
+            ("`[a-z](\\d+)`", "`[a-z](\\d+)`"),
+            ("`[a-z](?:x|y)`", "`[a-z](?:x|y)`"),
+            ("`f[i](a / b, x: 1)`", "`f[i](a / b, x: 1)`"),
+            ("`f[i](&x, <T>, 5%)`", "`f[i](&x, <T>, 5%)`"),
         ] {
             assert_eq!(links_written_out(answer), shown);
             assert_eq!(links_written_out(shown), shown);

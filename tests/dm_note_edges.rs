@@ -258,6 +258,28 @@ async fn the_replies_to_stop_and_resume_keep_their_order_when_the_first_is_slow(
     }
 }
 
+/// Met a closed gate, and says so only once the gate has opened again.
+struct TooLate;
+impl Model for TooLate {
+    async fn ask(&self, _: &Arc<Children>, _: String) -> Result<String, ModelError> {
+        Err(ModelError::GateClosed)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_gate_is_not_called_closed_once_it_is_open_again() {
+    let discord = Arc::new(StandIn::default());
+    let config = Config {
+        person: PERSON,
+        defer_after: Duration::from_secs(3),
+        stop_limit: Duration::from_secs(5),
+    };
+    let bot = Bot::new(config, discord.clone(), TooLate, Arc::new(Quiet));
+    bot.handle(say("a")).await.unwrap();
+    tokio::time::sleep(SOON).await;
+    assert_eq!(discord.asked(), []);
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_edit_that_hangs_holds_up_no_answer() {
     let r = rig(&db("answer"));

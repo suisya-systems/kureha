@@ -536,7 +536,7 @@ pub(super) async fn send_link<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, cha
     // This link's token ends an earlier one, so the start's link, if it still waits, is dropped.
     inner.outbox.supersede("screen");
     // Issued with the reply's place taken: the newest link, the one that opens, comes last.
-    let issued = inner.replies.turn_for(|| Some(fresh_url(&inner)));
+    let issued = inner.outbox.replies.turn_for(|| Some(fresh_url(&inner)));
     let Some((turn, url)) = issued else {
         return;
     };

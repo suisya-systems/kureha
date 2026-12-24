@@ -248,8 +248,6 @@ struct Inner<D, M> {
     /// cancels and takes its notes), never across a Discord call, so that one never writes the
     /// gate between the other's writes.
     gate_op: tokio::sync::Mutex<()>,
-    /// The order of the replies sent past the outbox.
-    replies: replies::Replies,
     /// What this run's stops dropped and could not count in the gate row (always, for a bot
     /// without an event log); the next resume adds it to the row's counts.
     dropped: Mutex<store::Dropped>,
@@ -507,7 +505,6 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 events,
                 cap: Arc::new(Mutex::new(daily)),
                 gate_op: tokio::sync::Mutex::new(()),
-                replies: replies::Replies::default(),
                 dropped: Mutex::new(store::Dropped::default()),
                 health,
                 clock: Mutex::new(Arc::new(SystemClock)),
@@ -664,9 +661,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
 async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, text: String) {
     // A message at a closed gate is refused before any record: it is not part of a conversation
     // kureha takes part in.
-    let closed = || (!inner.children.is_open()).then(|| said::fixed(Text::Closed));
-    if let Some((turn, dm)) = inner.replies.turn_for(closed) {
-        send_direct(&inner, turn, channel, dm).await;
+    if tell_closed(&inner, channel).await {
         return;
     }
     // What the person said is recorded and the prompt built from the turns before it, by the
@@ -719,8 +714,7 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
         }
         Err(ModelError::GateClosed) => {
             pending.none();
-            let turn = inner.replies.turn();
-            send_direct(&inner, turn, channel, said::fixed(Text::Closed)).await;
+            tell_closed(&inner, channel).await;
             Text::NoteStopped
         }
         Err(ModelError::Stopped) => {
@@ -827,6 +821,17 @@ async fn answer_past_stop<D: Discord, M: Model>(
         stop::Origin::Channel(channel) => inner.discord.send(*channel, plain).await,
         stop::Origin::Interaction(i) => inner.discord.followup(i, plain).await,
     }
+}
+
+/// Tells the person that the gate is closed; false, saying nothing, when it is not, or no longer:
+/// after a resume the words would be untrue.
+async fn tell_closed<D: Discord, M: Model>(inner: &Inner<D, M>, channel: u64) -> bool {
+    let closed = || (!inner.children.is_open()).then(|| said::fixed(Text::Closed));
+    let Some((turn, dm)) = inner.outbox.replies.turn_for(closed) else {
+        return false;
+    };
+    send_direct(inner, turn, channel, dm).await;
+    true
 }
 
 /// One reply past the outbox, once its `turn` comes.

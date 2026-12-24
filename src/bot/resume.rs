@@ -43,7 +43,7 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: 
         }
     };
     // Taken under the lock: the replies come in the order in which the gate moved.
-    let turn = inner.replies.turn();
+    let turn = inner.outbox.replies.turn();
     // Released before the reply: a slow or hung send must not hold back a stop.
     drop(op);
     super::send_direct(&inner, turn, channel, said::fixed(reply)).await;

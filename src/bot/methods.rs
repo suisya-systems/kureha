@@ -569,9 +569,11 @@ pub(super) async fn send_link<D: Discord, M: Model>(inner: &Inner<D, M>, channel
         Ok(0) => {}
         Ok(n) => {
             let forwarded = super::page::forwarded(inner);
-            // Issued with the reply's place taken: the newest link comes last.
+            // This link's token ends an earlier one: a queued link that is not out yet is dropped,
+            // and issued with the reply's place taken, the newest link comes last.
+            inner.outbox.supersede("methods");
             let link = || Some(link_dm(&tokens, addr, n, forwarded));
-            if let Some((turn, dm)) = inner.replies.turn_for(link) {
+            if let Some((turn, dm)) = inner.outbox.replies.turn_for(link) {
                 super::send_direct(inner, turn, channel, dm).await;
             }
         }

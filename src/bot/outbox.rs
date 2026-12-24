@@ -12,6 +12,7 @@ use super::connector::{self, Silence, Stale};
 use super::health::{Health, HealthDm};
 use super::history::Delivery;
 use super::layout::{self, Dm, LaidError, Laying, said};
+use super::replies::Replies;
 use super::text::Text;
 use super::{Children, Clock, Discord, Log, Outgoing};
 use crate::store::{EventLog, Took, kind};
@@ -299,6 +300,8 @@ pub struct Outbox {
     flying: Mutex<std::collections::HashSet<i64>>,
     /// The turn of the newest link of each key. Taken after the queue's lock, never before.
     turns: Mutex<HashMap<&'static str, u64>>,
+    /// The order of the replies sent past the queue; a queued link stands in it while it is sent.
+    pub(super) replies: Replies,
 }
 
 /// Takes a notice's row out of [`Outbox::in_flight`] when its send is over.
@@ -325,6 +328,7 @@ impl Outbox {
             generation: AtomicU64::new(0),
             flying: Mutex::new(std::collections::HashSet::new()),
             turns: Mutex::new(HashMap::new()),
+            replies: Replies::default(),
         }
     }
 
@@ -1010,7 +1014,9 @@ pub(super) fn spawn_sender<D: Discord>(
                 continue;
             }
             // A link, or the stand-in of one Discord refused, goes only while no newer one of its
-            // page was handed out: that one ended its token.
+            // page was handed out: that one ended its token. Its place is taken first and kept until
+            // Discord answered, so that a newer link asked for meanwhile comes after it.
+            let _place = turn.map(|_| outbox.replies.turn());
             if outbox.superseded(turn) {
                 continue;
             }
@@ -1584,10 +1590,21 @@ mod tests {
             let link = Made::dm(|| Some(said::fixed(Text::PageUnavailable)));
             assert!(outbox.enqueue_made(0, false, turn, 1, None, link));
             discord.asked.notified().await;
-            if newer {
+            // What a page word does: its own reply waits for the link that is on its way.
+            let mut word = newer.then(|| {
                 outbox.supersede("k");
+                outbox.replies.turn()
+            });
+            if let Some(word) = &mut word {
+                let second = Duration::from_secs(1);
+                assert!(tokio::time::timeout(second, word.come()).await.is_err());
             }
             discord.release.notify_one();
+            if let Some(word) = &mut word {
+                let start = Instant::now();
+                word.come().await;
+                assert_eq!(start.elapsed().as_secs(), 0);
+            }
             tokio::time::sleep(Duration::from_secs(1)).await;
             let taken = discord.taken.lock().unwrap().len();
             assert_eq!(taken, usize::from(!newer), "newer={newer}");
