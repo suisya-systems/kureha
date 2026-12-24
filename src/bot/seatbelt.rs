@@ -2,7 +2,8 @@
 //! protects, and the command line that starts a program under it. `isolate_macos.rs` runs it.
 //! This module is built on every system, so that a Linux CI tests the text.
 //!
-//! The profile denies by default. It allows reading, except the protected files; writing the
+//! The profile denies by default. It allows reading, except the protected files (the DB and the
+//! files named after it, the token, and makiba's keys by name, kureha#272); writing the
 //! child's own folder and `/dev/null`; and no network, but for the one rule of the network's bound
 //! (kureha#221) in its marked place, when the child has one: TCP over IPv4 to one port of
 //! `localhost`, the relay's door (`netns_macos.rs`).
@@ -91,6 +92,8 @@ pub struct Protected {
     dbs: Vec<PathBuf>,
     /// Each other file.
     files: Vec<PathBuf>,
+    /// makiba's keys (kureha#272), there or not: every file whose path begins with one.
+    keys: Vec<PathBuf>,
 }
 
 impl Protected {
@@ -122,7 +125,24 @@ impl Protected {
         for p in dbs.iter().chain(&files) {
             text(p)?;
         }
-        Ok(Protected { dbs, files })
+        Ok(Protected {
+            dbs,
+            files,
+            keys: Vec::new(),
+        })
+    }
+
+    /// The same, with makiba's keys (`makiba_keys.rs`), by paths with no link in them. They need
+    /// not exist.
+    pub fn with_keys<'a>(
+        mut self,
+        keys: impl IntoIterator<Item = &'a PathBuf>,
+    ) -> io::Result<Protected> {
+        for key in keys {
+            text(key)?;
+            self.keys.push(key.clone());
+        }
+        Ok(self)
     }
 
     /// The paths that must exist: the DB as it resolves, and each other file.
@@ -159,11 +179,18 @@ impl Protected {
     /// hard link would open the file.
     pub fn refuse_second_links(&self) -> io::Result<()> {
         let sides = self.side_files()?;
-        for path in self.named().chain(&sides) {
+        // A key need not be there, and its name may be a link: only a file counts.
+        let keys: Vec<&PathBuf> = self
+            .keys
+            .iter()
+            .filter(|k| std::fs::symlink_metadata(k).is_ok_and(|m| m.is_file()))
+            .collect();
+        for path in self.named().chain(&sides).chain(keys.iter().copied()) {
+            let may_go = sides.contains(path) || keys.contains(&path);
             let links = match std::fs::metadata(path) {
                 Ok(m) => m.nlink(),
-                // A side file that went away meanwhile.
-                Err(e) if e.kind() == io::ErrorKind::NotFound && sides.contains(path) => continue,
+                // A side file or a key that went away meanwhile.
+                Err(e) if e.kind() == io::ErrorKind::NotFound && may_go => continue,
                 Err(e) => return Err(io::Error::other(format!("{}: {e}", path.display()))),
             };
             if links > 1 {
@@ -199,6 +226,11 @@ impl Protected {
                 "\n  (literal (param \"FILE{i}\")) (literal (param \"FILE{i}_DATA\"))"
             ));
         }
+        for i in 0..self.keys.len() {
+            out.push_str(&format!(
+                "\n  (prefix (param \"KEY{i}\")) (prefix (param \"KEY{i}_DATA\"))"
+            ));
+        }
         out.push_str(")\n");
         out
     }
@@ -206,7 +238,11 @@ impl Protected {
     /// The profile's parameters for a child whose own folder is `own` (resolved).
     pub fn params(&self, own: &Path) -> io::Result<Vec<(String, String)>> {
         let mut out = vec![("OWN".to_string(), text(own)?.to_string())];
-        for (kind, paths) in [("DB", &self.dbs), ("FILE", &self.files)] {
+        for (kind, paths) in [
+            ("DB", &self.dbs),
+            ("FILE", &self.files),
+            ("KEY", &self.keys),
+        ] {
             for (i, p) in paths.iter().enumerate() {
                 let p = text(p)?;
                 out.push((format!("{kind}{i}"), p.to_string()));
@@ -246,4 +282,48 @@ fn text(path: &Path) -> io::Result<&str> {
         .ok_or_else(|| {
             io::Error::other(PATH_NOT_TAKEN.replace("{path}", &format!("{:?}", path.display())))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_are_denied_by_name_in_the_last_rule_and_change_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("kureha-seatbelt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        std::fs::write(dir.join("db"), "db").unwrap();
+        let plain = Protected::resolve(&dir.join("db"), &[]).unwrap();
+        let (there, later) = (dir.join("person.key"), dir.join("no/such/operator.key"));
+        std::fs::write(&there, "key").unwrap();
+        let keyed = plain.clone().with_keys([&there, &later]).unwrap();
+
+        let added = "\n  (prefix (param \"KEY0\")) (prefix (param \"KEY0_DATA\"))\
+                     \n  (prefix (param \"KEY1\")) (prefix (param \"KEY1_DATA\"))";
+        for (without, with) in [
+            (plain.profile(), keyed.profile()),
+            (plain.bounded_profile(4000), keyed.bounded_profile(4000)),
+        ] {
+            let rule = without.strip_suffix(")\n").unwrap();
+            assert_eq!(with, format!("{rule}{added})\n"));
+        }
+        let mut params = plain.params(&dir).unwrap();
+        for (i, p) in [&there, &later].into_iter().enumerate() {
+            let p = p.to_str().unwrap();
+            params.push((format!("KEY{i}"), p.to_string()));
+            params.push((format!("KEY{i}_DATA"), other_place(p)));
+        }
+        assert_eq!(keyed.params(&dir).unwrap(), params);
+        assert!(plain.clone().with_keys([&dir.join("a\nb")]).is_err());
+
+        // A key that is not there has no second link; one that is there must not have one.
+        keyed.refuse_second_links().unwrap();
+        std::fs::hard_link(&there, dir.join("second")).unwrap();
+        let said = keyed.refuse_second_links().unwrap_err().to_string();
+        assert!(said.starts_with(there.to_str().unwrap()), "{said}");
+        plain.refuse_second_links().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

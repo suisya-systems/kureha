@@ -59,6 +59,10 @@ KUREHA_MODEL_ENV=CLAUDE_CODE_OAUTH_TOKEN
 - The model reaches `api.anthropic.com` only. For another provider, list its hosts in
   `KUREHA_MODEL_API_HOSTS`, separated by commas.
 - On Linux the host must allow unprivileged user namespaces (`unshare -rn true` must work).
+- The model cannot read kureha's database and token, nor makiba's keys in
+  `$XDG_CONFIG_HOME/makiba` (else `~/.config/makiba`). If you moved those keys for makiba with
+  `XDG_CONFIG_HOME`, `MAKIBA_PERSON_KEY`, `MAKIBA_OPERATOR_KEY`, `MAKIBA_APPROVAL_KEY` or
+  `MAKIBA_GATE_KEY`, put the same variables here, as full paths.
 
 ### 3. Money caps
 

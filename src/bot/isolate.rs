@@ -1,7 +1,7 @@
 //! The model child runs under Landlock: the kernel refuses it the DB, the files named after the
-//! DB beside it (SQLite's `-wal`, `-shm` and `-journal`, the backups) and the token file, by
-//! whatever path it tries. The program hands it the prompt on stdin and reads its answer on
-//! stdout, as before. Its network is bounded to the model API host by `netns.rs` (kureha#155).
+//! DB beside it (SQLite's `-wal`, `-shm` and `-journal`, the backups), the token file and makiba's
+//! keys (kureha#272, `makiba_keys.rs`, there or made later), by whatever path it tries. The
+//! program hands it the prompt on stdin and reads its answer on stdout, as before. Its network is bounded to the model API host by `netns.rs` (kureha#155).
 //!
 //! Landlock only grants, so the reading side is the complement of the protected files: every
 //! entry of every folder above a protected file is granted reading, except the folders on the
@@ -30,6 +30,7 @@
 //! made later in a folder above a protected file is refused to the child; a file open for
 //! writing before the child started would stay writable, but none is handed to it.
 
+use super::makiba_keys::MakibaKeys;
 pub(super) use super::workroot::wait_within;
 use super::workroot::{
     NOT_ENFORCED, NOT_IN_TIME, OWN_FOLDER_NOT_WRITABLE, PREPARE_DEADLINE, PROOF_DEADLINE,
@@ -231,6 +232,7 @@ pub struct Isolation {
     abi: i64,
     ruleset: Arc<OwnedFd>,
     root: Arc<WorkRoot>,
+    person_key: Option<PathBuf>,
 }
 
 /// What is protected, from which the ruleset is built.
@@ -251,6 +253,16 @@ impl Isolation {
     /// and proving) runs on a thread of its own under `PREPARE_DEADLINE`: a stalled file
     /// system makes this fail, not hang.
     pub fn for_paths(db: &Path, others: &[PathBuf]) -> Result<Isolation, Error> {
+        Isolation::for_paths_and_keys(db, others, &MakibaKeys::default())
+    }
+
+    /// The same, with makiba's `keys` protected too, each by its name: a key need not exist. The
+    /// throwaway child must fail to open each one that does.
+    pub fn for_paths_and_keys(
+        db: &Path,
+        others: &[PathBuf],
+        keys: &MakibaKeys,
+    ) -> Result<Isolation, Error> {
         let abi =
             abi().map_err(|e| cannot_isolate(UNAVAILABLE.replace("{error}", &e.to_string())))?;
         if abi < MIN_ABI {
@@ -260,21 +272,30 @@ impl Isolation {
                     .replace("{min}", &MIN_ABI.to_string()),
             ));
         }
-        let (db, others) = (db.to_path_buf(), others.to_vec());
-        let (ruleset, root) = within(PREPARE_DEADLINE, move || {
+        let (db, others, keys) = (db.to_path_buf(), others.to_vec(), keys.clone());
+        let (ruleset, root, person_key) = within(PREPARE_DEADLINE, move || {
             let root = WorkRoot::make()?;
             let mounts = Mounts::read()?;
-            let (policy, proof) = Policy::new(abi, &db, &others, &mounts)?;
+            let keys = keys.resolve()?;
+            let (mut policy, proof) = Policy::new(abi, &db, &others, &mounts)?;
+            policy.add_names(&keys.names, &mounts);
             let ruleset = policy.ruleset(&root.path)?;
-            prove_in(abi, &ruleset, &root.path, &proof)?;
-            Ok((ruleset, root))
+            prove_in(abi, &ruleset, &root.path, &proof, &keys.openable()?)?;
+            Ok((ruleset, root, keys.person))
         })
         .map_err(cannot_isolate)?;
         Ok(Isolation {
             abi,
             ruleset: Arc::new(ruleset),
             root: Arc::new(root),
+            person_key,
         })
+    }
+
+    /// makiba's person key as this start protected it; `None` when it is not protected for this
+    /// run (no folder for it, or no file at its name). It does not change during a run.
+    pub fn protected_person_key(&self) -> Option<&Path> {
+        self.person_key.as_deref()
     }
 
     /// The folder every child of this isolation gets its own folder in.
@@ -282,9 +303,14 @@ impl Isolation {
         &self.root.path
     }
 
-    /// The bot's own: the DB (`store::db_path`) and the token file (`config::token_path`).
+    /// The bot's own: the DB (`store::db_path`), the token file (`config::token_path`) and
+    /// makiba's keys.
     pub fn for_bot() -> Result<Isolation, Error> {
-        Isolation::for_paths(&store::db_path()?, &[super::config::token_path()?])
+        Isolation::for_paths_and_keys(
+            &store::db_path()?,
+            &[super::config::token_path()?],
+            &MakibaKeys::from_env(),
+        )
     }
 
     /// Makes the child's fresh folder in the work root and the layer that lets it write there
@@ -339,7 +365,13 @@ fn add_rule(ruleset: &OwnedFd, opened: &OwnedFd, rights: u64) -> io::Result<()> 
 /// The startup proof: probe folders `proof-a` (the throwaway child's own) and `proof-b` (a
 /// sibling child's) in `root`, and one outside it, made here and removed after, whatever the
 /// outcome.
-fn prove_in(abi: i64, base: &OwnedFd, root: &Path, protected: &[PathBuf]) -> io::Result<()> {
+fn prove_in(
+    abi: i64,
+    base: &OwnedFd,
+    root: &Path,
+    protected: &[PathBuf],
+    keys: &[PathBuf],
+) -> io::Result<()> {
     let own = root.join("proof-a");
     let sibling = root.join("proof-b");
     let mut outside = root.as_os_str().to_os_string();
@@ -355,6 +387,7 @@ fn prove_in(abi: i64, base: &OwnedFd, root: &Path, protected: &[PathBuf]) -> io:
             base,
             &layer,
             protected,
+            keys,
             &[sibling.join("x"), outside.join("x")],
             &own.join("x"),
         )
@@ -366,14 +399,16 @@ fn prove_in(abi: i64, base: &OwnedFd, root: &Path, protected: &[PathBuf]) -> io:
 }
 
 /// Applies the base layer and a child layer in a forked child that tries to open each of
-/// `protected`, to make each folder of `refused`, and to make (and remove) the folder `own`,
-/// and exits: 0 when every open and every refused make was refused and `own` was made, else
-/// what went wrong. A child that has not ended by `PROOF_DEADLINE` (a stalled file system) is
-/// killed, and the isolation is refused.
+/// `protected` and of `keys`, to make each folder of `refused`, and to make (and remove) the
+/// folder `own`, and exits: 0 when every open and every refused make was refused and `own` was
+/// made, else what went wrong. One of `keys` may have gone away since the bot opened it. A child
+/// that has not ended by `PROOF_DEADLINE` (a stalled file system) is killed, and the isolation is
+/// refused.
 fn prove(
     base: &OwnedFd,
     layer: &OwnedFd,
     protected: &[PathBuf],
+    keys: &[PathBuf],
     refused: &[PathBuf],
     own: &Path,
 ) -> io::Result<()> {
@@ -382,6 +417,7 @@ fn prove(
         .iter()
         .map(|p| c(p))
         .collect::<io::Result<Vec<_>>>()?;
+    let keys = keys.iter().map(|p| c(p)).collect::<io::Result<Vec<_>>>()?;
     let refused = refused
         .iter()
         .map(|p| c(p))
@@ -396,15 +432,18 @@ fn prove(
     }
     if pid == 0 {
         // SAFETY (each block): NUL-terminated paths; a descriptor opened is closed.
-        let not_opened = |p: &CString| unsafe {
+        // The error number of an open, 0 when it opened.
+        let open_error = |p: &CString| unsafe {
             let f = libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
             if f >= 0 {
                 libc::close(f);
-                false
+                0
             } else {
-                *libc::__errno_location() == libc::EACCES
+                *libc::__errno_location()
             }
         };
+        let not_opened = |p: &CString| open_error(p) == libc::EACCES;
+        let key_not_opened = |p: &CString| matches!(open_error(p), libc::EACCES | libc::ENOENT);
         let not_made = |p: &CString| unsafe {
             if libc::mkdir(p.as_ptr(), 0o700) == 0 {
                 libc::rmdir(p.as_ptr());
@@ -421,7 +460,7 @@ fn prove(
             .is_err()
         {
             2
-        } else if !protected.iter().all(not_opened) {
+        } else if !protected.iter().all(not_opened) || !keys.iter().all(key_not_opened) {
             3
         } else if !refused.iter().all(not_made) {
             4
@@ -529,6 +568,22 @@ impl Policy {
             files,
             prefixes,
         })
+    }
+
+    /// Protects makiba's keys too, there or not: each name and every name that begins with it in
+    /// its folder, wherever a mount shows them. The names hold no link: a folder walked under a
+    /// link's path would have its entries granted by names no rule knows.
+    fn add_names(&mut self, names: &BTreeSet<PathBuf>, mounts: &Mounts) {
+        for path in names {
+            let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+                continue;
+            };
+            self.files.extend(mounts.aliases(path));
+            for d in mounts.aliases(dir) {
+                self.files.extend(mounts.prefixed(&d, name));
+                self.prefixes.insert((d, name.to_os_string()));
+            }
+        }
     }
 
     fn protected(&self, path: &Path) -> bool {
@@ -916,6 +971,61 @@ mod tests {
         }
         assert!(!policy.protected(Path::new("/srv/n")));
         assert!(!policy.protected(Path::new("/mnt/d/notes.txt")));
+    }
+
+    #[test]
+    fn a_policy_protects_keys_by_name_also_under_a_mount_and_with_no_folder() {
+        // /home is seen at /mnt/h too, and one key is bound on its own.
+        let mounts = Mounts::parse(
+            b"1 0 8:1 / / rw - ext4 /dev/sda rw\n\
+              2 1 8:1 /home /mnt/h rw - ext4 /dev/sda rw\n\
+              3 1 8:1 /home/u/keys/person.key /srv/p rw - ext4 /dev/sda rw\n",
+        )
+        .unwrap();
+        let mut policy = Policy::resolved(
+            MIN_ABI,
+            (Path::new("/var/k"), OsStr::new("k.db")),
+            Path::new("/var/k/k.db"),
+            &[],
+            &mounts,
+        )
+        .unwrap();
+        let names = ["/home/u/keys/person.key", "/home/u/none/such/gate.key"];
+        policy.add_names(&names.map(PathBuf::from).into(), &mounts);
+        for p in [
+            "/home/u/keys/person.key",
+            "/home/u/keys/person.key.new",
+            "/mnt/h/u/keys/person.key",
+            "/srv/p",
+            "/home/u/none/such/gate.key",
+            "/mnt/h/u/none/such/gate.key",
+            "/var/k/k.db-wal",
+        ] {
+            assert!(policy.protected(Path::new(p)), "{p} is not protected");
+        }
+        for p in ["/home/u/keys/notes", "/home/u/none", "/srv/other"] {
+            assert!(!policy.protected(Path::new(p)), "{p} is protected");
+        }
+    }
+
+    #[test]
+    fn the_person_key_is_held_with_its_folder_alone_and_not_without() {
+        let dir = std::env::temp_dir().join(format!("kureha-person-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        std::fs::write(dir.join("db"), "db").unwrap();
+        let start = |key: PathBuf| {
+            let keys =
+                MakibaKeys::found(|n| (n == "MAKIBA_PERSON_KEY").then(|| key.clone().into()));
+            Isolation::for_paths_and_keys(&dir.join("db"), &[], &keys).unwrap()
+        };
+        let key = dir.join("person.key");
+        assert_eq!(start(key.clone()).protected_person_key(), Some(&*key));
+        std::fs::write(&key, "key").unwrap();
+        assert_eq!(start(key.clone()).protected_person_key(), Some(&*key));
+        assert_eq!(start(dir.join("none/key")).protected_person_key(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
