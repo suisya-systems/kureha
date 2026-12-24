@@ -398,30 +398,6 @@ const TABLE: &[Entry] = &[
     e("laid_mail_received", "{at}に受信"),
     e("laid_mail_sent", "{at}に送信、{days}日待ち"),
     e("laid_mail_more", "…ほか{n}件"),
-    e(
-        "laid_returned_head",
-        "**⏰ 後回しにした判断待ちの時間になりました**",
-    ),
-    e(
-        "laid_returned_later",
-        "この判断待ちを、もう一度あとで知らせ直す",
-    ),
-    e(
-        "laid_returned_unstated",
-        "この判断待ちの文は、もう makiba に出ていません。下は kureha の記録にある分だけです。",
-    ),
-    e(
-        "laid_returned_unread",
-        "kureha が起動してから makiba をまだ読めていないため、質問の文を出せません。`kureha order` で見られます。",
-    ),
-    e(
-        "laid_returned_shared",
-        "makiba の2つの一覧に同じ番号の判断待ちがあり、どちらを後回しにしたか分からないため、質問の文を出していません。`kureha order` で両方を見られます。",
-    ),
-    e(
-        "laid_returned_unreadable",
-        "後回しにした判断待ちの時間になりました。内容をここに出せないため、`kureha order` で見てください。",
-    ),
     // The yes and no buttons of an entry (`answer.rs`, drawn by `layout.rs`).
     e("answer_state_sending", "⏳ makiba の返事待ち"),
     e("answer_state_taken", "✅ 回答済み"),
@@ -519,6 +495,31 @@ const TABLE: &[Entry] = &[
     e(
         "answer_failed",
         "記録に書けなかったため、回答は送っていません。詳細は kureha のログにあります。",
+    ),
+    // The returned entry (`layout_morning.rs`).
+    e(
+        "laid_returned_head",
+        "**⏰ 後回しにした判断待ちの時間になりました**",
+    ),
+    e(
+        "laid_returned_later",
+        "この判断待ちを、もう一度あとで知らせ直す",
+    ),
+    e(
+        "laid_returned_unstated",
+        "この判断待ちの文は、もう makiba に出ていません。下は kureha の記録にある分だけです。",
+    ),
+    e(
+        "laid_returned_unread",
+        "kureha が起動してから makiba をまだ読めていないため、質問の文を出せません。`kureha order` で見られます。",
+    ),
+    e(
+        "laid_returned_shared",
+        "makiba の2つの一覧に同じ番号の判断待ちがあり、どちらを後回しにしたか分からないため、質問の文を出していません。`kureha order` で両方を見られます。",
+    ),
+    e(
+        "laid_returned_unreadable",
+        "後回しにした判断待ちの時間になりました。内容をここに出せないため、`kureha order` で見てください。",
     ),
 ];
 

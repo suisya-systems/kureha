@@ -727,7 +727,8 @@ async fn a_dm_with_no_room_for_a_frame_makes_it_once_its_entry_is_answered_elsew
     rig.promises(65 * 60).await;
     assert_eq!(rig.discord.sent(), 5, "each comes back in a DM of its own");
     let mut answered = 0;
-    for dm in 3..=5 {
+    // The last one first: while the others wait, their frames take the room.
+    for dm in (3..=5).rev() {
         let back = rig.discord.now(dm);
         rig.press(900 + dm as u64, &buttons(&back)[0]).await;
         answered += 1;
