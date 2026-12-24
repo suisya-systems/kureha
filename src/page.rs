@@ -33,7 +33,7 @@ use tokio::net::TcpListener;
 
 // The page's fixed texts.
 const TITLE: &str = "kureha の画面";
-const H_PENDING: &str = "保留中";
+const H_PENDING: &str = "判断待ち";
 const H_LATER: &str = "後回し";
 const H_TOLD: &str = "今日お伝えしたこと";
 const NONE: &str = "なし";

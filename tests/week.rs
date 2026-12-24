@@ -107,7 +107,10 @@ fn numbers_from_a_fixed_event_log_match() {
     assert_eq!(json["restarts"], 3);
     assert_eq!(json["source_unreadable_s"], 360);
     let text = run(&[]);
-    assert!(text.contains("お知らせした makiba の保留\t3件\n"), "{text}");
+    assert!(
+        text.contains("お知らせした makiba の判断待ち\t3件\n"),
+        "{text}"
+    );
     assert!(
         text.contains("依頼からお知らせまで（最長）\t20分0秒\n"),
         "{text}"
