@@ -46,6 +46,7 @@ pub mod isolate;
 pub mod kind;
 pub mod ladder;
 mod later;
+mod layout;
 pub mod mail;
 pub mod mail_text;
 pub mod makiba_keys;
@@ -80,6 +81,7 @@ mod workroot;
 pub use event::{Button, Incoming, InteractionRef, Outgoing};
 pub use filter::{Ignored, filter};
 pub use later::{Clock, SystemClock};
+pub use layout::{Laid, LaidError};
 pub use model::{ChildModel, Children, Model, ModelError, Stopped};
 pub use notify::{MakibaSource, Source, message as pending_message};
 pub use outbox::{AtStart, NoticeKind, Outbox};
@@ -121,6 +123,41 @@ pub trait Discord: Send + Sync + 'static {
         _msg: Outgoing,
     ) -> impl Future<Output = Result<(), String>> + Send {
         async { Ok(()) }
+    }
+    /// Sends a laid-out message. The default, for a transport without layouts, sends its plain
+    /// text.
+    fn send_laid(
+        &self,
+        channel: u64,
+        msg: Laid,
+    ) -> impl Future<Output = Result<(), LaidError>> + Send {
+        async move {
+            let sent = self.send(channel, msg.plain).await;
+            sent.map_err(LaidError::Failed)
+        }
+    }
+    /// As [`Discord::send_note`], for a laid-out message.
+    fn send_laid_note(
+        &self,
+        channel: u64,
+        msg: Laid,
+    ) -> impl Future<Output = Result<Option<u64>, LaidError>> + Send {
+        async move {
+            let sent = self.send_note(channel, msg.plain).await;
+            sent.map_err(LaidError::Failed)
+        }
+    }
+    /// Replaces a laid-out message with another; it can never become a plain one again.
+    fn edit_laid(
+        &self,
+        channel: u64,
+        id: u64,
+        msg: Laid,
+    ) -> impl Future<Output = Result<(), LaidError>> + Send {
+        async move {
+            let edited = self.edit(channel, id, msg.plain).await;
+            edited.map_err(LaidError::Failed)
+        }
     }
     /// Answers an interaction (a button press) with a message.
     fn respond(

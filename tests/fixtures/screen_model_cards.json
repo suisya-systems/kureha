@@ -1,0 +1,343 @@
+{
+ "_captured": "makiba 0.8.1, makiba screen model, 2026-12-24; prose replaced by <text>; cut to answers, merges, hand_merges and ready",
+ "interface": 3,
+ "model": {
+  "answers": {
+   "entries": [
+    {
+     "age_s": 1800,
+     "asked_at": "2026-11-24T09:30:00.000Z",
+     "background": null,
+     "explain": null,
+     "heading": "<text>",
+     "id": 21,
+     "if_no": null,
+     "if_yes": null,
+     "lines": {
+      "no": "<text>",
+      "yes": "<text>"
+     },
+     "plain": null,
+     "project": "sample-a",
+     "question": "<text>",
+     "range_id": 1,
+     "recommend": null,
+     "recommended_answer": "yes",
+     "row": {
+      "age_words": "<text>",
+      "bar": null,
+      "detail": "<text>",
+      "state": "needs_you",
+      "state_words": "<text>",
+      "title": "<text>"
+     },
+     "shell": null,
+     "stop_kind": "design",
+     "stop_line": null,
+     "task_id": "r1-14",
+     "version": "b93afb75158c2610",
+     "why": null
+    },
+    {
+     "age_s": 1200,
+     "asked_at": "2026-11-24T09:40:00.000Z",
+     "background": null,
+     "explain": null,
+     "heading": "<text>",
+     "id": 22,
+     "if_no": null,
+     "if_yes": null,
+     "lines": {
+      "no": "<text>",
+      "yes": "<text>"
+     },
+     "plain": null,
+     "project": "sample-b",
+     "question": "<text>",
+     "range_id": null,
+     "recommend": null,
+     "recommended_answer": null,
+     "row": {
+      "age_words": "<text>",
+      "bar": null,
+      "detail": "<text>",
+      "state": "needs_you",
+      "state_words": "<text>",
+      "title": "<text>"
+     },
+     "shell": null,
+     "stop_kind": null,
+     "stop_line": null,
+     "task_id": "o-5",
+     "version": "292f68f0747509f0",
+     "why": null
+    },
+    {
+     "age_s": 600,
+     "asked_at": "2026-11-24T09:50:00.000Z",
+     "background": null,
+     "explain": null,
+     "heading": "<text>",
+     "id": 24,
+     "if_no": null,
+     "if_yes": null,
+     "lines": {
+      "no": "<text>",
+      "yes": "<text>"
+     },
+     "plain": null,
+     "project": "sample-a",
+     "question": "<text>",
+     "range_id": 3,
+     "recommend": null,
+     "recommended_answer": null,
+     "row": {
+      "age_words": "<text>",
+      "bar": null,
+      "detail": "sample-a",
+      "state": "needs_you",
+      "state_words": "<text>",
+      "title": "<text>"
+     },
+     "shell": null,
+     "stop_kind": null,
+     "stop_line": null,
+     "task_id": null,
+     "version": "31da89f7786982bf",
+     "why": null
+    }
+   ]
+  },
+  "hand_merges": [
+   {
+    "age_s": 480,
+    "asked_at": "2026-11-24T09:52:00.000Z",
+    "cause": "told",
+    "head": "dddddddddddddddddddddddddddddddddddddddd",
+    "id": 26,
+    "if_no_words": null,
+    "if_yes_words": null,
+    "link": "https://github.com/sample-org/sample-c/pull/108",
+    "pr": 108,
+    "project": "sample-c",
+    "reason": "<text>",
+    "repo": "sample-org/sample-c",
+    "row": {
+     "age_words": "<text>",
+     "bar": null,
+     "detail": "<text>",
+     "state": "needs_you",
+     "state_words": "<text>",
+     "title": "sample-org/sample-c#108"
+    },
+    "task_id": "o-4",
+    "title": null,
+    "version": "a9e71d4b52cbf7e4"
+   }
+  ],
+  "merges": [
+   {
+    "age_s": 720,
+    "approval": null,
+    "approve": {
+     "confirm": {
+      "act": "merge_approve",
+      "id": "25",
+      "type_words": "<text>"
+     },
+     "key": "range.approve",
+     "line": null,
+     "words": "<text>"
+    },
+    "asked_at": "2026-11-24T09:48:00.000Z",
+    "card": {
+     "ask_words": "<text>",
+     "gate_words": "<text>",
+     "if_no_words": null,
+     "if_yes_words": null,
+     "reason_words": "<text>",
+     "title": "<text>",
+     "warnings_words": "<text>"
+    },
+    "explain": null,
+    "head": "cccccccccccccccccccccccccccccccccccccccc",
+    "id": 25,
+    "method": "squash",
+    "pr": 107,
+    "project": "sample-d",
+    "reason": "<text>",
+    "repo": "sample-org/sample-d",
+    "row": {
+     "age_words": "<text>",
+     "bar": null,
+     "detail": "<text>",
+     "state": "needs_you",
+     "state_words": "<text>",
+     "title": "sample-org/sample-d#107"
+    },
+    "task_id": "o-6",
+    "verdict": "allow",
+    "version": "ac1aa323b8b38f54",
+    "warnings": [
+     "<text>"
+    ]
+   }
+  ],
+  "ready": {
+   "heading_words": "<text>",
+   "held": [
+    {
+     "blocked_by": [
+      {
+       "alone": true,
+       "issue": 9,
+       "open": true,
+       "repo": "sample-org/sample-a"
+      }
+     ],
+     "issue": 11,
+     "project": "sample-a",
+     "range_id": 1,
+     "ref": "sample-a#11",
+     "title": "<text>"
+    }
+   ],
+   "left_out_not_listed": 0,
+   "left_out_not_listed_words": null,
+   "needs_person": [
+    {
+     "issue": 40,
+     "project": "sample-a",
+     "projects": [
+      "sample-a"
+     ],
+     "ref": "sample-a#40",
+     "repo": "sample-org/sample-a",
+     "title": "<text>",
+     "what": "<text>",
+     "words": "<text>"
+    }
+   ],
+   "needs_person_count": 1,
+   "not_listed": 0,
+   "not_listed_words": null,
+   "not_ready": [
+    {
+     "blocked_by": [
+      {
+       "alone": true,
+       "issue": 9,
+       "open": true,
+       "repo": "sample-org/sample-a"
+      }
+     ],
+     "issue": 41,
+     "kind": "blocked",
+     "projects": [
+      "sample-a"
+     ],
+     "reason": "<text>",
+     "ref": "sample-a#41",
+     "repo": "sample-org/sample-a",
+     "title": "<text>",
+     "words": "<text>"
+    }
+   ],
+   "rows": [
+    {
+     "also_words": "<text>",
+     "clause_id": "G2",
+     "issue": 30,
+     "lines": [
+      {
+       "line": "<text>",
+       "project": "sample-b",
+       "words": "<text>"
+      },
+      {
+       "line": "<text>",
+       "project": "sample-f",
+       "words": "<text>"
+      }
+     ],
+     "no_goal": false,
+     "projects": [
+      "sample-b",
+      "sample-f"
+     ],
+     "ref": "sample-b#30",
+     "repo": "sample-org/sample-b",
+     "row": {
+      "age_words": null,
+      "bar": null,
+      "detail": "<text>",
+      "state": "not_started",
+      "state_words": "<text>",
+      "title": "<text>"
+     },
+     "size_words": "<text>",
+     "suggested": false,
+     "title": "<text>",
+     "why": "priority"
+    },
+    {
+     "also_words": "<text>",
+     "clause_id": "G1",
+     "issue": 31,
+     "lines": [
+      {
+       "line": "<text>",
+       "project": "sample-b",
+       "words": "<text>"
+      },
+      {
+       "line": "<text>",
+       "project": "sample-f",
+       "words": "<text>"
+      }
+     ],
+     "no_goal": false,
+     "projects": [
+      "sample-b",
+      "sample-f"
+     ],
+     "ref": "sample-b#31",
+     "repo": "sample-org/sample-b",
+     "row": {
+      "age_words": null,
+      "bar": null,
+      "detail": "sample-b#31",
+      "state": "not_started",
+      "state_words": "<text>",
+      "title": "<text>"
+     },
+     "size_words": null,
+     "suggested": false,
+     "title": "<text>",
+     "why": "priority"
+    }
+   ],
+   "scanned_at": "2026-11-24T09:41:00.000Z",
+   "state": "listed",
+   "truncated": [
+    "issues"
+   ],
+   "unranked": [
+    {
+     "blocked_by": null,
+     "issue": null,
+     "kind": "no_repository",
+     "projects": [
+      "sample-a"
+     ],
+     "reason": "<text>",
+     "ref": null,
+     "repo": null,
+     "title": null,
+     "words": "<text>"
+    }
+   ],
+   "words": "<text>"
+  }
+ }
+}

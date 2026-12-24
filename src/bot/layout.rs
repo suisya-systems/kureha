@@ -1,0 +1,1584 @@
+//! How a DM is laid out (kureha#271): Discord's message components, built here as JSON.
+//!
+//! A [`Layout`] is the data of one DM about pending entries. It is kept beside the notice, so
+//! that a replay after a restart and a later edit are laid out too. From the same data come the
+//! laid-out message, the plain stand-in for a layout Discord refuses, and the readable text the
+//! page shows.
+//!
+//! Words from outside (makiba's texts, names, the model's "why now") reach a message only as an
+//! [`Outside`], which escapes them; every other word is an entry of the text table. [`Md`] takes
+//! nothing else, so words from outside make no heading, link, button or label of kureha's.
+
+use super::event::{Button, Outgoing};
+use super::text;
+use crate::order::Item;
+use crate::store::Observed;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Discord's limits of one message with components.
+const TEXT_LIMIT: usize = 4000;
+const COMPONENT_LIMIT: usize = 40;
+const LABEL_LIMIT: usize = 100;
+const BUTTON_LIMIT: usize = 80;
+const ROW_LIMIT: usize = 5;
+const FOLD_LIMIT: usize = 10;
+/// Discord's limit of a message without components.
+const PLAIN_LIMIT: usize = 2000;
+
+/// The most new entries that get a frame of their own.
+const FRAMES: usize = 3;
+/// The most other entries kept for the short list; a message has no room for more.
+const OTHERS: usize = 20;
+/// The most characters of a background that are kept and shown.
+const BACKGROUND: usize = 1500;
+/// The least of a background a frame shows beside others, unless it is shorter.
+const BACKGROUND_LEAST: usize = 300;
+
+const WAITING: u32 = 0x58_65F2;
+const OVER: u32 = 0x80_848E;
+
+/// The most a text takes, escaped, in UTF-16 units (never fewer than its characters, whichever
+/// of the two Discord counts).
+struct Caps {
+    name: usize,
+    question: usize,
+    /// The lines below the question, together.
+    rest: usize,
+    subject: usize,
+    answer: usize,
+    /// The recommendation's reason, and what yes and no lead to, each.
+    reason: usize,
+    checks: usize,
+    warnings: usize,
+    why: usize,
+    original: usize,
+    /// The question of an entry in the short list.
+    short: usize,
+}
+
+const LAID: Caps = Caps {
+    name: 60,
+    question: 400,
+    rest: 600,
+    subject: 200,
+    answer: 60,
+    reason: 350,
+    checks: 200,
+    warnings: 100,
+    why: 200,
+    original: 600,
+    short: 200,
+};
+
+/// For the stand-in, which has half the room.
+const PLAIN: Caps = Caps {
+    name: 60,
+    question: 250,
+    rest: 250,
+    subject: 100,
+    answer: 60,
+    reason: 170,
+    checks: 100,
+    warnings: 60,
+    why: 0,
+    original: 0,
+    short: 120,
+};
+
+fn units(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+// ---- words
+
+/// A text from outside, cleaned, and how many characters it had before it was cut to be kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Part {
+    text: String,
+    total: usize,
+}
+
+impl Part {
+    /// `raw` with no control, zero-width or direction characters, each line's white space made
+    /// one space and blank lines left out; at most `keep` characters of it are kept.
+    fn of(raw: Option<&str>, keep: usize) -> Part {
+        let clean = raw
+            .unwrap_or_default()
+            .lines()
+            .map(clean_line)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let total = clean.chars().count();
+        Part {
+            text: clean.chars().take(keep).collect(),
+            total,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+}
+
+fn clean_line(line: &str) -> String {
+    let visible: String = line
+        .chars()
+        .filter(|c| {
+            !matches!(c,
+                '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                | '\u{e0000}'..='\u{e007f}')
+        })
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    visible.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Words from outside with every character escaped that Discord could read as formatting, a
+/// mention or a link.
+struct Outside(String);
+
+/// What fitted of a [`Part`].
+struct Fitted {
+    text: Outside,
+    /// The characters of the source text shown.
+    kept: usize,
+    /// The lines shown whole.
+    lines: usize,
+    whole: bool,
+}
+
+/// Each character of `line` as it is written in a message.
+fn escaped(line: &str) -> Vec<String> {
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    line.chars()
+        .enumerate()
+        .map(|(i, c)| {
+            let special = "\\*_~`|>#[]()<:".contains(c)
+                || (i == 0 && (c == '-' || c == '+'))
+                || (digits > 0 && i == digits && c == '.');
+            if special {
+                format!("\\{c}")
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// `part` within `max` units, each line behind `bar`; a cut one ends in an ellipsis.
+fn fitted(part: &Part, bar: &str, max: usize) -> Fitted {
+    let cut = |max: usize| {
+        let (mut out, mut used, mut kept, mut lines) = (String::new(), 0, 0, 0);
+        for (n, line) in part.text.split('\n').enumerate() {
+            let head = if n == 0 {
+                bar.to_string()
+            } else {
+                format!("\n{bar}")
+            };
+            for (i, mark) in escaped(line).into_iter().enumerate() {
+                let more = if i == 0 { units(&head) } else { 0 } + units(&mark);
+                if used + more > max {
+                    return (out, kept, lines, false);
+                }
+                if i == 0 {
+                    out.push_str(&head);
+                    kept += usize::from(n > 0);
+                }
+                out.push_str(&mark);
+                used += more;
+                kept += 1;
+            }
+            lines += 1;
+        }
+        (out, kept, lines, true)
+    };
+    let all_kept = part.text.chars().count() == part.total;
+    let (text, kept, lines, whole) = cut(max);
+    if whole && all_kept {
+        return Fitted {
+            text: Outside(text),
+            kept,
+            lines,
+            whole: true,
+        };
+    }
+    let (mut text, kept, lines, end) = cut(max.saturating_sub(1));
+    if kept > 0 {
+        text.push('…');
+    }
+    Fitted {
+        text: Outside(text),
+        kept,
+        // The last line kept is not whole when the text was cut to be kept.
+        lines: if end { lines.saturating_sub(1) } else { lines },
+        whole: false,
+    }
+}
+
+/// Text of a message: table entries, their holes filled with numbers, [`Outside`] or other `Md`.
+#[derive(Debug, Clone, Default)]
+struct Md(String);
+
+enum Hole {
+    N(usize),
+    Out(Outside),
+    Md(Md),
+}
+
+impl Md {
+    fn fixed(name: &str, holes: Vec<(&str, Hole)>) -> Md {
+        let holes: Vec<(&str, String)> = holes
+            .into_iter()
+            .map(|(k, v)| {
+                let v = match v {
+                    Hole::N(n) => n.to_string(),
+                    Hole::Out(o) => o.0,
+                    Hole::Md(m) => m.0,
+                };
+                (k, v)
+            })
+            .collect();
+        Md(text::laid(name, &holes))
+    }
+
+    fn word(name: &str) -> Md {
+        Md::fixed(name, Vec::new())
+    }
+
+    /// Behind markup of kureha's own, such as `## `.
+    fn after(self, markup: &'static str) -> Md {
+        Md(format!("{markup}{}", self.0))
+    }
+
+    /// Words already behind their quotation bar.
+    fn quoted(words: Outside) -> Md {
+        Md(words.0)
+    }
+
+    fn lines(parts: Vec<Md>) -> Md {
+        Md(parts
+            .into_iter()
+            .map(|p| p.0)
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+}
+
+/// `part` behind the quotation bar, or the words that makiba states none.
+fn quoted(part: &Part, max: usize) -> Md {
+    if part.is_empty() {
+        return Md::word("laid_unwritten").after("-# ");
+    }
+    Md::quoted(fitted(part, "> ", max).text)
+}
+
+/// `part` as one run of words within a line.
+fn inline(part: &Part, max: usize) -> Hole {
+    Hole::Out(fitted(part, "", max).text)
+}
+
+// ---- components
+
+fn text_display(md: Md) -> Value {
+    json!({"type": 10, "content": md.0})
+}
+
+fn separator() -> Value {
+    json!({"type": 14, "divider": true, "spacing": 1})
+}
+
+fn frame(colour: u32, parts: Vec<Value>) -> Value {
+    json!({"type": 17, "accent_color": colour, "components": parts})
+}
+
+/// A button's look, by what it does: stop is drawn as the one that ends things, the put-off
+/// buttons plainly. Its label says it in words too. The one place that decides it.
+pub(super) fn button_style(custom_id: &str) -> u8 {
+    if custom_id == super::STOP_ID { 4 } else { 2 }
+}
+
+fn button_rows(buttons: &[Button]) -> Vec<Value> {
+    buttons
+        .chunks(ROW_LIMIT)
+        .map(|row| {
+            let row: Vec<Value> = row
+                .iter()
+                .map(|b| {
+                    json!({"type": 2, "style": button_style(&b.custom_id),
+                           "label": clip(&b.label, BUTTON_LIMIT), "custom_id": b.custom_id})
+                })
+                .collect();
+            json!({"type": 1, "components": row})
+        })
+        .collect()
+}
+
+/// `s` within `max` units, for the plain-text places (labels and descriptions).
+fn clip(s: &str, max: usize) -> String {
+    if units(s) <= max {
+        return s.to_string();
+    }
+    let (mut out, mut used) = (String::new(), 0);
+    for c in s.chars() {
+        if used + c.len_utf16() > max - 1 {
+            break;
+        }
+        used += c.len_utf16();
+        out.push(c);
+    }
+    out.push('…');
+    out
+}
+
+/// Something long that stays closed until the person opens it.
+struct Folded {
+    label: Md,
+    /// Plain text to Discord: nothing in it is read as formatting.
+    description: Option<String>,
+    body: Vec<Md>,
+}
+
+/// The one place that knows how something is folded (kureha#271): Discord's collapsible, which
+/// the person's own client opens, so no press reaches kureha.
+fn folds(items: Vec<Folded>) -> Vec<Value> {
+    let items: Vec<Value> = items
+        .into_iter()
+        .take(FOLD_LIMIT)
+        .map(|f| {
+            let body: Vec<Value> = f.body.into_iter().map(text_display).collect();
+            let mut item = json!({"label": clip(&f.label.0, LABEL_LIMIT), "expanded": false,
+                                  "components": body});
+            if let Some(d) = f.description.filter(|d| !d.trim().is_empty()) {
+                item["description"] = json!(clip(&d, LABEL_LIMIT));
+            }
+            item
+        })
+        .collect();
+    if items.is_empty() {
+        return Vec::new();
+    }
+    vec![json!({"type": 24, "items": items})]
+}
+
+/// How many components `parts` are, nested ones counted, and the units of their texts.
+fn measure(parts: &[Value]) -> (usize, usize) {
+    let (mut n, mut size) = (0, 0);
+    for p in parts {
+        n += 1;
+        size += p["content"].as_str().map_or(0, units);
+        let inner = p["components"].as_array().map_or(&[][..], Vec::as_slice);
+        let mut nested = vec![measure(inner)];
+        for item in p["items"].as_array().into_iter().flatten() {
+            nested.push(measure(
+                item["components"].as_array().map_or(&[][..], Vec::as_slice),
+            ));
+        }
+        for (a, b) in nested {
+            n += a;
+            size += b;
+        }
+    }
+    (n, size)
+}
+
+fn fits(parts: &[Value]) -> bool {
+    let (n, size) = measure(parts);
+    n <= COMPONENT_LIMIT && size <= TEXT_LIMIT
+}
+
+// ---- the data
+
+/// The words above the lines under an entry's title.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Below {
+    /// The title is the question's first line; these are its further lines.
+    Rest,
+    /// The title is makiba's heading; this is the question itself.
+    Question,
+}
+
+impl Below {
+    fn name(self) -> &'static str {
+        match self {
+            Below::Rest => "laid_question_rest",
+            Below::Question => "laid_question",
+        }
+    }
+}
+
+/// One pending entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Card {
+    rank: usize,
+    /// Announced by this DM.
+    new: bool,
+    /// Gets a frame of its own when there is room.
+    framed: bool,
+    part: String,
+    id: i64,
+    project: Part,
+    age_s: Option<i64>,
+    title: Part,
+    below: Below,
+    rest: Part,
+    rest_lines: usize,
+    /// Whether the question's first line is not in `rest` because the title, a heading, says it.
+    in_title: bool,
+    /// What a merge merges.
+    subject: Part,
+    /// Whether the laid-out frame shows the question whole. An answer may be offered only on a
+    /// frame that does.
+    whole: bool,
+    answer: Part,
+    reason: Part,
+    if_yes: Part,
+    if_no: Part,
+    background: Part,
+    original: Part,
+    checks: Part,
+    warnings: Part,
+    affects: Option<usize>,
+    alone: Option<usize>,
+    /// The model's words, which nothing checked.
+    why: Part,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum State {
+    Waiting,
+    /// None of the entries this DM announced is at makiba any more, as read at this time.
+    Gone(String),
+}
+
+/// The version of the stored form; one of another version does not read.
+const FORM: u32 = 1;
+
+/// What one DM about pending entries shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Layout {
+    form: u32,
+    state: State,
+    /// How many observations it announces.
+    new: usize,
+    /// How many entries its put-off buttons act on: an id two lists share counts once.
+    put_off: usize,
+    /// How many entries were pending.
+    total: usize,
+    /// Whether the entries are ranked by what they unblock, not only by age.
+    ordered: bool,
+    cards: Vec<Card>,
+}
+
+/// A laid-out message as it goes to Discord, and what a Discord without layouts shows instead.
+#[derive(Debug, Clone)]
+pub struct Laid {
+    pub components: Value,
+    pub plain: Outgoing,
+}
+
+/// Why a laid-out message was not taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaidError {
+    /// Discord refused the message as it is (status 400): it took nothing, and never will.
+    Refused(String),
+    /// Anything else, such as no answer.
+    Failed(String),
+}
+
+impl std::fmt::Display for LaidError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LaidError::Refused(e) => write!(f, "refused: {e}"),
+            LaidError::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+/// How a queued message goes out.
+#[derive(Debug, Clone, Default)]
+pub(super) enum Laying {
+    /// As its plain text; it has no layout.
+    #[default]
+    Plain,
+    Laid(Box<Layout>),
+    /// As the plain stand-in of a layout that Discord refused or that does not read.
+    StandIn,
+}
+
+/// A message with its layout, if it has one.
+#[derive(Debug, Clone)]
+pub(super) struct Dm {
+    pub(super) plain: Outgoing,
+    pub(super) laying: Laying,
+}
+
+impl From<Outgoing> for Dm {
+    fn from(plain: Outgoing) -> Self {
+        Dm {
+            plain,
+            laying: Laying::Plain,
+        }
+    }
+}
+
+impl Card {
+    fn of(rank: usize, item: &Item, new: bool, framed: bool, why: Option<&str>) -> Card {
+        let p = &item.pending;
+        let w = &p.words;
+        let question = w.question.as_deref().unwrap_or_default();
+        let mut lines = question.lines().map(clean_line).filter(|l| !l.is_empty());
+        let heading = p.heading.as_deref().map(clean_heading).unwrap_or_default();
+        let mut in_title = false;
+        let (title, below, rest) = if !w.plain && !heading.is_empty() {
+            // Only what the heading does not already say, where a frame and its stand-in show it
+            // whole. The short form says itself what it cuts.
+            let shown = Part::of(Some(&heading), LAID.question);
+            let shown = fitted(&shown, "", PLAIN.question).whole;
+            let first = lines.next();
+            in_title = shown && first.as_ref().is_some_and(|l| heading.contains(l.as_str()));
+            let first = first.filter(|_| !in_title);
+            let below = if first.is_some() {
+                Below::Question
+            } else {
+                Below::Rest
+            };
+            (heading, below, first.into_iter().chain(lines).collect())
+        } else {
+            let title = lines.next().unwrap_or_default();
+            (title, Below::Rest, lines.collect::<Vec<_>>())
+        };
+        let title = Part::of(Some(&title), LAID.question);
+        let rest_lines = rest.len();
+        let rest = Part::of(Some(&rest.join("\n")), LAID.rest);
+        let whole = fitted(&title, "", LAID.question).whole
+            && fitted(&rest, "> ", LAID.rest).whole
+            && !title.is_empty();
+        let reason = [&w.recommend, &w.why]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        // A frame's texts are kept; the short list shows no background.
+        let long = |text: &Option<String>, keep| Part::of(text.as_deref().filter(|_| framed), keep);
+        Card {
+            rank,
+            new,
+            framed,
+            part: p.part.to_string(),
+            id: p.id,
+            project: Part::of(
+                p.project.as_deref().map(clean_heading).as_deref(),
+                LAID.name,
+            ),
+            age_s: p.age_s,
+            title,
+            below,
+            rest,
+            rest_lines,
+            in_title,
+            subject: Part::of(
+                w.subject.as_deref().map(clean_heading).as_deref(),
+                LAID.subject,
+            ),
+            whole,
+            answer: Part::of(
+                p.recommended_answer
+                    .as_deref()
+                    .map(clean_heading)
+                    .as_deref(),
+                LAID.answer,
+            ),
+            reason: Part::of(Some(&reason), LAID.reason),
+            if_yes: Part::of(w.if_yes.as_deref(), LAID.reason),
+            if_no: Part::of(w.if_no.as_deref(), LAID.reason),
+            background: long(&w.background, BACKGROUND),
+            original: long(&w.original, LAID.original),
+            checks: Part::of(w.checks.as_deref(), LAID.checks),
+            warnings: Part::of(w.warnings.as_deref(), LAID.warnings),
+            affects: item.affects,
+            alone: item.alone,
+            why: Part::of(why.map(clean_heading).as_deref(), LAID.why),
+        }
+    }
+
+    fn is_answer(&self) -> bool {
+        self.part == "answer"
+    }
+
+    /// Kind, id, project and age.
+    fn origin(&self, caps: &Caps) -> Vec<(&'static str, Hole)> {
+        let project = if self.project.is_empty() {
+            Hole::Md(Md::word("absent"))
+        } else {
+            inline(&self.project, caps.name)
+        };
+        let part = match self.part.as_str() {
+            "answer" => "part_answer",
+            "merge" => "part_merge",
+            _ => "part_hand_merge",
+        };
+        let asked = match self.age_s {
+            Some(s) => Md(text::ago(s)),
+            None => Md::word("age_unknown"),
+        };
+        vec![
+            ("part", Hole::Md(Md::word(part))),
+            // An id is a number, so it goes as it is.
+            ("id", Hole::Md(Md(self.id.to_string()))),
+            ("project", project),
+            ("asked", Hole::Md(asked)),
+        ]
+    }
+
+    fn state_line(&self, state: &'static str, ranked: bool, caps: &Caps) -> Md {
+        let mut holes = self.origin(caps);
+        holes.push(("state", Hole::Md(Md::word(state))));
+        let name = if ranked {
+            holes.push(("rank", Hole::N(self.rank)));
+            "laid_state_ranked"
+        } else {
+            "laid_state"
+        };
+        Md::fixed(name, holes).after("-# ")
+    }
+
+    /// The question, whole or with the words that it was cut.
+    fn question(&self, caps: &Caps) -> Vec<Md> {
+        let mut out = Vec::new();
+        if self.title.is_empty() {
+            out.push(Md::word("laid_question_none").after("## "));
+        } else {
+            let title = fitted(&self.title, "", caps.question);
+            out.push(Md(title.text.0).after("## "));
+            if !title.whole {
+                out.push(Md::word("laid_question_cut").after("-# "));
+            }
+        }
+        if !self.rest.is_empty() {
+            let rest = fitted(&self.rest, "> ", caps.rest);
+            out.push(Md::word(self.below.name()));
+            out.push(Md::quoted(rest.text));
+            if !rest.whole {
+                let n = self.rest_lines.saturating_sub(rest.lines).max(1);
+                out.push(Md::fixed("laid_rest_cut", vec![("n", Hole::N(n))]).after("-# "));
+            }
+        }
+        if !self.subject.is_empty() {
+            out.push(Md::word("laid_subject"));
+            out.push(quoted(&self.subject, caps.subject));
+        }
+        out
+    }
+
+    /// The recommended answer in the person's words, when makiba states one.
+    fn answer(&self, caps: &Caps) -> Option<Hole> {
+        match self.answer.text.to_ascii_lowercase().as_str() {
+            "" => None,
+            "yes" => Some(Hole::Md(Md::word("laid_yes"))),
+            "no" => Some(Hole::Md(Md::word("laid_no"))),
+            _ => Some(inline(&self.answer, caps.answer)),
+        }
+    }
+
+    fn recommendation(&self, caps: &Caps) -> Vec<Md> {
+        let Some(answer) = self.answer(caps) else {
+            // makiba states no recommendation on a merge at all.
+            return if self.is_answer() {
+                let mut out = vec![Md::word("laid_recommend_none").after("### ")];
+                if !self.reason.is_empty() {
+                    out.push(quoted(&self.reason, caps.reason));
+                }
+                out
+            } else {
+                Vec::new()
+            };
+        };
+        let reason = if self.reason.is_empty() {
+            Md::word("laid_reason_none").after("-# ")
+        } else {
+            quoted(&self.reason, caps.reason)
+        };
+        vec![
+            Md::fixed("laid_recommend", vec![("answer", answer)]).after("### "),
+            reason,
+        ]
+    }
+
+    fn consequences(&self, caps: &Caps) -> Vec<Md> {
+        vec![
+            Md::word("laid_if_yes"),
+            quoted(&self.if_yes, caps.reason),
+            Md::word("laid_if_no"),
+            quoted(&self.if_no, caps.reason),
+        ]
+    }
+
+    fn checks(&self, caps: &Caps) -> Vec<Md> {
+        let mut out = Vec::new();
+        for (name, part, max) in [
+            ("laid_checks", &self.checks, caps.checks),
+            ("laid_warnings", &self.warnings, caps.warnings),
+        ] {
+            if !part.is_empty() {
+                out.push(Md::word(name));
+                out.push(quoted(part, max));
+            }
+        }
+        out
+    }
+
+    /// The background and the original, folded, and the words on what is not here.
+    fn folded(&self, room: Room) -> (Vec<Folded>, Vec<Md>) {
+        let (mut items, mut said) = (Vec::new(), Vec::new());
+        let cut_note = || Md::word("laid_cut").after("-# ");
+        let all = self.background.total;
+        if all == 0 {
+            if self.is_answer() {
+                said.push(Md::word("laid_background_none").after("-# "));
+            }
+        } else {
+            let shown = fitted(&self.background, "> ", room.background);
+            if shown.kept == 0 {
+                said.push(self.background_left_out());
+            } else {
+                let mut body = vec![Md::quoted(shown.text)];
+                let label = if shown.whole {
+                    Md::fixed("laid_background", vec![("n", Hole::N(all))])
+                } else {
+                    body.push(cut_note());
+                    Md::fixed(
+                        "laid_background_cut",
+                        vec![("n", Hole::N(all)), ("kept", Hole::N(shown.kept))],
+                    )
+                };
+                items.push(Folded {
+                    label,
+                    description: Some(clip(&self.background.text.replace('\n', " "), 60)),
+                    body,
+                });
+            }
+        }
+        if !self.original.is_empty() {
+            if room.alone && room.original {
+                let shown = fitted(&self.original, "> ", LAID.original);
+                let mut body = vec![Md::quoted(shown.text)];
+                if !shown.whole {
+                    body.push(cut_note());
+                }
+                items.push(Folded {
+                    label: Md::word("laid_original"),
+                    description: Some(Md::word("laid_original_about").0),
+                    body,
+                });
+            } else {
+                said.push(Md::word("laid_original_left_out").after("-# "));
+            }
+        }
+        (items, said)
+    }
+
+    fn background_left_out(&self) -> Md {
+        Md::fixed(
+            "laid_background_left_out",
+            vec![("n", Hole::N(self.background.total))],
+        )
+        .after("-# ")
+    }
+
+    /// What kureha counted, then the model's own words, marked as such.
+    fn facts(&self, room: Room) -> Vec<Md> {
+        let mut out = Vec::new();
+        if let (Some(affects), Some(alone)) = (self.affects, self.alone) {
+            let holes = vec![("affects", Hole::N(affects)), ("alone", Hole::N(alone))];
+            out.push(Md::fixed("laid_facts", holes).after("-# "));
+        }
+        if !self.why.is_empty() {
+            out.push(if room.why {
+                let holes = vec![("why", inline(&self.why, LAID.why))];
+                Md::fixed("laid_why", holes).after("-# ")
+            } else {
+                Md::word("laid_why_left_out").after("-# ")
+            });
+        }
+        out
+    }
+
+    /// The entry's frame while it waits.
+    fn waiting(&self, ranked: bool, room: Room) -> Value {
+        let mut top = vec![self.state_line("laid_waiting", ranked, &LAID)];
+        top.extend(self.question(&LAID));
+        top.extend(self.recommendation(&LAID));
+        let mut leads = self.consequences(&LAID);
+        leads.extend(self.checks(&LAID));
+        let (items, mut under) = self.folded(room);
+        under.extend(self.facts(room));
+        let mut parts = vec![
+            text_display(Md::lines(top)),
+            separator(),
+            text_display(Md::lines(leads)),
+        ];
+        parts.extend(folds(items));
+        if !under.is_empty() {
+            parts.push(text_display(Md::lines(under)));
+        }
+        frame(WAITING, parts)
+    }
+
+    fn gone_top(&self, at: &str, caps: &Caps) -> Md {
+        let mut top = vec![self.state_line("laid_gone", false, caps)];
+        top.extend(self.question(caps));
+        top.push(Md::word("laid_gone_title").after("### "));
+        top.push(
+            Md::fixed("laid_gone_when", vec![("at", Hole::Md(Md(at.to_string())))]).after("-# "),
+        );
+        Md::lines(top)
+    }
+
+    /// The entry's frame once makiba no longer has it.
+    fn gone(&self, at: &str, room: Room) -> Value {
+        let mut parts = vec![text_display(self.gone_top(at, &LAID))];
+        let (items, said) = self.folded(room);
+        parts.extend(folds(items));
+        if !said.is_empty() {
+            parts.push(text_display(Md::lines(said)));
+        }
+        frame(OVER, parts)
+    }
+
+    /// The entry in a few lines, for the list of the others.
+    fn short(&self, caps: &Caps) -> Md {
+        let title = if self.title.is_empty() {
+            Hole::Md(Md::word("laid_question_none"))
+        } else {
+            inline(&self.title, caps.short)
+        };
+        let title = match title {
+            Hole::Out(o) => o.0,
+            Hole::Md(m) => m.0,
+            Hole::N(n) => n.to_string(),
+        };
+        let mut out = vec![Md(format!("**{}. {title}**", self.rank))];
+        if !self.subject.is_empty() {
+            out.push(quoted(&self.subject, caps.subject));
+        }
+        // A title cut here may no longer say the question's first line.
+        let lost = self.in_title && !fitted(&self.title, "", caps.short).whole;
+        let left_out = self.rest_lines + usize::from(lost);
+        if left_out > 0 {
+            let holes = vec![("n", Hole::N(left_out))];
+            out.push(Md::fixed("laid_short_rest", holes).after("-# "));
+        }
+        if let Some(answer) = self.answer(caps) {
+            out.push(Md::fixed("laid_short_recommend", vec![("answer", answer)]));
+        }
+        let mut meta = Md::fixed("laid_short_origin", self.origin(caps)).0;
+        if self.new {
+            meta = format!("{} ・ {meta}", Md::word("laid_short_new").0);
+        }
+        if let Some(n) = self.affects {
+            let affects = Md::fixed("laid_short_affects", vec![("affects", Hole::N(n))]);
+            meta = format!("{meta} ・ {}", affects.0);
+        }
+        out.push(Md(meta).after("-# "));
+        Md::lines(out)
+    }
+
+    /// What yes and no lead to, folded, for an entry in the short list.
+    fn short_fold(&self) -> Option<Folded> {
+        if self.if_yes.is_empty() && self.if_no.is_empty() {
+            return None;
+        }
+        let label = Md::fixed(
+            "laid_short_leads",
+            vec![
+                ("rank", Hole::N(self.rank)),
+                ("id", Hole::Md(Md(self.id.to_string()))),
+            ],
+        );
+        let mut body = self.consequences(&LAID);
+        if !self.reason.is_empty() {
+            body.extend(self.recommendation(&LAID));
+        }
+        Some(Folded {
+            label,
+            description: None,
+            body: vec![Md::lines(body)],
+        })
+    }
+}
+
+/// `s` as one cleaned line.
+fn clean_heading(s: &str) -> String {
+    clean_line(&s.replace(['\n', '\r'], " "))
+}
+
+/// What a frame has room for.
+#[derive(Clone, Copy)]
+struct Room {
+    /// It is the only entry pending: the text as it was asked is shown too.
+    alone: bool,
+    original: bool,
+    why: bool,
+    /// The units of a background.
+    background: usize,
+}
+
+impl Layout {
+    /// The DM announcing the `new` observations, among all pending entries in `ranked`. An id
+    /// that two lists share gets no frame: nothing tells which of the two entries an answer or
+    /// a later read is about. A put-off is promised once per id.
+    pub(super) fn pending(
+        ranked: &[Item],
+        new: &[Observed],
+        why: &BTreeMap<i64, String>,
+    ) -> Layout {
+        let announced: BTreeSet<i64> = new.iter().map(|o| o.id).collect();
+        let (mut frames, mut others) = (0, 0);
+        let mut cards = Vec::new();
+        for (n, item) in ranked.iter().enumerate() {
+            let id = item.pending.id;
+            let fresh = new.iter().any(|o| o.is(&item.pending));
+            let shared = ranked.iter().filter(|i| i.pending.id == id).count() > 1;
+            let framed = fresh && !shared && frames < FRAMES;
+            if framed {
+                frames += 1;
+            } else {
+                others += 1;
+                if others > OTHERS {
+                    continue;
+                }
+            }
+            let why = why.get(&id).map(String::as_str);
+            cards.push(Card::of(n + 1, item, fresh, framed, why));
+        }
+        Layout {
+            form: FORM,
+            state: State::Waiting,
+            new: new.len(),
+            put_off: announced.len(),
+            total: ranked.len(),
+            ordered: ranked
+                .iter()
+                .any(|i| i.affects.is_some() || i.alone.is_some()),
+            cards,
+        }
+    }
+
+    /// As it is stored.
+    pub(super) fn stored(&self) -> Option<String> {
+        serde_json::to_string(self).ok()
+    }
+
+    /// A stored one; `None` when it does not read, or is of another version.
+    pub(super) fn read(stored: &str) -> Option<Layout> {
+        serde_json::from_str(stored)
+            .ok()
+            .filter(|l: &Layout| l.form == FORM && l.adds_up())
+    }
+
+    /// Whether its counts fit its cards, which the drawing relies on.
+    fn adds_up(&self) -> bool {
+        let framed = self.cards.iter().filter(|c| c.framed).count();
+        let ranks: BTreeSet<usize> = self.cards.iter().map(|c| c.rank).collect();
+        framed <= FRAMES && ranks.len() == self.cards.len() && self.cards.len() <= self.total
+    }
+
+    /// The same DM once none of the entries it announced is pending, as read at `at`.
+    pub(super) fn gone(&self, at: String) -> Layout {
+        Layout {
+            state: State::Gone(at),
+            ..self.clone()
+        }
+    }
+
+    /// The message as laid out. `plain` carries its buttons, and is what a Discord without
+    /// layouts shows.
+    pub(super) fn laid(&self, plain: Outgoing) -> Laid {
+        let framed: Vec<&Card> = self.cards.iter().filter(|c| c.framed).collect();
+        let components = (0..=framed.len())
+            .rev()
+            .find_map(|n| self.with_frames(&framed[..n], &plain.buttons, n <= 1))
+            // The bounds above leave room for one frame; words alone always fit.
+            .unwrap_or_else(|| {
+                let mut parts = vec![text_display(self.unreadable())];
+                parts.extend(button_rows(&plain.buttons));
+                parts
+            });
+        Laid {
+            components: Value::Array(components),
+            plain,
+        }
+    }
+
+    fn unreadable(&self) -> Md {
+        match self.state {
+            State::Waiting => Md::fixed("laid_unreadable", vec![("n", Hole::N(self.new))]),
+            State::Gone(_) => Md::word("laid_gone_all"),
+        }
+    }
+
+    /// The message with `framed` in frames, the most of everything else that fits; `None` when
+    /// not even the least does. Only the `last` try leaves out parts of a frame.
+    fn with_frames(&self, framed: &[&Card], buttons: &[Button], last: bool) -> Option<Vec<Value>> {
+        let build = |room, others, leads| self.components(framed, buttons, room, others, leads);
+        let room = |original, why, background| Room {
+            alone: self.total == 1,
+            original,
+            why,
+            background,
+        };
+        let mut tries = vec![room(true, true, BACKGROUND_LEAST)];
+        if last {
+            tries.push(room(false, true, BACKGROUND_LEAST));
+            tries.push(room(false, false, BACKGROUND_LEAST));
+            tries.push(room(false, false, 0));
+        }
+        let mut room = tries.into_iter().find(|r| fits(&build(*r, 0, false)))?;
+        let others = self.others(framed).len();
+        let mut listed = (0..=others)
+            .rev()
+            .find(|n| fits(&build(room, *n, false)))
+            .unwrap_or(0);
+        let mut leads = fits(&build(room, listed, true));
+        if matches!(self.state, State::Gone(_)) {
+            (listed, leads) = (0, false);
+        }
+        // Then the backgrounds, evenly, get what is left. Escaping at most doubles a text.
+        let (mut low, mut high) = (room.background, 3 * BACKGROUND);
+        if low > 0 {
+            while low < high {
+                let middle = (low + high).div_ceil(2);
+                room.background = middle;
+                if fits(&build(room, listed, leads)) {
+                    low = middle;
+                } else {
+                    high = middle - 1;
+                }
+            }
+            room.background = low;
+        }
+        Some(build(room, listed, leads))
+    }
+
+    /// The entries that are not in `framed`, in their order.
+    fn others(&self, framed: &[&Card]) -> Vec<&Card> {
+        self.cards
+            .iter()
+            .filter(|c| !framed.iter().any(|f| f.rank == c.rank))
+            .collect()
+    }
+
+    /// How many entries are new and in all, and their order; `framed`: new ones are in frames.
+    fn head(&self, framed: bool) -> Md {
+        let mut head = vec![Md::fixed(
+            "laid_head",
+            vec![("new", Hole::N(self.new)), ("total", Hole::N(self.total))],
+        )];
+        if self.total > 1 {
+            let order = if self.ordered {
+                "laid_order"
+            } else {
+                "laid_order_by_age"
+            };
+            let framed = if framed {
+                Md::word("laid_framed")
+            } else {
+                Md::default()
+            };
+            head.push(Md::fixed(order, vec![("framed", Hole::Md(framed))]).after("-# "));
+        }
+        Md::lines(head)
+    }
+
+    /// The heading of the list of `n` entries without a frame.
+    fn others_head(&self, others: &[&Card], n: usize) -> Md {
+        // An entry kept out of `cards` may be a new one too.
+        let told = others.iter().all(|c| !c.new) && self.new <= self.total - n;
+        let name = if told {
+            "laid_others_told"
+        } else {
+            "laid_others"
+        };
+        Md::fixed(name, vec![("n", Hole::N(n))]).after("### ")
+    }
+
+    fn more(n: usize) -> Md {
+        Md::fixed("pending_more", vec![("n", Hole::N(n))]).after("-# ")
+    }
+
+    fn later(&self) -> Md {
+        Md::fixed("laid_later", vec![("n", Hole::N(self.put_off))]).after("-# ")
+    }
+
+    /// The words on the entries this DM announced that have no frame.
+    fn gone_rest(&self, frames: usize) -> Option<Md> {
+        let n = self.new.saturating_sub(frames);
+        if frames == 0 {
+            return Some(Md::word("laid_gone_all"));
+        }
+        (n > 0).then(|| Md::fixed("laid_gone_rest", vec![("n", Hole::N(n))]).after("-# "))
+    }
+
+    fn components(
+        &self,
+        framed: &[&Card],
+        buttons: &[Button],
+        room: Room,
+        listed: usize,
+        leads: bool,
+    ) -> Vec<Value> {
+        if let State::Gone(at) = &self.state {
+            let mut parts: Vec<Value> = framed.iter().map(|c| c.gone(at, room)).collect();
+            parts.extend(self.gone_rest(framed.len()).map(text_display));
+            return parts;
+        }
+        let mut parts = vec![text_display(self.head(!framed.is_empty()))];
+        parts.extend(framed.iter().map(|c| c.waiting(self.total > 1, room)));
+        let others = self.others(framed);
+        let count = self.total - framed.len();
+        if count > 0 {
+            let mut inner = vec![text_display(self.others_head(&others, count))];
+            for (n, card) in others.iter().take(listed).enumerate() {
+                if n > 0 {
+                    inner.push(separator());
+                }
+                inner.push(text_display(card.short(&LAID)));
+            }
+            if leads {
+                let items: Vec<Folded> = others
+                    .iter()
+                    .take(listed)
+                    .filter_map(|c| c.short_fold())
+                    .collect();
+                // All or none: a list that names some consequences must not hide others.
+                if items.len() <= FOLD_LIMIT {
+                    inner.extend(folds(items));
+                }
+            }
+            if count > listed {
+                inner.push(text_display(Self::more(count - listed)));
+            }
+            parts.push(frame(OVER, inner));
+        }
+        if !buttons.is_empty() {
+            parts.push(text_display(self.later()));
+            parts.extend(button_rows(buttons));
+        }
+        parts.push(text_display(Md::word("pending_footer").after("-# ")));
+        parts
+    }
+
+    /// The plain message that goes out in place of a layout Discord refused: the same words,
+    /// escaped the same way, without frames and folds.
+    pub(super) fn stand_in(&self, buttons: Vec<Button>) -> Outgoing {
+        let framed: Vec<&Card> = self.cards.iter().filter(|c| c.framed).collect();
+        let most = self.cards.len();
+        let text = (0..=framed.len())
+            .rev()
+            .flat_map(|n| (0..=most).rev().map(move |listed| (n, listed)))
+            .map(|(n, listed)| self.plain_text(&framed[..n], listed, !buttons.is_empty()))
+            .find(|t| units(t) <= PLAIN_LIMIT)
+            .unwrap_or_else(|| self.unreadable().0);
+        Outgoing { text, buttons }
+    }
+
+    fn plain_text(&self, framed: &[&Card], listed: usize, later: bool) -> String {
+        let mut parts = Vec::new();
+        if let State::Gone(at) = &self.state {
+            parts.extend(framed.iter().map(|c| c.gone_top(at, &PLAIN)));
+            parts.extend(self.gone_rest(framed.len()));
+            return Md::lines(parts).0;
+        }
+        parts.push(self.head(false));
+        for c in framed {
+            parts.push(c.state_line("laid_waiting", self.total > 1, &PLAIN));
+            parts.extend(c.question(&PLAIN));
+            parts.extend(c.recommendation(&PLAIN));
+            parts.extend(c.consequences(&PLAIN));
+            parts.extend(c.checks(&PLAIN));
+            if !c.background.is_empty() {
+                parts.push(c.background_left_out());
+            }
+            if !c.original.is_empty() {
+                parts.push(Md::word("laid_original_left_out").after("-# "));
+            }
+            if !c.why.is_empty() {
+                parts.push(Md::word("laid_why_left_out").after("-# "));
+            }
+        }
+        let others = self.others(framed);
+        let count = self.total - framed.len();
+        let listed = listed.min(others.len());
+        if count > 0 {
+            parts.push(self.others_head(&others, count));
+            parts.extend(others.iter().take(listed).map(|c| c.short(&PLAIN)));
+            if count > listed {
+                parts.push(Self::more(count - listed));
+            }
+        }
+        if later {
+            parts.push(self.later());
+        }
+        parts.push(Md::word("pending_footer").after("-# "));
+        Md::lines(parts).0
+    }
+}
+
+/// The stand-in for a stored layout that does not read: how many entries the DM announces.
+pub(super) fn unreadable(n: usize, buttons: Vec<Button>) -> Dm {
+    Dm {
+        plain: Outgoing {
+            text: Md::fixed("laid_unreadable", vec![("n", Hole::N(n))]).0,
+            buttons,
+        },
+        laying: Laying::StandIn,
+    }
+}
+
+/// The words, in one line, that nothing this DM announced is pending any more.
+pub(super) fn gone_words() -> Outgoing {
+    Outgoing::composed(Md::word("laid_gone_all").0)
+}
+
+/// The smallest laid-out message that says so: what a laid-out message is edited to when its
+/// own layout cannot be used, since Discord takes no plain text on it.
+pub(super) fn smallest_gone(plain: Outgoing) -> Laid {
+    Laid {
+        components: json!([text_display(Md::word("laid_gone_all"))]),
+        plain,
+    }
+}
+
+// ---- the readable text
+
+/// The words of laid-out components as the person reads them, without markup; folded ones too.
+pub(super) fn readable(components: &Value) -> String {
+    fn walk(parts: &Value, out: &mut Vec<String>) {
+        for p in parts.as_array().into_iter().flatten() {
+            if let Some(text) = p["content"].as_str() {
+                out.push(readable_text(text));
+            }
+            walk(&p["components"], out);
+            for item in p["items"].as_array().into_iter().flatten() {
+                out.extend(item["label"].as_str().map(str::to_string));
+                let mut body = Vec::new();
+                walk(&item["components"], &mut body);
+                // A description that is only the first words of the text is not said twice.
+                let text = body.join(" ").replace('\n', " ");
+                if let Some(d) = item["description"].as_str()
+                    && !text.starts_with(d.trim_end_matches('…'))
+                {
+                    out.push(d.to_string());
+                }
+                out.append(&mut body);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(components, &mut out);
+    out.join("\n")
+}
+
+/// The words of one text of this module, without its markup.
+pub(super) fn readable_text(md: &str) -> String {
+    md.lines()
+        .map(|line| {
+            let line = ["### ", "## ", "-# ", "> "]
+                .iter()
+                .find_map(|m| line.strip_prefix(m))
+                .unwrap_or(line);
+            let (mut out, mut chars) = (String::new(), line.chars().peekable());
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => out.extend(chars.next()),
+                    '*' if chars.peek() == Some(&'*') => {
+                        chars.next();
+                    }
+                    c => out.push(c),
+                }
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screen::{Pending, Words};
+    use proptest::prelude::*;
+
+    fn item(id: i64, part: &'static str, text: &str) -> Item {
+        let t = || Some(text.to_string());
+        let answer = part == "answer";
+        Item {
+            pending: Pending {
+                part,
+                id,
+                task_id: t(),
+                project: t(),
+                age_s: Some(60),
+                version: "v".into(),
+                asked_at: None,
+                issue_at: None,
+                recommended_answer: t().filter(|_| answer),
+                stop_kind: None,
+                heading: t().filter(|_| answer),
+                issue: None,
+                words: Words {
+                    plain: answer,
+                    question: t(),
+                    subject: t().filter(|_| !answer),
+                    if_yes: t(),
+                    if_no: t(),
+                    recommend: t().filter(|_| answer),
+                    why: t().filter(|_| answer),
+                    background: t().filter(|_| answer),
+                    original: t().filter(|_| answer),
+                    checks: t().filter(|_| !answer),
+                    warnings: t().filter(|_| !answer),
+                },
+            },
+            affects: Some(usize::MAX),
+            alone: Some(usize::MAX),
+        }
+    }
+
+    /// The observations of `items`, all new.
+    fn seen(items: &[Item]) -> Vec<Observed> {
+        let of = |i: &Item| Observed {
+            id: i.pending.id,
+            part: i.pending.part.into(),
+            version: i.pending.version.clone(),
+        };
+        items.iter().map(of).collect()
+    }
+
+    fn alone(item: Item, why: &BTreeMap<i64, String>) -> Layout {
+        let new = seen(std::slice::from_ref(&item));
+        Layout::pending(&[item], &new, why)
+    }
+
+    fn buttons() -> Vec<Button> {
+        super::super::later::buttons(i64::MAX)
+    }
+
+    fn plain() -> Outgoing {
+        Outgoing {
+            text: "plain".into(),
+            buttons: buttons(),
+        }
+    }
+
+    /// Discord's limits, on every part of the message.
+    fn check(components: &Value) -> Result<(), TestCaseError> {
+        let parts = components.as_array().unwrap();
+        prop_assert!(fits(parts), "{:?}", measure(parts));
+        let mut left: Vec<&Value> = parts.iter().collect();
+        while let Some(p) = left.pop() {
+            if p["type"] == 10 {
+                prop_assert!(!p["content"].as_str().unwrap().is_empty());
+            }
+            left.extend(p["components"].as_array().into_iter().flatten());
+            for item in p["items"].as_array().into_iter().flatten() {
+                for key in ["label", "description"] {
+                    if let Some(s) = item[key].as_str() {
+                        prop_assert!((1..=LABEL_LIMIT).contains(&units(s)), "{s}");
+                    }
+                }
+                left.extend(item["components"].as_array().unwrap());
+            }
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(60))]
+
+        #[test]
+        fn every_layout_and_its_stand_in_keep_discords_limits(
+            text in "(?s).{0,200}", times in 1usize..30, count in 1i64..9, new in 1i64..9,
+        ) {
+            let text = text.repeat(times);
+            let items: Vec<Item> = (1..=count)
+                .map(|id| item(id, ["answer", "merge", "hand_merge"][id as usize % 3], &text))
+                .collect();
+            let new = seen(&items[..new.min(count) as usize]);
+            let why = new.iter().map(|o| (o.id, text.clone())).collect();
+            let waiting = Layout::pending(&items, &new, &why);
+            for layout in [waiting.gone("12月24日 15:10".into()), waiting] {
+                check(&layout.laid(plain()).components)?;
+                prop_assert!(units(&layout.stand_in(buttons()).text) <= PLAIN_LIMIT);
+                let stored = layout.stored().unwrap();
+                prop_assert_eq!(Layout::read(&stored), Some(layout));
+            }
+        }
+
+        #[test]
+        fn escaped_words_read_back_and_hold_no_bare_mark(text in "[ -~あ𠮷]{0,80}") {
+            let part = Part::of(Some(&text), 1000);
+            let shown = fitted(&part, "", 1000).text.0;
+            prop_assert_eq!(readable_text(&shown), part.text);
+            let mut chars = shown.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    chars.next();
+                } else {
+                    prop_assert!(!"*_~`|>#[]()<:".contains(c), "{shown}");
+                }
+            }
+        }
+    }
+
+    /// The longest single entry of each kind: the frame stands, whole but for its long parts.
+    #[test]
+    fn the_longest_entry_still_has_its_frame() {
+        for part in ["answer", "merge", "hand_merge"] {
+            for text in ["*".repeat(9000), "あ\n".repeat(3000), "𠮷".repeat(9000)] {
+                let why = BTreeMap::from([(1, text.clone())]);
+                let layout = alone(item(1, part, &text), &why);
+                assert!(!layout.cards[0].whole);
+                let laid = layout.laid(plain()).components;
+                assert_eq!(laid[1]["type"], 17, "{part}");
+                let stand_in = layout.stand_in(buttons()).text;
+                assert!(stand_in.contains("「いいえ」なら"), "{part}: {stand_in}");
+                let gone = layout.gone("12月24日 15:10".into());
+                assert_eq!(gone.laid(plain()).components[0]["type"], 17, "{part}");
+                assert!(gone.stand_in(Vec::new()).text.contains("残っていません"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_names_what_is_shown_and_what_is_missing() {
+        let part = Part::of(Some("一二三\n\n 四五 \n六"), 100);
+        assert_eq!((part.text.as_str(), part.total), ("一二三\n四五\n六", 8));
+        let all = fitted(&part, "> ", 100);
+        assert_eq!(all.text.0, "> 一二三\n> 四五\n> 六");
+        assert_eq!((all.kept, all.lines, all.whole), (8, 3, true));
+        let some = fitted(&part, "> ", 10);
+        assert_eq!(some.text.0, "> 一二三\n> 四…");
+        assert_eq!((some.kept, some.lines, some.whole), (5, 1, false));
+        // Cut when it was kept: its end is not the text's end.
+        let kept = fitted(&Part::of(Some("一二三四"), 2), "", 100);
+        assert_eq!((kept.text.0.as_str(), kept.whole), ("一二…", false));
+    }
+
+    #[test]
+    fn a_stored_layout_of_another_version_does_not_read() {
+        let mut layout = alone(item(1, "answer", "x"), &BTreeMap::new());
+        layout.form = FORM + 1;
+        assert_eq!(Layout::read(&layout.stored().unwrap()), None);
+        assert_eq!(Layout::read("{"), None);
+    }
+
+    /// One whose counts do not fit its cards would end the one sender task when drawn.
+    #[test]
+    fn a_stored_layout_whose_counts_do_not_add_up_does_not_read() {
+        let good = alone(item(1, "answer", "x"), &BTreeMap::new());
+        assert_eq!(Layout::read(&good.stored().unwrap()).as_ref(), Some(&good));
+        let mut fewer = good.clone();
+        fewer.total = 0;
+        let mut twice = good.clone();
+        twice.total = 2;
+        twice.cards.push(good.cards[0].clone());
+        for bad in [fewer, twice] {
+            assert_eq!(Layout::read(&bad.stored().unwrap()), None);
+        }
+    }
+
+    fn drawn(item: Item, why: &str) -> (String, String) {
+        let why = BTreeMap::from([(1, why.to_string())]);
+        let layout = alone(item, &why);
+        let laid = readable(&layout.laid(plain()).components);
+        (laid, layout.stand_in(buttons()).text)
+    }
+
+    #[test]
+    fn a_merge_keeps_every_line_of_its_question_and_its_subject() {
+        let mut merge = item(1, "merge", "x");
+        merge.pending.words.question = Some("よいですか？\n対象： a.py".into());
+        merge.pending.words.subject = Some("送料の計算".into());
+        let (laid, stand_in) = drawn(merge.clone(), "");
+        for text in [&laid, &stand_in] {
+            for part in ["よいですか？", "a.py", "送料の計算"] {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+        }
+        merge.pending.words.question = None;
+        let (laid, stand_in) = drawn(merge, "");
+        assert!(laid.contains("送料の計算") && stand_in.contains("送料の計算"));
+    }
+
+    /// The question is left out only where the heading says it in sight.
+    #[test]
+    fn a_heading_that_is_cut_does_not_stand_for_the_question() {
+        let mut asked = item(1, "answer", "x");
+        asked.pending.words.plain = false;
+        asked.pending.words.question = Some("消してよいですか？".into());
+        for (before, times) in [(0, 1), (300, 2), (500, 1)] {
+            let heading = format!("{}消してよいですか？", "あ".repeat(before));
+            asked.pending.heading = Some(heading);
+            let (laid, stand_in) = drawn(asked.clone(), "");
+            assert_eq!(
+                laid.matches("消してよいですか？").count(),
+                times,
+                "{before}"
+            );
+            assert_eq!(stand_in.matches("消してよいですか？").count(), 1);
+        }
+    }
+
+    #[test]
+    fn the_stand_in_says_what_it_leaves_out_and_the_page_text_keeps_the_folds_words() {
+        let mut asked = item(1, "answer", "x");
+        asked.pending.words.background = Some("背景の文".into());
+        let (laid, stand_in) = drawn(asked, "今夜までです");
+        for part in ["背景（4文字）", "元の質問と背景", "AI の見立ては"] {
+            assert!(stand_in.contains(part), "{part}: {stand_in}");
+        }
+        assert!(laid.contains("回答は、この元の質問への回答になります"));
+        assert_eq!(laid.matches("背景の文").count(), 1, "{laid}");
+    }
+
+    #[test]
+    fn with_several_entries_each_frame_says_that_the_original_is_not_here() {
+        let items = [item(1, "answer", "x"), item(2, "answer", "x")];
+        let layout = Layout::pending(&items, &seen(&items), &BTreeMap::new());
+        let laid = readable(&layout.laid(plain()).components);
+        let said = "元の質問と背景（原文）は、ここに出していません";
+        assert_eq!(laid.matches(said).count(), 2, "{laid}");
+    }
+
+    /// makiba's lists can share an id: only the entry that was not there before is new.
+    #[test]
+    fn a_new_entry_that_shares_the_id_of_an_old_one_is_the_only_new_one() {
+        let items = [item(7, "answer", "x"), item(7, "merge", "x")];
+        let layout = Layout::pending(&items, &seen(&items[1..]), &BTreeMap::new());
+        let new: Vec<bool> = layout.cards.iter().map(|c| c.new).collect();
+        assert_eq!(new, [false, true]);
+        assert_eq!((layout.new, layout.put_off), (1, 1));
+    }
+
+    /// In the short form a heading is cut sooner, so it may lose the question it stood for.
+    #[test]
+    fn the_short_form_says_when_its_cut_title_lost_the_question() {
+        let mut asked = item(1, "answer", "x");
+        asked.pending.words.plain = false;
+        asked.pending.words.question = Some("消してよいですか？".into());
+        let said = "ここに出していない行が1行";
+        for (before, laid, plain) in [(0, false, false), (150, false, true), (220, true, true)] {
+            let heading = format!("{}消してよいですか？", "あ".repeat(before));
+            asked.pending.heading = Some(heading);
+            let card = Card::of(1, &asked, false, false, None);
+            assert_eq!(card.short(&LAID).0.contains(said), laid, "{before}");
+            assert_eq!(card.short(&PLAIN).0.contains(said), plain, "{before}");
+        }
+    }
+}

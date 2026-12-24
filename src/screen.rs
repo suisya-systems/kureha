@@ -4,8 +4,8 @@
 //! is ignored, and of an entry only its ids and the fields the ranking step uses are kept. The
 //! ranking also reads `ready.not_ready`, whose reasons say which work holds which.
 //!
-//! The fields read only for the ranking or the DM line (`issue`, `heading`, `ready`)
-//! are read leniently: a value
+//! The fields read only for the ranking or the DM (`issue`, `heading`, `ready`, and the texts of
+//! [`Words`]) are read leniently: a value
 //! of another type reads as absent and never fails the read.
 
 use crate::Error;
@@ -48,6 +48,31 @@ pub struct Pending {
     /// The ref of the work the entry belongs to (`project#n`), when the screen states one. Not
     /// part of [`Pending::version`].
     pub issue: Option<String>,
+    /// What the DM's layout shows of the entry. Not part of [`Pending::version`].
+    pub words: Words,
+}
+
+/// The texts of a pending entry that the DM lays out (kureha#271), each `None` when makiba does
+/// not state it. An answer entry's come from its `plain` (the person's language) where that is
+/// stated, else from the entry's own fields, as they were asked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Words {
+    /// Whether the entry states `plain`.
+    pub plain: bool,
+    /// The question; lines below its first are part of what is decided.
+    pub question: Option<String>,
+    /// What a merge is about: the title of its card.
+    pub subject: Option<String>,
+    pub if_yes: Option<String>,
+    pub if_no: Option<String>,
+    pub recommend: Option<String>,
+    pub why: Option<String>,
+    pub background: Option<String>,
+    /// Beside `plain`: the question as it was asked and its background, in one text.
+    pub original: Option<String>,
+    /// A merge's checks and warnings, as makiba words them.
+    pub checks: Option<String>,
+    pub warnings: Option<String>,
 }
 
 /// One item of `ready.not_ready`: work that cannot start yet, and the screen's reason.
@@ -155,6 +180,69 @@ struct Entry {
     asked_at: Option<Value>,
     heading: Option<Value>,
     issue: Option<Value>,
+    question: Option<Value>,
+    background: Option<Value>,
+    if_yes: Option<Value>,
+    if_no: Option<Value>,
+    recommend: Option<Value>,
+    why: Option<Value>,
+    plain: Option<Value>,
+    card: Option<Value>,
+    row: Option<Value>,
+    if_yes_words: Option<Value>,
+    if_no_words: Option<Value>,
+}
+
+/// A text that says something; a blank one, or a value of another type, is not stated.
+fn stated(value: Option<&Value>) -> Option<String> {
+    text_of(value).filter(|s| !s.trim().is_empty())
+}
+
+/// The texts of an entry of the screen's list `part`, read leniently.
+fn words_of(part: &str, e: &Entry) -> Words {
+    let card = |key: &str| stated(e.card.as_ref().and_then(|c| c.get(key)));
+    match part {
+        "answer" => {
+            // Without a question of its own `plain` is not in the shape makiba writes.
+            let plain = e
+                .plain
+                .as_ref()
+                .filter(|p| stated(p.get("question")).is_some());
+            let of = |key: &str| stated(plain.and_then(|p| p.get(key)));
+            let own = stated(e.background.as_ref());
+            // Beside `plain`, the entry's own background holds the question as asked, too.
+            let (background, original) = match plain {
+                Some(_) => (of("background"), own),
+                None => (own, None),
+            };
+            Words {
+                plain: plain.is_some(),
+                question: of("question").or_else(|| stated(e.question.as_ref())),
+                if_yes: of("if_yes").or_else(|| stated(e.if_yes.as_ref())),
+                if_no: of("if_no").or_else(|| stated(e.if_no.as_ref())),
+                recommend: of("recommend").or_else(|| stated(e.recommend.as_ref())),
+                why: of("why").or_else(|| stated(e.why.as_ref())),
+                background,
+                original,
+                ..Words::default()
+            }
+        }
+        "merge" => Words {
+            question: card("ask_words"),
+            subject: card("title"),
+            if_yes: card("if_yes_words"),
+            if_no: card("if_no_words"),
+            checks: card("gate_words"),
+            warnings: card("warnings_words"),
+            ..Words::default()
+        },
+        _ => Words {
+            question: stated(e.row.as_ref().and_then(|r| r.get("title"))),
+            if_yes: stated(e.if_yes_words.as_ref()),
+            if_no: stated(e.if_no_words.as_ref()),
+            ..Words::default()
+        },
+    }
 }
 
 /// The repository and number of an entry's `issue` object.
@@ -219,6 +307,7 @@ pub fn read(text: &str) -> Result<View, Error> {
                     .as_ref()
                     .and_then(Value::as_str)
                     .and_then(|s| s.parse().ok());
+                let words = words_of(part, &e);
                 let issue_at = issue_at(e.issue.as_ref());
                 let issue = issue_ref(e.issue, e.project.as_deref());
                 Some(Pending {
@@ -238,6 +327,7 @@ pub fn read(text: &str) -> Result<View, Error> {
                         None
                     },
                     issue,
+                    words,
                 })
             })
         })

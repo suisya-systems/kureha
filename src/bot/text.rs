@@ -218,6 +218,122 @@ const TABLE: &[Entry] = &[
     e("ago_minutes", "{n}分前"),
     e("ago_hours", "{n}時間前"),
     e("ago_days", "{n}日前"),
+    // The laid-out DM (`layout.rs`), which is put together from these; `**` is Discord's bold.
+    e(
+        "laid_head",
+        "**makiba に新しい判断待ちが{new}件あります**（いま全部で{total}件）",
+    ),
+    e("laid_order", "決めると進む作業の多い順です。{framed}"),
+    e(
+        "laid_order_by_age",
+        "どの判断待ちにも、決めると進む作業の数がないため、依頼の古い順です。{framed}",
+    ),
+    e("laid_framed", "新しいものを先に、1件ずつ枠に入れています。"),
+    e("laid_waiting", "🔵 判断待ち"),
+    e("laid_gone", "⚪ 残っていません"),
+    e(
+        "laid_state",
+        "{state} ・ {part} #{id} ・ {project} ・ 依頼 {asked}",
+    ),
+    e(
+        "laid_state_ranked",
+        "{state} ・ {rank}番目 ・ {part} #{id} ・ {project} ・ 依頼 {asked}",
+    ),
+    e("laid_question", "**質問**"),
+    e("laid_question_rest", "**質問の続き**"),
+    e("laid_subject", "**マージするもの**"),
+    e("laid_question_none", "質問は、makiba に書かれていません"),
+    e(
+        "laid_question_cut",
+        "質問が長いため、ここで切りました。続きは makiba の画面で読めます。",
+    ),
+    e(
+        "laid_rest_cut",
+        "長いため、途中で切りました。全部は出ていない行が{n}行あります。続きは makiba の画面で読めます。",
+    ),
+    e("laid_yes", "はい"),
+    e("laid_no", "いいえ"),
+    e("laid_recommend", "推奨：{answer}"),
+    e("laid_recommend_none", "推奨は、makiba に書かれていません"),
+    e(
+        "laid_reason_none",
+        "推奨の理由は、makiba に書かれていません",
+    ),
+    e("laid_if_yes", "**「はい」なら**"),
+    e("laid_if_no", "**「いいえ」なら**"),
+    e("laid_unwritten", "makiba には書かれていません"),
+    e("laid_checks", "**自動の検査とレビュー**"),
+    e("laid_warnings", "**注意**"),
+    e("laid_background", "背景を読む（{n}文字）"),
+    e(
+        "laid_background_cut",
+        "背景を読む（{n}文字のうち、はじめの{kept}文字）",
+    ),
+    e("laid_background_none", "背景は、makiba に書かれていません"),
+    e(
+        "laid_background_left_out",
+        "背景（{n}文字）は、ここに出していません。makiba の画面で読めます。",
+    ),
+    e("laid_original", "makiba の元の質問と背景（原文）"),
+    e(
+        "laid_original_about",
+        "回答は、この元の質問への回答になります",
+    ),
+    e(
+        "laid_original_left_out",
+        "makiba の元の質問と背景（原文）は、ここに出していません。makiba の画面で読めます。",
+    ),
+    e(
+        "laid_cut",
+        "長いため、ここで切りました。続きは makiba の画面で読めます。",
+    ),
+    e(
+        "laid_facts",
+        "決めると進む作業：{affects}件（これだけを待っているもの {alone}件）",
+    ),
+    e("laid_why", "AI の見立て（確かめていません）：{why}"),
+    e("laid_why_left_out", "AI の見立ては、長さのため省きました。"),
+    e("laid_others_told", "前にお知らせした判断待ち {n}件"),
+    e("laid_others", "ほかの判断待ち {n}件"),
+    e("laid_short_new", "新しい判断待ち"),
+    e(
+        "laid_short_rest",
+        "質問には、ここに出していない行が{n}行あります。makiba の画面で読めます。",
+    ),
+    e("laid_short_recommend", "推奨：**{answer}**"),
+    e(
+        "laid_short_origin",
+        "{part} #{id} ・ {project} ・ 依頼 {asked}",
+    ),
+    e("laid_short_affects", "決めると進む作業 {affects}件"),
+    e(
+        "laid_short_leads",
+        "{rank}. 「はい」「いいえ」で起きること（#{id}）",
+    ),
+    e(
+        "laid_later",
+        "この通知の新しい判断待ち {n}件を、あとで知らせ直す",
+    ),
+    e(
+        "laid_unreadable",
+        "makiba に新しい判断待ちが{n}件あります。内容をここに出せないため、`kureha order` で見てください。",
+    ),
+    e(
+        "laid_gone_title",
+        "この判断待ちは、もう makiba に残っていません",
+    ),
+    e(
+        "laid_gone_when",
+        "{at} に確かめました。ほかの場所で回答されたか、取り下げられたか、質問が変わったかは、kureha には分かりません。",
+    ),
+    e(
+        "laid_gone_rest",
+        "この通知のほかの新しい判断待ち {n}件も、もう makiba に残っていません。",
+    ),
+    e(
+        "laid_gone_all",
+        "この通知の新しい判断待ちは、もう makiba に残っていません。",
+    ),
 ];
 
 /// The whole table, for tests and for anything that must walk it.
@@ -790,7 +906,12 @@ fn one_line(s: &str) -> String {
     }
 }
 
-fn ago(s: i64) -> String {
+/// The text `name` for the layout, which alone fills it with words it has escaped.
+pub(super) fn laid(name: &str, holes: &[(&str, String)]) -> String {
+    fill(name, holes)
+}
+
+pub(super) fn ago(s: i64) -> String {
     let (name, n) = match s.max(0) {
         s if s < 60 => ("ago_seconds", s),
         s if s < 3600 => ("ago_minutes", s / 60),

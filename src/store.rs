@@ -230,7 +230,36 @@ const MIGRATIONS: &[&str] = &[
     // SQL. NULL: the mail gave none, or was forgotten before this version (the connector fills
     // it when it meets that mail again).
     "SELECT 1;",
+    // kureha#271: `notice.layout`, the data a laid-out DM is drawn from (`bot/layout.rs`; NULL:
+    // it has none); `notice_message.form`, how Discord took the message (`laid`, or `plain` for
+    // the stand-in of a refused layout; NULL: it never had a layout), which decides how it can be
+    // edited; `notice_message.shown`, its words as Discord last took them, for the page.
+    // `add_layout_columns` adds them after this (empty) SQL.
+    "SELECT 1;",
 ];
+
+/// The version whose migration adds the columns of a laid-out DM.
+const LAYOUT_VERSION: i64 = 19;
+
+/// Adds the columns of a laid-out DM; one that is there already (a database put back to an older
+/// version) is left as it is.
+fn add_layout_columns(tx: &rusqlite::Transaction) -> Result<(), Error> {
+    for (table, column) in [
+        ("notice", "layout"),
+        ("notice_message", "form"),
+        ("notice_message", "shown"),
+    ] {
+        let there: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
+            |r| r.get(0),
+        )?;
+        if !there {
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT;"))?;
+        }
+    }
+    Ok(())
+}
 
 /// The version whose migration adds `deleted.message_key`.
 const MESSAGE_KEY_VERSION: i64 = 18;
@@ -544,6 +573,8 @@ pub mod kind {
     /// A queued notice the person's stop cancelled: it is not sent, not even after a restart.
     pub const NOTICE_DROPPED: &str = "notice_dropped";
     pub const SEND_FAILED: &str = "send_failed";
+    /// Discord refused a DM's layout: its plain stand-in is sent, or the smallest edit made.
+    pub const LAYOUT_REFUSED: &str = "layout_refused";
     pub const STOP: &str = "stop";
     pub const START: &str = "start";
     /// An entry the last good read showed and this one does not: answered, or otherwise gone.
@@ -983,7 +1014,15 @@ impl EventLog {
     ///
     /// `message` is the (channel, message id) the send became, for a notice that carries the
     /// put-off buttons: kept so that they can be taken off later ([`EventLog::gone_buttons`]).
-    pub fn notice_sent(&self, id: i64, reference: &str, detail: &str, message: Option<(u64, u64)>) {
+    /// `took` is what Discord took, for a notice that has a layout.
+    pub fn notice_sent(
+        &self,
+        id: i64,
+        reference: &str,
+        detail: &str,
+        message: Option<(u64, u64)>,
+        took: Option<&Took>,
+    ) {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let mut write = || -> Result<(), Error> {
             let tx = conn.transaction()?;
@@ -995,9 +1034,15 @@ impl EventLog {
             if let Some((channel, message_id)) = message {
                 // A notice sent twice (a kill before the mark) is the newer message.
                 tx.execute(
-                    "INSERT OR REPLACE INTO notice_message (notice_id, channel, message_id)
-                     VALUES (?1, ?2, ?3)",
-                    params![id, channel as i64, message_id as i64],
+                    "INSERT OR REPLACE INTO notice_message
+                     (notice_id, channel, message_id, form, shown) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        id,
+                        channel as i64,
+                        message_id as i64,
+                        took.map(|t| if t.laid { LAID } else { "plain" }),
+                        took.map(|t| &t.shown),
+                    ],
                 )?;
             }
             append(&tx, now, kind::NOTICE_SENT, reference, detail)?;
@@ -1016,7 +1061,7 @@ impl EventLog {
     pub fn gone_buttons(&self) -> Result<Vec<GoneButtons>, Error> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let mut stmt = conn.prepare(
-            "SELECT m.notice_id, m.channel, m.message_id, n.body
+            "SELECT m.notice_id, m.channel, m.message_id, n.body, m.form, n.layout
              FROM notice_message m JOIN notice n ON n.id = m.notice_id
              WHERE m.buttons_off = 0 AND n.state = 'sent' AND n.body <> ''
                AND EXISTS (SELECT 1 FROM notice_entry WHERE notice_id = m.notice_id)
@@ -1033,17 +1078,21 @@ impl EventLog {
                 channel: r.get::<_, i64>(1)? as u64,
                 message_id: r.get::<_, i64>(2)? as u64,
                 body: r.get(3)?,
+                laid: r.get::<_, Option<String>>(4)?.map(|form| form == LAID),
+                layout: lossy(r, 5)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Writes down that notice `id`'s message was edited to carry no buttons.
-    pub fn buttons_taken_off(&self, id: i64) -> Result<(), Error> {
+    /// Writes down that notice `id`'s message was edited to carry no buttons, and the words it
+    /// has now when they changed.
+    pub fn buttons_taken_off(&self, id: i64, shown: Option<&str>) -> Result<(), Error> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         conn.execute(
-            "UPDATE notice_message SET buttons_off = 1 WHERE notice_id = ?1",
-            params![id],
+            "UPDATE notice_message SET buttons_off = 1, shown = coalesce(?2, shown)
+             WHERE notice_id = ?1",
+            params![id, shown],
         )?;
         Ok(())
     }
@@ -1104,7 +1153,8 @@ impl EventLog {
 
     /// Puts off the entries notice `notice` names that are still present, to `review_at`, for
     /// the press `interaction`, in one transaction: each entry's `waiting` promise is
-    /// `replaced`, then one `waiting` row and its `promise_made` event are written per entry.
+    /// `replaced`, then one `waiting` row and its `promise_made` event are written per entry. An
+    /// entry is its makiba id: two observations of one id are one promise, of the newest.
     /// The same interaction again writes nothing and answers what it made the first time.
     pub fn put_off(
         &self,
@@ -1127,13 +1177,14 @@ impl EventLog {
                 review_at: parse_time(first)?,
             });
         }
-        // The notice's observations whose entry is still present.
+        // The notice's observations whose entry is still present. `part` is of the row that
+        // `MAX` picks, as SQLite documents.
         let entries: Vec<(i64, i64, String)> = tx
             .prepare(
-                "SELECT o.id, o.source_id, o.part FROM notice_entry ne
+                "SELECT MAX(o.id), o.source_id, o.part FROM notice_entry ne
                  JOIN observation o ON o.id = ne.observation_id
                  JOIN present p ON p.source_id = o.source_id
-                 WHERE ne.notice_id = ?1 ORDER BY o.id",
+                 WHERE ne.notice_id = ?1 GROUP BY o.source_id ORDER BY 1",
             )?
             .query_map(params![notice], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
@@ -1579,8 +1630,44 @@ pub struct GoneButtons {
     pub notice_id: i64,
     pub channel: u64,
     pub message_id: u64,
-    /// The text it was sent with, which it keeps.
+    /// The text it was sent with, which it keeps when it has no layout.
     pub body: String,
+    /// Whether Discord took it laid out; `None` when it never had a layout.
+    pub laid: Option<bool>,
+    /// The stored layout, as it is.
+    pub layout: Option<String>,
+}
+
+/// `notice_message.form` of a message Discord took laid out.
+const LAID: &str = "laid";
+
+/// What Discord took of a notice that has a layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Took {
+    /// Laid out, or as its plain stand-in.
+    pub laid: bool,
+    /// Its words, for the page.
+    pub shown: String,
+}
+
+/// A stored text, of whatever type its value turns out to be: one that is no text must not fail
+/// the read of the others.
+fn lossy(r: &rusqlite::Row, at: usize) -> Result<Option<String>, rusqlite::Error> {
+    use rusqlite::types::ValueRef;
+    Ok(match r.get_ref(at)? {
+        ValueRef::Null => None,
+        ValueRef::Text(b) | ValueRef::Blob(b) => Some(String::from_utf8_lossy(b).into_owned()),
+        _ => Some(String::new()),
+    })
+}
+
+/// The stored layout of notice `id`, as it is; `None` when it has none.
+pub fn notice_layout(conn: &Connection, id: i64) -> Result<Option<String>, Error> {
+    Ok(conn.query_row(
+        "SELECT layout FROM notice WHERE id = ?1",
+        params![id],
+        |r| lossy(r, 0),
+    )?)
 }
 
 /// A return notice still to be sent.
@@ -1594,12 +1681,17 @@ pub struct QueuedReturn {
 
 /// Whether notice `id` names any observation, that is, whether it carries the put-off buttons.
 pub fn notice_has_entries(conn: &Connection, id: i64) -> Result<bool, Error> {
+    Ok(notice_entries(conn, id)? > 0)
+}
+
+/// How many observations notice `id` names.
+pub fn notice_entries(conn: &Connection, id: i64) -> Result<usize, Error> {
     let n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM notice_entry WHERE notice_id = ?1",
         params![id],
         |r| r.get(0),
     )?;
-    Ok(n > 0)
+    Ok(n.max(0) as usize)
 }
 
 /// The newest `deleted` row, 0 with none: it changes with every forget of a source row.
@@ -1753,6 +1845,9 @@ fn migrate(conn: &mut Connection) -> Result<(), Error> {
         if version == MESSAGE_KEY_VERSION {
             add_message_key(&tx)?;
         }
+        if version == LAYOUT_VERSION {
+            add_layout_columns(&tx)?;
+        }
         tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;
     }
@@ -1816,16 +1911,64 @@ pub fn record_and_queue(
     detail: impl FnOnce(usize) -> String,
     body: impl FnOnce(usize) -> String,
 ) -> Result<(usize, Option<Queued>), Error> {
+    record_and_queue_laid(conn, entries, observed_at, durable, detail, |new| {
+        (body(new.len()), None)
+    })
+}
+
+/// What a new observation is of. Two of makiba's lists can share an id, so the id alone does not
+/// tell which entry is new.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Observed {
+    pub id: i64,
+    pub part: String,
+    pub version: String,
+}
+
+impl Observed {
+    pub fn is(&self, p: &Pending) -> bool {
+        self.id == p.id && self.part == p.part && self.version == p.version
+    }
+}
+
+/// As [`record_and_queue`], for a notice with a layout: `body` is given each new observation, the
+/// same ones the notice names, and returns the notice's text and its layout as it is to be
+/// stored.
+pub fn record_and_queue_laid(
+    conn: &mut Connection,
+    entries: &[Pending],
+    observed_at: Timestamp,
+    durable: bool,
+    detail: impl FnOnce(usize) -> String,
+    body: impl FnOnce(&[Observed]) -> (String, Option<String>),
+) -> Result<(usize, Option<Queued>), Error> {
     let tx = conn.transaction()?;
     let new = record_in(&tx, entries, observed_at)?;
     let added = new.len();
     let queued = if added > 0 {
-        let body = body(added);
+        let observed: Vec<Observed> = new
+            .iter()
+            .map(|obs| {
+                tx.query_row(
+                    "SELECT source_id, part, version FROM observation WHERE id = ?1",
+                    [obs],
+                    |r| {
+                        Ok(Observed {
+                            id: r.get(0)?,
+                            part: r.get(1)?,
+                            version: r.get(2)?,
+                        })
+                    },
+                )
+            })
+            .collect::<Result<_, _>>()?;
+        let (body, layout) = body(&observed);
         let reference = notice_ref(observed_at);
         let id = if durable {
             tx.execute(
-                "INSERT INTO notice (state, body, created_at) VALUES ('queued', ?1, ?2)",
-                params![body, observed_at.to_string()],
+                "INSERT INTO notice (state, body, created_at, layout)
+                 VALUES ('queued', ?1, ?2, ?3)",
+                params![body, observed_at.to_string(), layout],
             )?;
             let id = tx.last_insert_rowid();
             for obs in &new {

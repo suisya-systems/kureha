@@ -4,14 +4,14 @@
 //! Only the DIRECT_MESSAGES intent is asked for: Discord delivers a DM's text to a bot without
 //! the privileged MESSAGE_CONTENT intent, and no guild event is wanted.
 
-use super::{Bot, Discord, Incoming, InteractionRef, Model, Outgoing};
+use super::{Bot, Discord, Incoming, InteractionRef, Laid, LaidError, Model, Outgoing};
 use crate::Error;
 use crate::bot::config::Token;
 use serenity::all::{
-    ButtonStyle, ChannelId, Context, CreateActionRow, CreateButton, CreateInteractionResponse,
-    CreateInteractionResponseFollowup, CreateInteractionResponseMessage, CreateMessage,
-    EditMessage, EventHandler, GatewayIntents, Http, Interaction, InteractionId, Message,
-    MessageId,
+    ButtonStyle, ChannelId, Context, CreateActionRow, CreateAllowedMentions, CreateButton,
+    CreateInteractionResponse, CreateInteractionResponseFollowup, CreateInteractionResponseMessage,
+    CreateMessage, EditMessage, EventHandler, GatewayIntents, Http, Interaction, InteractionId,
+    Message, MessageId,
 };
 use serenity::builder::Builder;
 use std::sync::Arc;
@@ -66,12 +66,7 @@ fn rows(msg: &Outgoing) -> Vec<CreateActionRow> {
         .buttons
         .iter()
         .map(|b| {
-            // Stop is drawn as the one that ends things; the put-off buttons plainly.
-            let style = if b.custom_id == super::STOP_ID {
-                ButtonStyle::Danger
-            } else {
-                ButtonStyle::Secondary
-            };
+            let style = ButtonStyle::from(super::layout::button_style(&b.custom_id));
             CreateButton::new(b.custom_id.clone())
                 .label(b.label.clone())
                 .style(style)
@@ -80,7 +75,54 @@ fn rows(msg: &Outgoing) -> Vec<CreateActionRow> {
     vec![CreateActionRow::Buttons(buttons)]
 }
 
+/// The flag of a message laid out in components; Discord then takes no plain content.
+const COMPONENTS_V2: u32 = 1 << 15;
+
+/// A laid-out message as Discord takes it; no word in it can mention anyone.
+fn laid_body(msg: &Laid) -> serde_json::Value {
+    serde_json::json!({
+        "flags": COMPONENTS_V2,
+        "allowed_mentions": {"parse": []},
+        "components": msg.components,
+    })
+}
+
+/// Only a 400 says that Discord refuses the message as it is, and took nothing.
+fn laid_error(e: serenity::Error) -> LaidError {
+    match &e {
+        serenity::Error::Http(http) if http.status_code().is_some_and(|s| s.as_u16() == 400) => {
+            LaidError::Refused(e.to_string())
+        }
+        _ => LaidError::Failed(e.to_string()),
+    }
+}
+
 impl Discord for SerenityDiscord {
+    async fn send_laid(&self, channel: u64, msg: Laid) -> Result<(), LaidError> {
+        self.send_laid_note(channel, msg).await.map(|_| ())
+    }
+
+    async fn send_laid_note(&self, channel: u64, msg: Laid) -> Result<Option<u64>, LaidError> {
+        self.http
+            .send_message(ChannelId::new(channel), Vec::new(), &laid_body(&msg))
+            .await
+            .map(|m| Some(m.id.get()))
+            .map_err(laid_error)
+    }
+
+    async fn edit_laid(&self, channel: u64, id: u64, msg: Laid) -> Result<(), LaidError> {
+        self.http
+            .edit_message(
+                ChannelId::new(channel),
+                MessageId::new(id),
+                &laid_body(&msg),
+                Vec::new(),
+            )
+            .await
+            .map(|_| ())
+            .map_err(laid_error)
+    }
+
     async fn send(&self, channel: u64, msg: Outgoing) -> Result<(), String> {
         let builder = CreateMessage::new()
             .content(msg.text.clone())
@@ -100,9 +142,11 @@ impl Discord for SerenityDiscord {
             .map_err(|e| e.to_string())
     }
 
+    // A layout's plain stand-in is sent and edited by these two: they mention no one either.
     async fn send_note(&self, channel: u64, msg: Outgoing) -> Result<Option<u64>, String> {
         let builder = CreateMessage::new()
             .content(msg.text.clone())
+            .allowed_mentions(CreateAllowedMentions::new())
             .components(rows(&msg));
         ChannelId::new(channel)
             .send_message(&*self.http, builder)
@@ -114,6 +158,7 @@ impl Discord for SerenityDiscord {
     async fn edit(&self, channel: u64, id: u64, msg: Outgoing) -> Result<(), String> {
         let builder = EditMessage::new()
             .content(msg.text.clone())
+            .allowed_mentions(CreateAllowedMentions::new())
             .components(rows(&msg));
         ChannelId::new(channel)
             .edit_message(&*self.http, MessageId::new(id), builder)
