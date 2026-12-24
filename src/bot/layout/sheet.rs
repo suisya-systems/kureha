@@ -108,14 +108,49 @@ enum Place {
     Body,
 }
 
+/// Whether `c` is an emoji, or a sign that a selector makes one.
+fn is_emoji(c: &char) -> bool {
+    matches!(c, '\u{a9}' | '\u{ae}' | '\u{203c}' | '\u{2049}' | '\u{2122}' | '\u{2139}'
+        | '\u{2194}'..='\u{2199}' | '\u{21a9}' | '\u{21aa}' | '\u{231a}' | '\u{231b}'
+        | '\u{2328}' | '\u{23cf}' | '\u{23e9}'..='\u{23f3}' | '\u{23f8}'..='\u{23fa}'
+        | '\u{24c2}' | '\u{25aa}' | '\u{25ab}' | '\u{25b6}' | '\u{25c0}'
+        | '\u{25fb}'..='\u{25fe}' | '\u{2600}'..='\u{2604}' | '\u{260e}' | '\u{2611}'
+        | '\u{2614}' | '\u{2615}' | '\u{2618}' | '\u{261d}' | '\u{2620}' | '\u{2622}'
+        | '\u{2623}' | '\u{2626}' | '\u{262a}' | '\u{262e}' | '\u{262f}'
+        | '\u{2638}'..='\u{263a}' | '\u{2640}' | '\u{2642}' | '\u{2648}'..='\u{2653}'
+        | '\u{265f}' | '\u{2660}' | '\u{2663}' | '\u{2665}' | '\u{2666}' | '\u{2668}'
+        | '\u{267b}' | '\u{267e}' | '\u{267f}' | '\u{2692}'..='\u{2697}' | '\u{2699}'
+        | '\u{269b}' | '\u{269c}' | '\u{26a0}' | '\u{26a1}' | '\u{26a7}' | '\u{26aa}'
+        | '\u{26ab}' | '\u{26b0}' | '\u{26b1}' | '\u{26bd}' | '\u{26be}' | '\u{26c4}'
+        | '\u{26c5}' | '\u{26c8}' | '\u{26ce}' | '\u{26cf}' | '\u{26d1}' | '\u{26d3}'
+        | '\u{26d4}' | '\u{26e9}' | '\u{26ea}' | '\u{26f0}'..='\u{26f5}'
+        | '\u{26f7}'..='\u{26fa}' | '\u{26fd}' | '\u{2702}' | '\u{2705}'
+        | '\u{2708}'..='\u{270d}' | '\u{270f}' | '\u{2712}' | '\u{2714}' | '\u{2716}'
+        | '\u{271d}' | '\u{2721}' | '\u{2728}' | '\u{2733}' | '\u{2734}' | '\u{2744}'
+        | '\u{2747}' | '\u{274c}' | '\u{274e}' | '\u{2753}'..='\u{2755}' | '\u{2757}'
+        | '\u{2763}' | '\u{2764}' | '\u{2795}'..='\u{2797}' | '\u{27a1}' | '\u{27b0}'
+        | '\u{27bf}' | '\u{2934}' | '\u{2935}' | '\u{2b05}'..='\u{2b07}' | '\u{2b1b}'
+        | '\u{2b1c}' | '\u{2b50}' | '\u{2b55}' | '\u{3030}' | '\u{303d}' | '\u{3297}'
+        | '\u{3299}' | '\u{1f004}' | '\u{1f0cf}' | '\u{1f170}' | '\u{1f171}' | '\u{1f17e}'
+        | '\u{1f17f}' | '\u{1f18e}' | '\u{1f191}'..='\u{1f19a}' | '\u{1f1e6}'..='\u{1f1ff}'
+        | '\u{1f201}' | '\u{1f202}' | '\u{1f21a}' | '\u{1f22f}' | '\u{1f232}'..='\u{1f23a}'
+        | '\u{1f250}' | '\u{1f251}' | '\u{1f300}'..='\u{1f64f}' | '\u{1f680}'..='\u{1f6ff}'
+        | '\u{1f7e0}'..='\u{1f7eb}' | '\u{1f7f0}' | '\u{1f90c}'..='\u{1f9ff}'
+        | '\u{1fa70}'..='\u{1faff}')
+}
+
 /// Whether `s` has a character that shows nothing, or that turns the order of others, so that
 /// what is read is not what is recorded. Line breaks and tabs are none in a body; a joiner is
-/// none between two emoji, and in a body also between two letters of a script that joins.
+/// none between two emoji, and in a body also between two letters of a script that joins; a
+/// selector is none right behind a sign it can shape: an emoji, a keycap's digit, or an
+/// ideograph, whose variants Japanese names use. Whether a font knows that very variant is not
+/// known here.
 fn hides(s: &str, place: Place) -> bool {
     let chars: Vec<char> = s.chars().collect();
-    let emoji = |c: &char| {
-        matches!(c, '\u{a9}' | '\u{ae}' | '\u{203c}'..='\u{2bff}' | '\u{3030}' | '\u{303d}'
-            | '\u{3297}' | '\u{3299}' | '\u{1f000}'..='\u{1faff}')
+    let emoji = is_emoji;
+    let ideograph = |c: &char| {
+        matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'
+            | '\u{20000}'..='\u{3ffff}')
     };
     let joining = |c: &char| matches!(c, '\u{600}'..='\u{dff}' | '\u{fb50}'..='\u{fdff}');
     // The character a selector or a joiner at `i` stands behind, selectors left out.
@@ -131,9 +166,11 @@ fn hides(s: &str, place: Place) -> bool {
             !emoji && (place == Place::Line || !between(&joining))
         }
         '\u{fe0e}' | '\u{fe0f}' => {
-            let shaped = |c: &char| emoji(c) || matches!(c, '0'..='9' | '#' | '*');
+            let keycap = chars.get(i + 1) == Some(&'\u{20e3}');
+            let shaped = |c: &char| emoji(c) || (keycap && matches!(c, '0'..='9' | '#' | '*'));
             i == 0 || !shaped(&chars[i - 1])
         }
+        '\u{e0100}'..='\u{e01ef}' => i == 0 || !ideograph(&chars[i - 1]),
         '\u{ad}'
         | '\u{34f}'
         | '\u{61c}'
@@ -153,8 +190,9 @@ fn hides(s: &str, place: Place) -> bool {
         | '\u{feff}'
         | '\u{ffa0}'
         | '\u{fff0}'..='\u{fffb}'
+        | '\u{1bca0}'..='\u{1bca3}'
         | '\u{1d173}'..='\u{1d17a}'
-        | '\u{e0000}'..='\u{e007f}' => true,
+        | '\u{e0000}'..='\u{e0fff}' => true,
         c => c.is_control(),
     })
 }
@@ -190,10 +228,10 @@ fn framed(state: Md, head: Vec<Md>, rest: Vec<Value>) -> Vec<Value> {
     vec![frame(colour, parts)]
 }
 
-/// Whether `parts` are within Discord's limits, with a row of buttons below them.
-fn fits(parts: &[Value]) -> bool {
+/// Whether `parts` are within Discord's limits, with a row of `buttons` below them.
+fn fits(parts: &[Value], buttons: usize) -> bool {
     let (n, size) = measure(parts);
-    n + 1 + ROW_LIMIT <= COMPONENT_LIMIT && size <= TEXT_LIMIT
+    n + 1 + buttons <= COMPONENT_LIMIT && size <= TEXT_LIMIT
 }
 
 /// `part` on one line, at most `max` units of it; the words for none when it is blank.
@@ -378,7 +416,7 @@ impl Sheet {
                 text_display(Md::word("sheet_draft_footer").after("-# ")),
             ],
         );
-        fits(&parts).then(|| Sheet::of(parts))
+        fits(&parts, ROW_LIMIT).then(|| Sheet::of(parts))
     }
 
     /// A draft a DM cannot show whole: `why`, and no body.
@@ -419,7 +457,7 @@ impl Sheet {
         [2 * REASON, REASON, REASON / 2, REASON / 4, 0]
             .into_iter()
             .map(|room| draw(findings(all, room)))
-            .find(|s| fits(&s.parts))
+            .find(|s| fits(&s.parts, ROW_LIMIT))
     }
 
     /// The warning of the checks over an approved reply. What they found stands in a part of its
@@ -665,7 +703,8 @@ fn partner(items: &[Item], total: usize) -> Sheet {
         Md::lines(lines).0
     };
     let most = |fits: &dyn Fn(usize) -> bool| (0..=items.len()).rev().find(|n| fits(*n));
-    let laid = most(&|n| fits(&drawn(n))).unwrap_or(0);
+    // "Useful" and "not needed" stand below it.
+    let laid = most(&|n| fits(&drawn(n), 2)).unwrap_or(0);
     let bare = most(&|n| units(&plain(n)) <= PLAIN_LIMIT).unwrap_or(0);
     Sheet {
         parts: drawn(laid),
@@ -763,12 +802,40 @@ mod tests {
             "a\u{e0041}",
             "a\u{2028}b",
             "a\u{fe0f}",
+            // Selectors that change nothing where they stand, and a second one.
+            "a\u{e0100}b",
+            "あ\u{e0100}",
+            "葛\u{e0100}\u{e0101}",
+            "1\u{fe0f}2",
+            "─\u{fe0f}",
+            "→\u{200d}→",
+            "a\u{e01f0}",
+            "a\u{e0080}",
+            "a\u{1bca0}",
         ] {
             assert!(hides(hidden, Place::Body), "{hidden:?}");
             assert!(hides(hidden, Place::Line), "{hidden:?}");
         }
         assert!(hides("a\nb", Place::Line));
         assert!(!hides("👩\u{200d}👧", Place::Line));
+    }
+
+    #[test]
+    fn a_partners_items_fill_the_frame_beside_its_two_buttons() {
+        let item = |n: usize| Item {
+            decide: Part::of(Some(&format!("{n}番")), DECIDE),
+            why: Part::default(),
+        };
+        let shown = |total: usize| {
+            let items: Vec<Item> = (0..total).map(item).collect();
+            let sheet = partner(&items, total);
+            // A row and two buttons go below it.
+            assert!(measure(&sheet.parts).0 + 3 <= COMPONENT_LIMIT);
+            let text = super::super::readable(&Value::Array(sheet.parts));
+            (text.matches('番').count(), text.contains("ほか"))
+        };
+        assert_eq!(shown(18), (18, false));
+        assert_eq!(shown(19), (17, true));
     }
 
     #[test]

@@ -475,7 +475,8 @@ pub fn submit_with(
     submit_drawn(conn, checks, approval_id, warned, now, &mut None)
 }
 
-/// [`submit_with`]; `sheet` is set to the layout of a warning.
+/// [`submit_with`]; `sheet` is set to the layout of a warning, or of the answer about a send the
+/// approval has already, which says how that send stands.
 fn submit_drawn(
     conn: &Connection,
     checks: &Checks,
@@ -498,6 +499,13 @@ fn submit_drawn(
         )
         .optional()?;
     if let Some((number, state)) = existing {
+        let stands = match state.as_str() {
+            "waiting" => SheetState::Queued(number),
+            "sent" => SheetState::Sent(number),
+            "cancelled" => SheetState::Cancelled(number),
+            _ => SheetState::Unknown(number),
+        };
+        *sheet = Some(said(stands, about_send(ALREADY, number)).1);
         return Ok(Submitted::Already {
             number,
             waiting: state == "waiting",
@@ -1381,8 +1389,10 @@ async fn run_press<D: Discord, M: Model>(
                     Some((number, send_after)),
                 ),
                 Ok(Submitted::Already { number, waiting }) => {
-                    let state = SheetState::Queued(number);
-                    let (mut msg, sheet) = said(state, about_send(ALREADY, number));
+                    let state = SheetState::Unknown(number);
+                    let (mut msg, unread) = said(state, about_send(ALREADY, number));
+                    // It is drawn where the send's state was read.
+                    let sheet = drawn.unwrap_or(unread);
                     if waiting {
                         msg.buttons.push(cancel_button(number));
                         ((msg, sheet), Some((number, now + UNDO_WINDOW)))
