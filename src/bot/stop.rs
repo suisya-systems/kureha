@@ -8,13 +8,44 @@ use super::text::{Text, stop_reply_naming};
 use super::{Discord, Inner, InteractionRef, Model};
 use crate::store::{Dropped, kind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::task::JoinHandle;
 
 pub(super) enum Origin {
     Channel(u64),
     Interaction(InteractionRef),
 }
 
-pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
+/// The stops asked for and those that have closed the gate. An answer to makiba cannot be taken
+/// back, so a press on its buttons ends with the stop's arrival, before Discord takes the stop's
+/// acknowledgement (kureha#9).
+#[derive(Default)]
+pub(super) struct Stops {
+    asked: AtomicU64,
+    closed: AtomicU64,
+}
+
+impl Stops {
+    pub(super) fn asked(&self) -> u64 {
+        self.asked.load(Ordering::SeqCst)
+    }
+
+    /// Whether a stop was asked for that has not closed the gate yet.
+    pub(super) fn on_the_way(&self) -> bool {
+        self.closed.load(Ordering::SeqCst) != self.asked()
+    }
+}
+
+/// Counts the stop at once, then carries it out in a task of its own.
+pub(super) fn start<D: Discord, M: Model>(
+    inner: Arc<Inner<D, M>>,
+    origin: Origin,
+) -> JoinHandle<()> {
+    inner.stops.asked.fetch_add(1, Ordering::SeqCst);
+    tokio::spawn(run(inner, origin))
+}
+
+async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
     // A button press is acknowledged before any wait, inside Discord's 3 seconds.
     if let Origin::Interaction(i) = &origin
         && let Err(e) = inner.discord.defer(i).await
@@ -41,6 +72,7 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
     // The notices being sent now are noted with the cancel, under the queue's lock, and kept
     // through the sweep below, whatever Discord answers meanwhile.
     let (cancelled, notices, sending) = inner.outbox.cancel_noting_in_flight();
+    inner.stops.closed.fetch_add(1, Ordering::SeqCst);
     for work in inner.work.lock().unwrap().drain(..) {
         work.abort();
     }

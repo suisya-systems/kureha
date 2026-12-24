@@ -285,20 +285,46 @@ pub fn may_press(conn: &Connection, entry_id: i64, version: &str) -> Result<bool
     Ok(last.is_none_or(|s| State::of(&s).reopens()))
 }
 
-/// The names of notice `notice`'s cards that no button may answer any more: a press on another DM
-/// of the entry came first. Asked just before the notice is sent.
-pub(super) fn pressed_before_sent(conn: &Connection, notice: i64) -> Result<Vec<String>, Error> {
-    let cards: Vec<(String, i64, String)> = conn
-        .prepare("SELECT name, entry_id, version FROM answer_card WHERE notice_id = ?1")?
-        .query_map([notice], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<Result<_, _>>()?;
-    let mut out = Vec::new();
-    for (name, entry_id, version) in cards {
-        if !may_press(conn, entry_id, &version)? {
-            out.push(name);
-        }
+/// Makes the cards of the queued notice `notice` ready for one send of `layout`, and writes them
+/// down. Each gets a new name: Discord may have taken an earlier send without kureha knowing, and
+/// that copy is never edited, so its buttons are to find nothing. One that a press on another DM
+/// of the entry closed loses its buttons.
+pub(super) fn before_send(
+    conn: &Connection,
+    notice: i64,
+    layout: &mut Layout,
+) -> Result<(), Error> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    // One that is not to be sent keeps its names: they are those of the message it has.
+    if !store::notice_queued(&tx, notice)? {
+        return Ok(());
     }
-    Ok(out)
+    let cards: Vec<(i64, String, i64, String)> = tx
+        .prepare("SELECT id, name, entry_id, version FROM answer_card WHERE notice_id = ?1")?
+        .query_map([notice], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    if cards.is_empty() {
+        return Ok(());
+    }
+    let mut renamed = layout.clone();
+    for (id, old, entry_id, version) in cards {
+        let name = super::approval::random_hex();
+        tx.execute(
+            "UPDATE answer_card SET name = ?2 WHERE id = ?1",
+            params![id, name],
+        )?;
+        renamed.rename_buttons(&old, &name, may_press(&tx, entry_id, &version)?);
+    }
+    // A forget that emptied the notice meanwhile is not undone.
+    tx.execute(
+        "UPDATE notice SET layout = ?2 WHERE id = ?1 AND state = 'queued' AND body <> ''",
+        params![notice, renamed.stored()],
+    )?;
+    tx.commit()?;
+    *layout = renamed;
+    Ok(())
 }
 
 /// Writes a press down, when the gate and its card are open.
@@ -552,6 +578,13 @@ impl<D, M> Inner<D, M> {
     }
 }
 
+/// The count of stops asked for and of the cancels they made: either moves when a stop comes.
+type StopCount = (u64, u64);
+
+fn stops_now<D, M>(inner: &Inner<D, M>) -> StopCount {
+    (inner.stops.asked(), inner.outbox.cancels())
+}
+
 /// Takes a press on an answer button; `None` for any other event.
 pub(super) fn press<D: Discord, M: Model>(
     inner: &Arc<Inner<D, M>>,
@@ -566,10 +599,11 @@ pub(super) fn press<D: Discord, M: Model>(
         return None;
     };
     let (yes, name) = parse(custom_id)?;
-    // Read before anything waits, the count first: a stop that comes after the press ends it, and
-    // a resume does not let through one that came while the gate was closed (`None`).
-    let stops = inner.outbox.cancels();
-    let stops = inner.children.is_open().then_some(stops);
+    // Read before anything waits, the counts first: a stop that comes after the press ends it, and
+    // a resume does not let through one that came while the gate was closed or closing (`None`).
+    let stops = stops_now(inner);
+    let open = inner.children.is_open() && !inner.stops.on_the_way();
+    let stops = open.then_some(stops);
     let task = run(
         inner.clone(),
         interaction.clone(),
@@ -585,7 +619,7 @@ async fn run<D: Discord, M: Model>(
     interaction: InteractionRef,
     yes: bool,
     name: String,
-    stops: Option<u64>,
+    stops: Option<StopCount>,
 ) {
     // Discord tells the person that a press it could not hand over failed. Were the press acted
     // on all the same, they would press again.
@@ -609,7 +643,7 @@ async fn answer<D: Discord, M: Model>(
     interaction: u64,
     yes: bool,
     name: String,
-    stops: Option<u64>,
+    stops: Option<StopCount>,
 ) -> Option<&'static str> {
     let (Some(events), Some((makiba, person_key))) = (inner.events.clone(), inner.answering())
     else {
@@ -716,7 +750,7 @@ async fn carry<D: Discord, M: Model>(
     events: &Arc<EventLog>,
     makiba: Arc<dyn Makiba>,
     call: Call,
-    stops: u64,
+    stops: StopCount,
 ) -> (State, Option<i32>) {
     let id = call.action;
     let log = |line: String| inner.log.line(&format!("answer press {id}: {line}"));
@@ -746,7 +780,7 @@ async fn carry<D: Discord, M: Model>(
     // ends the press, or after. The live gate and the count of stops also hold back a press whose
     // stop could not write the gate, when a resume followed it.
     let op = inner.gate_op.lock().await;
-    if !inner.children.is_open() || inner.outbox.cancels() != stops {
+    if !inner.children.is_open() || stops_now(inner) != stops {
         return (State::NotSent, None);
     }
     let events = events.clone();
@@ -920,12 +954,18 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let mut others = Vec::new();
         for d in due {
             let id = d.notice_id;
-            let cards = d.laid == Some(true)
-                && matches!(on_conn(&events, move |c| has_cards(c, id)).await, Ok(true));
-            if cards {
-                draw(&self.inner, id).await;
-            } else {
+            if d.laid != Some(true) {
                 others.push(d);
+                continue;
+            }
+            match on_conn(&events, move |c| has_cards(c, id)).await {
+                Ok(true) => draw(&self.inner, id).await,
+                Ok(false) => others.push(d),
+                // Left for the next read: the other edit would take the result of a press away.
+                Err(e) => {
+                    let line = format!("could not read whether notice {id} has cards: {e}");
+                    self.inner.log.line(&line);
+                }
             }
         }
         others

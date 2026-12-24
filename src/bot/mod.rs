@@ -304,6 +304,7 @@ struct Inner<D, M> {
     drawing: tokio::sync::Mutex<()>,
     /// Whether the presses an earlier run left on their way were ended; none is taken before.
     answers_ended: tokio::sync::Mutex<bool>,
+    stops: stop::Stops,
 }
 
 impl<D, M> Inner<D, M> {
@@ -554,6 +555,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 answers: Mutex::new(None),
                 drawing: tokio::sync::Mutex::new(()),
                 answers_ended: tokio::sync::Mutex::new(answers_ended),
+                stops: stop::Stops::default(),
             }),
         }
     }
@@ -636,7 +638,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         }
         match ev {
             Incoming::Message { channel, text, .. } if is_stop_word(&text) => {
-                tokio::spawn(stop::run(inner, stop::Origin::Channel(channel)))
+                stop::start(inner, stop::Origin::Channel(channel))
             }
             Incoming::Message { channel, text, .. } if is_resume_word(&text) => {
                 tokio::spawn(resume::run(inner, channel))
@@ -652,9 +654,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 interaction,
                 custom_id,
                 ..
-            } if custom_id == STOP_ID => {
-                tokio::spawn(stop::run(inner, stop::Origin::Interaction(interaction)))
-            }
+            } if custom_id == STOP_ID => stop::start(inner, stop::Origin::Interaction(interaction)),
             Incoming::Button {
                 interaction,
                 custom_id,

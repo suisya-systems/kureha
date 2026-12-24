@@ -141,14 +141,17 @@
   not called) gives the buttons back. A last state that cannot be written is tried until it is, and
   no press is taken before what an earlier run left was ended (`Inner::answers_ended`). A press that
   arrives while the gate is closed is refused, also when a resume comes before Discord
-  took its acknowledgement.
+  took its acknowledgement. A stop counts from its arrival (`stop::start`), not from when Discord
+  takes its acknowledgement or the gate closes.
 - A card's state is that of the latest press on its entry and version, on whichever card. The
   message is drawn from it by `answer::draw` alone, one edit at a time; `answer_card.drawn` says
   what Discord last took, so an edit that failed is made again after the next read.
 - A returned entry is offered buttons from the same screen read as its words (`View::offers`), and
   not when `answer::may_press` says that a press on it stands; the outbox asks that again just
-  before any DM with cards is sent. It is on two DMs then, so a press draws every DM that is
-  behind, not its own alone. The morning list has no answer buttons.
+  before any DM with cards is sent (`answer::before_send`). It is on two DMs then, so a press draws
+  every DM that is behind, not its own alone. The morning list has no answer buttons.
+- `answer::before_send` also gives the cards new names for each send: Discord may have taken an
+  earlier one that kureha does not know of and never edits, so its buttons must find nothing.
 - A DM names buttons only where it has some, and else the command (`Layout::how_to_answer`).
 
 ## The "why now" under a DM entry

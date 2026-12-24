@@ -1093,17 +1093,16 @@ pub(super) fn spawn_sender<D: Discord>(
                 // process, drops the row of a DM that can hold text of the forgotten mail
                 // (kureha#205). When the row cannot be read the DM waits like a failed send.
                 if let (Some(Notice { id: Some(id), .. }), Some(events)) = (&notice, &events) {
-                    let read: Result<_, crate::Error> = events.with_conn(|c| {
-                        let pressed = super::answer::pressed_before_sent(c, *id)?;
-                        Ok((crate::store::notice_queued(c, *id)?, pressed))
-                    });
-                    match read {
-                        Ok((true, pressed)) => {
-                            if let Laying::Laid(layout) = &mut laying {
-                                layout.take_buttons_of(&pressed);
-                            }
+                    let ready = events.with_conn(|c| {
+                        if let Laying::Laid(layout) = &mut laying {
+                            super::answer::before_send(c, *id, layout)?;
                         }
-                        Ok((false, _)) => continue,
+                        crate::store::notice_queued(c, *id)
+                    });
+                    again.laying = laying.clone();
+                    match ready {
+                        Ok(true) => {}
+                        Ok(false) => continue,
                         Err(e) => {
                             log.line(&format!("notice {id} could not be read, not sent yet: {e}"));
                             outbox.retry(again, generation);

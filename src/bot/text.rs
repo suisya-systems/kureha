@@ -410,7 +410,7 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "answer_sending",
-        "まだ記録されていません。結果はここに出ます。",
+        "記録されたことを、まだ確認できていません。結果はここに出ます。",
     ),
     e("answer_taken_title", "回答済み：{answer}"),
     e(
@@ -486,7 +486,7 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "answer_no_card",
-        "回答は送っていません。このボタンは、いまの kureha の記録にありません。あなた自身のシェルでの `makiba answer` で回答してください。",
+        "回答は送っていません。このボタンは、いまの kureha の記録にありません。同じ通知が2つ届いているときは、新しいほうのボタンを使ってください。または、あなた自身のシェルでの `makiba answer` で回答してください。",
     ),
     e(
         "answer_card_closed",

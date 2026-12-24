@@ -38,6 +38,8 @@ struct StandIn {
     down: AtomicBool,
     /// Keeps acknowledgements waiting.
     slow_acks: AtomicBool,
+    /// Keeps the acknowledgement of a press on the stop button waiting.
+    slow_defers: AtomicBool,
     /// Refuses, as Discord does with a 400, an edit that has a frame.
     refuse_frames: AtomicBool,
 }
@@ -84,6 +86,9 @@ impl Discord for StandIn {
         Ok(())
     }
     async fn defer(&self, _: &InteractionRef) -> Result<(), String> {
+        while self.slow_defers.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         Ok(())
     }
     async fn acknowledge(&self, _: &InteractionRef) -> Result<(), String> {
@@ -555,7 +560,16 @@ async fn a_return_left_queued_loses_its_buttons_when_they_were_turned_off() {
         assert_eq!(rig.discord.sent(), 3);
         let again = rig.discord.now(3);
         if on {
-            assert_eq!(buttons(&again), buttons(&rig.discord.now(2)));
+            // Discord took the first copy, and kureha does not know of it: its buttons do nothing.
+            let (old, new) = (buttons(&rig.discord.now(2)), buttons(&again));
+            assert_eq!((old.len(), new.len()), (2, 2));
+            rig.press(900, &old[0]).await;
+            assert_eq!(rig.calls(), []);
+            let replies = rig.discord.replies.lock().unwrap().clone();
+            assert_eq!(replies.last().unwrap(), text_of("answer_no_card"));
+            rig.press(901, &new[0]).await;
+            assert_eq!(rig.states(), ["taken"]);
+            assert!(says(&rig.discord.now(3), "answer_taken_title"));
         } else {
             names_the_command(&again, "turned off");
         }
@@ -608,6 +622,52 @@ async fn a_press_while_stopped_is_refused_also_when_a_resume_comes_before_its_ac
     // The buttons still work.
     rig.press(901, &yes).await;
     assert_eq!(rig.calls().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_stop_button_ends_a_press_before_discord_takes_its_acknowledgement() {
+    let rig = Rig::of("stop-button", asked("v1")).await;
+    let yes = buttons(&rig.discord.now(1))[0].clone();
+    rig.discord.slow_acks.store(true, Ordering::SeqCst);
+    rig.discord.slow_defers.store(true, Ordering::SeqCst);
+    let before = rig.pressing(900, &yes);
+    let stop = rig.pressing(901, kureha::bot::STOP_ID);
+    let after = rig.pressing(902, &yes);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(rig.bot.children().is_open(), "the stop still waits");
+    rig.discord.slow_acks.store(false, Ordering::SeqCst);
+    before.await.unwrap();
+    after.await.unwrap();
+
+    assert_eq!(rig.calls(), []);
+    assert_eq!(rig.states(), ["not_sent"]);
+    let replies = rig.discord.replies.lock().unwrap().clone();
+    assert_eq!(replies, [text_of("answer_gate_closed")]);
+
+    rig.discord.slow_defers.store(false, Ordering::SeqCst);
+    stop.await.unwrap();
+    assert!(!rig.bot.children().is_open());
+    rig.say("resume").await;
+    rig.press(903, &yes).await;
+    assert_eq!(rig.states(), ["not_sent", "taken"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_look_for_cards_takes_no_result_away() {
+    let rig = Rig::of("look-fails", asked("v1")).await;
+    *rig.makiba.exit.lock().unwrap() = 70;
+    rig.press(900, &buttons(&rig.discord.now(1))[0]).await;
+    rig.show(&[]);
+    rig.conn()
+        .execute_batch("ALTER TABLE answer_card RENAME TO away")
+        .unwrap();
+    rig.read().await;
+    rig.conn()
+        .execute_batch("ALTER TABLE away RENAME TO answer_card")
+        .unwrap();
+    assert!(says(&rig.discord.now(1), "answer_unknown_title"));
+    rig.read().await;
+    assert!(says(&rig.discord.now(1), "answer_unknown_title"));
 }
 
 #[tokio::test(start_paused = true)]

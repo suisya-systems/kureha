@@ -1169,10 +1169,13 @@ impl Layout {
         }
     }
 
-    /// Draws no answer button on the cards whose buttons carry one of `names`.
-    pub(super) fn take_buttons_of(&mut self, names: &[String]) {
+    /// Has the buttons that carry the name `old` carry `new`; without `open` they are not drawn.
+    pub(super) fn rename_buttons(&mut self, old: &str, new: &str, open: bool) {
         for card in &mut self.cards {
-            card.buttons_off |= card.button.as_ref().is_some_and(|b| names.contains(b));
+            if card.button.as_deref() == Some(old) {
+                card.button = Some(new.to_string());
+                card.buttons_off |= !open;
+            }
         }
     }
 
