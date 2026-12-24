@@ -12,6 +12,7 @@
 use super::event::{Button, Outgoing};
 use super::text;
 use crate::order::Item;
+use crate::store::Observed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -425,6 +426,8 @@ struct Card {
     below: Below,
     rest: Part,
     rest_lines: usize,
+    /// Whether the question's first line is not in `rest` because the title, a heading, says it.
+    in_title: bool,
     /// What a merge merges.
     subject: Part,
     /// Whether the laid-out frame shows the question whole. An answer may be offered only on a
@@ -529,13 +532,15 @@ impl Card {
         let question = w.question.as_deref().unwrap_or_default();
         let mut lines = question.lines().map(clean_line).filter(|l| !l.is_empty());
         let heading = p.heading.as_deref().map(clean_heading).unwrap_or_default();
+        let mut in_title = false;
         let (title, below, rest) = if !w.plain && !heading.is_empty() {
-            // Only what the heading does not already say, in every form it is shown whole in.
+            // Only what the heading does not already say, where a frame and its stand-in show it
+            // whole. The short form says itself what it cuts.
             let shown = Part::of(Some(&heading), LAID.question);
             let shown = fitted(&shown, "", PLAIN.question).whole;
-            let first = lines
-                .next()
-                .filter(|l| !(shown && heading.contains(l.as_str())));
+            let first = lines.next();
+            in_title = shown && first.as_ref().is_some_and(|l| heading.contains(l.as_str()));
+            let first = first.filter(|_| !in_title);
             let below = if first.is_some() {
                 Below::Question
             } else {
@@ -575,6 +580,7 @@ impl Card {
             below,
             rest,
             rest_lines,
+            in_title,
             subject: Part::of(
                 w.subject.as_deref().map(clean_heading).as_deref(),
                 LAID.subject,
@@ -860,8 +866,11 @@ impl Card {
         if !self.subject.is_empty() {
             out.push(quoted(&self.subject, caps.subject));
         }
-        if self.rest_lines > 0 {
-            let holes = vec![("n", Hole::N(self.rest_lines))];
+        // A title cut here may no longer say the question's first line.
+        let lost = self.in_title && !fitted(&self.title, "", caps.short).whole;
+        let left_out = self.rest_lines + usize::from(lost);
+        if left_out > 0 {
+            let holes = vec![("n", Hole::N(left_out))];
             out.push(Md::fixed("laid_short_rest", holes).after("-# "));
         }
         if let Some(answer) = self.answer(caps) {
@@ -920,16 +929,20 @@ struct Room {
 }
 
 impl Layout {
-    /// The DM announcing the entries whose makiba ids are `new` (one id per new observation),
-    /// among all pending ones in `ranked`. An id that two lists share gets no frame: nothing
-    /// tells which of the two entries an answer or a later read is about.
-    pub(super) fn pending(ranked: &[Item], new: &[i64], why: &BTreeMap<i64, String>) -> Layout {
-        let announced: BTreeSet<i64> = new.iter().copied().collect();
+    /// The DM announcing the `new` observations, among all pending entries in `ranked`. An id
+    /// that two lists share gets no frame: nothing tells which of the two entries an answer or
+    /// a later read is about. A put-off is promised once per id.
+    pub(super) fn pending(
+        ranked: &[Item],
+        new: &[Observed],
+        why: &BTreeMap<i64, String>,
+    ) -> Layout {
+        let announced: BTreeSet<i64> = new.iter().map(|o| o.id).collect();
         let (mut frames, mut others) = (0, 0);
         let mut cards = Vec::new();
         for (n, item) in ranked.iter().enumerate() {
             let id = item.pending.id;
-            let fresh = announced.contains(&id);
+            let fresh = new.iter().any(|o| o.is(&item.pending));
             let shared = ranked.iter().filter(|i| i.pending.id == id).count() > 1;
             let framed = fresh && !shared && frames < FRAMES;
             if framed {
@@ -1337,6 +1350,21 @@ mod tests {
         }
     }
 
+    /// The observations of `items`, all new.
+    fn seen(items: &[Item]) -> Vec<Observed> {
+        let of = |i: &Item| Observed {
+            id: i.pending.id,
+            part: i.pending.part.into(),
+            version: i.pending.version.clone(),
+        };
+        items.iter().map(of).collect()
+    }
+
+    fn alone(item: Item, why: &BTreeMap<i64, String>) -> Layout {
+        let new = seen(std::slice::from_ref(&item));
+        Layout::pending(&[item], &new, why)
+    }
+
     fn buttons() -> Vec<Button> {
         super::super::later::buttons(i64::MAX)
     }
@@ -1381,8 +1409,8 @@ mod tests {
             let items: Vec<Item> = (1..=count)
                 .map(|id| item(id, ["answer", "merge", "hand_merge"][id as usize % 3], &text))
                 .collect();
-            let new: Vec<i64> = (1..=new.min(count)).collect();
-            let why = new.iter().map(|id| (*id, text.clone())).collect();
+            let new = seen(&items[..new.min(count) as usize]);
+            let why = new.iter().map(|o| (o.id, text.clone())).collect();
             let waiting = Layout::pending(&items, &new, &why);
             for layout in [waiting.gone("12月24日 15:10".into()), waiting] {
                 check(&layout.laid(plain()).components)?;
@@ -1414,7 +1442,7 @@ mod tests {
         for part in ["answer", "merge", "hand_merge"] {
             for text in ["*".repeat(9000), "あ\n".repeat(3000), "𠮷".repeat(9000)] {
                 let why = BTreeMap::from([(1, text.clone())]);
-                let layout = Layout::pending(&[item(1, part, &text)], &[1], &why);
+                let layout = alone(item(1, part, &text), &why);
                 assert!(!layout.cards[0].whole);
                 let laid = layout.laid(plain()).components;
                 assert_eq!(laid[1]["type"], 17, "{part}");
@@ -1444,7 +1472,7 @@ mod tests {
 
     #[test]
     fn a_stored_layout_of_another_version_does_not_read() {
-        let mut layout = Layout::pending(&[item(1, "answer", "x")], &[1], &BTreeMap::new());
+        let mut layout = alone(item(1, "answer", "x"), &BTreeMap::new());
         layout.form = FORM + 1;
         assert_eq!(Layout::read(&layout.stored().unwrap()), None);
         assert_eq!(Layout::read("{"), None);
@@ -1453,7 +1481,7 @@ mod tests {
     /// One whose counts do not fit its cards would end the one sender task when drawn.
     #[test]
     fn a_stored_layout_whose_counts_do_not_add_up_does_not_read() {
-        let good = Layout::pending(&[item(1, "answer", "x")], &[1], &BTreeMap::new());
+        let good = alone(item(1, "answer", "x"), &BTreeMap::new());
         assert_eq!(Layout::read(&good.stored().unwrap()).as_ref(), Some(&good));
         let mut fewer = good.clone();
         fewer.total = 0;
@@ -1467,7 +1495,7 @@ mod tests {
 
     fn drawn(item: Item, why: &str) -> (String, String) {
         let why = BTreeMap::from([(1, why.to_string())]);
-        let layout = Layout::pending(&[item], &[1], &why);
+        let layout = alone(item, &why);
         let laid = readable(&layout.laid(plain()).components);
         (laid, layout.stand_in(buttons()).text)
     }
@@ -1522,9 +1550,35 @@ mod tests {
     #[test]
     fn with_several_entries_each_frame_says_that_the_original_is_not_here() {
         let items = [item(1, "answer", "x"), item(2, "answer", "x")];
-        let layout = Layout::pending(&items, &[1, 2], &BTreeMap::new());
+        let layout = Layout::pending(&items, &seen(&items), &BTreeMap::new());
         let laid = readable(&layout.laid(plain()).components);
         let said = "元の質問と背景（原文）は、ここに出していません";
         assert_eq!(laid.matches(said).count(), 2, "{laid}");
+    }
+
+    /// makiba's lists can share an id: only the entry that was not there before is new.
+    #[test]
+    fn a_new_entry_that_shares_the_id_of_an_old_one_is_the_only_new_one() {
+        let items = [item(7, "answer", "x"), item(7, "merge", "x")];
+        let layout = Layout::pending(&items, &seen(&items[1..]), &BTreeMap::new());
+        let new: Vec<bool> = layout.cards.iter().map(|c| c.new).collect();
+        assert_eq!(new, [false, true]);
+        assert_eq!((layout.new, layout.put_off), (1, 1));
+    }
+
+    /// In the short form a heading is cut sooner, so it may lose the question it stood for.
+    #[test]
+    fn the_short_form_says_when_its_cut_title_lost_the_question() {
+        let mut asked = item(1, "answer", "x");
+        asked.pending.words.plain = false;
+        asked.pending.words.question = Some("消してよいですか？".into());
+        let said = "ここに出していない行が1行";
+        for (before, laid, plain) in [(0, false, false), (150, false, true), (220, true, true)] {
+            let heading = format!("{}消してよいですか？", "あ".repeat(before));
+            asked.pending.heading = Some(heading);
+            let card = Card::of(1, &asked, false, false, None);
+            assert_eq!(card.short(&LAID).0.contains(said), laid, "{before}");
+            assert_eq!(card.short(&PLAIN).0.contains(said), plain, "{before}");
+        }
     }
 }

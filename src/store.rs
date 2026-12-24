@@ -1916,32 +1916,53 @@ pub fn record_and_queue(
     })
 }
 
-/// As [`record_and_queue`], for a notice with a layout: `body` is given the makiba id of each new
-/// observation, the same ones the notice names, and returns the notice's text and its layout as
-/// it is to be stored.
+/// What a new observation is of. Two of makiba's lists can share an id, so the id alone does not
+/// tell which entry is new.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Observed {
+    pub id: i64,
+    pub part: String,
+    pub version: String,
+}
+
+impl Observed {
+    pub fn is(&self, p: &Pending) -> bool {
+        self.id == p.id && self.part == p.part && self.version == p.version
+    }
+}
+
+/// As [`record_and_queue`], for a notice with a layout: `body` is given each new observation, the
+/// same ones the notice names, and returns the notice's text and its layout as it is to be
+/// stored.
 pub fn record_and_queue_laid(
     conn: &mut Connection,
     entries: &[Pending],
     observed_at: Timestamp,
     durable: bool,
     detail: impl FnOnce(usize) -> String,
-    body: impl FnOnce(&[i64]) -> (String, Option<String>),
+    body: impl FnOnce(&[Observed]) -> (String, Option<String>),
 ) -> Result<(usize, Option<Queued>), Error> {
     let tx = conn.transaction()?;
     let new = record_in(&tx, entries, observed_at)?;
     let added = new.len();
     let queued = if added > 0 {
-        let sources: Vec<i64> = new
+        let observed: Vec<Observed> = new
             .iter()
             .map(|obs| {
                 tx.query_row(
-                    "SELECT source_id FROM observation WHERE id = ?1",
+                    "SELECT source_id, part, version FROM observation WHERE id = ?1",
                     [obs],
-                    |r| r.get(0),
+                    |r| {
+                        Ok(Observed {
+                            id: r.get(0)?,
+                            part: r.get(1)?,
+                            version: r.get(2)?,
+                        })
+                    },
                 )
             })
             .collect::<Result<_, _>>()?;
-        let (body, layout) = body(&sources);
+        let (body, layout) = body(&observed);
         let reference = notice_ref(observed_at);
         let id = if durable {
             tx.execute(
