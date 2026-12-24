@@ -8,6 +8,15 @@
 //! Words from outside (makiba's texts, names, the model's "why now") reach a message only as an
 //! [`Outside`], which escapes them; every other word is an entry of the text table. [`Md`] takes
 //! nothing else, so words from outside make no heading, link, button or label of kureha's.
+//!
+//! The DMs of drafts, sends and the partner are drawn from the same pieces in `layout/sheet.rs`.
+
+mod sheet;
+
+pub(super) use sheet::{
+    About, Finding, Hole as SheetHole, Kept, NoDraft, Sentence, Sheet, State as SheetState,
+    draft_hides,
+};
 
 use super::event::{Button, Outgoing};
 use super::text;
@@ -295,10 +304,25 @@ fn frame(colour: u32, parts: Vec<Value>) -> Value {
     json!({"type": 17, "accent_color": colour, "components": parts})
 }
 
-/// A button's look, by what it does: stop is drawn as the one that ends things, the put-off
-/// buttons plainly. Its label says it in words too. The one place that decides it.
+/// A button's look, by what it does: stop, a cancel and a send over a warning are drawn as the
+/// ones to be careful with, the main act of a DM as the one that goes on, the page's link as a
+/// link, the rest plainly. Its label says it in words too. The one place that decides it.
 pub(super) fn button_style(custom_id: &str) -> u8 {
-    if custom_id == super::STOP_ID { 4 } else { 2 }
+    use super::{approval, gate, notice};
+    let is = |prefixes: &[&str]| prefixes.iter().any(|p| custom_id.starts_with(p));
+    if custom_id == super::STOP_ID || is(&[gate::CANCEL_PREFIX, gate::ANYWAY_PREFIX]) {
+        4
+    } else if is(&[
+        approval::APPROVE_PREFIX,
+        gate::SEND_PREFIX,
+        notice::USEFUL_PREFIX,
+    ]) {
+        3
+    } else if custom_id == approval::PAGE_ID {
+        1
+    } else {
+        2
+    }
 }
 
 fn button_rows(buttons: &[Button]) -> Vec<Value> {
@@ -505,8 +529,12 @@ pub(super) enum Laying {
     #[default]
     Plain,
     Laid(Box<Layout>),
-    /// As the plain stand-in of a layout that Discord refused or that does not read.
-    StandIn,
+    Sheet(Box<Sheet>),
+    /// As the plain stand-in of a layout that Discord refused or that does not read. `page`:
+    /// its words may be kept for the page (see [`Sheet::page`]).
+    StandIn {
+        page: bool,
+    },
 }
 
 /// A message with its layout, if it has one.
@@ -514,6 +542,15 @@ pub(super) enum Laying {
 pub(super) struct Dm {
     pub(super) plain: Outgoing,
     pub(super) laying: Laying,
+}
+
+impl Dm {
+    pub(super) fn drawn(plain: Outgoing, sheet: Sheet) -> Dm {
+        Dm {
+            plain,
+            laying: Laying::Sheet(Box::new(sheet)),
+        }
+    }
 }
 
 impl From<Outgoing> for Dm {
@@ -1236,7 +1273,7 @@ pub(super) fn unreadable(n: usize, buttons: Vec<Button>) -> Dm {
             text: Md::fixed("laid_unreadable", vec![("n", Hole::N(n))]).0,
             buttons,
         },
-        laying: Laying::StandIn,
+        laying: Laying::StandIn { page: true },
     }
 }
 

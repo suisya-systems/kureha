@@ -35,7 +35,9 @@ use super::checked::{self, Flag};
 use super::checks::Checks;
 use super::kind::{Audience, Connector, Kind, Operation, SendContent, kind_of};
 use super::ladder::{self, Stage};
+use super::layout::{About, Dm, Finding, Sentence, Sheet, SheetHole, SheetState};
 use super::sender::{DryRunSender, Outgoing as SendOut, Sender};
+use super::text::fixed;
 use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, Outgoing};
 use crate::Error;
 use crate::store::{self, EventLog};
@@ -63,60 +65,50 @@ pub const CONTROL_EVENT: &str = "send_control";
 pub const TOLD_EVENT: &str = "send_told";
 pub const OFFERED_EVENT: &str = "send_offered";
 
-const SEND_PREFIX: &str = "kureha:send:";
-const CANCEL_PREFIX: &str = "kureha:send-cancel:";
-const ANYWAY_PREFIX: &str = "kureha:send-anyway:";
+pub(super) const SEND_PREFIX: &str = "kureha:send:";
+pub(super) const CANCEL_PREFIX: &str = "kureha:send-cancel:";
+pub(super) const ANYWAY_PREFIX: &str = "kureha:send-anyway:";
 
 // The texts.
-const OFFER: &str = "承認済みの返信を送信にできます。「送る」を押すと番号を付け、5分待ってから送信として記録します（その間は取り消せます）。今の kureha は記録するだけで、実際には誰にも送りません。";
-const OFFER_REFUSED: &str = "この返信は送信にできません: ";
+const OFFER: &str = fixed("send_offer");
+const OFFER_REFUSED: &str = fixed("send_offer_refused");
 const TO: &str = "宛先: ";
 const SUBJECT: &str = "件名: ";
 const NO_SUBJECT: &str = "（なし）";
-const SEND_LABEL: &str = "送る";
-const CANCEL_LABEL: &str = "取り消す";
-const QUEUED: &str = "送信 #{n} を受け付けました。5分後（{at} 以降）に送信として記録します（実際には送りません）。それまでは「取り消す」で止められます。";
-const ALREADY: &str = "この承認の送信は、もう受け付けています（#{n}）。";
-const CLOSED: &str = "止めている間は、送信を受け付けません。";
-const NOT_LIVE: &str = "承認がもう有効ではありません（下書きか元のメールが変わりました）。";
-const NEW_RECIPIENT: &str = "元のやり取りにいない宛先が含まれています。";
-const ATTACHMENT: &str = "添付があります。";
-const LINK: &str = "リンクが含まれています。";
-const OPERATION: &str = "返信以外の送信は、まだ扱えません。";
-const CHECK: &str = "検査が止めました。";
-const WARNING: &str = "この返信には検査の警告があります。内容を確かめてから決めてください。";
-const WARNING_HOW: &str = "「警告を承知で送る」を押すと番号を付け、5分待ってから送信として記録します（その間は取り消せます）。今の kureha は記録するだけで、実際には誰にも送りません。";
-const ANYWAY_LABEL: &str = "警告を承知で送る";
-const TOO_MANY: &str = "検査の警告が多く、ここに表示しきれないため、送信にできません。";
-const CANCELLED: &str = "送信 #{n} を取り消しました。記録も送信もしていません。";
-const CANCEL_SENT: &str =
-    "送信 #{n} はもう送信として記録しました（実際には誰にも送っていません）。取り消せません。";
-const CANCEL_UNKNOWN: &str = "送信 #{n} は、記録できたかどうか分かりません。取り消せません。";
-const CANCEL_ALREADY: &str = "送信 #{n} はもう取り消されています。";
-const CANCEL_NONE: &str = "その送信は見つかりません。";
-const NOT_WRITTEN: &str = "記録に書けなかったため、受け付けていません。";
-const TOLD_UNKNOWN: &str = "送信 #{n} は、送信として記録できたかどうか分かりません。kureha はこれをやり直しません。今の kureha は実際には送らないため、相手には何も届いていません。`kureha sends` に載っていなければ、記録されていません。";
-const TOLD_STOPPED: &str =
-    "送信 #{n} は、止める操作があったため取り消しました。記録も送信もしていません。";
-const TOLD_REFUSED: &str = "送信 #{n} は取り消しました: {why} 記録も送信もしていません。";
+const SEND_LABEL: &str = fixed("send_label");
+const CANCEL_LABEL: &str = fixed("send_cancel_label");
+const QUEUED: &str = fixed("send_queued");
+const ALREADY: &str = fixed("send_already");
+const CLOSED: &str = fixed("send_closed");
+const NOT_LIVE: &str = fixed("send_not_live");
+const NEW_RECIPIENT: &str = fixed("send_new_recipient");
+const ATTACHMENT: &str = fixed("send_attachment");
+const LINK: &str = fixed("send_link");
+const OPERATION: &str = fixed("send_operation");
+const CHECK: &str = fixed("send_check");
+const WARNING: &str = fixed("send_warning");
+const WARNING_HOW: &str = fixed("send_warning_how");
+const ANYWAY_LABEL: &str = fixed("send_anyway_label");
+const TOO_MANY: &str = fixed("send_too_many");
+const CANCELLED: &str = fixed("send_cancelled");
+const CANCEL_SENT: &str = fixed("send_cancel_sent");
+const CANCEL_UNKNOWN: &str = fixed("send_cancel_unknown");
+const CANCEL_ALREADY: &str = fixed("send_cancel_already");
+const CANCEL_NONE: &str = fixed("send_cancel_none");
+const NOT_WRITTEN: &str = fixed("send_not_written");
+const TOLD_UNKNOWN: &str = fixed("send_told_unknown");
+const TOLD_STOPPED: &str = fixed("send_told_stopped");
+const TOLD_REFUSED: &str = fixed("send_told_refused");
 
-/// Fills `{n}`, `{at}` and `{why}` in one pass, so that a value is never read again as a hole.
-fn fill(template: &str, n: i64, at: &str, why: &str) -> String {
-    let mut out = String::new();
-    let mut rest = template;
-    while let Some(i) = rest.find('{') {
-        out.push_str(&rest[..i]);
-        let j = rest[i..].find('}').map_or(rest.len(), |j| i + j + 1);
-        match &rest[i..j] {
-            "{n}" => out.push_str(&n.to_string()),
-            "{at}" => out.push_str(at),
-            "{why}" => out.push_str(why),
-            other => out.push_str(other),
-        }
-        rest = &rest[j..];
-    }
-    out.push_str(rest);
-    out
+/// `template` about send `n`.
+fn about_send(template: &'static str, n: i64) -> Sentence {
+    Sentence::of(template, vec![("n", SheetHole::N(n))])
+}
+
+/// One sentence below the state it tells, as a DM.
+fn said(state: SheetState, sentence: Sentence) -> (Outgoing, Sheet) {
+    let plain = Outgoing::composed(sentence.plain());
+    (plain, Sheet::said(state, sentence))
 }
 
 fn send_ref(number: i64) -> String {
@@ -332,8 +324,9 @@ fn judge(
     }))
 }
 
-/// The recipients and the subject of approval `id`, as the gate's DMs show them.
-fn send_lines(conn: &Connection, id: i64) -> Result<String, Error> {
+/// The recipients and the subject of approval `id`, as the gate's DMs show them: as plain text,
+/// and for a frame.
+fn send_lines(conn: &Connection, id: i64) -> Result<(String, About), Error> {
     let (recipients, subject): (String, Option<String>) = conn.query_row(
         "SELECT a.recipients, json_extract(s.detail, '$.subject')
          FROM approval a
@@ -348,11 +341,23 @@ fn send_lines(conn: &Connection, id: i64) -> Result<String, Error> {
     let to = serde_json::from_str::<Vec<String>>(&recipients)
         .map(|v| v.join(", "))
         .unwrap_or(recipients);
-    Ok(format!(
+    let lines = format!(
         "{TO}{}\n{SUBJECT}{}",
         super::awaited::escape_cut(&to, 300),
         super::awaited::escape_cut(subject.as_deref().unwrap_or(NO_SUBJECT), 200)
-    ))
+    );
+    Ok((lines, About::of(&to, subject.as_deref())))
+}
+
+/// What the checks of `flags` found, for a frame.
+fn findings(flags: &[Flag]) -> Vec<Finding<'_>> {
+    flags
+        .iter()
+        .map(|f| Finding {
+            check: f.check,
+            reason: &f.reason,
+        })
+        .collect()
 }
 
 /// `before`, one line per flag and `after`, within Discord's limit; `None` when the checks cannot
@@ -392,23 +397,32 @@ impl From<String> for GateText {
 
 /// The warning that the checks of `flags` refuse approval `id`'s draft, with the button that sends
 /// it anyway. The button names the event that holds the checks shown, so a warning that cannot
-/// name them all has none.
+/// name them all, as plain text and laid out alike, has none.
 fn warning(
     conn: &Connection,
     id: i64,
     flags: &[Flag],
     now: Timestamp,
-) -> Result<(GateText, Vec<Button>), Error> {
-    let lines = send_lines(conn, id)?;
-    let Some(text) = with_flags(WARNING, flags, &format!("{WARNING_HOW}\n{lines}")) else {
-        return Ok((format!("{TOO_MANY}\n{lines}").into(), Vec::new()));
+) -> Result<(GateText, Sheet, Vec<Button>), Error> {
+    let (lines, about) = send_lines(conn, id)?;
+    let text = with_flags(WARNING, flags, &format!("{WARNING_HOW}\n{lines}"));
+    let sheet = Sheet::warning(
+        &about,
+        &findings(flags),
+        Sentence::word(WARNING),
+        Sentence::word(WARNING_HOW),
+    );
+    let (Some(text), Some(sheet)) = (text, sheet) else {
+        let text = format!("{TOO_MANY}\n{lines}").into();
+        let sheet = Sheet::refused(&about, &[], Sentence::word(TOO_MANY));
+        return Ok((text, sheet, Vec::new()));
     };
     let event = checked::warned(conn, id, flags, now)?;
     let anyway = Button {
         custom_id: format!("{ANYWAY_PREFIX}{id}:{event}"),
         label: ANYWAY_LABEL.to_string(),
     };
-    Ok((text, vec![anyway]))
+    Ok((text, sheet, vec![anyway]))
 }
 
 fn gate_open(conn: &Connection) -> Result<bool, Error> {
@@ -458,6 +472,18 @@ pub fn submit_with(
     warned: Option<i64>,
     now: Timestamp,
 ) -> Result<Submitted, Error> {
+    submit_drawn(conn, checks, approval_id, warned, now, &mut None)
+}
+
+/// [`submit_with`]; `sheet` is set to the layout of a warning.
+fn submit_drawn(
+    conn: &Connection,
+    checks: &Checks,
+    approval_id: i64,
+    warned: Option<i64>,
+    now: Timestamp,
+    sheet: &mut Option<Sheet>,
+) -> Result<Submitted, Error> {
     let tx = conn.unchecked_transaction()?;
     if !gate_open(&tx)? {
         return Ok(Submitted::Closed);
@@ -498,8 +524,9 @@ pub fn submit_with(
             return Ok(Submitted::Refused(r));
         }
         Ruling::Warn => {
-            let (text, buttons) = warning(&tx, approval_id, &judged.flags, now)?;
+            let (text, drawn, buttons) = warning(&tx, approval_id, &judged.flags, now)?;
             tx.commit()?;
+            *sheet = Some(drawn);
             return Ok(Submitted::Warned(Outgoing {
                 text: text.shown,
                 buttons,
@@ -834,6 +861,12 @@ fn refuse_at_claim(
 /// event in one transaction. One whose notice was dropped (a closed gate) is told again. The
 /// notice names the send by its number only. Returns each notice's id and text.
 pub fn tell_due(conn: &Connection, now: Timestamp) -> Result<Vec<(i64, String)>, Error> {
+    let told = tell_due_drawn(conn, now)?;
+    Ok(told.into_iter().map(|(n, m, _)| (n, m.text)).collect())
+}
+
+/// [`tell_due`], with each notice's DM and its layout.
+fn tell_due_drawn(conn: &Connection, now: Timestamp) -> Result<Vec<(i64, Outgoing, Sheet)>, Error> {
     let rows: Vec<(i64, String, Option<String>)> = conn
         .prepare(
             "SELECT s.number, s.state, s.result FROM send s
@@ -855,22 +888,29 @@ pub fn tell_due(conn: &Connection, now: Timestamp) -> Result<Vec<(i64, String)>,
         .collect::<Result<_, _>>()?;
     let mut out = Vec::new();
     for (number, state, result) in rows {
-        let (outcome, text) = if state == "unknown" {
-            ("unknown", fill(TOLD_UNKNOWN, number, "", ""))
+        let gone = SheetState::Cancelled(number);
+        let (outcome, state, sentence) = if state == "unknown" {
+            let sentence = about_send(TOLD_UNKNOWN, number);
+            ("unknown", SheetState::Unknown(number), sentence)
         } else if result.as_deref() == Some("stopped") {
-            ("stopped", fill(TOLD_STOPPED, number, "", ""))
+            ("stopped", gone, about_send(TOLD_STOPPED, number))
         } else {
             let why = result
                 .as_deref()
                 .and_then(|r| r.strip_prefix("refused:"))
                 .and_then(Refused::from_code)
                 .unwrap_or(Refused::NotLive);
-            ("refused", fill(TOLD_REFUSED, number, "", why.words()))
+            let holes = vec![
+                ("n", SheetHole::N(number)),
+                ("why", SheetHole::Word(why.words())),
+            ];
+            ("refused", gone, Sentence::of(TOLD_REFUSED, holes))
         };
+        let (msg, sheet) = said(state, sentence);
         let tx = conn.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO notice (state, body, created_at) VALUES ('queued', ?1, ?2)",
-            params![text, now.to_string()],
+            params![msg.text, now.to_string()],
         )?;
         let notice = tx.last_insert_rowid();
         store::append(
@@ -881,7 +921,7 @@ pub fn tell_due(conn: &Connection, now: Timestamp) -> Result<Vec<(i64, String)>,
             &format!("outcome={outcome} notice={notice}"),
         )?;
         tx.commit()?;
-        out.push((notice, text));
+        out.push((notice, msg, sheet));
     }
     Ok(out)
 }
@@ -895,19 +935,17 @@ fn cancel_button(number: i64) -> Button {
     }
 }
 
-fn hh_mm<D: Discord, M: Model>(inner: &Inner<D, M>, at: Timestamp) -> String {
-    inner.zone().to_datetime(at).strftime("%H:%M").to_string()
-}
-
-fn queued_text<D: Discord, M: Model>(
+/// The DM of a numbered send, with its cancel button.
+fn queued_dm<D: Discord, M: Model>(
     inner: &Inner<D, M>,
     number: i64,
     send_after: Timestamp,
-) -> Outgoing {
-    Outgoing {
-        text: fill(QUEUED, number, &hh_mm(inner, send_after), ""),
-        buttons: vec![cancel_button(number)],
-    }
+) -> (Outgoing, Sheet) {
+    let at = inner.zone().to_datetime(send_after).time();
+    let holes = vec![("n", SheetHole::N(number)), ("at", SheetHole::At(at))];
+    let (mut msg, sheet) = said(SheetState::Queued(number), Sentence::of(QUEUED, holes));
+    msg.buttons.push(cancel_button(number));
+    (msg, sheet)
 }
 
 /// The notice an event's detail names (`notice=<id>`), as SQL over the event `e`.
@@ -959,29 +997,36 @@ fn queue_offer(
     checks: &Checks,
     id: i64,
     now: Timestamp,
-) -> Result<Option<(i64, Outgoing)>, Error> {
+) -> Result<Option<(i64, Dm)>, Error> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let Some(judged) = judge(&tx, checks, id, now)? else {
         return Ok(None);
     };
     checked::record(&tx, id, &judged.flags, now)?;
-    let (text, buttons) = match judged.ruling(&[]) {
-        Ruling::Pass => (
-            format!("{OFFER}\n{}", send_lines(&tx, id)?).into(),
-            vec![Button {
+    let (text, sheet, buttons) = match judged.ruling(&[]) {
+        Ruling::Pass => {
+            let (lines, about) = send_lines(&tx, id)?;
+            let send = Button {
                 custom_id: format!("{SEND_PREFIX}{id}"),
                 label: SEND_LABEL.to_string(),
-            }],
-        ),
+            };
+            (
+                format!("{OFFER}\n{lines}").into(),
+                Sheet::offer(&about, Sentence::word(OFFER)),
+                vec![send],
+            )
+        }
         Ruling::Refuse(r) => {
             let why = format!("{OFFER_REFUSED}{}", r.words());
-            let lines = send_lines(&tx, id)?;
+            let (lines, about) = send_lines(&tx, id)?;
+            let found = findings(&judged.flags);
+            let sheet = Sheet::refused(&about, &found, Sentence::word(r.words()));
             let named = match judged.flags.is_empty() {
                 true => None,
                 false => with_flags(&why, &judged.flags, &lines),
             };
             let text = named.unwrap_or_else(|| format!("{why}\n{lines}").into());
-            (text, Vec::new())
+            (text, sheet, Vec::new())
         }
         Ruling::Warn => warning(&tx, id, &judged.flags, now)?,
     };
@@ -992,7 +1037,7 @@ fn queue_offer(
         text: text.shown,
         buttons,
     };
-    Ok(Some((notice, msg)))
+    Ok(Some((notice, Dm::drawn(msg, sheet))))
 }
 
 /// Writes a queued `notice` row with `body` and the event `kind` on `reference` that names it, in
@@ -1023,7 +1068,7 @@ async fn control_dm<D: Discord, M: Model>(
     number: i64,
     send_after: Timestamp,
 ) {
-    let msg = queued_text(&bot.inner, number, send_after);
+    let (msg, sheet) = queued_dm(&bot.inner, number, send_after);
     let now = bot.inner.now();
     let reference = send_ref(number);
     let written = events.with_conn(|c| -> Result<i64, Error> {
@@ -1033,7 +1078,10 @@ async fn control_dm<D: Discord, M: Model>(
         Ok(notice)
     });
     match written {
-        Ok(notice) => enqueue_notice(bot, events, channel, notice, msg, now),
+        Ok(notice) => {
+            let msg = Dm::drawn(msg, sheet);
+            enqueue_notice(bot, events, channel, notice, msg, now)
+        }
         Err(e) => bot
             .inner
             .log
@@ -1047,7 +1095,7 @@ fn enqueue_notice<D: Discord, M: Model>(
     events: &EventLog,
     channel: u64,
     notice: i64,
-    msg: Outgoing,
+    msg: impl Into<Dm>,
     now: Timestamp,
 ) {
     let reference = store::notice_ref(now);
@@ -1196,10 +1244,10 @@ pub async fn pass<D: Discord, M: Model>(bot: &Bot<D, M>, first: bool) -> bool {
         }
     }
     let now = inner.now();
-    match events.with_conn(|c| tell_due(c, now)) {
+    match events.with_conn(|c| tell_due_drawn(c, now)) {
         Ok(told) => {
-            for (notice, text) in told {
-                enqueue_notice(bot, &events, channel, notice, Outgoing::composed(text), now);
+            for (notice, msg, sheet) in told {
+                enqueue_notice(bot, &events, channel, notice, Dm::drawn(msg, sheet), now);
             }
         }
         Err(e) => inner
@@ -1304,66 +1352,81 @@ async fn run_press<D: Discord, M: Model>(
     if let Err(e) = inner.discord.defer(&interaction).await {
         inner.log.line(&format!("defer failed: {e}"));
     }
+    // The state after a press that changed nothing.
+    let not_done = match pressed {
+        Pressed::Send(..) => SheetState::NotSent,
+        Pressed::Cancel(_) => SheetState::NotCancelled,
+    };
+    let refused = |why| said(not_done, Sentence::word(why));
     let Some(events) = inner.events.clone() else {
-        let _ = inner
-            .discord
-            .followup(&interaction, Outgoing::composed(NOT_WRITTEN.to_string()))
-            .await;
+        let (msg, sheet) = refused(NOT_WRITTEN);
+        let _ = inner.answer(&interaction, msg, &sheet).await;
         return;
     };
     let now = inner.now();
-    // The message, and the send whose cancel button it carries.
-    let (msg, carries) = match pressed {
+    // The message and its layout, and the send whose cancel button it carries.
+    let ((msg, sheet), carries) = match pressed {
         Pressed::Send(approval_id, warned) => {
             let checks = inner.checks.lock().unwrap().clone();
+            let mut drawn = None;
             let done = if inner.children.is_open() {
-                events.with_conn(|c| submit_with(c, &checks, approval_id, warned, now))
+                let drawn = &mut drawn;
+                events.with_conn(|c| submit_drawn(c, &checks, approval_id, warned, now, drawn))
             } else {
                 Ok(Submitted::Closed)
             };
             match done {
                 Ok(Submitted::Queued { number, send_after }) => (
-                    queued_text(inner, number, send_after),
+                    queued_dm(inner, number, send_after),
                     Some((number, send_after)),
                 ),
                 Ok(Submitted::Already { number, waiting }) => {
-                    let mut msg = Outgoing::composed(fill(ALREADY, number, "", ""));
+                    let state = SheetState::Queued(number);
+                    let (mut msg, sheet) = said(state, about_send(ALREADY, number));
                     if waiting {
                         msg.buttons.push(cancel_button(number));
-                        (msg, Some((number, now + UNDO_WINDOW)))
+                        ((msg, sheet), Some((number, now + UNDO_WINDOW)))
                     } else {
-                        (msg, None)
+                        ((msg, sheet), None)
                     }
                 }
-                Ok(Submitted::Closed) => (Outgoing::composed(CLOSED.to_string()), None),
-                Ok(Submitted::NotLive) => (Outgoing::composed(NOT_LIVE.to_string()), None),
-                Ok(Submitted::Warned(msg)) => (msg, None),
-                Ok(Submitted::Refused(r)) => (
-                    Outgoing::composed(format!("{OFFER_REFUSED}{}", r.words())),
-                    None,
-                ),
+                Ok(Submitted::Closed) => (refused(CLOSED), None),
+                Ok(Submitted::NotLive) => (refused(NOT_LIVE), None),
+                Ok(Submitted::Warned(msg)) => {
+                    // Each warning is drawn with its text.
+                    let sheet =
+                        drawn.unwrap_or_else(|| Sheet::said(not_done, Sentence::word(WARNING)));
+                    ((msg, sheet), None)
+                }
+                Ok(Submitted::Refused(r)) => {
+                    let why = Sentence::word(OFFER_REFUSED).with(r.words());
+                    (said(not_done, why), None)
+                }
                 Err(e) => {
                     inner.log.line(&format!("a send was not numbered: {e}"));
-                    (Outgoing::composed(NOT_WRITTEN.to_string()), None)
+                    (refused(NOT_WRITTEN), None)
                 }
             }
         }
         Pressed::Cancel(number) => {
-            let text = match events.with_conn(|c| cancel(c, number, now)) {
-                Ok(Cancelled::Done) => fill(CANCELLED, number, "", ""),
-                Ok(Cancelled::AlreadySent) => fill(CANCEL_SENT, number, "", ""),
-                Ok(Cancelled::Unknown) => fill(CANCEL_UNKNOWN, number, "", ""),
-                Ok(Cancelled::AlreadyCancelled) => fill(CANCEL_ALREADY, number, "", ""),
-                Ok(Cancelled::NoSuch) => CANCEL_NONE.to_string(),
+            let told = |state, text| said(state, about_send(text, number));
+            let answer = match events.with_conn(|c| cancel(c, number, now)) {
+                Ok(Cancelled::Done) => told(SheetState::Cancelled(number), CANCELLED),
+                Ok(Cancelled::AlreadySent) => told(SheetState::Sent(number), CANCEL_SENT),
+                Ok(Cancelled::Unknown) => told(SheetState::Unknown(number), CANCEL_UNKNOWN),
+                Ok(Cancelled::AlreadyCancelled) => {
+                    told(SheetState::Cancelled(number), CANCEL_ALREADY)
+                }
+                Ok(Cancelled::NoSuch) => refused(CANCEL_NONE),
                 Err(e) => {
                     inner.log.line(&format!("a send was not cancelled: {e}"));
-                    NOT_WRITTEN.to_string()
+                    refused(NOT_WRITTEN)
                 }
             };
-            (Outgoing::composed(text), None)
+            (answer, None)
         }
     };
-    match inner.discord.followup(&interaction, msg).await {
+    match inner.answer(&interaction, msg, &sheet).await {
         Ok(()) => {
             if let Some((number, _)) = carries {
                 let at = inner.now();

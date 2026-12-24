@@ -94,6 +94,19 @@
   written. `notice_message.form` keeps how Discord took the message, since a laid-out one can never
   be edited to plain text; `notice_message.shown` keeps its words for the page.
 - A `Discord` without layouts (the tests' stand-ins) gets the plain text of `notify::message`.
+- Drafts, the gate's offers, warnings and outcomes, refusals to draft and the partner's notices are
+  each a `Sheet` (`src/bot/layout/sheet.rs`, kureha#274): one frame whose first line says the state
+  in words, its colour taken from that line's mark. Plain text and frame are made from the same
+  table entry (`text::fixed`, `Sentence`).
+- A draft's DM has the approve button only when its plain text and its frame both show subject,
+  recipients and body whole, with no hidden or direction character; one predicate
+  (`approval::dm_text`) decides for both.
+- What a check found stands in a text of its own, and is kept nowhere: the gate stores no layout,
+  and only a sheet with `page` (the partner's) has its words kept in `notice_message.shown`.
+  `notice.layout` holds a refusal to draft and a partner's notice (`sheet::Kept`), told apart from
+  the pending list's by its shape.
+- The answer to a deferred press goes through `Inner::answer`: an edit of the deferred answer
+  (`Discord::answer_deferred`), and once more as plain text when Discord refuses its layout.
 
 ## The "why now" under a DM entry
 

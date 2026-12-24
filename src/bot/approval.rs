@@ -29,7 +29,9 @@
 //!
 //! The texts shown to the person are this module's own, in the person's language (Japanese).
 
+use super::layout::{self, About, Dm, Sentence, Sheet, SheetState};
 use super::page::Response;
+use super::text::fixed;
 use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, Outgoing};
 use crate::Error;
 use crate::store::{self, EventLog};
@@ -65,32 +67,31 @@ pub const REQUEST_MAX: usize = 1024 * 1024;
 /// Discord refuses message content over this many characters.
 const MESSAGE_LIMIT: usize = 2000;
 
-const APPROVE_PREFIX: &str = "kureha:approve:";
-const PAGE_ID: &str = "kureha:approval-page";
+pub(super) const APPROVE_PREFIX: &str = "kureha:approve:";
+pub(super) const PAGE_ID: &str = "kureha:approval-page";
 const FENCE: &str = "```";
 
 // The DM's texts.
-const DM_HEAD: &str =
-    "返信の下書きです。内容を確かめて、承認してください（承認しても、まだ何も送られません）。";
+const DM_HEAD: &str = fixed("approval_head");
 const SUBJECT: &str = "件名: ";
 const NO_SUBJECT: &str = "（なし）";
 const TO: &str = "宛先: ";
 const BODY: &str = "本文:";
-const CANNOT_SHOW: &str = "本文をここでは正しく表示できないため、載せていません。「画面で直して承認」から、画面で読んで承認してください。";
-const APPROVE_LABEL: &str = "このまま承認";
-const PAGE_LABEL: &str = "画面で直して承認";
+const CANNOT_SHOW: &str = fixed("approval_cannot_show");
+const HIDDEN: &str = fixed("approval_hidden");
+const APPROVE_LABEL: &str = fixed("approval_label");
+const PAGE_LABEL: &str = fixed("approval_page_label");
 
 // The answers to a press, and the page's receipts and refusals.
-const APPROVED: &str = "承認しました。まだ何も送っていません。";
-const ALREADY: &str = "この操作はもう受け付けています。";
-const CHANGED: &str =
-    "この下書きは表示した後に変わったため、承認しませんでした。新しい表示から承認してください。";
-const NEWER_SOURCE: &str = "元のメールが新しくなったため、この下書きは承認できません。";
-const GONE: &str = "この下書きは、もう承認待ちではありません。";
-const NOT_WRITTEN: &str = "記録に書けなかったため、承認していません。";
-const LINK: &str = "承認の画面です（1度だけ、この端末の中でだけ開けます）：";
-const NO_PAGE: &str = "承認の画面を開けません。";
-const LINK_FORWARDED: &str = "承認の画面です（1度だけ開けます。kureha が動いている端末か、そこへ SSH 転送をつないだ端末で開けます）：";
+const APPROVED: &str = fixed("approval_approved");
+const ALREADY: &str = fixed("approval_already");
+const CHANGED: &str = fixed("approval_changed");
+const NEWER_SOURCE: &str = fixed("approval_newer_source");
+const GONE: &str = fixed("approval_gone");
+const NOT_WRITTEN: &str = fixed("approval_not_written");
+const LINK: &str = fixed("approval_link");
+const NO_PAGE: &str = fixed("approval_no_page");
+const LINK_FORWARDED: &str = fixed("approval_link_forwarded");
 
 // The page's texts.
 const TITLE: &str = "下書きの承認";
@@ -100,7 +101,7 @@ const IS_APPROVED: &str = "承認済みです。直して承認し直すと、�
 const APPROVE_EDITED: &str = "この内容で承認";
 const REFUSED: &str = "このページは開けません。DMのボタンから、新しいリンクを受け取ってください。";
 const BAD_REQUEST: &str = "この操作は受け付けられません。";
-const EMPTY: &str = "本文が空のため、承認していません。";
+const EMPTY: &str = fixed("approval_empty");
 const NO_RECORD: &str = "記録を読めませんでした。";
 
 /// A draft as the record holds it now, with what decides whether it may be approved.
@@ -286,6 +287,13 @@ impl Outcome {
             Outcome::NewerSource => NEWER_SOURCE,
             Outcome::Gone => GONE,
             Outcome::Empty => EMPTY,
+        }
+    }
+
+    fn state(&self) -> SheetState {
+        match self {
+            Outcome::Approved | Outcome::Already => SheetState::Approved,
+            _ => SheetState::NotApproved,
         }
     }
 }
@@ -492,24 +500,38 @@ fn recipients_line(recipients: &str) -> String {
         .unwrap_or_else(|_| recipients.to_string())
 }
 
-/// The DM of a draft, and whether it carries the approve button: only when every shown field
-/// sits whole inside the fence and the message fits.
-fn dm_text(cur: &Current) -> (String, bool) {
-    let subject = cur.subject.as_deref().unwrap_or(NO_SUBJECT);
+/// The DM of a draft, as plain text and laid out, and whether it carries the approve button: only
+/// when both forms show every field whole, so that whichever of them Discord takes, what is
+/// approved was read.
+fn dm_text(cur: &Current) -> (String, Sheet, bool) {
     let to = recipients_line(&cur.recipients);
+    let (text, faithful) = plain_text(cur, &to);
+    let subject = cur.subject.as_deref();
+    if faithful && let Some(sheet) = Sheet::draft(subject, &to, &cur.body) {
+        return (text, sheet, true);
+    }
+    let why = if layout::draft_hides(subject, &to, &cur.body) {
+        HIDDEN
+    } else {
+        CANNOT_SHOW
+    };
+    let sheet = Sheet::draft_left_out(&About::of(&to, subject), Sentence::word(why));
+    (format!("{DM_HEAD}\n{why}"), sheet, false)
+}
+
+/// The plain text of a draft to `to`, and whether every field sits whole inside the fence and
+/// the message fits.
+fn plain_text(cur: &Current, to: &str) -> (String, bool) {
+    let subject = cur.subject.as_deref().unwrap_or(NO_SUBJECT);
     let full = format!(
         "{DM_HEAD}\n{FENCE}\n{SUBJECT}{subject}\n{TO}{to}\n{BODY}\n{}\n{FENCE}",
         cur.body
     );
-    let faithful = [subject, to.as_str(), cur.body.as_str()]
+    let faithful = [subject, to, cur.body.as_str()]
         .iter()
         .all(|f| !f.contains(FENCE))
         && full.chars().count() <= MESSAGE_LIMIT;
-    if faithful {
-        (full, true)
-    } else {
-        (format!("{DM_HEAD}\n{CANNOT_SHOW}"), false)
-    }
+    (full, faithful)
 }
 
 /// A draft's approval DM in the outbox (kureha#157).
@@ -559,7 +581,7 @@ pub async fn offer<D: Discord, M: Model>(bot: &Bot<D, M>, draft_id: i64) -> Resu
     // transaction with the write lock from the start: a forget either finds the shown copy of
     // the draft and deletes it, or is seen here and nothing is copied (kureha#190).
     let person = bot.inner.config.person;
-    let built = events.with_conn(|c| -> Result<Option<(Outgoing, Offer)>, Error> {
+    let built = events.with_conn(|c| -> Result<Option<(Dm, Offer)>, Error> {
         let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
         let Some(cur) = current(&tx, draft_id)? else {
             return Ok(None);
@@ -567,7 +589,7 @@ pub async fn offer<D: Discord, M: Model>(bot: &Bot<D, M>, draft_id: i64) -> Resu
         if !cur.open_and_newest || !cur.current_version() {
             return Ok(None);
         }
-        let (text, button) = dm_text(&cur);
+        let (text, sheet, button) = dm_text(&cur);
         let mut buttons = Vec::new();
         let mut shown = None;
         if button {
@@ -601,7 +623,7 @@ pub async fn offer<D: Discord, M: Model>(bot: &Bot<D, M>, draft_id: i64) -> Resu
             shown,
             after,
         };
-        Ok(Some((Outgoing { text, buttons }, offer)))
+        Ok(Some((Dm::drawn(Outgoing { text, buttons }, sheet), offer)))
     })?;
     let Some((msg, offer)) = built else {
         return Ok(false);
@@ -774,21 +796,25 @@ async fn run_press<D: Discord, M: Model>(
     if let Err(e) = inner.discord.defer(&interaction).await {
         inner.log.line(&format!("defer failed: {e}"));
     }
-    let text = match pressed {
+    let said = |state, text: &'static str| {
+        let sheet = Sheet::said(state, Sentence::word(text));
+        (text.to_string(), sheet)
+    };
+    let (text, sheet) = match pressed {
         Pressed::Approve { draft_id, event } => match &inner.events {
             Some(events) => {
                 // Discord's ids fit in 63 bits; one that does not is no press of the person's.
                 let id = i64::try_from(interaction.id).unwrap_or(-1);
                 let now = inner.now();
                 match events.with_conn(|c| press_approve(c, draft_id, event, id, now)) {
-                    Ok(o) => o.text().to_string(),
+                    Ok(o) => said(o.state(), o.text()),
                     Err(e) => {
                         inner.log.line(&format!("an approval was not written: {e}"));
-                        NOT_WRITTEN.to_string()
+                        said(SheetState::NotApproved, NOT_WRITTEN)
                     }
                 }
             }
-            None => NOT_WRITTEN.to_string(),
+            None => said(SheetState::NotApproved, NOT_WRITTEN),
         },
         Pressed::Page => {
             let page = inner.events.as_ref().and_then(|events| {
@@ -806,16 +832,13 @@ async fn run_press<D: Discord, M: Model>(
                 LINK
             };
             match page {
-                Some((addr, tokens)) => format!("{link}http://{addr}/?t={}", tokens.issue()),
-                None => NO_PAGE.to_string(),
+                Some((addr, tokens)) => Sheet::link(Sentence::word(link), &addr, &tokens.issue()),
+                None => said(SheetState::NoPage, NO_PAGE),
             }
         }
     };
-    if let Err(e) = inner
-        .discord
-        .followup(&interaction, Outgoing::composed(text))
-        .await
-    {
+    let answer = Outgoing::composed(text);
+    if let Err(e) = inner.answer(&interaction, answer, &sheet).await {
         inner.log.line(&format!("followup failed: {e}"));
     }
 }

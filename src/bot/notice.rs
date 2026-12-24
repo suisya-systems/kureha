@@ -19,7 +19,9 @@
 //! `notice_message`, `list_slot` (one row per list time, with no notice, so no other loop sends
 //! the notice) and the event log.
 
+use super::layout::{self, Dm, Kept, LaidError, Sentence, Sheet, SheetState};
 use super::outbox::{Notice, NoticeKind};
+use super::text::fixed;
 use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, ModelError, Outgoing};
 use super::{Source, morning, why};
 use crate::proposal::{self, ObservationId, Proposal, Reason};
@@ -27,7 +29,7 @@ use crate::store::{self, DayCap};
 use crate::{Error, order, screen};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -58,6 +60,8 @@ const REF: &str = store::PARTNER_NOTICE_REF;
 
 /// The prefix of a button's custom id: `kureha:notice:<useful|unneeded>:<notice id>`.
 const PREFIX: &str = "kureha:notice:";
+/// The start of the custom id of the button that says a notice was useful.
+pub(super) const USEFUL_PREFIX: &str = "kureha:notice:useful:";
 
 /// The fixed texts of this module, in the person's language.
 enum Words {
@@ -70,23 +74,24 @@ enum Words {
 }
 
 impl Words {
-    fn render(&self) -> String {
+    fn text(&self) -> &'static str {
         match self {
-            Words::UsefulLabel => "役に立った",
-            Words::NotNeededLabel => "不要だった",
-            Words::Recorded => "記録しました。",
-            Words::AlreadyRecorded => "この通知への答えは、すでに記録済みです。",
-            Words::Failed => "記録できませんでした。もう一度押してください。",
-            Words::NotThisNotice => "この通知のボタンはもう使えません。",
+            Words::UsefulLabel => const { fixed("notice_useful_label") },
+            Words::NotNeededLabel => const { fixed("notice_unneeded_label") },
+            Words::Recorded => const { fixed("notice_recorded") },
+            Words::AlreadyRecorded => const { fixed("notice_already") },
+            Words::Failed => const { fixed("notice_failed") },
+            Words::NotThisNotice => const { fixed("notice_unknown") },
         }
-        .to_string()
     }
 
-    fn fixed(&self) -> Outgoing {
-        Outgoing {
-            text: self.render(),
-            buttons: Vec::new(),
-        }
+    /// As the answer to a press, laid out.
+    fn sheet(&self) -> Sheet {
+        let state = match self {
+            Words::Recorded | Words::AlreadyRecorded => SheetState::Answered,
+            _ => SheetState::NotAnswered,
+        };
+        Sheet::said(state, Sentence::word(self.text()))
     }
 }
 
@@ -202,7 +207,18 @@ fn check(
     }
 }
 
-/// The message the kept notices are batched into, cut to fit one Discord message.
+/// The kept notices as one message.
+#[derive(Clone, Default)]
+struct Batch {
+    /// Its plain text, which a Discord without layouts shows.
+    body: String,
+    /// Its layout data as stored, for the edit that takes its buttons off.
+    layout: Option<String>,
+    /// The rows it rests on.
+    rows: Vec<ObservationId>,
+}
+
+/// The plain message the kept notices are batched into, cut to fit one Discord message.
 fn batch_text(kept: &[Proposal]) -> String {
     let text = kept
         .iter()
@@ -221,12 +237,12 @@ fn batch_text(kept: &[Proposal]) -> String {
 fn buttons(id: i64) -> Vec<Button> {
     vec![
         Button {
-            custom_id: format!("{PREFIX}useful:{id}"),
-            label: Words::UsefulLabel.render(),
+            custom_id: format!("{USEFUL_PREFIX}{id}"),
+            label: Words::UsefulLabel.text().to_string(),
         },
         Button {
             custom_id: format!("{PREFIX}unneeded:{id}"),
-            label: Words::NotNeededLabel.render(),
+            label: Words::NotNeededLabel.text().to_string(),
         },
     ]
 }
@@ -266,7 +282,7 @@ enum Dealt {
 }
 
 /// Writes down, in one transaction, what became of one slot: its dropped notices, and either the
-/// batched notice (`body`, naming `rows`) queued, or a `capped` event when the day's cap is used
+/// batched notice (`kept`) queued, or a `capped` event when the day's cap is used
 /// up. The slot is written in each case.
 fn deal(
     conn: &mut Connection,
@@ -274,7 +290,7 @@ fn deal(
     now: Timestamp,
     cap: DayCap,
     dropped: &[String],
-    kept: Option<(&str, &[ObservationId])>,
+    kept: Option<&Batch>,
 ) -> Result<Dealt, Error> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if slot_done(&tx, slot)? {
@@ -285,7 +301,7 @@ fn deal(
         store::append(&tx, now, DROPPED, &reference, why)?;
     }
     let mut dealt = Dealt::Nothing;
-    if let Some((body, rows)) = kept {
+    if let Some(batch) = kept {
         if used(&tx, &cap)? >= cap.limit {
             store::append(
                 &tx,
@@ -296,12 +312,13 @@ fn deal(
             )?;
         } else {
             tx.execute(
-                "INSERT INTO notice (state, body, created_at) VALUES ('queued', ?1, ?2)",
-                params![body, now.to_string()],
+                "INSERT INTO notice (state, body, created_at, layout)
+                 VALUES ('queued', ?1, ?2, ?3)",
+                params![batch.body, now.to_string(), batch.layout],
             )?;
             let id = tx.last_insert_rowid();
             let reference = format!("{reference}#{id}");
-            let rows: Vec<String> = rows.iter().map(|r| r.to_string()).collect();
+            let rows: Vec<String> = batch.rows.iter().map(|r| r.to_string()).collect();
             store::append(
                 &tx,
                 now,
@@ -330,16 +347,51 @@ fn key(events: &Arc<store::EventLog>) -> usize {
 
 /// What a press did.
 enum Pressed {
-    /// Written down; the notice's message was `message` in `channel`, sent with `body`.
-    Recorded {
-        channel: u64,
-        message: u64,
-        body: String,
-    },
+    /// Written down; the message it was on, unless the sender had not kept it yet.
+    Recorded(Option<Sent>),
     /// Written down by an earlier press.
     Already,
     /// No notice raised here has this id.
     Unknown,
+}
+
+/// The message a notice of this module became.
+struct Sent {
+    /// The notice.
+    id: i64,
+    channel: u64,
+    message: u64,
+    body: String,
+    /// Whether Discord took it laid out (else as its stand-in); `None` for one sent before these
+    /// were laid out.
+    laid: Option<bool>,
+    layout: Option<String>,
+}
+
+impl Sent {
+    /// The message notice `id` became; `None` while the sender has kept none.
+    fn of(conn: &Connection, id: i64) -> Result<Option<Sent>, Error> {
+        let row = conn
+            .query_row(
+                "SELECT m.channel, m.message_id, n.body, m.form = 'laid'
+                 FROM notice_message m JOIN notice n ON n.id = m.notice_id
+                 WHERE m.notice_id = ?1",
+                params![id],
+                |r| {
+                    Ok(Sent {
+                        id,
+                        channel: r.get::<_, i64>(0)? as u64,
+                        message: r.get::<_, i64>(1)? as u64,
+                        body: r.get(2)?,
+                        laid: r.get(3)?,
+                        layout: None,
+                    })
+                },
+            )
+            .optional()?;
+        let layout = store::notice_layout(conn, id)?;
+        Ok(row.map(|sent| Sent { layout, ..sent }))
+    }
 }
 
 /// Writes the press of notice `id` down once, in one transaction.
@@ -363,14 +415,8 @@ fn record_press(db: &Path, id: i64, useful: bool, now: Timestamp) -> Result<Pres
     {
         return Ok(Pressed::Already);
     }
-    let message: Option<(i64, i64, String)> = tx
-        .query_row(
-            "SELECT m.channel, m.message_id, n.body FROM notice_message m
-             JOIN notice n ON n.id = m.notice_id WHERE m.notice_id = ?1",
-            params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .ok();
+    // One that cannot be read now has its buttons taken off at a later wake.
+    let message = Sent::of(&tx, id).ok().flatten();
     store::append(
         &tx,
         now,
@@ -379,19 +425,7 @@ fn record_press(db: &Path, id: i64, useful: bool, now: Timestamp) -> Result<Pres
         if useful { "useful" } else { "not_needed" },
     )?;
     tx.commit()?;
-    Ok(match message {
-        Some((channel, message, body)) => Pressed::Recorded {
-            channel: channel as u64,
-            message: message as u64,
-            body,
-        },
-        // Pressed before the sender kept the message: nothing to edit, still recorded.
-        None => Pressed::Recorded {
-            channel: 0,
-            message: 0,
-            body: String::new(),
-        },
-    })
+    Ok(Pressed::Recorded(message))
 }
 
 /// A press of a notice's button, as a task of its own; `None` when `ev` is no such press.
@@ -449,16 +483,9 @@ async fn run_press<D: Discord, M: Model>(
         None => Err("no database to write the press in".to_string()),
     };
     let reply = match written {
-        Ok((
-            Pressed::Recorded {
-                channel,
-                message,
-                body,
-            },
-            db,
-        )) => {
-            if message != 0 {
-                take_off(&inner, &db, id, channel, message, body).await;
+        Ok((Pressed::Recorded(message), db)) => {
+            if let Some(sent) = message {
+                take_off(&inner, &db, sent).await;
             }
             Words::Recorded
         }
@@ -471,41 +498,76 @@ async fn run_press<D: Discord, M: Model>(
             Words::Failed
         }
     };
-    if let Err(e) = inner.discord.followup(&interaction, reply.fixed()).await {
+    let answer = Outgoing::composed(reply.text().to_string());
+    if let Err(e) = inner.answer(&interaction, answer, &reply.sheet()).await {
         inner.log.line(&format!("press reply failed: {e}"));
     }
 }
 
-/// Edits notice `id`'s message to its same text with no buttons and writes that down. An edit
-/// Discord refuses leaves `buttons_off` unset, so the loop tries again at its next wake.
-async fn take_off<D: Discord, M: Model>(
+/// Edits the message of a notice so that it says the same with no buttons, in the form Discord
+/// took it: a laid-out one cannot become plain again, and a plain one stays plain. Returns the
+/// words it has now, when they are kept beside it.
+async fn edit_off<D: Discord, M: Model>(
     inner: &Inner<D, M>,
-    db: &Path,
-    id: i64,
-    channel: u64,
-    message: u64,
-    body: String,
-) {
-    let edited = inner
-        .discord
-        .edit(
-            channel,
-            message,
-            Outgoing {
-                text: body,
-                buttons: Vec::new(),
-            },
-        )
-        .await;
-    if let Err(e) = edited {
-        inner.log.line(&format!("edit failed: {e}"));
-        return;
+    sent: &Sent,
+) -> Result<Option<String>, String> {
+    let (channel, message) = (sent.channel, sent.message);
+    let same = Outgoing::composed(sent.body.clone());
+    let Some(laid) = sent.laid else {
+        let edited = inner.discord.edit(channel, message, same).await;
+        return edited.map(|()| None);
+    };
+    let sheet = match sent.layout.as_deref().and_then(Kept::read) {
+        Some(kept) => kept.sheet(),
+        None => Sheet::partner_unread(&sent.body),
+    };
+    if !laid {
+        let msg = sheet.stand_in(same);
+        let shown = layout::readable_text(&msg.text);
+        let edited = inner.discord.edit(channel, message, msg).await;
+        return edited.map(|()| Some(shown));
     }
+    let msg = sheet.laid(same.clone());
+    let shown = layout::readable(&msg.components);
+    match inner.discord.edit_laid(channel, message, msg).await {
+        Ok(()) => return Ok(Some(shown)),
+        Err(LaidError::Failed(e)) => return Err(e),
+        Err(LaidError::Refused(e)) => {
+            let line = format!("the layout of an edit was refused: {e}");
+            inner.log.line(&line);
+            if let Some(events) = inner.events.clone() {
+                let reference = format!("partner-notice#{}", sent.id);
+                let _ = tokio::task::spawn_blocking(move || {
+                    events.record(store::kind::LAYOUT_REFUSED, &reference, "")
+                })
+                .await;
+            }
+        }
+    }
+    // Whatever is wrong with its layout, the buttons go.
+    let msg = Sheet::partner_answered().laid(same);
+    let shown = layout::readable(&msg.components);
+    let edited = inner.discord.edit_laid(channel, message, msg).await;
+    edited.map(|()| Some(shown)).map_err(|e| e.to_string())
+}
+
+/// Takes the buttons off a notice's message ([`edit_off`]) and writes that down, with the words it
+/// has now. An edit that fails leaves `buttons_off` unset, so the loop tries again at its next
+/// wake.
+async fn take_off<D: Discord, M: Model>(inner: &Inner<D, M>, db: &Path, sent: Sent) {
+    let shown = match edit_off(inner, &sent).await {
+        Ok(shown) => shown,
+        Err(e) => {
+            inner.log.line(&format!("edit failed: {e}"));
+            return;
+        }
+    };
     let db = db.to_path_buf();
     let off = tokio::task::spawn_blocking(move || {
         store::open(&db)?.execute(
-            "UPDATE notice_message SET buttons_off = 1 WHERE notice_id = ?1",
-            params![id],
+            "UPDATE notice_message SET buttons_off = 1, shown = coalesce(?2, shown)
+             WHERE notice_id = ?1",
+            params![sent.id, shown],
         )?;
         Ok::<_, Error>(())
     })
@@ -515,36 +577,25 @@ async fn take_off<D: Discord, M: Model>(
     }
 }
 
-/// A message of a pressed notice that still carries its buttons: (notice id, channel, message
-/// id, body).
-type Pending = (i64, u64, u64, String);
-
-/// The sent notices of this module that were pressed and whose buttons are not yet taken off.
-fn buttons_left(conn: &Connection) -> Result<Vec<Pending>, Error> {
+/// The messages of the sent notices of this module that were pressed and whose buttons are not
+/// yet taken off.
+fn buttons_left(conn: &Connection) -> Result<Vec<Sent>, Error> {
     let pressed: BTreeSet<String> = store::events(conn, None)?
         .into_iter()
         .filter(|e| e.kind == FEEDBACK)
         .map(|e| e.reference)
         .collect();
-    let rows = conn
+    let ids = conn
         .prepare(
-            "SELECT m.notice_id, m.channel, m.message_id, n.body
-             FROM notice_message m JOIN notice n ON n.id = m.notice_id
+            "SELECT m.notice_id FROM notice_message m JOIN notice n ON n.id = m.notice_id
              WHERE m.buttons_off = 0 AND n.state = 'sent' ORDER BY m.notice_id",
         )?
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)? as u64,
-                r.get::<_, i64>(2)? as u64,
-                r.get::<_, String>(3)?,
-            ))
-        })?
+        .query_map([], |r| r.get::<_, i64>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows
-        .into_iter()
-        .filter(|(id, ..)| pressed.contains(&format!("partner-notice#{id}")))
-        .collect())
+    ids.into_iter()
+        .filter(|id| pressed.contains(&format!("partner-notice#{id}")))
+        .filter_map(|id| Sent::of(conn, id).transpose())
+        .collect()
 }
 
 /// Marks notice `id` `dropped`, with a `notice_dropped` event, when it is still `queued`: a
@@ -690,7 +741,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let spent = tokio::task::spawn_blocking(move || used(&c.lock().unwrap(), &k)).await;
         match spent {
             Ok(Ok(n)) if n >= cap.limit => {
-                self.close_slot(conn, slot, now, cap, &[], Some(("", &[])))
+                self.close_slot(conn, slot, now, cap, &[], Some(Batch::default()))
                     .await;
                 return;
             }
@@ -738,7 +789,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let kept = (!checked.kept.is_empty()).then_some((body.as_str(), rows.as_slice()));
+        let data = Kept::partner(&checked.kept);
+        let kept = (!checked.kept.is_empty()).then(|| Batch {
+            body: body.clone(),
+            layout: data.stored(),
+            rows,
+        });
         let dealt = self
             .close_slot(conn, slot, now, cap, &checked.dropped, kept)
             .await;
@@ -752,6 +808,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 text: body,
                 buttons: buttons(id),
             };
+            let msg = Dm::drawn(msg, data.sheet());
             // A gate closed since the check refuses it; the row is dropped, not left `queued`,
             // for nothing would send it with its buttons later.
             let reference = notice.reference.clone();
@@ -783,8 +840,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
             Ok(Err(e)) => return self.log_notice("read the pressed notices", &e.to_string()),
             Err(e) => return self.log_notice("read the pressed notices", &e.to_string()),
         };
-        for (id, channel, message, body) in left {
-            take_off(&self.inner, db, id, channel, message, body).await;
+        for sent in left {
+            take_off(&self.inner, db, sent).await;
         }
     }
 
@@ -796,12 +853,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
         now: Timestamp,
         cap: DayCap,
         dropped: &[String],
-        kept: Option<(&str, &[ObservationId])>,
+        kept: Option<Batch>,
     ) -> Option<Dealt> {
         let c = conn.clone();
         let slot = slot.to_string();
         let dropped = dropped.to_vec();
-        let kept = kept.map(|(b, r)| (b.to_string(), r.to_vec()));
         let written = tokio::task::spawn_blocking(move || {
             deal(
                 &mut c.lock().unwrap(),
@@ -809,7 +865,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 now,
                 cap,
                 &dropped,
-                kept.as_ref().map(|(b, r)| (b.as_str(), r.as_slice())),
+                kept.as_ref(),
             )
         })
         .await
