@@ -787,7 +787,16 @@ impl Card {
             && self.whole
             && line(&self.if_yes)
             && line(&self.if_no)
-            && (!self.pin || self.folds_whole())
+            && (!self.pin || self.rest_whole())
+    }
+
+    /// Whether its frame cuts nothing of the texts that [`Card::shows_all`] asks of no other card:
+    /// the project, the recommendation with its reason, and what is folded.
+    fn rest_whole(&self) -> bool {
+        fitted(&self.project, "", LAID.name).whole
+            && fitted(&self.answer, "", LAID.answer).whole
+            && fitted(&self.reason, "> ", LAID.reason).whole
+            && self.folds_whole()
     }
 
     /// Whether [`PIN_FOLDS`] holds the background and the text as asked, both whole.

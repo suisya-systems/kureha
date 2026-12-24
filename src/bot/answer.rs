@@ -1052,10 +1052,16 @@ async fn end_left<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>) -> bool {
     let mut ended = inner.answers_ended.lock().await;
     if let (false, Some(events)) = (*ended, &inner.events) {
         let now = inner.now();
-        match on_conn(events, move |c| on_start(c, now)).await {
-            Ok(()) => *ended = true,
+        // Who holds this lock never waits for `answers_ended`.
+        let _one = inner.pin_try.lock().await;
+        let left = on_conn(events, move |c| {
+            on_start(c, now)?;
+            pin::settle_left(c, now)
+        });
+        match left.await {
+            Ok(_) => *ended = true,
             Err(e) => {
-                let line = format!("could not end the answer presses of an earlier run: {e}");
+                let line = format!("could not end what an earlier run left of the answers: {e}");
                 inner.log.line(&line);
             }
         }

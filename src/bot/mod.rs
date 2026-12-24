@@ -326,7 +326,8 @@ struct Inner<D, M> {
     drawing: tokio::sync::Mutex<()>,
     /// Set while every such DM that is behind is drawn; `true` when it is to be done once more.
     redrawing: Mutex<Option<bool>>,
-    /// Whether the presses an earlier run left on their way were ended; none is taken before.
+    /// Whether the presses an earlier run left on their way were ended, and a fifth wrong PIN it
+    /// left is the lock; no press is taken before.
     answers_ended: tokio::sync::Mutex<bool>,
     /// The forms for the PIN that are open, oldest first (kureha#277).
     pin_forms: Mutex<std::collections::VecDeque<answer::Opened>>,
@@ -564,9 +565,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     "could not end the answer presses of an earlier run: {e}"
                 ));
             }
-            // The loop tries it again.
+            // Before any press, too: a fifth wrong try it left is the lock.
             if let Err(e) = events.with_conn(|c| pin::settle_left(c, jiff::Timestamp::now())) {
                 log.line(&format!("could not look for an unfinished PIN try: {e}"));
+                answers_ended = false;
             }
         }
         // Every send of the bot, its outbox's too, goes through the one bound on length.

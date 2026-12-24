@@ -2,16 +2,18 @@
 //! test binds a port.
 
 use jiff::Timestamp;
+use kureha::Error;
+use kureha::bot::answer::{Call, Makiba, Running};
 use kureha::bot::pin::{self, Typed, Unlock};
 use kureha::bot::{Bot, Children, Config, Discord, Incoming, InteractionRef, Laid, LaidError};
-use kureha::bot::{Log, Model, ModelError, Outgoing};
+use kureha::bot::{Log, Model, ModelError, Outgoing, Source};
 use kureha::screen;
 use kureha::store::{self, EventLog};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
@@ -31,9 +33,8 @@ fn count(conn: &Connection, sql: &str) -> i64 {
     conn.query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
-/// Whether the captured entry, as one of the stop `transfer` and with `change` made to it, may be
-/// answered with the PIN.
-fn by_pin(change: impl Fn(&mut Value)) -> bool {
+/// makiba's screen with the captured entry, as one of the stop `transfer` and with `change` made.
+fn screen_with(change: impl Fn(&mut Value)) -> String {
     let capture = include_str!("fixtures/screen_model_answers.json");
     let mut screen: Value = serde_json::from_str(capture).unwrap();
     let e = &mut screen["model"]["answers"]["entries"][0];
@@ -42,7 +43,12 @@ fn by_pin(change: impl Fn(&mut Value)) -> bool {
         e[key] = e["plain"][key].clone();
     }
     change(e);
-    let offers = screen::offers(&screen.to_string()).unwrap();
+    screen.to_string()
+}
+
+/// Whether that entry may be answered with the PIN.
+fn by_pin(change: impl Fn(&mut Value)) -> bool {
+    let offers = screen::offers(&screen_with(change)).unwrap();
     let mut offers = offers.values();
     let offer = offers.next().expect("an offer of the entry");
     assert!(!offer.by_button && offers.next().is_none());
@@ -115,6 +121,181 @@ impl Discord for FirstFails {
     }
 }
 
+/// Discord, which keeps the last laid-out message and the replies.
+#[derive(Default)]
+struct Keeps {
+    dm: Mutex<Value>,
+    replies: Mutex<Vec<String>>,
+}
+
+impl Discord for Keeps {
+    async fn send(&self, _: u64, _: Outgoing) -> Result<(), String> {
+        Ok(())
+    }
+    async fn open_dm(&self, _: u64) -> Result<u64, String> {
+        Ok(DM)
+    }
+    async fn send_laid_note(&self, _: u64, msg: Laid) -> Result<Option<u64>, LaidError> {
+        *self.dm.lock().unwrap() = msg.components;
+        Ok(Some(500))
+    }
+    async fn edit_laid(&self, _: u64, _: u64, _: Laid) -> Result<(), LaidError> {
+        Ok(())
+    }
+    async fn respond(&self, _: &InteractionRef, _: Outgoing) -> Result<(), String> {
+        Ok(())
+    }
+    async fn defer(&self, _: &InteractionRef) -> Result<(), String> {
+        Ok(())
+    }
+    async fn followup(&self, _: &InteractionRef, msg: Outgoing) -> Result<(), String> {
+        self.replies.lock().unwrap().push(msg.text);
+        Ok(())
+    }
+}
+
+/// makiba with one screen; it counts the answers it is asked to record.
+struct OneScreen {
+    screen: String,
+    calls: AtomicU64,
+}
+
+impl Source for OneScreen {
+    fn read(&self) -> Result<String, Error> {
+        Ok(self.screen.clone())
+    }
+}
+
+impl Makiba for OneScreen {
+    fn screen(&self) -> Result<String, Error> {
+        self.read()
+    }
+    fn start(&self, _: &Call) -> std::io::Result<Box<dyn Running>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(std::io::Error::other("the stand-in starts nothing"))
+    }
+}
+
+fn answering(path: &Path, discord: &Arc<Keeps>, makiba: &Arc<OneScreen>) -> Bot<Keeps, NoModel> {
+    let bot = bot(path, discord.clone());
+    bot.set_protected_person_key(Some("/keys/person.key".into()));
+    bot.set_answer_buttons(Some(makiba.clone()));
+    bot
+}
+
+/// The custom ids of the answer buttons in `parts`, of both kinds.
+fn buttons(parts: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in parts.as_array().into_iter().flatten() {
+        let id = p["custom_id"].as_str();
+        let id = id.filter(|id| id.starts_with("kureha:answer"));
+        out.extend(id.map(str::to_string));
+        out.extend(buttons(&p["components"]));
+    }
+    out
+}
+
+/// The answer buttons of the DM on the entry of `makiba`.
+async fn announced(path: &Path, discord: &Arc<Keeps>, makiba: &Arc<OneScreen>) -> Vec<String> {
+    let bot = answering(path, discord, makiba);
+    let mut conn = store::open(path).unwrap();
+    assert_eq!(bot.announce_pending(makiba, &mut conn).await.unwrap(), 1);
+    let sent = "SELECT count(*) FROM notice_message";
+    until("the DM is sent", || count(&conn, sent) == 1).await;
+    let dm = discord.dm.lock().unwrap().clone();
+    buttons(&dm)
+}
+
+fn one_screen(change: impl Fn(&mut Value)) -> Arc<OneScreen> {
+    Arc::new(OneScreen {
+        screen: screen_with(change),
+        calls: AtomicU64::new(0),
+    })
+}
+
+/// A new record that holds a PIN.
+fn with_pin(name: &str) -> PathBuf {
+    let path = fresh(name);
+    let conn = store::open(&path).unwrap();
+    let typed = Typed::new("482913");
+    assert!(pin::set_with(&conn, &typed, 1000, Timestamp::now()).unwrap());
+    path
+}
+
+/// A card that cuts any of its texts names the command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_card_that_cuts_a_text_has_no_pin_buttons() {
+    type Change = fn(&mut Value);
+    // Of the recommendation and its reason a frame has room for 350 units, of a name for 60, the
+    // marks before them included.
+    let cases: [(&str, usize, Change); 6] = [
+        ("as it is", 2, |_| {}),
+        ("a project that fits", 2, |e| {
+            e["project"] = json!("p".repeat(60))
+        }),
+        ("a long project", 0, |e| {
+            e["project"] = json!("p".repeat(61))
+        }),
+        ("a long answer", 0, |e| {
+            e["recommended_answer"] = json!("a".repeat(61))
+        }),
+        ("a long recommendation", 0, |e| {
+            e["plain"]["recommend"] = json!("r".repeat(351))
+        }),
+        ("a recommendation and a reason, long together", 0, |e| {
+            e["plain"]["recommend"] = json!("r".repeat(200));
+            e["plain"]["why"] = json!("w".repeat(200));
+        }),
+    ];
+    for (n, (what, want, change)) in cases.into_iter().enumerate() {
+        let path = with_pin(&format!("cut-{n}"));
+        let shown = announced(&path, &Arc::default(), &one_screen(change)).await;
+        assert_eq!(shown.len(), want, "{what}");
+    }
+}
+
+/// While the fifth try that a killed run left cannot be made the lock, no button is acted on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_press_is_taken_before_a_left_fifth_try_is_the_lock() {
+    let path = with_pin("left");
+    let discord = Arc::new(Keeps::default());
+    let makiba = one_screen(|e| e["stop_line"] = Value::Null);
+    let yes = announced(&path, &discord, &makiba).await[0].clone();
+    assert!(yes.starts_with("kureha:answer:yes:"));
+    let conn = store::open(&path).unwrap();
+    conn.execute_batch(
+        "UPDATE answer_pin SET wrong = 5;
+         CREATE TRIGGER fails BEFORE UPDATE OF locked_at ON answer_pin
+         BEGIN SELECT RAISE(ABORT, 'the record cannot be written'); END;",
+    )
+    .unwrap();
+
+    let bot = answering(&path, &discord, &makiba);
+    let press = |id| Incoming::Button {
+        author: PERSON,
+        guild: None,
+        channel: DM,
+        interaction: InteractionRef {
+            id,
+            token: "interaction-token".into(),
+        },
+        custom_id: yes.clone(),
+    };
+    bot.handle(press(900)).await.unwrap();
+    let presses = "SELECT count(*) FROM person_action";
+    assert_eq!(count(&conn, presses), 0);
+    assert!(!pin::locked(&conn).unwrap());
+
+    conn.execute_batch("DROP TRIGGER fails").unwrap();
+    bot.handle(press(901)).await.unwrap();
+    assert!(pin::locked(&conn).unwrap());
+    assert_eq!(count(&conn, presses), 0);
+    assert_eq!(makiba.calls.load(Ordering::SeqCst), 0);
+    let replies = discord.replies.lock().unwrap().clone();
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert!(replies[1].contains("kureha pin unlock"), "{replies:?}");
+}
+
 struct NoModel;
 impl Model for NoModel {
     async fn ask(&self, _: &Arc<Children>, _: String) -> Result<String, ModelError> {
@@ -125,6 +306,26 @@ impl Model for NoModel {
 struct Quiet;
 impl Log for Quiet {
     fn line(&self, _: &str) {}
+}
+
+fn bot<D: Discord>(path: &Path, discord: Arc<D>) -> Bot<D, NoModel> {
+    let config = Config {
+        person: PERSON,
+        defer_after: Duration::from_secs(60),
+        stop_limit: Duration::from_secs(5),
+    };
+    let events = Arc::new(EventLog::open(path).unwrap());
+    Bot::with_events(config, discord, NoModel, Arc::new(Quiet), events)
+}
+
+/// The path of a record that is not there yet.
+fn fresh(name: &str) -> PathBuf {
+    let file = format!("answer-pin-edges-{name}.db");
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(file);
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+    path
 }
 
 async fn until(what: &str, done: impl Fn() -> bool) {
@@ -150,10 +351,7 @@ fn says(text: &str) -> Incoming {
 /// fails the DM goes after the resume, and not only after a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_dm_on_the_lock_goes_after_a_stop_met_its_failing_send() {
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("answer-pin-edges.db");
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-    }
+    let path = fresh("lock-dm");
     let conn = five_tries(&path);
     let discord = Arc::new(FirstFails {
         go: Semaphore::new(0),
@@ -161,17 +359,7 @@ async fn the_dm_on_the_lock_goes_after_a_stop_met_its_failing_send() {
         taken: AtomicU64::new(0),
     });
     // The start makes the lock of the fifth try, and queues its DM.
-    let bot = Bot::with_events(
-        Config {
-            person: PERSON,
-            defer_after: Duration::from_secs(60),
-            stop_limit: Duration::from_secs(5),
-        },
-        discord.clone(),
-        NoModel,
-        Arc::new(Quiet),
-        Arc::new(EventLog::open(&path).unwrap()),
-    );
+    let bot = bot(&path, discord.clone());
     let looped = bot.clone();
     let following = tokio::spawn(async move { looped.pin_loop().await });
     until("the DM is on its way", || {
