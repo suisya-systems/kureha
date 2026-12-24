@@ -659,7 +659,7 @@ pub(super) struct Link {
 /// is in state `proposed` or `confirmed`; with none, or while the page is not running, nothing is
 /// sent. Sent whatever the gate (no model is asked).
 pub(super) async fn send_link<D: Discord, M: Model>(inner: &super::Inner<D, M>, channel: u64) {
-    let dm = {
+    let (turn, dm) = {
         let link = inner.about_you.lock().unwrap();
         let Some(link) = link.as_ref() else {
             return;
@@ -667,10 +667,13 @@ pub(super) async fn send_link<D: Discord, M: Model>(inner: &super::Inner<D, M>, 
         if !proposals_waiting(&link.db) {
             return;
         }
+        // Under this lock, which each issue for a page word takes: the newest link comes last.
+        let turn = inner.replies.turn();
         let url = format!("http://{}/?t={}", link.addr, link.tokens.issue());
-        link_dm(&link.db, super::page::forwarded(inner), &url)
+        let dm = link_dm(&link.db, super::page::forwarded(inner), &url);
+        (turn, dm)
     };
-    super::send_direct(inner, channel, dm).await;
+    super::send_direct(inner, turn, channel, dm).await;
 }
 
 /// The DM with the link `url`, saying how many rows wait for the person's yes.

@@ -149,6 +149,8 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
     // The aborted work cannot edit its note: no note keeps a stop button for work that is gone.
     // The notes are taken while the lock is held, so none belongs to work begun after a resume.
     let ended = inner.outbox.end_all_notes(Text::NoteStopped);
+    // Under the lock too: the replies come in the order in which the gate moved.
+    let mut turn = inner.replies.turn();
     drop(op);
 
     let mut replies = vec![stop_reply_naming(
@@ -176,12 +178,14 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
         .collect();
     // So that the edits are asked for first.
     tokio::task::yield_now().await;
+    turn.come().await;
     for text in replies {
         let sent = super::answer_past_stop(&inner, &origin, said::fixed(text)).await;
         if let Err(e) = sent {
             inner.log.line(&format!("stop reply failed: {e}"));
         }
     }
+    drop(turn);
 
     // Written after the reply and off the async runtime, so a slow or contended log delays
     // neither the stop nor its reply.

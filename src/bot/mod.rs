@@ -66,6 +66,7 @@ mod outbox;
 #[path = "../page.rs"]
 pub mod page;
 pub mod readiness;
+mod replies;
 mod resume;
 pub mod seatbelt;
 pub mod sender;
@@ -247,6 +248,8 @@ struct Inner<D, M> {
     /// cancels and takes its notes), never across a Discord call, so that one never writes the
     /// gate between the other's writes.
     gate_op: tokio::sync::Mutex<()>,
+    /// The order of the replies sent past the outbox.
+    replies: replies::Replies,
     /// What this run's stops dropped and could not count in the gate row (always, for a bot
     /// without an event log); the next resume adds it to the row's counts.
     dropped: Mutex<store::Dropped>,
@@ -504,6 +507,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 events,
                 cap: Arc::new(Mutex::new(daily)),
                 gate_op: tokio::sync::Mutex::new(()),
+                replies: replies::Replies::default(),
                 dropped: Mutex::new(store::Dropped::default()),
                 health,
                 clock: Mutex::new(Arc::new(SystemClock)),
@@ -660,8 +664,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
 async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, text: String) {
     // A message at a closed gate is refused before any record: it is not part of a conversation
     // kureha takes part in.
-    if !inner.children.is_open() {
-        send_direct(&inner, channel, said::fixed(Text::Closed)).await;
+    let closed = || (!inner.children.is_open()).then(|| said::fixed(Text::Closed));
+    if let Some((turn, dm)) = inner.replies.turn_for(closed) {
+        send_direct(&inner, turn, channel, dm).await;
         return;
     }
     // What the person said is recorded and the prompt built from the turns before it, by the
@@ -714,7 +719,8 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
         }
         Err(ModelError::GateClosed) => {
             pending.none();
-            send_direct(&inner, channel, said::fixed(Text::Closed)).await;
+            let turn = inner.replies.turn();
+            send_direct(&inner, turn, channel, said::fixed(Text::Closed)).await;
             Text::NoteStopped
         }
         Err(ModelError::Stopped) => {
@@ -795,9 +801,9 @@ const LAID_WAIT: Duration = Duration::from_secs(3);
 async fn answer_past_stop<D: Discord, M: Model>(
     inner: &Inner<D, M>,
     to: &stop::Origin,
-    msg: impl Into<layout::Dm>,
+    msg: layout::Dm,
 ) -> Result<(), String> {
-    let layout::Dm { mut plain, laying } = msg.into();
+    let layout::Dm { mut plain, laying } = msg;
     if let Some(laid) = laying.laid(plain.clone()) {
         let send = async {
             match to {
@@ -823,11 +829,14 @@ async fn answer_past_stop<D: Discord, M: Model>(
     }
 }
 
+/// One reply past the outbox, once its `turn` comes.
 async fn send_direct<D: Discord, M: Model>(
     inner: &Inner<D, M>,
+    mut turn: replies::Turn,
     channel: u64,
-    msg: impl Into<layout::Dm>,
+    msg: layout::Dm,
 ) {
+    turn.come().await;
     if let Err(e) = answer_past_stop(inner, &stop::Origin::Channel(channel), msg).await {
         inner.log.line(&format!("send failed: {e}"));
     }

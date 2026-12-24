@@ -107,6 +107,9 @@
   page word) gives a layout 3 seconds; refused, failed or not answered for, the same words go at
   once as plain text. Discord may have taken the first, so such a reply can come twice. The edits
   of the "working" notes run beside a stop's reply and never hold it back.
+- These replies go in the order in which what they say was decided (`src/bot/replies.rs`), so a
+  late "stopped" never follows "resumed", nor a dead link the one that opens. A reply waits at most
+  5 seconds for those before it.
 - The "working" note keeps the form Discord took it in, so that the edit that takes its stop button
   off is one Discord accepts; a refused edit is made once more in its smallest form.
 

@@ -535,11 +535,16 @@ fn fresh_url<D, M>(inner: &Inner<D, M>) -> Option<String> {
 pub(super) async fn send_link<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64) {
     // This link's token ends an earlier one, so the start's link, if it still waits, is dropped.
     inner.outbox.supersede("screen");
-    let dm = match fresh_url(&inner) {
+    // Issued with the reply's place taken: the newest link, the one that opens, comes last.
+    let issued = inner.replies.turn_for(|| Some(fresh_url(&inner)));
+    let Some((turn, url)) = issued else {
+        return;
+    };
+    let dm = match url {
         Some(url) => link_dm(inner.events.as_deref(), forwarded(&inner), url),
         None => said::fixed(Text::PageUnavailable),
     };
-    send_direct(&inner, channel, dm).await;
+    send_direct(&inner, turn, channel, dm).await;
 }
 
 /// The DM with the link `url`, saying how many entries the page shows as pending.

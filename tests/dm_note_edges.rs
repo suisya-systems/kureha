@@ -33,6 +33,7 @@ struct StandIn {
     hold_laid: AtomicBool,
     hold_plain: AtomicBool,
     hang_edits: AtomicBool,
+    hang_reply: AtomicBool,
     release: Notify,
     next: AtomicU64,
     asked: Mutex<Vec<Asked>>,
@@ -78,6 +79,14 @@ impl Discord for StandIn {
             self.release.notified().await;
         }
         Ok(Some(id))
+    }
+    /// The first layout of a reply is never answered for while `hang_reply` is set.
+    async fn send_laid(&self, _: u64, msg: Laid) -> Result<(), LaidError> {
+        if self.hang_reply.swap(false, Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        self.put(Asked::Send(msg.plain.text));
+        Ok(())
     }
     async fn send_laid_note(&self, _: u64, _: Laid) -> Result<Option<u64>, LaidError> {
         self.put(Asked::LaidNote);
@@ -204,10 +213,48 @@ async fn one_edit_that_hangs_holds_up_no_other_edit_and_no_record_of_the_stop() 
     );
     assert_eq!(r.discord.count(|a| matches!(a, Asked::Send(_))), 1);
     assert_eq!(stops(&path), 1);
-    // An edit that never comes back is given up.
-    stop.await.unwrap();
+    // An edit that never comes back is given up after a minute.
+    let minute = Duration::from_secs(61);
+    let over = tokio::time::timeout(minute, stop).await;
+    over.expect("given up").unwrap();
     for work in work {
         assert!(work.await.is_err(), "stopped");
+    }
+}
+
+/// The reply whose layout hangs goes again as plain text, and still before the reply to what the
+/// person said meanwhile: the last one read says how the gate stands.
+#[tokio::test(start_paused = true)]
+async fn the_replies_to_stop_and_resume_keep_their_order_when_the_first_is_slow() {
+    for (name, before, words) in [
+        ("order-stop", None, ["停止", "再開"]),
+        ("order-resume", Some("停止"), ["再開", "停止"]),
+    ] {
+        let r = rig(&db(name));
+        if let Some(word) = before {
+            r.bot.handle(say(word)).await.unwrap();
+        }
+        let earlier = r.discord.asked().len();
+        r.discord.hang_reply.store(true, Ordering::SeqCst);
+        let first = r.bot.handle(say(words[0]));
+        r.discord
+            .until("the first reply is asked for", |_| {
+                !r.discord.hang_reply.load(Ordering::SeqCst)
+            })
+            .await;
+        let second = r.bot.handle(say(words[1]));
+        first.await.unwrap();
+        second.await.unwrap();
+        let asked = r.discord.asked()[earlier..].to_vec();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        for (asked, word) in asked.iter().zip(words) {
+            let said = format!("{word}しました。");
+            assert!(
+                matches!(asked, Asked::Send(text) if text.contains(&said)),
+                "{asked:?}"
+            );
+        }
+        assert_eq!(r.bot.children().is_open(), words[1] == "再開");
     }
 }
 
