@@ -111,7 +111,11 @@ fn an_open_token_file_a_wrong_interface_and_a_missing_model_program_all_fail() {
     let all = text(&out);
     assert!(!out.status.success(), "{all}");
     let fails: Vec<&str> = all.lines().filter(|l| l.starts_with("FAIL")).collect();
-    assert_eq!(fails.len(), 3, "{all}");
+    // macOS always has a `service` line, and it fails here: the home has no settings file.
+    let service = usize::from(cfg!(target_os = "macos"));
+    assert_eq!(fails.len(), 3 + service, "{all}");
+    let service_fails = fails.iter().filter(|l| l.starts_with("FAIL service:"));
+    assert_eq!(service_fails.count(), service, "{all}");
     assert!(all.contains("no-such-program-kureha"), "{all}");
     assert!(all.contains("interface 4"), "{all}");
     assert!(all.contains("reads interface 3"), "{all}");

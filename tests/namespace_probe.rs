@@ -55,9 +55,16 @@ fn a_set_ci_variable_counts_even_when_empty() {
 #[test]
 fn the_real_probe_ends_in_a_known_outcome_and_its_refusal_is_the_unshare_call() {
     // Whatever the host, the probe answers; a refusal is never a fault of anything but unshare.
-    match probe_with(false) {
-        Probe::Made | Probe::Refused(_) => {}
-        Probe::Other(why) => panic!("the probe itself failed: {why}"),
+    // Only Linux has these namespaces: elsewhere the answer is fixed.
+    let probe = probe_with(false);
+    if cfg!(target_os = "linux") {
+        match probe {
+            Probe::Made | Probe::Refused(_) => {}
+            Probe::Other(why) => panic!("the probe itself failed: {why}"),
+        }
+    } else {
+        let none = "this system has no such namespaces".to_string();
+        assert_eq!(probe, Probe::Other(none));
     }
 }
 
