@@ -165,29 +165,34 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
     if count_unsaved {
         replies.push(Text::StopCountUnsaved);
     }
-    // Side by side: an edit that Discord does not answer holds no reply back.
-    let edits = async {
-        for note in ended {
-            super::edit_ended(&inner, note, Text::NoteStopped).await;
+    // Each in a task of its own: an edit that Discord does not answer holds back neither the
+    // other notes' edits, nor a reply, nor the record of the stop.
+    let edits: Vec<_> = ended
+        .into_iter()
+        .map(|note| {
+            let inner = inner.clone();
+            tokio::spawn(async move { super::edit_ended(&inner, note, Text::NoteStopped).await })
+        })
+        .collect();
+    // So that the edits are asked for first.
+    tokio::task::yield_now().await;
+    for text in replies {
+        let sent = super::answer_past_stop(&inner, &origin, said::fixed(text)).await;
+        if let Err(e) = sent {
+            inner.log.line(&format!("stop reply failed: {e}"));
         }
-    };
-    let answers = async {
-        for text in replies {
-            let sent = super::answer_past_stop(&inner, &origin, said::fixed(text)).await;
-            if let Err(e) = sent {
-                inner.log.line(&format!("stop reply failed: {e}"));
-            }
-        }
-    };
-    tokio::join!(edits, answers);
+    }
 
-    // Written last and off the async runtime, so a slow or contended log delays neither the
-    // stop nor its reply.
+    // Written after the reply and off the async runtime, so a slow or contended log delays
+    // neither the stop nor its reply.
     if let Some(events) = inner.events.clone() {
         let how = match &origin {
             Origin::Channel(_) => "stop word",
             Origin::Interaction(_) => "stop button",
         };
         let _ = tokio::task::spawn_blocking(move || events.record(kind::STOP, "bot", how)).await;
+    }
+    for edit in edits {
+        let _ = edit.await;
     }
 }

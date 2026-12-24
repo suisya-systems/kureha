@@ -483,6 +483,7 @@ const TABLE: &[Entry] = &[
     e("say_waits_none", "判断待ちはありません"),
     e("say_waits_list", "判断待ちの一覧"),
     e("say_waits_rows", "確認待ちの項目 {n}件"),
+    e("say_waits_about_you", "「あなたについて」の項目"),
     e(
         "say_waits_confirmed",
         "確認待ちの項目はありません（確認済みの項目を直せます）",

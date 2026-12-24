@@ -85,6 +85,9 @@ enum NoteState {
     Sent(SentNote),
 }
 
+/// How long the edit that ends a note may take, with the waits Discord's rate limits ask for.
+const EDIT_WAIT: Duration = Duration::from_secs(60);
+
 /// A note as Discord took it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SentNote {
@@ -96,8 +99,15 @@ pub(super) struct SentNote {
 
 impl SentNote {
     /// Edits the note to `text`, without any button, in the form Discord took it. Whatever is
-    /// wrong with the layout of the edit, the button goes.
+    /// wrong with the layout of the edit, the button goes. An edit not answered for in
+    /// [`EDIT_WAIT`] is given up.
     pub(super) async fn end<D: Discord>(self, discord: &D, text: Text) -> Result<(), String> {
+        tokio::time::timeout(EDIT_WAIT, self.edit(discord, text))
+            .await
+            .unwrap_or_else(|_| Err("no answer in time".to_string()))
+    }
+
+    async fn edit<D: Discord>(self, discord: &D, text: Text) -> Result<(), String> {
         let SentNote { channel, id, laid } = self;
         let Dm { plain, laying } = said::fixed(text);
         if laid && let Laying::Said(said) = &laying {
@@ -167,6 +177,8 @@ pub(super) type DmChannel = Arc<Mutex<Option<u64>>>;
 struct Item {
     /// Set while the item waits for the DM channel to open; `msg` is then not yet built.
     late: Option<Late>,
+    /// The turn of a link once `msg` is built (see [`Late`]): its stand-in is asked again too.
+    turn: Option<Turn>,
     channel: u64,
     msg: Outgoing,
     /// How `msg` is laid out, if it is.
@@ -406,6 +418,7 @@ impl Outbox {
             let Some(Dm { plain, laying }) = made else {
                 return;
             };
+            item.turn = late.turn;
             item.channel = channel;
             item.msg = plain;
             item.laying = laying;
@@ -450,6 +463,7 @@ impl Outbox {
         }
         queue.push_back(Item {
             late: None,
+            turn: None,
             channel,
             msg,
             laying,
@@ -502,6 +516,7 @@ impl Outbox {
         }
         queue.push_back(Item {
             late: None,
+            turn: None,
             channel,
             msg,
             laying,
@@ -530,6 +545,7 @@ impl Outbox {
         }
         queue.push_back(Item {
             late: None,
+            turn: None,
             channel: channel.unwrap_or(UNOPENED),
             msg,
             laying: Laying::Plain,
@@ -596,6 +612,7 @@ impl Outbox {
         }
         queue.push_back(Item {
             late: Some(late),
+            turn: None,
             channel: UNOPENED,
             msg: Outgoing::composed(String::new()),
             laying: Laying::Plain,
@@ -644,6 +661,7 @@ impl Outbox {
         }
         queue.push_back(Item {
             late: None,
+            turn: None,
             channel,
             msg,
             laying,
@@ -676,6 +694,7 @@ impl Outbox {
         }
         queue.push_back(Item {
             late: None,
+            turn: None,
             channel,
             msg,
             laying: Laying::Plain,
@@ -712,6 +731,7 @@ impl Outbox {
         }
         queue.push_back(Item {
             late: None,
+            turn: None,
             channel,
             msg,
             laying,
@@ -748,6 +768,7 @@ impl Outbox {
         };
         queue.push_back(Item {
             late: None,
+            turn: None,
             channel,
             msg,
             laying,
@@ -939,6 +960,7 @@ pub(super) fn spawn_sender<D: Discord>(
             };
             let Item {
                 late,
+                turn,
                 channel,
                 msg,
                 laying,
@@ -961,6 +983,7 @@ pub(super) fn spawn_sender<D: Discord>(
                 };
                 let mut again = Item {
                     late: None,
+                    turn,
                     channel,
                     msg,
                     laying,
@@ -984,6 +1007,11 @@ pub(super) fn spawn_sender<D: Discord>(
                         outbox.retry(again, generation);
                     }
                 }
+                continue;
+            }
+            // A link, or the stand-in of one Discord refused, goes only while no newer one of its
+            // page was handed out: that one ended its token.
+            if outbox.superseded(turn) {
                 continue;
             }
             // A DM about a connector goes only while it is still due: the told mark is asked
@@ -1011,6 +1039,7 @@ pub(super) fn spawn_sender<D: Discord>(
             let Some(token) = note else {
                 let mut again = Item {
                     late: None,
+                    turn,
                     channel,
                     msg: msg.clone(),
                     laying: laying.clone(),
@@ -1206,10 +1235,14 @@ pub(super) fn spawn_sender<D: Discord>(
                         id,
                         laid: is_laid,
                     });
-                    if let Some((sent, text)) = outbox.note_sent(token, sent)
-                        && let Err(e) = sent.end(discord.as_ref(), text).await
-                    {
-                        log.line(&format!("edit failed: {e}"));
+                    if let Some((sent, text)) = outbox.note_sent(token, sent) {
+                        // In a task of its own: an edit Discord does not answer holds up no send.
+                        let (discord, log) = (discord.clone(), log.clone());
+                        tokio::spawn(async move {
+                            if let Err(e) = sent.end(discord.as_ref(), text).await {
+                                log.line(&format!("edit failed: {e}"));
+                            }
+                        });
                     }
                 }
                 // As above: its plain stand-in is queued, so that the note's work, a stop and the
@@ -1220,6 +1253,7 @@ pub(super) fn spawn_sender<D: Discord>(
                     let msg = laying.stand_in(msg.buttons.clone()).unwrap_or(msg);
                     let again = Item {
                         late: None,
+                        turn: None,
                         channel,
                         msg,
                         laying: Laying::StandIn,
@@ -1489,6 +1523,74 @@ mod tests {
             discord.release.notify_one();
             tokio::time::sleep(Duration::from_secs(1)).await;
             assert_eq!(built.load(Ordering::SeqCst), 0, "refuse={refuse}");
+        }
+    }
+
+    /// Refuses a layout once `release` is notified, and keeps the plain texts it takes.
+    #[derive(Default)]
+    struct RefusesLate {
+        asked: Notify,
+        release: Notify,
+        taken: Mutex<Vec<String>>,
+    }
+
+    impl Discord for RefusesLate {
+        async fn send(&self, _: u64, msg: Outgoing) -> Result<(), String> {
+            self.taken.lock().unwrap().push(msg.text);
+            Ok(())
+        }
+        async fn send_note(&self, channel: u64, msg: Outgoing) -> Result<Option<u64>, String> {
+            self.send(channel, msg).await.map(|()| None)
+        }
+        async fn send_laid(&self, _: u64, _: layout::Laid) -> Result<(), LaidError> {
+            self.asked.notify_one();
+            self.release.notified().await;
+            Err(LaidError::Refused("Invalid Form Body".to_string()))
+        }
+        async fn open_dm(&self, user: u64) -> Result<u64, String> {
+            Ok(user)
+        }
+        async fn respond(&self, _: &crate::bot::InteractionRef, _: Outgoing) -> Result<(), String> {
+            Ok(())
+        }
+        async fn defer(&self, _: &crate::bot::InteractionRef) -> Result<(), String> {
+            Ok(())
+        }
+        async fn followup(
+            &self,
+            _: &crate::bot::InteractionRef,
+            _: Outgoing,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// The stand-in of a refused link does not go once a newer link was handed out: that one
+    /// ended its token.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_links_stand_in_gives_way_to_a_newer_link() {
+        for newer in [false, true] {
+            let outbox = Arc::new(Outbox::new(Arc::new(Children::new())));
+            let discord = Arc::new(RefusesLate::default());
+            spawn_sender(
+                outbox.clone(),
+                discord.clone(),
+                Arc::new(Quiet),
+                None,
+                Arc::new(Mutex::new(Health::new())),
+                DmChannel::default(),
+            );
+            let turn = Some(outbox.supersede("k"));
+            let link = Made::dm(|| Some(said::fixed(Text::PageUnavailable)));
+            assert!(outbox.enqueue_made(0, false, turn, 1, None, link));
+            discord.asked.notified().await;
+            if newer {
+                outbox.supersede("k");
+            }
+            discord.release.notify_one();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let taken = discord.taken.lock().unwrap().len();
+            assert_eq!(taken, usize::from(!newer), "newer={newer}");
         }
     }
 

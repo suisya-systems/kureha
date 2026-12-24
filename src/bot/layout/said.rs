@@ -431,7 +431,12 @@ pub(in crate::bot) fn link(waits: Waits, forwarded: bool, url: &str, plain: Stri
             "say_link_about_you",
             count("say_waits_rows", k),
         ),
-        Waits::AboutYou(_) => (
+        Waits::AboutYou(None) => (
+            "say_about_you",
+            "say_link_about_you",
+            Md::word("say_waits_about_you"),
+        ),
+        Waits::AboutYou(Some(_)) => (
             "say_about_you",
             "say_link_about_you",
             Md::word("say_waits_confirmed"),
@@ -575,6 +580,7 @@ mod tests {
             Waits::Pending(None),
             Waits::Pending(Some(0)),
             Waits::AboutYou(Some(left)),
+            Waits::AboutYou(Some(0)),
             Waits::AboutYou(None),
             Waits::Methods(left),
         ] {
