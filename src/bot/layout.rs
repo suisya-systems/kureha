@@ -499,6 +499,10 @@ struct Card {
     id: i64,
     project: Part,
     age_s: Option<i64>,
+    /// When makiba asked (epoch seconds), of a returned entry: its age is taken anew each time
+    /// it is shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked: Option<i64>,
     title: Part,
     below: Below,
     rest: Part,
@@ -736,6 +740,7 @@ impl Card {
                 LAID.name,
             ),
             age_s: p.age_s,
+            asked: None,
             title,
             below,
             rest,

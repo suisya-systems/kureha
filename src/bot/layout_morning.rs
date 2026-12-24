@@ -357,6 +357,9 @@ impl Layout {
         let mut card = Card::of(1, &item, true, true, None);
         // The record holds no question, so such a card never shows it whole.
         card.whole &= stated == Stated::Yes;
+        // The age in `held` is that of the read; a returned entry counts from the request.
+        card.asked = item.pending.asked_at.or(o.asked_at).map(|t| t.as_second());
+        card.age_s = card.asked.map(|at| now.as_second() - at);
         Layout {
             form: FORM,
             state: State::Waiting,
@@ -369,6 +372,15 @@ impl Layout {
                 version: o.version.clone(),
                 stated,
             })),
+        }
+    }
+
+    /// Takes the age of a returned entry as of `now`, the time it is about to be shown.
+    pub(in crate::bot) fn aged(&mut self, now: Timestamp) {
+        for card in &mut self.cards {
+            if let Some(at) = card.asked {
+                card.age_s = Some(now.as_second() - at);
+            }
         }
     }
 

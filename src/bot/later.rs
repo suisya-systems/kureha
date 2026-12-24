@@ -179,6 +179,7 @@ async fn put_off<D: Discord, M: Model>(
 impl<D: Discord, M: Model> Bot<D, M> {
     /// Sets where the bot reads the wall time (default the system's clock).
     pub fn set_clock(&self, clock: Arc<dyn Clock>) {
+        *self.inner.outbox.clock.lock().unwrap() = clock.clone();
         *self.inner.clock.lock().unwrap() = clock;
     }
 

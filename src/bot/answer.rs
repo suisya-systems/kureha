@@ -1275,6 +1275,7 @@ pub(super) async fn draw<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice:
         } else {
             l
         };
+        l.aged(inner.now());
         if !usable {
             l.take_buttons_off();
         }

@@ -305,6 +305,8 @@ pub struct Outbox {
     pub(super) replies: Replies,
     /// Whether this run can act on an answer button; asked at each send of a DM that has some.
     pub(super) answers: AtomicBool,
+    /// The bot's clock: the age a returned entry shows is taken at each send.
+    pub(super) clock: Mutex<Arc<dyn Clock>>,
 }
 
 /// Takes a notice's row out of [`Outbox::in_flight`] when its send is over.
@@ -333,6 +335,7 @@ impl Outbox {
             turns: Mutex::new(HashMap::new()),
             replies: Replies::default(),
             answers: AtomicBool::new(false),
+            clock: Mutex::new(Arc::new(super::SystemClock)),
         }
     }
 
@@ -1135,6 +1138,10 @@ pub(super) fn spawn_sender<D: Discord>(
                     && events.is_some();
                 // What Discord takes with this send, for a DM that has a layout.
                 let mut took = None;
+                if let Laying::Laid(layout) = &mut laying {
+                    let now = outbox.clock.lock().unwrap().now();
+                    layout.aged(now);
+                }
                 // Whether its words may be kept for the page.
                 let kept = laying.kept();
                 let sent = match laying.laid(msg.clone()) {

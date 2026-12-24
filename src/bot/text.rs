@@ -126,7 +126,7 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "pending_more",
-        "…ほか{n}件（`kureha order` で全て見られます）",
+        "…ほか{n}件（makiba の画面で全て見られます）",
     ),
     e(
         "pending_footer",
@@ -319,7 +319,7 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "laid_unreadable",
-        "makiba に新しい判断待ちが{n}件あります。内容をここに出せないため、`kureha order` で見てください。",
+        "makiba に新しい判断待ちが{n}件あります。内容をここに出せないため、makiba の画面で見てください。",
     ),
     e(
         "laid_gone_title",
@@ -370,7 +370,7 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "laid_list_unreadable",
-        "朝の一覧の内容をここに出せません。判断待ちは `kureha order` で見てください。",
+        "朝の一覧の内容をここに出せません。判断待ちは makiba の画面で見てください。",
     ),
     e("laid_mail_replies", "✉️ 返信が必要なメール {n}件"),
     e(
@@ -463,11 +463,11 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "answer_least_waiting",
-        "この通知の判断待ちのうち、{n}件はボタンで回答されていません。内容をここに出せないため、`kureha order` で見てください。",
+        "この通知の判断待ちのうち、{n}件はボタンで回答されていません。内容をここに出せないため、makiba の画面で見てください。",
     ),
     e(
         "answer_least_unreadable",
-        "この通知の内容と、ボタンでの回答の結果を、ここに出せません。まだ判断待ちのものは、`kureha order` で見られます。",
+        "この通知の内容と、ボタンでの回答の結果を、ここに出せません。まだ判断待ちのものは、makiba の画面で読めます。",
     ),
     e(
         "answer_no_buttons",
@@ -575,19 +575,19 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "laid_returned_unstated",
-        "この判断待ちの文は、もう makiba に出ていません。下は kureha の記録にある分だけです。",
+        "この判断待ちの文は、もう makiba に出ていません。下は kureha の記録にある分だけです。いまの状態は makiba の画面で確かめられます。",
     ),
     e(
         "laid_returned_unread",
-        "kureha が起動してから makiba をまだ読めていないため、質問の文を出せません。`kureha order` で見られます。",
+        "kureha が起動してから makiba をまだ読めていないため、質問の文を出せません。makiba の画面で読めます。",
     ),
     e(
         "laid_returned_shared",
-        "makiba の2つの一覧に同じ番号の判断待ちがあり、どちらを後回しにしたか分からないため、質問の文を出していません。`kureha order` で両方を見られます。",
+        "makiba の2つの一覧に同じ番号の判断待ちがあり、どちらを後回しにしたか分からないため、質問の文を出していません。makiba の画面で両方を読めます。",
     ),
     e(
         "laid_returned_unreadable",
-        "後回しにした判断待ちの時間になりました。内容をここに出せないため、`kureha order` で見てください。",
+        "後回しにした判断待ちの時間になりました。内容をここに出せないため、makiba の画面で見てください。",
     ),
     // What kureha says itself, laid out (`layout/said.rs`): the state lines first.
     e("say_unread", "🔴 読めていません ・ {what}"),
