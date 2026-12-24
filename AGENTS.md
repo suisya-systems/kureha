@@ -151,7 +151,8 @@
   before any DM with cards is sent (`answer::before_send`). It is on two DMs then, so a press draws
   every DM that is behind, not its own alone. The morning list has no answer buttons.
 - `answer::before_send` also gives the cards new names for each send: Discord may have taken an
-  earlier one that kureha does not know of and never edits, so its buttons must find nothing.
+  earlier one that kureha does not know of and never edits, so its buttons must find nothing. For
+  the same reason a press counts only on a DM that is `sent` with a known message.
 - A DM names buttons only where it has some, and else the command (`Layout::how_to_answer`).
 
 ## The "why now" under a DM entry

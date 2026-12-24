@@ -262,8 +262,11 @@ struct Action {
 enum Begun {
     Pressed(Action),
     GateClosed,
-    /// No card has this name.
+    /// No card has this name, or its DM was dropped.
     NoCard,
+    /// The DM is not yet written down as sent: it was pressed at once, or Discord took it and
+    /// reported a failure.
+    NotYetSent,
     /// The card, or its entry in another DM, was answered or is being answered.
     Closed {
         notice: i64,
@@ -299,23 +302,21 @@ pub(super) fn before_send(
     if !store::notice_queued(&tx, notice)? {
         return Ok(());
     }
-    let cards: Vec<(i64, String, i64, String)> = tx
-        .prepare("SELECT id, name, entry_id, version FROM answer_card WHERE notice_id = ?1")?
-        .query_map([notice], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
+    let cards: Vec<(i64, i64, String)> = tx
+        .prepare("SELECT id, entry_id, version FROM answer_card WHERE notice_id = ?1")?
+        .query_map([notice], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
     if cards.is_empty() {
         return Ok(());
     }
     let mut renamed = layout.clone();
-    for (id, old, entry_id, version) in cards {
+    for (id, entry_id, version) in cards {
         let name = super::approval::random_hex();
         tx.execute(
             "UPDATE answer_card SET name = ?2 WHERE id = ?1",
             params![id, name],
         )?;
-        renamed.rename_buttons(&old, &name, may_press(&tx, entry_id, &version)?);
+        renamed.rename_buttons(entry_id, &name, may_press(&tx, entry_id, &version)?);
     }
     // A forget that emptied the notice meanwhile is not undone.
     tx.execute(
@@ -348,15 +349,29 @@ fn begin(
     if !open {
         return Ok(Begun::GateClosed);
     }
+    // Only on a DM whose message is known: Discord can take one and report it as failed, and that
+    // copy could never be edited to show the result.
     let card: Option<(i64, i64, i64, String)> = tx
         .query_row(
-            "SELECT id, notice_id, entry_id, version FROM answer_card WHERE name = ?1",
+            "SELECT c.id, c.notice_id, c.entry_id, c.version FROM answer_card c
+             JOIN notice n ON n.id = c.notice_id AND n.state = 'sent'
+             JOIN notice_message m ON m.notice_id = c.notice_id
+             WHERE c.name = ?1",
             [name],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
     let Some((card, notice, entry_id, version)) = card else {
-        return Ok(Begun::NoCard);
+        let waits: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM answer_card c JOIN notice n ON n.id = c.notice_id
+                            WHERE c.name = ?1 AND n.state = 'queued')",
+            [name],
+            |r| r.get(0),
+        )?;
+        return Ok(match waits {
+            true => Begun::NotYetSent,
+            false => Begun::NoCard,
+        });
     };
     if !may_press(&tx, entry_id, &version)? {
         return Ok(Begun::Closed { notice });
@@ -661,6 +676,7 @@ async fn answer<D: Discord, M: Model>(
         Ok(Begun::Pressed(action)) => action,
         Ok(Begun::GateClosed) => return Some("answer_gate_closed"),
         Ok(Begun::NoCard) => return Some("answer_no_card"),
+        Ok(Begun::NotYetSent) => return Some("answer_not_yet_sent"),
         Ok(Begun::Closed { notice }) => {
             draw(inner, notice).await;
             return Some("answer_card_closed");
@@ -783,10 +799,11 @@ async fn carry<D: Discord, M: Model>(
     if !inner.children.is_open() || stops_now(inner) != stops {
         return (State::NotSent, None);
     }
-    let events = events.clone();
+    let (events, asked) = (events.clone(), inner.clone());
     let started = tokio::task::spawn_blocking(move || match events.with_conn(|c| calling(c, id)) {
-        Ok(true) => Ok(Some(makiba.start(&call))),
-        Ok(false) => Ok(None),
+        // Asked again: a stop can arrive while the write waits for another process's.
+        Ok(true) if stops_now(&asked) == stops => Ok(Some(makiba.start(&call))),
+        Ok(_) => Ok(None),
         Err(e) => Err(e),
     })
     .await;

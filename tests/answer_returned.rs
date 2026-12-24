@@ -18,7 +18,7 @@ use kureha::store::{self, EventLog};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,12 @@ struct StandIn {
     replies: Mutex<Vec<String>>,
     /// Does not answer any send.
     down: AtomicBool,
+    /// How many of the next sends it does not answer.
+    down_for: AtomicUsize,
+    /// Takes every send, but its answer is lost.
+    loses_answers: AtomicBool,
+    /// Takes every send at once and answers it only when this is off.
+    slow_sends: AtomicBool,
     /// Keeps acknowledgements waiting.
     slow_acks: AtomicBool,
     /// Keeps the acknowledgement of a press on the stop button waiting.
@@ -66,12 +72,24 @@ impl Discord for StandIn {
         self.send_laid_note(channel, msg).await.map(|_| ())
     }
     async fn send_laid_note(&self, _: u64, msg: Laid) -> Result<Option<u64>, LaidError> {
-        if self.down.load(Ordering::SeqCst) {
+        let left = self.down_for.load(Ordering::SeqCst);
+        self.down_for
+            .store(left.saturating_sub(1), Ordering::SeqCst);
+        if left > 0 || self.down.load(Ordering::SeqCst) {
             return Err(LaidError::Failed("no answer".into()));
         }
-        let mut laid = self.laid.lock().unwrap();
-        laid.push(msg.components);
-        Ok(Some(laid.len() as u64))
+        let id = {
+            let mut laid = self.laid.lock().unwrap();
+            laid.push(msg.components);
+            laid.len() as u64
+        };
+        while self.slow_sends.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if self.loses_answers.load(Ordering::SeqCst) {
+            return Err(LaidError::Failed("the answer was lost".into()));
+        }
+        Ok(Some(id))
     }
     async fn edit_laid(&self, _: u64, id: u64, msg: Laid) -> Result<(), LaidError> {
         let framed = |p: &Value| p["type"] == 17;
@@ -135,6 +153,9 @@ struct StandInMakiba {
     exit: Mutex<i32>,
     /// The next answers end only once every message here says that one is being sent.
     until_shown: Mutex<Option<Arc<StandIn>>>,
+    /// The next read of the screen begins a write on this database that does not end by itself.
+    begins_write: Mutex<Option<PathBuf>>,
+    write: Mutex<Option<Connection>>,
 }
 
 struct Ends(i32, Option<Arc<StandIn>>);
@@ -166,6 +187,11 @@ impl Source for StandInMakiba {
 
 impl Makiba for StandInMakiba {
     fn screen(&self) -> Result<String, Error> {
+        if let Some(path) = self.begins_write.lock().unwrap().take() {
+            let conn = store::open(&path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            *self.write.lock().unwrap() = Some(conn);
+        }
         self.read()
     }
     fn start(&self, call: &Call) -> std::io::Result<Box<dyn Running>> {
@@ -650,6 +676,128 @@ async fn the_stop_button_ends_a_press_before_discord_takes_its_acknowledgement()
     rig.say("resume").await;
     rig.press(903, &yes).await;
     assert_eq!(rig.states(), ["not_sent", "taken"]);
+}
+
+/// Real time, on a thread of its own: the paused clock stands still meanwhile.
+async fn real(ms: u64) {
+    let nap = move || std::thread::sleep(Duration::from_millis(ms));
+    tokio::task::spawn_blocking(nap).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_arrives_while_the_press_waits_to_be_written_ends_it() {
+    let rig = Rig::of("stop-in-write", asked("v1")).await;
+    let yes = buttons(&rig.discord.now(1))[0].clone();
+    *rig.makiba.begins_write.lock().unwrap() = Some(rig.path.clone());
+    let pressed = rig.pressing(900, &yes);
+    let began = Instant::now();
+    while rig.makiba.write.lock().unwrap().is_none() {
+        let late = began.elapsed() > Duration::from_secs(60);
+        assert!(!late, "watchdog: the screen was never read");
+        real(5).await;
+    }
+    // Nothing tells that the press waits for the write; a stop before that ends it as well.
+    real(500).await;
+    let stop = rig.pressing(901, kureha::bot::STOP_ID);
+    rig.makiba.write.lock().unwrap().take();
+    pressed.await.unwrap();
+    stop.await.unwrap();
+
+    assert_eq!(rig.calls(), []);
+    assert_eq!(rig.states(), ["not_sent"]);
+    let dm = rig.discord.now(1);
+    assert!(words(&dm).contains("は送っていません。もう一度押せます。"));
+    assert_eq!(buttons(&dm)[0], yes);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dm_pressed_before_it_is_written_down_as_sent_asks_to_press_again() {
+    let rig = Rig::of("pressed-at-once", asked("v1")).await;
+    rig.discord.slow_sends.store(true, Ordering::SeqCst);
+    let mut second = asked("v1");
+    second["id"] = json!(8);
+    rig.show(&[second]);
+    rig.read().await;
+    assert_eq!(rig.discord.sent(), 2);
+    let yes = buttons(&rig.discord.now(2))[0].clone();
+    rig.press(900, &yes).await;
+    assert_eq!((rig.calls(), rig.states()), (vec![], NONE));
+    let replies = rig.discord.replies.lock().unwrap().clone();
+    assert_eq!(replies, [text_of("answer_not_yet_sent")]);
+
+    rig.discord.slow_sends.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    rig.press(901, &yes).await;
+    assert_eq!(rig.states(), ["taken"]);
+    assert!(says(&rig.discord.now(2), "answer_taken_title"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_copy_whose_sending_was_reported_as_failed_answers_nothing() {
+    for stopped in [false, true] {
+        let rig = Rig::put_off(&format!("lost-{stopped}")).await;
+        rig.discord.loses_answers.store(true, Ordering::SeqCst);
+        let bot = rig.bot.clone();
+        let running = tokio::spawn(async move { bot.promise_loop().await });
+        tokio::time::sleep(Duration::from_secs(61 * 60)).await;
+        let copy = rig.discord.sent();
+        assert!(copy > 1, "Discord took the returned entry");
+        let yes = buttons(&rig.discord.now(copy))[0].clone();
+        rig.pressing(900, &yes).await.unwrap();
+        assert_eq!((rig.calls(), rig.states()), (vec![], NONE));
+
+        rig.discord.loses_answers.store(false, Ordering::SeqCst);
+        if stopped {
+            rig.say("stop").await;
+            rig.say("resume").await;
+        }
+        rig.press(901, &yes).await;
+        assert_eq!((rig.calls(), rig.states()), (vec![], NONE));
+        let replies = rig.discord.replies.lock().unwrap().clone();
+        let second = match stopped {
+            true => "answer_no_card",
+            false => "answer_not_yet_sent",
+        };
+        assert_eq!(
+            replies[replies.len() - 2..],
+            [text_of("answer_not_yet_sent"), text_of(second)]
+        );
+
+        // The DM that is known to be sent: the next copy, or the first DM after a stop.
+        tokio::time::sleep(Duration::from_secs(30 * 60)).await;
+        running.abort();
+        let last = if stopped { 1 } else { rig.discord.sent() };
+        rig.press(902, &buttons(&rig.discord.now(last))[0]).await;
+        assert_eq!(rig.states(), ["taken"]);
+        assert!(says(&rig.discord.now(last), "answer_taken_title"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dm_queued_twice_has_buttons_that_work_whichever_copy_goes() {
+    let rig = Rig::of("queued-twice", asked("v1")).await;
+    // As a kill before the mark leaves it.
+    rig.conn()
+        .execute_batch(
+            "UPDATE notice SET state = 'queued', sent_at = NULL WHERE id = 1;
+             DELETE FROM notice_message WHERE notice_id = 1;",
+        )
+        .unwrap();
+    let rig = rig.restart("2026-12-24T09:30:00Z", true);
+    // Each copy fails once, so the first one goes after a send of the second.
+    rig.discord.down_for.store(2, Ordering::SeqCst);
+    let mut conn = store::open(&rig.path).unwrap();
+    for _ in 0..2 {
+        let queued = rig.bot.resend_queued(&mut conn).await.unwrap();
+        assert_eq!(queued, Some(1));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(rig.discord.down_for.load(Ordering::SeqCst), 0);
+    tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+
+    assert_eq!(rig.discord.sent(), 2);
+    rig.press(900, &buttons(&rig.discord.now(2))[0]).await;
+    assert_eq!(rig.states(), ["taken"]);
 }
 
 #[tokio::test(start_paused = true)]

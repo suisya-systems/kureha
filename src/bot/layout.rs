@@ -1169,11 +1169,12 @@ impl Layout {
         }
     }
 
-    /// Has the buttons that carry the name `old` carry `new`; without `open` they are not drawn.
-    pub(super) fn rename_buttons(&mut self, old: &str, new: &str, open: bool) {
+    /// Has the buttons of entry `id` carry `name`, whichever they carry: a DM queued twice has two
+    /// layouts, and a send of one renames the other's. Without `open` they are not drawn.
+    pub(super) fn rename_buttons(&mut self, id: i64, name: &str, open: bool) {
         for card in &mut self.cards {
-            if card.button.as_deref() == Some(old) {
-                card.button = Some(new.to_string());
+            if card.id == id && card.button.is_some() {
+                card.button = Some(name.to_string());
                 card.buttons_off |= !open;
             }
         }
