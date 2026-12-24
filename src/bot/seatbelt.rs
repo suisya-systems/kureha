@@ -14,6 +14,7 @@
 //! the file operations that are allowed elsewhere, and it stands last. launchd starts a job for
 //! a sandboxed program only where the profile grants `job-creation`: this one does not.
 
+use super::makiba_keys::is_file;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io;
@@ -180,11 +181,12 @@ impl Protected {
     pub fn refuse_second_links(&self) -> io::Result<()> {
         let sides = self.side_files()?;
         // A key need not be there, and its name may be a link: only a file counts.
-        let keys: Vec<&PathBuf> = self
-            .keys
-            .iter()
-            .filter(|k| std::fs::symlink_metadata(k).is_ok_and(|m| m.is_file()))
-            .collect();
+        let mut keys: Vec<&PathBuf> = Vec::new();
+        for key in &self.keys {
+            if is_file(key)? {
+                keys.push(key);
+            }
+        }
         for path in self.named().chain(&sides).chain(keys.iter().copied()) {
             let may_go = sides.contains(path) || keys.contains(&path);
             let links = match std::fs::metadata(path) {
@@ -204,7 +206,8 @@ impl Protected {
         Ok(())
     }
 
-    /// The profile, with no network. It names the paths by parameter only.
+    /// The profile, with no network. It names the paths by parameter only, but for the patterns of
+    /// the keys: a pattern takes no parameter.
     pub fn profile(&self) -> String {
         self.profile_with(NETWORK)
     }
@@ -226,9 +229,14 @@ impl Protected {
                 "\n  (literal (param \"FILE{i}\")) (literal (param \"FILE{i}_DATA\"))"
             ));
         }
-        for i in 0..self.keys.len() {
+        for (i, key) in self.keys.iter().enumerate() {
+            // Taken by `with_keys`, so it is text.
+            let key = key.to_string_lossy();
             out.push_str(&format!(
-                "\n  (prefix (param \"KEY{i}\")) (prefix (param \"KEY{i}_DATA\"))"
+                "\n  (prefix (param \"KEY{i}\")) (prefix (param \"KEY{i}_DATA\"))\
+                 \n  (regex #\"{}\") (regex #\"{}\")",
+                any_case(&key),
+                any_case(&other_place(&key)),
             ));
         }
         out.push_str(")\n");
@@ -276,6 +284,27 @@ pub fn other_place(path: &str) -> String {
     }
 }
 
+/// A pattern for every path that begins with `path` in any letter case. A file made later opens by
+/// `path` whatever case its maker used where the volume ignores case, and the sandbox matches the
+/// name it was made with. Only letters, digits, `/`, `-` and `_` stand for themselves; any other
+/// character is matched by any (a run of ones outside ASCII by any run), so nothing of a path can
+/// end the pattern or change its meaning. It refuses a little more than the path, never less.
+fn any_case(path: &str) -> String {
+    let mut out = String::from("^");
+    for c in path.chars() {
+        match c {
+            c if c.is_ascii_alphabetic() => {
+                out.extend(['[', c.to_ascii_uppercase(), c.to_ascii_lowercase(), ']']);
+            }
+            '0'..='9' | '/' | '-' | '_' => out.push(c),
+            c if c.is_ascii() => out.push('.'),
+            _ if out.ends_with(".+") => {}
+            _ => out.push_str(".+"),
+        }
+    }
+    out
+}
+
 fn text(path: &Path) -> io::Result<&str> {
     path.to_str()
         .filter(|p| !p.chars().any(char::is_control))
@@ -289,6 +318,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_pattern_takes_any_letter_case_and_nothing_of_a_path_as_its_own() {
+        assert_eq!(any_case("/Ab-1_c.key"), "^/[Aa][Bb]-1_[Cc].[Kk][Ee][Yy]");
+        assert_eq!(any_case("/a\"b\\(c)[d]*"), "^/[Aa].[Bb]..[Cc]..[Dd]..");
+        assert_eq!(any_case("/鍵山/é k"), "^/.+/.+.[Kk]");
+    }
+
+    #[test]
     fn keys_are_denied_by_name_in_the_last_rule_and_change_nothing_else() {
         let dir = std::env::temp_dir().join(format!("kureha-seatbelt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -300,8 +336,15 @@ mod tests {
         std::fs::write(&there, "key").unwrap();
         let keyed = plain.clone().with_keys([&there, &later]).unwrap();
 
-        let added = "\n  (prefix (param \"KEY0\")) (prefix (param \"KEY0_DATA\"))\
-                     \n  (prefix (param \"KEY1\")) (prefix (param \"KEY1_DATA\"))";
+        let added = [&there, &later].into_iter().enumerate().map(|(i, p)| {
+            let p = p.to_str().unwrap();
+            let (here, twin) = (any_case(p), any_case(&other_place(p)));
+            format!(
+                "\n  (prefix (param \"KEY{i}\")) (prefix (param \"KEY{i}_DATA\"))\
+                 \n  (regex #\"{here}\") (regex #\"{twin}\")"
+            )
+        });
+        let added: String = added.collect();
         for (without, with) in [
             (plain.profile(), keyed.profile()),
             (plain.bounded_profile(4000), keyed.bounded_profile(4000)),

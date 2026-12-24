@@ -323,7 +323,8 @@
   `src/bot/makiba_keys.rs` finds them by makiba's rule (its `src/cli.rs` at ccb3b96d; a unit test
   holds the table) from kureha's own environment, and follows every link on the way.
 - A key is protected by its name, with every name that begins with it: one made after the start, also
-  in a folder made after it, is refused too. A key that is not there does not stop the start; one
+  in a folder made after it or in the place of a folder at its name, is refused too. On macOS the
+  profile refuses each name in any letter case, by a pattern beside the prefix. A key that is not there does not stop the start; one
   the throwaway child can open does, and on macOS one with a second hard link.
 - `Bot::protected_person_key` gives the person key's path when this start protected it, `None` when
   not (no folder for it, for one). What uses the key asks there and uses that path.

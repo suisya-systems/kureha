@@ -17,6 +17,11 @@
 //!   from another working folder: kureha then protects another place;
 //! - a link made or changed after the start, or put in the place of a folder (or a folder in its
 //!   place), at a key's name or on the way to it: where it leads is known at the next start;
+//! - a link behind a folder this user may not enter at the start, when the folder is opened to this
+//!   user later: the start could not see it. The person key is then not held;
+//! - on a macOS volume that ignores letter case, a key made later under a name that differs from the
+//!   one looked for by more than the case of ASCII letters and still opens by it (the Kelvin sign
+//!   for a `k`);
 //! - on Linux, a file or folder that was there at the start and is moved to a key's name, or to the
 //!   place of a key's folder, later: it keeps the reading it was granted at the start, and a folder
 //!   so moved gives it to the keys made in it too. The child itself can move nothing there;
@@ -99,7 +104,7 @@ impl KeyNames {
     pub(super) fn openable(&self) -> io::Result<Vec<PathBuf>> {
         let mut out = Vec::new();
         for path in &self.names {
-            if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+            if !is_file(path)? {
                 continue;
             }
             match std::fs::File::open(path) {
@@ -115,8 +120,8 @@ impl KeyNames {
 /// Where a key's path leads.
 struct End {
     path: PathBuf,
-    /// That path, with the key's name in each folder where it was a link. None for a folder at
-    /// the key's name: no key is there, and the rule would refuse all that is in it.
+    /// That path, with the key's name in each folder where it was a link. A folder at the key's
+    /// name is refused with all that is in it: a key may take its place. Only `/` gives none.
     names: BTreeSet<PathBuf>,
     held: bool,
 }
@@ -134,6 +139,16 @@ fn absent(e: &io::Error) -> bool {
 
 fn closed(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::PermissionDenied
+}
+
+/// Whether a regular file stands at `path` itself. One that is not there, or in a folder this user
+/// may not enter, is none; any other error is given.
+pub(super) fn is_file(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => Ok(m.is_file()),
+        Err(e) if absent(&e) || closed(&e) => Ok(false),
+        Err(e) => Err(shown(path, e)),
+    }
 }
 
 /// The parts of `path` below its start. `..` is kept: it is taken at its turn, after the links.
@@ -189,10 +204,11 @@ fn walk(path: &Path) -> io::Result<End> {
     let folder = at.parent().is_some_and(Path::is_dir);
     let at = in_true_folder(&at);
     let held = match std::fs::symlink_metadata(&at) {
-        Ok(m) if m.is_dir() => {
+        // The path names no file: a rule for `/` would refuse everything.
+        Ok(_) if at.file_name().is_none() => {
             return Ok(End {
                 path: at,
-                names: BTreeSet::new(),
+                names,
                 held: false,
             });
         }
@@ -340,7 +356,7 @@ mod tests {
         // A file where the folder should be, and a folder where the key should be.
         let under = d.join("key/person.key");
         assert_eq!(person(&under), (vec![under.clone()], false));
-        assert_eq!(person(&d.join("folder")), (vec![], false));
+        assert_eq!(person(&d.join("folder")), (vec![d.join("folder")], false));
         assert_eq!(person(Path::new("/")), (vec![], false));
         assert_eq!(
             MakibaKeys::default().resolve().unwrap(),
@@ -369,12 +385,27 @@ mod tests {
             person(&d.join("gone/../link/person.key")),
             (vec![d.join("real/person.key")], true)
         );
-        // A link to a folder at the key's name protects nothing.
-        assert_eq!(person(&d.join("link")), (vec![], false));
+        // A link to a folder at the key's name: both names, and no key is held.
+        assert_eq!(
+            person(&d.join("link")),
+            (vec![d.join("link"), d.join("real")], false)
+        );
         // Links in a circle.
         symlink("b", d.join("a")).unwrap();
         symlink("a", d.join("b")).unwrap();
         assert!(walk(&d.join("a")).is_err());
+    }
+
+    // An error that says neither "not there" nor "not yours" is given, not taken for no key.
+    #[test]
+    fn a_key_that_cannot_be_looked_at_is_an_error() {
+        let long = Path::new("/").join("k".repeat(5000));
+        assert!(is_file(&long).is_err());
+        let names = KeyNames {
+            names: [long].into(),
+            person: None,
+        };
+        assert!(names.openable().is_err());
     }
 
     #[test]

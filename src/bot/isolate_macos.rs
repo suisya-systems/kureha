@@ -177,7 +177,8 @@ impl Isolation {
     }
 
     /// makiba's person key as this start protected it; `None` when it is not protected for this
-    /// run (no folder for it, or no file at its name). It does not change during a run.
+    /// run: no folder for it, one this user may not enter, or something that is no file at its
+    /// name. With its folder there and no file yet it is protected. It does not change during a run.
     pub fn protected_person_key(&self) -> Option<&Path> {
         self.person_key.as_deref()
     }
