@@ -22,6 +22,12 @@ pub(super) enum Origin {
 /// Discord takes an acknowledgement for 3 seconds after the press.
 const ACK_WAIT: Duration = Duration::from_secs(3);
 
+/// How long the reply to a press may take and still come before the ones after it: the
+/// acknowledgement, a layout to the press, a layout to the DM, and the plain sends.
+const PRESS_REPLY: Duration = ACK_WAIT
+    .saturating_add(super::LAID_WAIT.saturating_mul(2))
+    .saturating_add(Duration::from_secs(2));
+
 /// Acknowledges a press; false, with the reason in the log, when Discord refused it or did not
 /// answer within [`ACK_WAIT`].
 async fn acknowledge<D: Discord, M: Model>(inner: &Inner<D, M>, press: &InteractionRef) -> bool {
@@ -211,12 +217,10 @@ async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
     // The notes are taken while the lock is held, so none belongs to work begun after a resume.
     let ended = inner.outbox.end_all_notes(Text::NoteStopped);
     // Under the lock too: the replies come in the order in which the gate moved.
-    // A button's reply also waits for the acknowledgement, so those behind it wait longer.
-    let longer = match origin {
-        Origin::Interaction(..) => ACK_WAIT,
-        Origin::Channel(_) => Duration::ZERO,
+    let mut turn = match origin {
+        Origin::Interaction(..) => inner.outbox.replies.turn_held(PRESS_REPLY),
+        Origin::Channel(_) => inner.outbox.replies.turn(),
     };
-    let mut turn = inner.outbox.replies.turn_of_slow(longer);
     drop(op);
 
     let mut replies = vec![stop_reply_naming(
