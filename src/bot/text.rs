@@ -447,6 +447,15 @@ const TABLE: &[Entry] = &[
         "answer_not_sent",
         "⚠️ 「{answer}」は送っていません。もう一度押せます。",
     ),
+    // The same where the buttons are off by now, and where the entry is gone.
+    e(
+        "answer_not_sent_off",
+        "⚠️ 前に押した「{answer}」は送っていません。回答は、あなた自身のシェルでの `makiba answer` で行います。",
+    ),
+    e(
+        "answer_not_sent_gone",
+        "⚠️ 前に押した「{answer}」は送っていません。",
+    ),
     // A DM whose own layout can no longer be shown.
     e(
         "answer_least_not_sent",

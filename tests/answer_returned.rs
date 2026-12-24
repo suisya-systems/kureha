@@ -689,20 +689,135 @@ async fn real(ms: u64) {
     tokio::task::spawn_blocking(nap).await.unwrap();
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_stop_that_arrives_while_the_press_waits_to_be_written_ends_it() {
-    let rig = Rig::of("stop-in-write", asked("v1")).await;
-    let yes = buttons(&rig.discord.now(1))[0].clone();
+/// Presses `id` and returns while the press waits for its last write before makiba is started.
+async fn press_held_at_its_write(rig: &Rig, id: &str) -> tokio::task::JoinHandle<()> {
     *rig.makiba.begins_write.lock().unwrap() = Some(rig.path.clone());
-    let pressed = rig.pressing(900, &yes);
+    let pressed = rig.pressing(900, id);
     let began = Instant::now();
     while rig.makiba.write.lock().unwrap().is_none() {
         let late = began.elapsed() > Duration::from_secs(60);
         assert!(!late, "watchdog: the screen was never read");
         real(5).await;
     }
-    // Nothing tells that the press waits for the write; a stop before that ends it as well.
+    // Nothing tells that it waits for the write; what comes before that ends it as well.
     real(500).await;
+    pressed
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_while_the_press_waits_to_be_written_ends_it() {
+    let rig = Rig::of("shutdown-in-write", asked("v1")).await;
+    let yes = buttons(&rig.discord.now(1))[0].clone();
+    let pressed = press_held_at_its_write(&rig, &yes).await;
+    rig.bot.shutdown().await;
+    rig.makiba.write.lock().unwrap().take();
+    pressed.await.unwrap();
+
+    assert_eq!(rig.calls(), []);
+    assert_eq!(rig.states(), ["not_sent"]);
+    let rig = rig.restart("2026-12-24T09:30:00Z", true);
+    rig.press(901, &yes).await;
+    assert_eq!(rig.states(), ["not_sent", "taken"]);
+}
+
+/// What a press left is told in its DM also by a run that offers no buttons.
+#[tokio::test(start_paused = true)]
+async fn a_run_without_the_buttons_still_tells_what_became_of_a_press() {
+    for (left, becomes, told) in [
+        ("pressed", "not_sent", "は送っていません。回答は"),
+        ("not_sent", "not_sent", "は送っていません。回答は"),
+        ("calling", "unknown", text_of("answer_unknown_title")),
+        ("unknown", "unknown", text_of("answer_unknown_title")),
+        ("taken", "taken", "回答済み：はい"),
+    ] {
+        for off in ["switch", "key"] {
+            let case = format!("off-{off}-{left}");
+            let rig = Rig::of(&case, asked("v1")).await;
+            rig.press(900, &buttons(&rig.discord.now(1))[0]).await;
+            // As a kill leaves it, before the edit that shows it.
+            rig.conn()
+                .execute_batch(&format!(
+                    "UPDATE person_action SET state = '{left}';
+                     UPDATE answer_card SET drawn = 'open';"
+                ))
+                .unwrap();
+            let rig = rig.restart("2026-12-24T09:30:00Z", off == "key");
+            if off == "key" {
+                rig.bot.set_protected_person_key(None);
+            }
+            assert_eq!(rig.states(), [becomes], "{case}");
+            rig.read().await;
+            let dm = rig.discord.now(1);
+            assert!(words(&dm).contains(told), "{case}: {}", words(&dm));
+            assert!(!words(&dm).contains("もう一度押せます"), "{case}");
+            assert_eq!(buttons(&dm), NONE, "{case}");
+            assert_eq!(rig.calls().len(), 1, "{case}: the test's own press");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dm_whose_entry_is_gone_still_says_that_a_press_was_not_sent() {
+    for refused in [false, true] {
+        let rig = Rig::of(&format!("gone-unsent-{refused}"), asked("v1")).await;
+        rig.press(900, &buttons(&rig.discord.now(1))[0]).await;
+        rig.conn()
+            .execute_batch("UPDATE person_action SET state = 'pressed'")
+            .unwrap();
+        let rig = rig.restart("2026-12-24T09:30:00Z", true);
+        rig.discord.refuse_frames.store(refused, Ordering::SeqCst);
+        rig.show(&[]);
+        rig.read().await;
+        let dm = rig.discord.now(1);
+        let gone = match refused {
+            true => "laid_gone_all",
+            false => "laid_gone_title",
+        };
+        assert!(says(&dm, gone), "{}", words(&dm));
+        let told = match refused {
+            true => text_of("answer_least_not_sent"),
+            false => "前に押した「はい」は送っていません。",
+        };
+        assert!(words(&dm).contains(told), "{}", words(&dm));
+        assert_eq!(buttons(&dm), NONE);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_heading_that_says_more_than_the_question_does_not_stand_for_it() {
+    let question = "本番に出しますか？";
+    for (name, heading) in [
+        ("turned-round", "まだやめておくのに本番に出しますか？"),
+        ("kind", "質問 ・ 本番に出しますか？"),
+        ("same", question),
+    ] {
+        let mut e = asked("v1");
+        for field in ["question", "if_yes", "if_no"] {
+            e[field] = e["plain"][field].clone();
+        }
+        e["question"] = json!(question);
+        e["heading"] = json!(heading);
+        e["plain"] = Value::Null;
+        let rig = Rig::of(&format!("heading-{name}"), e).await;
+        let itself = |dm: &Value| {
+            let bare = |l: &&str| l.trim_start_matches(['>', '#', ' ']) == question;
+            words(dm).lines().filter(bare).count()
+        };
+        let first = rig.discord.now(1);
+        assert_eq!(buttons(&first).len(), 2, "{name}");
+        assert_eq!(itself(&first), 1, "{name}: {}", words(&first));
+        rig.press(50, "kureha:later:1h:1").await;
+        let back = rig.returned().await;
+        assert_eq!(buttons(&back).len(), 2, "{name}");
+        assert_eq!(itself(&back), 1, "{name}: {}", words(&back));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_arrives_while_the_press_waits_to_be_written_ends_it() {
+    let rig = Rig::of("stop-in-write", asked("v1")).await;
+    let yes = buttons(&rig.discord.now(1))[0].clone();
+    let pressed = press_held_at_its_write(&rig, &yes).await;
     let stop = rig.pressing(901, kureha::bot::STOP_ID);
     rig.makiba.write.lock().unwrap().take();
     pressed.await.unwrap();

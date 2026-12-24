@@ -761,7 +761,8 @@ async fn draw_others<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice: Opt
     }
 }
 
-/// Writes the press as being sent and starts makiba; `None` when a stop came first. This is the
+/// Writes the press as being sent and starts makiba; `None` when a stop, or the shutdown of the
+/// process, came first. This is the
 /// one place after which a stop is too late: `stopped` is asked last, since a stop can arrive while
 /// the write waits for another process's, and from the start of makiba on the answer has gone. The
 /// DM then says what became of it, stopped or not.
@@ -818,8 +819,9 @@ async fn carry<D: Discord, M: Model>(
     }
     let (events, asked) = (events.clone(), inner.clone());
     let started = tokio::task::spawn_blocking(move || {
+        // The gate too: the process's own shutdown closes it and is no stop.
         start_unless_stopped(&events, makiba.as_ref(), &call, || {
-            stops_now(&asked) != stops
+            stops_now(&asked) != stops || !asked.children.is_open()
         })
     })
     .await;

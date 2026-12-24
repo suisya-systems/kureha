@@ -144,7 +144,7 @@
   for both.
 - Which entries: `screen::offers`, on makiba's raw lists (an entry `screen::read` drops can still
   share an id), and `Layout::offer` (a frame of its own; the question and the yes and no lines
-  whole). A `stop_line` it does not know, or a field that is missing, means no buttons. Both
+  whole; a heading that says more than the question does not stand for it). A `stop_line` it does not know, or a field that is missing, means no buttons. Both
   conditions of the entry are asked again at the press. None without `Bot::protected_person_key`.
 - A button names its card by a random name (`answer_card`), never by a row number or an entry id:
   after a database is replaced an old button must find nothing.
@@ -156,7 +156,10 @@
   arrives while the gate is closed is refused, also when a resume comes before Discord
   took its acknowledgement. A stop counts from its arrival (`stop::start`), not from when Discord
   takes its acknowledgement or the gate closes. It is too late once `answer::start_unless_stopped`
-  has started makiba; the DM then says what became of the answer.
+  has started makiba; the DM then says what became of the answer. That last check asks the live gate
+  too, which the process's own shutdown closes.
+- What became of a press is said whether or not buttons may be shown now, also `not_sent`, and also
+  once the entry is gone.
 - A card's state is that of the latest press on its entry and version, on whichever card. The
   message is drawn from it by `answer::draw` alone, one edit at a time; `answer_card.drawn` says
   what Discord last took, so an edit that failed is made again after the next read.

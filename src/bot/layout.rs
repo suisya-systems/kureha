@@ -470,6 +470,10 @@ struct Card {
     rest_lines: usize,
     /// Whether the question's first line is not in `rest` because the title, a heading, says it.
     in_title: bool,
+    /// That line, where the heading says more than it: more words can turn its meaning round, so a
+    /// frame with answer buttons shows the line itself (kureha#9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hidden: Option<String>,
     /// What a merge merges.
     subject: Part,
     /// Whether the laid-out frame shows the question whole. An answer may be offered only on a
@@ -647,7 +651,7 @@ impl Card {
         let question = w.question.as_deref().unwrap_or_default();
         let mut lines = question.lines().map(clean_line).filter(|l| !l.is_empty());
         let heading = p.heading.as_deref().map(clean_heading).unwrap_or_default();
-        let mut in_title = false;
+        let (mut in_title, mut hidden) = (false, None);
         let (title, below, rest) = if !w.plain && !heading.is_empty() {
             // Only what the heading does not already say, where a frame and its stand-in show it
             // whole. The short form says itself what it cuts.
@@ -655,6 +659,7 @@ impl Card {
             let shown = fitted(&shown, "", PLAIN.question).whole;
             let first = lines.next();
             in_title = shown && first.as_ref().is_some_and(|l| heading.contains(l.as_str()));
+            hidden = first.clone().filter(|l| in_title && *l != heading);
             let first = first.filter(|_| !in_title);
             let below = if first.is_some() {
                 Below::Question
@@ -698,6 +703,7 @@ impl Card {
             rest,
             rest_lines,
             in_title,
+            hidden,
             subject: Part::of(
                 w.subject.as_deref().map(clean_heading).as_deref(),
                 LAID.subject,
@@ -724,6 +730,18 @@ impl Card {
             buttons_off: false,
             press: None,
         }
+    }
+
+    /// Shows the question's first line itself, below a heading that says more than it.
+    fn show_hidden(&mut self) {
+        let Some(first) = self.hidden.take() else {
+            return;
+        };
+        self.rest = Part::of(Some(&format!("{first}\n{}", self.rest.text)), LAID.rest);
+        self.rest_lines += 1;
+        self.below = Below::Question;
+        self.in_title = false;
+        self.whole &= fitted(&self.rest, "> ", LAID.rest).whole;
     }
 
     /// Whether its frame shows all that a yes or a no is given to.
@@ -1038,12 +1056,14 @@ impl Card {
             separator(),
             text_display(Md::lines(leads)),
         ];
-        match self.open_button() {
-            Some(name) => parts.extend(self.answer_buttons(name)),
-            None if room.answers => {
+        match (self.open_button(), &self.press) {
+            (Some(name), _) => parts.extend(self.answer_buttons(name)),
+            // The buttons are off since the press; it was not sent all the same.
+            (None, Some(press)) => parts.push(text_display(not_sent("answer_not_sent_off", press))),
+            (None, None) if room.answers => {
                 parts.push(text_display(Md::word("answer_no_buttons")));
             }
-            None => {}
+            (None, None) => {}
         }
         parts.extend(folds(items));
         if !under.is_empty() {
@@ -1069,6 +1089,9 @@ impl Card {
             return self.answered(press);
         }
         let mut parts = vec![text_display(self.gone_top(at, &LAID))];
+        if let Some(press) = &self.press {
+            parts.push(text_display(not_sent("answer_not_sent_gone", press)));
+        }
         let (items, said) = self.folded(room);
         parts.extend(folds(items));
         if !said.is_empty() {
@@ -1137,6 +1160,12 @@ impl Card {
             body: vec![Md::lines(body)],
         })
     }
+}
+
+/// The words `name` on a press that was not sent, for a frame without its buttons.
+fn not_sent(name: &'static str, press: &Press) -> Md {
+    let answer = if press.yes { "laid_yes" } else { "laid_no" };
+    Md::fixed(name, vec![("answer", Hole::Md(Md::word(answer)))])
 }
 
 /// `s` as one cleaned line.
@@ -1208,9 +1237,12 @@ impl Layout {
             let Some(version) = offer.and_then(|o| o.version.clone()) else {
                 continue;
             };
-            if !card.is_answer() || !card.shows_all() {
+            let mut asked = card.clone();
+            asked.show_hidden();
+            if !asked.is_answer() || !asked.shows_all() {
                 continue;
             }
+            *card = asked;
             let name = super::approval::random_hex();
             card.button = Some(name.clone());
             given.push(AnswerCard {
@@ -1621,7 +1653,9 @@ pub(super) fn least(layout: Option<&Layout>, gone: bool, plain: Outgoing) -> Lai
         .iter()
         .filter_map(|c| Some((c, c.closed()?)))
         .collect();
-    if layout.is_some() && closed.is_empty() && gone {
+    let not_sent = |c: &Card| c.press.is_some() && c.closed().is_none();
+    let unsent = cards.iter().any(not_sent);
+    if layout.is_some() && closed.is_empty() && gone && !unsent {
         return smallest_gone(plain);
     }
     let mut parts: Vec<Md> = closed
@@ -1632,13 +1666,13 @@ pub(super) fn least(layout: Option<&Layout>, gone: bool, plain: Outgoing) -> Lai
             lines
         })
         .collect();
+    if unsent {
+        parts.push(Md::word("answer_least_not_sent"));
+    }
     let waiting = layout.map(|l| l.new.saturating_sub(closed.len()));
     match waiting {
+        Some(_) if gone && unsent => parts.push(Md::word("laid_gone_all")),
         Some(n) if n > 0 && !gone => {
-            let not_sent = |c: &Card| c.press.is_some() && c.closed().is_none();
-            if cards.iter().any(not_sent) {
-                parts.push(Md::word("answer_least_not_sent"));
-            }
             parts.push(Md::fixed("answer_least_waiting", vec![("n", Hole::N(n))]));
             parts.push(Md::word("pending_footer").after("-# "));
         }
