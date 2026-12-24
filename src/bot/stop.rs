@@ -1,7 +1,8 @@
 //! Stop: no model call, and no lock held while a model runs. It closes the gate, kills every
 //! model process group, cancels every waiting send and aborts the work in flight, then replies
 //! directly, past the closed gate. The closed gate is written down, so that a restart keeps it
-//! closed until the person's resume word (`resume.rs`).
+//! closed until the person's resume word (`resume.rs`). Nothing of this waits for Discord: a
+//! button press is acknowledged beside it (kureha#288).
 
 use super::layout::said;
 use super::text::{Text, stop_reply_naming};
@@ -9,11 +10,28 @@ use super::{Discord, Inner, InteractionRef, Model};
 use crate::store::{Dropped, kind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::task::JoinHandle;
 
 pub(super) enum Origin {
     Channel(u64),
-    Interaction(InteractionRef),
+    /// A button press, and the DM it was pressed in.
+    Interaction(InteractionRef, u64),
+}
+
+/// Discord takes an acknowledgement for 3 seconds after the press.
+const ACK_WAIT: Duration = Duration::from_secs(3);
+
+/// Acknowledges a press; false, with the reason in the log, when Discord refused it or did not
+/// answer within [`ACK_WAIT`].
+async fn acknowledge<D: Discord, M: Model>(inner: &Inner<D, M>, press: &InteractionRef) -> bool {
+    let why = match tokio::time::timeout(ACK_WAIT, inner.discord.defer(press)).await {
+        Ok(Ok(())) => return true,
+        Ok(Err(e)) => e,
+        Err(_) => "no answer in time".to_string(),
+    };
+    inner.log.line(&format!("defer failed: {why}"));
+    false
 }
 
 /// The stops asked for and those that have closed the gate. An answer to makiba cannot be taken
@@ -52,12 +70,17 @@ pub(super) fn start<D: Discord, M: Model>(
 }
 
 async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
-    // A button press is acknowledged before any wait, inside Discord's 3 seconds.
-    if let Origin::Interaction(i) = &origin
-        && let Err(e) = inner.discord.defer(i).await
-    {
-        inner.log.line(&format!("defer failed: {e}"));
-    }
+    // A button press is acknowledged in a task of its own, inside Discord's 3 seconds: the stop
+    // does not wait for Discord. Only the replies do, as followups come after it.
+    let ack = match &origin {
+        Origin::Interaction(press, _) => {
+            let (inner, press) = (inner.clone(), press.clone());
+            Some(tokio::spawn(
+                async move { acknowledge(&inner, &press).await },
+            ))
+        }
+        Origin::Channel(_) => None,
+    };
     // A resume cannot write the gate between this stop's writes. It is held for the gate's
     // writes and the kill only, never across a Discord call: a resume holds it for one write,
     // and a second stop waits at most for the first one's kill.
@@ -217,8 +240,24 @@ async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
     // So that the edits are asked for first.
     tokio::task::yield_now().await;
     turn.come().await;
+    let acknowledged = match ack {
+        Some(task) => task.await.unwrap_or(false),
+        None => true,
+    };
     for text in replies {
-        let sent = super::answer_past_stop(&inner, &origin, said::fixed(text)).await;
+        let mut sent = super::answer_past_stop(&inner, &origin, said::fixed(text.clone())).await;
+        // Discord refuses a followup to a press it holds as unacknowledged: the reply then goes
+        // to the DM.
+        if let Origin::Interaction(_, channel) = origin
+            && !acknowledged
+            && let Err(e) = &sent
+        {
+            inner
+                .log
+                .line(&format!("stop reply to the press failed: {e}"));
+            let dm = Origin::Channel(channel);
+            sent = super::answer_past_stop(&inner, &dm, said::fixed(text)).await;
+        }
         if let Err(e) = sent {
             inner.log.line(&format!("stop reply failed: {e}"));
         }
@@ -230,7 +269,7 @@ async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
     if let Some(events) = inner.events.clone() {
         let how = match &origin {
             Origin::Channel(_) => "stop word",
-            Origin::Interaction(_) => "stop button",
+            Origin::Interaction(..) => "stop button",
         };
         let _ = tokio::task::spawn_blocking(move || events.record(kind::STOP, "bot", how)).await;
     }
