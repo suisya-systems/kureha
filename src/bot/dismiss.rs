@@ -13,7 +13,8 @@
 //! of the drafts reads `open` matters alone, so none shows it again; a newer mail of the thread is
 //! judged as any other.
 
-use super::text::Text;
+use super::layout::{Sentence, Sheet, SheetHole, SheetState};
+use super::text::{Text, fixed};
 use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, Outgoing};
 use super::{approval, gate, needs_reply};
 use crate::Error;
@@ -63,22 +64,29 @@ fn numbers(list: &[i64], before: &str, between: &str) -> String {
 }
 
 impl Outcome {
-    fn text(&self) -> String {
+    /// What the person is told, and how the matter stands.
+    fn said(self) -> (SheetState, Sentence) {
+        let sends =
+            |name, numbers| Sentence::of(name, vec![("sends", SheetHole::Numbers(numbers))]);
         match self {
             Outcome::Done { cancelled, left } => {
-                let mut lines = vec![Text::NoReplyDone.render()];
+                let mut said = Sentence::word(const { fixed("no_reply_done") });
                 if !cancelled.is_empty() {
-                    let sends = numbers(cancelled, "#", "、");
-                    lines.push(Text::NoReplyCancelled { sends }.render());
+                    said = said.then(sends(const { fixed("no_reply_cancelled") }, cancelled));
                 }
                 if !left.is_empty() {
-                    let sends = numbers(left, "#", "、");
-                    lines.push(Text::NoReplySendLeft { sends }.render());
+                    said = said.then(sends(const { fixed("no_reply_send_left") }, left));
                 }
-                lines.join("\n")
+                (SheetState::Dismissed, said)
             }
-            Outcome::Already => Text::NoReplyAlready.render(),
-            Outcome::Gone => Text::NoReplyGone.render(),
+            Outcome::Already => (
+                SheetState::Dismissed,
+                Sentence::word(const { fixed("no_reply_already") }),
+            ),
+            Outcome::Gone => (
+                SheetState::NotDismissed,
+                Sentence::word(const { fixed("no_reply_gone") }),
+            ),
         }
     }
 }
@@ -151,23 +159,27 @@ async fn run_press<D: Discord, M: Model>(bot: Bot<D, M>, interaction: Interactio
         inner.log.line(&format!("defer failed: {e}"));
     }
     let now = inner.now();
-    let text = match &inner.events {
+    let failed = || {
+        (
+            SheetState::NotDismissed,
+            Sentence::word(const { fixed("no_reply_failed") }),
+        )
+    };
+    let (state, said) = match &inner.events {
         Some(events) => match events.with_conn(|c| dismiss(c, matter, now)) {
-            Ok(outcome) => outcome.text(),
+            Ok(outcome) => outcome.said(),
             Err(e) => {
                 inner
                     .log
                     .line(&format!("matter {matter} was not dismissed: {e}"));
-                Text::NoReplyFailed.render()
+                failed()
             }
         },
-        None => Text::NoReplyFailed.render(),
+        None => failed(),
     };
-    if let Err(e) = inner
-        .discord
-        .followup(&interaction, Outgoing::composed(text))
-        .await
-    {
+    let answer = Outgoing::composed(said.plain());
+    let sheet = Sheet::said(state, said);
+    if let Err(e) = inner.answer(&interaction, answer, &sheet).await {
         inner.log.line(&format!("followup failed: {e}"));
     }
 }

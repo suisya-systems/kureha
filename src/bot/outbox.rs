@@ -542,7 +542,13 @@ impl Outbox {
     /// sender asks [`approval::offer_due`] before each try, sends it again after a failed one,
     /// and writes [`approval::OFFER_SENT`] once Discord took it. With no `channel` (the DM could
     /// not be opened) the sender opens it at each try.
-    pub(super) fn enqueue_offer(&self, channel: Option<u64>, msg: Outgoing, offer: Offer) -> bool {
+    pub(super) fn enqueue_offer(
+        &self,
+        channel: Option<u64>,
+        msg: impl Into<Dm>,
+        offer: Offer,
+    ) -> bool {
+        let Dm { plain: msg, laying } = msg.into();
         let mut queue = self.queue.lock().unwrap();
         if !self.gate.is_open() {
             return false;
@@ -552,7 +558,7 @@ impl Outbox {
             turn: None,
             channel: channel.unwrap_or(UNOPENED),
             msg,
-            laying: Laying::Plain,
+            laying,
             note: None,
             notice: None,
             health: None,
@@ -1111,11 +1117,13 @@ pub(super) fn spawn_sender<D: Discord>(
                     && events.is_some();
                 // What Discord takes with this send, for a DM that has a layout.
                 let mut took = None;
+                // Whether its words may be kept for the page.
+                let kept = laying.kept();
                 let sent = match laying.laid(msg.clone()) {
                     Some(laid) => {
                         took = Some(Took {
                             laid: true,
-                            shown: layout::readable(&laid.components),
+                            shown: kept.then(|| layout::readable(&laid.components)),
                         });
                         if keeps_id {
                             discord.send_laid_note(channel, laid).await
@@ -1124,10 +1132,10 @@ pub(super) fn spawn_sender<D: Discord>(
                         }
                     }
                     None => {
-                        if matches!(laying, Laying::StandIn) {
+                        if matches!(laying, Laying::StandIn | Laying::StandInUnkept) {
                             took = Some(Took {
                                 laid: false,
-                                shown: layout::readable_text(&msg.text),
+                                shown: kept.then(|| layout::readable_text(&msg.text)),
                             });
                         }
                         let sent = if keeps_id || took.is_some() {
@@ -1142,12 +1150,12 @@ pub(super) fn spawn_sender<D: Discord>(
                 // stand-in goes instead. It is queued like any send, so that a stop, the gate
                 // and the row are asked again before the second request.
                 if let Err(LaidError::Refused(e)) = &sent
-                    && let Some(stand_in) = laying.stand_in(again.msg.buttons.clone())
+                    && let Some((stand_in, next)) = laying.refused(again.msg.clone())
                 {
                     log.line(&format!("a layout was refused, sent as plain text: {e}"));
                     event(kind::LAYOUT_REFUSED, &reference, "");
                     again.msg = stand_in;
-                    again.laying = Laying::StandIn;
+                    again.laying = next;
                     // A stop that cancelled meanwhile left the row to this send, which is over.
                     if !outbox.requeue(again, generation)
                         && let (Some(Notice { id: Some(id), .. }), Some(events)) =
