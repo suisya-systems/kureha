@@ -1719,6 +1719,16 @@ pub fn notice_queued(conn: &Connection, id: i64) -> Result<bool, Error> {
     )?)
 }
 
+/// Whether notice `id` still has its text: asked right before its message is edited, since a
+/// forget may have emptied it after it was read.
+pub fn notice_has_text(conn: &Connection, id: i64) -> Result<bool, Error> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM notice WHERE id = ?1 AND body <> '')",
+        params![id],
+        |r| r.get(0),
+    )?)
+}
+
 /// A notice still to be sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedNotice {

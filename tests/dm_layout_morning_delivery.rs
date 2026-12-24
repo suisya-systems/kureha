@@ -69,9 +69,8 @@ impl Discord for StandIn {
         Ok(Some(sent.len() as u64))
     }
     async fn edit_laid(&self, _: u64, _: u64, msg: Laid) -> Result<(), LaidError> {
-        if msg.components.to_string().contains("朝の一覧") {
-            self.forget_at("edit");
-        }
+        let list = msg.components.to_string().contains("朝の一覧");
+        self.forget_at(if list { "edit" } else { "edit before" });
         *self.edited.lock().unwrap() += 1;
         Ok(())
     }
@@ -249,6 +248,21 @@ async fn a_mail_forgotten_while_discord_takes_the_edit_is_not_kept() {
     rig.announce().await;
     assert!(rig.discord.forgets.lock().unwrap().is_none(), "forgotten");
     assert_eq!(*rig.discord.edited.lock().unwrap(), 2);
+    assert_eq!(rig.kept(SUBJECT), 0);
+}
+
+/// The list was read to be edited, and the mail is forgotten during the edit before it.
+#[tokio::test(start_paused = true)]
+async fn a_list_emptied_during_an_earlier_edit_is_not_edited() {
+    let rig = rig("edit-before", vec![vec![entry("v1", "並べますか？")]]);
+    rig.announce().await;
+    rig.mail();
+    rig.morning().await;
+    *rig.discord.forgets.lock().unwrap() = Some(("edit before", rig.path.clone()));
+    *rig.screen.0.lock().unwrap() = vec![vec![]];
+    rig.announce().await;
+    assert!(rig.discord.forgets.lock().unwrap().is_none(), "forgotten");
+    assert_eq!(*rig.discord.edited.lock().unwrap(), 1);
     assert_eq!(rig.kept(SUBJECT), 0);
 }
 

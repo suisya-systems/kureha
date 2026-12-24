@@ -11,8 +11,7 @@ use crate::bot::awaited::Awaited;
 use crate::bot::needs_reply::{Open, UNREAD_SHOWN, Unread};
 use crate::bot::notify::AwaitedPart;
 use crate::bot::stalled;
-use crate::order;
-use crate::screen::{Pending, View, Words};
+use crate::screen::{Pending, Words};
 use crate::store::Observation;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -336,24 +335,25 @@ impl Layout {
         }
     }
 
-    /// The return of the put-off entry recorded as `o`, in makiba's words of it in `view`, the
-    /// last screen read.
-    pub(in crate::bot) fn returned(o: &Observation, view: Option<&View>, now: Timestamp) -> Layout {
-        let same = |p: &Pending| p.id == o.source_id && p.part == o.part && p.version == o.version;
-        let mut held = view.map(order::items);
-        if let Some(held) = &mut held {
-            held.retain(|i| i.pending.id == o.source_id);
-        }
-        let stated = match held.as_deref() {
-            None => Stated::NotRead,
-            Some([_, _, ..]) => Stated::Shared,
-            Some([one]) if same(&one.pending) => Stated::Yes,
-            Some(_) => Stated::No,
+    /// The return of the put-off entry recorded as `o`, in makiba's words of it in `held`, the
+    /// entries of the last screen read.
+    pub(in crate::bot) fn returned(
+        o: &Observation,
+        held: Option<&[Item]>,
+        now: Timestamp,
+    ) -> Layout {
+        let same = |p: &Pending| p.part == o.part && p.version == o.version;
+        let mut of_id = held
+            .unwrap_or_default()
+            .iter()
+            .filter(|i| i.pending.id == o.source_id);
+        let (stated, item) = match (of_id.next(), of_id.next()) {
+            _ if held.is_none() => (Stated::NotRead, None),
+            (Some(_), Some(_)) => (Stated::Shared, None),
+            (Some(one), None) if same(&one.pending) => (Stated::Yes, Some(one.clone())),
+            _ => (Stated::No, None),
         };
-        let own = held.and_then(|mut held| held.pop());
-        let item = own
-            .filter(|_| stated == Stated::Yes)
-            .unwrap_or_else(|| recorded(o, now));
+        let item = item.unwrap_or_else(|| recorded(o, now));
         let mut card = Card::of(1, &item, true, true, None);
         // The record holds no question, so such a card never shows it whole.
         card.whole &= stated == Stated::Yes;
@@ -657,6 +657,7 @@ pub(in crate::bot) fn from_row(plain: Outgoing, stored: Option<&str>, which: Rem
 mod tests {
     use super::super::tests::{buttons, check, item, plain};
     use super::*;
+    use crate::order;
     use proptest::prelude::*;
 
     fn now() -> Timestamp {
@@ -771,7 +772,7 @@ mod tests {
             observed_at: now(),
         };
         let shown = |model: &Value| {
-            let layout = Layout::returned(&o, Some(&view(model)), now());
+            let layout = Layout::returned(&o, Some(&order::items(&view(model))), now());
             readable(&layout.laid(plain()).components)
         };
         assert!(shown(&model).contains("質問その一"));

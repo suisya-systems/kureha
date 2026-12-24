@@ -428,6 +428,17 @@ impl<D: Discord, M: Model> Bot<D, M> {
             }
         };
         for d in due {
+            // An edit takes time, and the next one may name a mail forgotten meanwhile: its
+            // buttons stay then, as those of any emptied notice do.
+            match events.with_conn(|c| store::notice_has_text(c, d.notice_id)) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    let line = format!("could not read notice {} to edit it: {e}", d.notice_id);
+                    self.inner.log.line(&line);
+                    continue;
+                }
+            }
             let shown = match self.edit_gone(&d).await {
                 Ok(shown) => shown,
                 Err(e) => {

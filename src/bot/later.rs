@@ -11,10 +11,11 @@ use super::layout::reminders::{Reminder, from_row};
 use super::outbox::{Notice, NoticeKind};
 use super::text::{Text, returned_text};
 use super::{Bot, Button, Discord, Inner, InteractionRef, Model, Outgoing};
-use crate::Error;
 use crate::store::PutOff;
+use crate::{Error, order};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
+use std::cell::LazyCell;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -210,8 +211,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     Ok(cap) => {
                         let view = self.inner.last_view.lock().unwrap().clone();
                         let fired = tokio::task::spawn_blocking(move || {
+                            // Worked out once, and only when an entry is due.
+                            let held = LazyCell::new(|| view.as_ref().map(order::items));
                             ev.return_due(now, Some(cap), |o| {
-                                let layout = Layout::returned(o, view.as_ref(), now);
+                                let layout = Layout::returned(o, held.as_deref(), now);
                                 (returned_text(o), layout.stored())
                             })
                         })
