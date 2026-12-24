@@ -3,7 +3,7 @@
 use crate::Error;
 use crate::screen::{self, Pending};
 use jiff::Timestamp;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 
 /// The migrations, in order; the database's `user_version` counts those applied.
@@ -2072,13 +2072,13 @@ pub fn record(
 }
 
 /// How many observations [`record`] would add for these entries now, by the same rule; nothing
-/// is kept.
+/// is kept. It waits for another writer, as [`record_and_queue_explained`] does.
 pub fn would_record(
     conn: &mut Connection,
     entries: &[Pending],
     observed_at: Timestamp,
 ) -> Result<usize, Error> {
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let added = record_in(&tx, entries, observed_at)?.len();
     tx.rollback()?;
     Ok(added)
@@ -2221,7 +2221,9 @@ pub fn record_and_queue_explained(
     held: &[(i64, Timestamp)],
     mut explained: impl FnMut(&Observed) -> Option<NoticeBody>,
 ) -> Result<Recorded, Error> {
-    let tx = conn.transaction()?;
+    // One that reads before it writes is refused at once while a DM is drawn again, and the screen
+    // of this read may be the last that holds the explanation. This one waits.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut new = record_in(&tx, entries, observed_at)?;
     let added = new.len();
     let mut arrived = Vec::new();
@@ -2545,6 +2547,52 @@ fn parse_time(s: &str) -> Result<Timestamp, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The other writer ends only once this one waits for it, so one that does not wait fails.
+    #[test]
+    fn a_read_of_the_screen_waits_for_another_writer() {
+        let name = format!("kureha-waits-{}.db", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&path);
+        let mut conn = open(&path).unwrap();
+        let entry = Pending {
+            part: "answer",
+            id: 7,
+            task_id: None,
+            project: None,
+            age_s: None,
+            version: "v1".into(),
+            asked_at: None,
+            issue_at: None,
+            recommended_answer: None,
+            stop_kind: None,
+            heading: None,
+            issue: None,
+            words: screen::Words::default(),
+        };
+        let entries = [entry];
+        let write = |conn: &mut Connection| {
+            let other = Connection::open(&path).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let mut other = Some(other);
+            conn.busy_handler(Some(move |_| other.take().is_some()))
+                .unwrap();
+        };
+        let now = Timestamp::now();
+        write(&mut conn);
+        assert_eq!(would_record(&mut conn, &entries, now).unwrap(), 1);
+        write(&mut conn);
+        let body = |_: &[Observed]| NoticeBody {
+            text: "x".into(),
+            layout: None,
+            cards: Vec::new(),
+        };
+        let detail = |_| String::new();
+        let done = record_and_queue_laid(&mut conn, &entries, now, true, detail, body);
+        assert_eq!(done.unwrap().0, 1);
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn a_database_of_a_newer_schema_is_refused() {
