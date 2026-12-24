@@ -289,6 +289,8 @@ struct Inner<D, M> {
     answers: Mutex<Option<Arc<dyn answer::Makiba>>>,
     /// Held across the edit of a DM with answer buttons, so that its edits go out one by one.
     drawing: tokio::sync::Mutex<()>,
+    /// Whether the presses an earlier run left on their way were ended; none is taken before.
+    answers_ended: tokio::sync::Mutex<bool>,
 }
 
 impl<D, M> Inner<D, M> {
@@ -467,6 +469,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             daily.seed_mail(cap::mail_calls_today(events));
         }
         let children = Arc::new(Children::new());
+        let mut answers_ended = true;
         // The gate a stop closed stays closed across a restart, until the person's resume word.
         // A gate row that cannot be read is taken as closed.
         if let Some(events) = &events {
@@ -484,6 +487,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             }
             // Before any press: what is still on its way was left by an earlier run.
             let left = events.with_conn(|c| answer::on_start(c, jiff::Timestamp::now()));
+            answers_ended = left.is_ok();
             if let Err(e) = left {
                 log.line(&format!(
                     "could not end the answer presses of an earlier run: {e}"
@@ -536,6 +540,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 checks: Mutex::new(checks::Checks::program()),
                 answers: Mutex::new(None),
                 drawing: tokio::sync::Mutex::new(()),
+                answers_ended: tokio::sync::Mutex::new(answers_ended),
             }),
         }
     }

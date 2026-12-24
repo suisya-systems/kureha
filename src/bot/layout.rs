@@ -642,7 +642,7 @@ impl Card {
 
     /// Whether its frame shows all that a yes or a no is given to.
     fn shows_all(&self) -> bool {
-        let line = |part: &Part| part.is_empty() || fitted(part, "> ", LAID.reason).whole;
+        let line = |part: &Part| !part.is_empty() && fitted(part, "> ", LAID.reason).whole;
         self.framed && self.whole && line(&self.if_yes) && line(&self.if_no)
     }
 
@@ -1223,11 +1223,29 @@ impl Layout {
             return Laid { components, plain };
         }
         let framed: Vec<&Card> = self.cards.iter().filter(|c| c.framed).collect();
-        let components = (0..=framed.len())
+        // Only a frame says what became of a press, so a pressed card keeps its own.
+        let pressed = framed.iter().filter(|c| c.press.is_some()).count();
+        let components = (pressed..=framed.len())
             .rev()
-            .find_map(|n| self.with_frames(&framed[..n], &plain.buttons, n <= 1))
+            .find_map(|n| {
+                let mut room = n - pressed;
+                let mut kept = framed.clone();
+                kept.retain(|c| {
+                    let keep = c.press.is_some() || room > 0;
+                    room -= usize::from(keep && c.press.is_none());
+                    keep
+                });
+                self.with_frames(&kept, &plain.buttons, n <= pressed.max(1))
+            })
             // The bounds above leave room for one frame; words alone always fit.
             .unwrap_or_else(|| {
+                if pressed > 0 {
+                    let gone = self.state != State::Waiting;
+                    return match least(Some(self), gone, plain.clone()).components {
+                        Value::Array(parts) => parts,
+                        other => vec![other],
+                    };
+                }
                 let mut parts = vec![text_display(self.unreadable())];
                 parts.extend(button_rows(&plain.buttons));
                 parts
@@ -1513,7 +1531,7 @@ pub(super) fn least(layout: Option<&Layout>, gone: bool, plain: Outgoing) -> Lai
         .iter()
         .filter_map(|c| Some((c, c.closed()?)))
         .collect();
-    if closed.is_empty() && gone {
+    if layout.is_some() && closed.is_empty() && gone {
         return smallest_gone(plain);
     }
     let mut parts: Vec<Md> = closed
@@ -1525,16 +1543,21 @@ pub(super) fn least(layout: Option<&Layout>, gone: bool, plain: Outgoing) -> Lai
         })
         .collect();
     let waiting = layout.map(|l| l.new.saturating_sub(closed.len()));
-    if !gone && waiting != Some(0) {
-        let not_sent = |c: &Card| c.press.is_some() && c.closed().is_none();
-        if cards.iter().any(not_sent) {
-            parts.push(Md::word("answer_least_not_sent"));
+    match waiting {
+        Some(n) if n > 0 && !gone => {
+            let not_sent = |c: &Card| c.press.is_some() && c.closed().is_none();
+            if cards.iter().any(not_sent) {
+                parts.push(Md::word("answer_least_not_sent"));
+            }
+            parts.push(Md::fixed("answer_least_waiting", vec![("n", Hole::N(n))]));
+            parts.push(Md::word("pending_footer").after("-# "));
         }
-        parts.push(match waiting {
-            Some(n) => Md::fixed("answer_least_waiting", vec![("n", Hole::N(n))]),
-            None => Md::word("answer_least_unreadable"),
-        });
-        parts.push(Md::word("pending_footer").after("-# "));
+        Some(_) => {}
+        // Also when the entries are gone: a press may have had a result that nothing shows now.
+        None => {
+            parts.push(Md::word("answer_least_unreadable"));
+            parts.push(Md::word("pending_footer").after("-# "));
+        }
     }
     Laid {
         components: json!([text_display(Md::lines(parts))]),
@@ -1713,7 +1736,7 @@ mod tests {
         #[test]
         fn a_dm_with_answer_buttons_keeps_discords_limits(
             text in "(?s).{0,120}", times in 1usize..4, count in 1i64..6, state in 0usize..9,
-            pressed in 0usize..3, switched_off in any::<bool>(),
+            pressed in 0usize..8, switched_off in any::<bool>(),
         ) {
             let text = text.repeat(times);
             let items: Vec<Item> = (1..=count).map(|id| item(id, "answer", &text)).collect();
@@ -1725,7 +1748,8 @@ mod tests {
             let read = Layout::read(&layout.stored().unwrap());
             prop_assert_eq!(read.as_ref(), Some(&layout));
             let state = Pressing::ALL[state];
-            for card in cards.iter().take(pressed) {
+            // Any of them, by its bit: one may be pressed on another DM.
+            for (_, card) in cards.iter().enumerate().filter(|(n, _)| pressed >> n & 1 == 1) {
                 let at = "12月24日 14:05".into();
                 layout.show(&card.name, Press { state, yes: true, at });
             }

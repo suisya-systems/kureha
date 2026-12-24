@@ -618,6 +618,9 @@ async fn answer<D: Discord, M: Model>(
     let Some(stops) = stops.filter(|_| inner.children.is_open()) else {
         return Some("answer_gate_closed");
     };
+    if !end_left(inner).await {
+        return Some("answer_failed");
+    }
     let now = inner.now();
     let begun = on_conn(&events, move |c| begin(c, &name, interaction, yes, now)).await;
     let action = match begun {
@@ -669,6 +672,23 @@ async fn answer<D: Discord, M: Model>(
     draw(inner, action.notice).await;
     draw_others(inner, Some(action.notice)).await;
     None
+}
+
+/// Ends what an earlier run left on its way, when the start could not. Until it is done no press
+/// is taken, so none of this run is ever ended by it. Returns whether it is done.
+async fn end_left<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>) -> bool {
+    let mut ended = inner.answers_ended.lock().await;
+    if let (false, Some(events)) = (*ended, &inner.events) {
+        let now = inner.now();
+        match on_conn(events, move |c| on_start(c, now)).await {
+            Ok(()) => *ended = true,
+            Err(e) => {
+                let line = format!("could not end the answer presses of an earlier run: {e}");
+                inner.log.line(&line);
+            }
+        }
+    }
+    *ended
 }
 
 /// Draws every DM, but `notice`'s, that does not show the state of its cards: an entry that came
@@ -913,6 +933,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
 
     /// Makes the edits again that Discord did not take, or that a killed run left.
     pub(super) async fn redraw_cards(&self) {
+        end_left(&self.inner).await;
         draw_others(&self.inner, None).await;
     }
 }

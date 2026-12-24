@@ -120,8 +120,9 @@
 - `pressed` -> `calling` -> a last state. The step to `calling` and the start of the command are
   under `gate_op`, after the live gate and the count of stops are compared with those at the press.
   `calling` is never tried again: after a crash or 60 s it is `unknown`. Only `not_sent` (makiba was
-  not called) gives the buttons back. A last state that cannot be written is tried until it is. A
-  press that arrives while the gate is closed is refused, also when a resume comes before Discord
+  not called) gives the buttons back. A last state that cannot be written is tried until it is, and
+  no press is taken before what an earlier run left was ended (`Inner::answers_ended`). A press that
+  arrives while the gate is closed is refused, also when a resume comes before Discord
   took its acknowledgement.
 - A card's state is that of the latest press on its entry and version, on whichever card. The
   message is drawn from it by `answer::draw` alone, one edit at a time; `answer_card.drawn` says

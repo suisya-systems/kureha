@@ -669,15 +669,97 @@ async fn an_edit_whose_layout_is_refused_still_says_what_waits_and_how_to_answer
     assert!(says(&left, "answer_least_not_sent"), "{}", words(&left));
     names_the_command(&left, "not sent");
 
-    // Its stored layout does not read.
+    // Its stored layout does not read; and then its entry is gone, too.
     let rig = Rig::of("refused-unreadable", asked("v1")).await;
+    *rig.makiba.exit.lock().unwrap() = 70;
     rig.conn()
         .execute("UPDATE notice SET layout = '{}'", [])
         .unwrap();
     rig.press(900, &buttons(&rig.discord.now(1))[0]).await;
-    let left = rig.discord.now(1);
-    assert!(says(&left, "answer_least_unreadable"), "{}", words(&left));
-    names_the_command(&left, "unreadable");
+    assert_eq!(rig.states(), ["unknown"]);
+    for case in ["unreadable", "unreadable and gone"] {
+        let left = rig.discord.now(1);
+        assert!(says(&left, "answer_least_unreadable"), "{}", words(&left));
+        names_the_command(&left, case);
+        rig.show(&[]);
+        rig.read().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_entry_that_does_not_say_what_yes_or_no_leads_to_gets_no_buttons() {
+    for field in ["if_yes", "if_no"] {
+        for (name, value) in [
+            ("null", Value::Null),
+            ("blank", json!(" ")),
+            ("number", json!(1)),
+        ] {
+            let case = format!("{field}-{name}");
+            let mut e = asked("v1");
+            e[field] = value.clone();
+            e["plain"][field] = value;
+            let rig = Rig::of(&case, e).await;
+            names_the_command(&rig.discord.now(1), &case);
+            rig.press(50, "kureha:later:1h:1").await;
+            names_the_command(&rig.returned().await, &case);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dm_with_no_room_for_a_frame_makes_it_once_its_entry_is_answered_elsewhere() {
+    let rig = Rig::of("no-room", asked("v0")).await;
+    let long = |id: i64| {
+        let mut e = asked("v1");
+        e["id"] = json!(id);
+        for field in ["if_yes", "if_no", "recommend"] {
+            e["plain"][field] = json!("長".repeat(340));
+        }
+        e["plain"]["question"] = json!(format!("進めますか？\n{}", "文".repeat(300)));
+        e
+    };
+    rig.show(&[long(11), long(12), long(13)]);
+    rig.read().await;
+    let first = rig.discord.now(2);
+    assert!(buttons(&first).len() < 6, "one of the three has no frame");
+
+    rig.press(50, "kureha:later:1h:2").await;
+    rig.promises(65 * 60).await;
+    assert_eq!(rig.discord.sent(), 5, "each comes back in a DM of its own");
+    let mut answered = 0;
+    for dm in 3..=5 {
+        let back = rig.discord.now(dm);
+        rig.press(900 + dm as u64, &buttons(&back)[0]).await;
+        answered += 1;
+        let first = words(&rig.discord.now(2));
+        let told = first.matches(text_of("answer_taken_title")).count();
+        assert_eq!(told, answered, "{first}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_press_an_earlier_run_left_is_ended_later_when_the_start_could_not() {
+    let rig = Rig::of("left", asked("v1")).await;
+    let yes = buttons(&rig.discord.now(1))[0].clone();
+    rig.press(900, &yes).await;
+    rig.conn()
+        .execute_batch(
+            "UPDATE person_action SET state = 'calling', result_at = NULL;
+             CREATE TRIGGER no_end BEFORE UPDATE ON person_action WHEN NEW.state = 'unknown'
+             BEGIN SELECT RAISE(ABORT, 'the test refuses it'); END;",
+        )
+        .unwrap();
+    let rig = rig.restart("2026-12-24T09:30:00Z", true);
+    assert_eq!(rig.states(), ["calling"]);
+    rig.press(901, &yes).await;
+    let replies = rig.discord.replies.lock().unwrap().clone();
+    assert_eq!(replies.last().unwrap(), text_of("answer_failed"));
+
+    rig.conn().execute_batch("DROP TRIGGER no_end").unwrap();
+    rig.read().await;
+    assert_eq!(rig.states(), ["unknown"]);
+    assert!(says(&rig.discord.now(1), "answer_unknown_title"));
+    assert_eq!(rig.calls().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

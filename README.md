@@ -263,7 +263,7 @@ question that could have them shows none in these cases too. The DM then names t
 
 1. It has no frame of its own in the DM: a DM frames at most three new entries, and none whose
    number two of makiba's lists share.
-2. The question, or what yes or no leads to, was too long to show whole.
+2. The question, or what yes or no leads to, was too long to show whole, or makiba did not say it.
 3. kureha could not protect makiba's person key from the AI at its start, for one because makiba's
    folder (`~/.config/makiba`) was not there; the log says so at the start. Make the folder, then
    start kureha again.
