@@ -236,15 +236,10 @@ impl Protected {
                 (format!("KEY{i}"), key.to_string()),
                 (format!("KEY{i}_DATA"), other_place(&key)),
             ] {
-                let pattern = format!("(regex #\"{}\")", any_case(&path));
-                out.push_str(&format!("\n  (prefix (param \"{name}\"))"));
-                match exact_part(&path) {
-                    "" => out.push_str(&format!(" {pattern}")),
-                    exact if exact == path => {}
-                    _ => out.push_str(&format!(
-                        " (require-all (prefix (param \"{name}_EXACT\")) {pattern})"
-                    )),
-                }
+                out.push_str(&format!(
+                    "\n  (prefix (param \"{name}\")) (regex #\"{}\")",
+                    any_case(&path)
+                ));
             }
         }
         out.push_str(")\n");
@@ -263,15 +258,6 @@ impl Protected {
                 let p = text(p)?;
                 out.push((format!("{kind}{i}"), p.to_string()));
                 out.push((format!("{kind}{i}_DATA"), other_place(p)));
-            }
-        }
-        for (i, key) in self.keys.iter().enumerate() {
-            let key = text(key)?;
-            for (name, path) in [("", key.to_string()), ("_DATA", other_place(key))] {
-                let exact = exact_part(&path);
-                if !exact.is_empty() && exact != path {
-                    out.push((format!("KEY{i}{name}_EXACT"), exact.to_string()));
-                }
             }
         }
         Ok(out)
@@ -301,35 +287,34 @@ pub fn other_place(path: &str) -> String {
     }
 }
 
-/// `path` up to its last character outside ASCII, which the profile matches as it is written: a
-/// pattern cannot name such a character, and would refuse every name with one in its place.
-fn exact_part(path: &str) -> &str {
-    let end = path.char_indices().rfind(|(_, c)| !c.is_ascii());
-    end.map_or("", |(at, c)| &path[..at + c.len_utf8()])
-}
-
 /// A pattern for every path that begins with `path` in any letter case. A file made later opens by
 /// `path` whatever case its maker used where the volume ignores case, and the sandbox matches the
 /// name it was made with. Nothing of a path can end the pattern or change its meaning: a mark
-/// stands for itself in a class of its own, the five that could not (`"`, `\`, `[`, `]`, `^`)
-/// are matched by any character, and a run outside ASCII by any such run. So it refuses a little
-/// more than the path, never less.
+/// stands for itself in a class of its own, and the five that could not (`"`, `\`, `[`, `]`, `^`)
+/// are matched by any character.
+///
+/// A part of the path that holds a character outside ASCII is matched by any whole part: such a name
+/// opens under other cases and forms that no pattern lists. Refusing too much is chosen over too
+/// little; `makiba_keys.rs` says what follows from it.
 fn any_case(path: &str) -> String {
-    const OUTSIDE_ASCII: &str = "[^ -~]+";
-    let mut out = String::from("^");
-    for c in path.chars() {
-        match c {
-            c if c.is_ascii_alphabetic() => {
-                out.extend(['[', c.to_ascii_uppercase(), c.to_ascii_lowercase(), ']']);
-            }
-            '0'..='9' | '/' | '-' | '_' => out.push(c),
-            '"' | '\\' | '[' | ']' | '^' => out.push('.'),
-            c if c.is_ascii() => out.extend(['[', c, ']']),
-            _ if out.ends_with(OUTSIDE_ASCII) => {}
-            _ => out.push_str(OUTSIDE_ASCII),
+    let parts = path.split('/').map(|part| {
+        if !part.is_ascii() {
+            return "[^/]+".to_string();
         }
-    }
-    out
+        let mut out = String::new();
+        for c in part.chars() {
+            match c {
+                c if c.is_ascii_alphabetic() => {
+                    out.extend(['[', c.to_ascii_uppercase(), c.to_ascii_lowercase(), ']']);
+                }
+                '0'..='9' | '-' | '_' => out.push(c),
+                '"' | '\\' | '[' | ']' | '^' => out.push('.'),
+                c => out.extend(['[', c, ']']),
+            }
+        }
+        out
+    });
+    format!("^{}", parts.collect::<Vec<_>>().join("/"))
 }
 
 fn text(path: &Path) -> io::Result<&str> {
@@ -348,40 +333,9 @@ mod tests {
     fn a_pattern_takes_any_letter_case_and_nothing_of_a_path_as_its_own() {
         assert_eq!(any_case("/Ab-1_c.key"), "^/[Aa][Bb]-1_[Cc][.][Kk][Ee][Yy]");
         assert_eq!(any_case("/a\"b\\(1)[2]^*"), "^/[Aa].[Bb].[(]1[)].2..[*]");
-        assert_eq!(any_case("/鍵山/é k"), "^/[^ -~]+/[^ -~]+[ ][Kk]");
-    }
-
-    // Up to its last character outside ASCII a key's path is matched as written, by a parameter.
-    #[test]
-    fn a_key_outside_ascii_refuses_no_other_name() {
-        for (path, exact) in [("/a/b", ""), ("/a/鍵", "/a/鍵"), ("/鍵/é/k", "/鍵/é")] {
-            assert_eq!(exact_part(path), exact);
-        }
-        let keys = Protected {
-            dbs: Vec::new(),
-            files: Vec::new(),
-            keys: ["/a/鍵", "/鍵/k"].map(PathBuf::from).into(),
-        };
-        let profile = keys.profile();
-        let rule = "\n  (prefix (param \"KEY0\"))\
-                    \n  (prefix (param \"KEY0_DATA\"))\
-                    \n  (prefix (param \"KEY1\")) \
-                    (require-all (prefix (param \"KEY1_EXACT\")) (regex #\"^/[^ -~]+/[Kk]\"))\
-                    \n  (prefix (param \"KEY1_DATA\")) \
-                    (require-all (prefix (param \"KEY1_DATA_EXACT\")) (regex #\"^/";
-        assert!(profile.contains(rule), "{profile}");
-        let params = keys.params(Path::new("/own")).unwrap();
-        let exact: Vec<_> = params
-            .iter()
-            .filter(|(k, _)| k.ends_with("_EXACT"))
-            .collect();
-        assert_eq!(
-            exact,
-            [
-                &("KEY1_EXACT".to_string(), "/鍵".to_string()),
-                &("KEY1_DATA_EXACT".to_string(), other_place("/鍵")),
-            ]
-        );
+        // A part with a character outside ASCII is any part, and only that one.
+        assert_eq!(any_case("/U/山 a/k.b"), "^/[Uu]/[^/]+/[Kk][.][Bb]");
+        assert_eq!(any_case("/a/x\"鍵"), "^/[Aa]/[^/]+");
     }
 
     #[test]

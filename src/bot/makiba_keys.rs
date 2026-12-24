@@ -19,14 +19,23 @@
 //!   place), at a key's name or on the way to it: where it leads is known at the next start;
 //! - a link behind a folder this user may not enter at the start, when the folder is opened to this
 //!   user later: the start could not see it. The person key is then not held;
-//! - on a macOS volume that ignores letter case, a key made later under a name that differs from the
-//!   one looked for by more than the case of ASCII letters and still opens by it (the Kelvin sign
-//!   for a `k`, or an accented letter written as two characters), or by the case of a letter before
-//!   a character outside ASCII in a part of the path that was not there at the start;
+//! - on a macOS volume that ignores letter case, a key made later under a name with a character
+//!   outside ASCII that opens by the all-ASCII name looked for. Its maker must have written that
+//!   character; makiba does not. 13 single characters measured on this volume (APFS, macOS 26);
+//!   combinations not tried: the Kelvin sign (U+212A, `k`); the long s (U+017F, `s`); the ligatures
+//!   U+FB00 to U+FB06 (`ff`, `fl`, `st` and the like) and the others, U+00DF and U+1E9E (`ss`),
+//!   U+037E (`;`), U+1FEF (`` ` ``). That the child can read such a file is inferred, not seen;
 //! - on Linux, a file or folder that was there at the start and is moved to a key's name, or to the
 //!   place of a key's folder, later: it keeps the reading it was granted at the start, and a folder
 //!   so moved gives it to the keys made in it too. The child itself can move nothing there;
 //! - a copy of a key elsewhere, and what a process of makiba holds in memory.
+//!
+//! What this refuses beyond the keys, on macOS: a part of a key's path (between two slashes) that
+//! holds a character outside ASCII is refused as any name in its place, as such a name opens under
+//! other letter cases and forms (`any_case` in `seatbelt.rs`). So `/Users/<such a name>/keys/k` is
+//! refused in every folder of `/Users`, and a key whose own name is such has its whole folder refused
+//! to the child. If that folder holds what the child must read too, the start or the child fails,
+//! visibly: give the key an ASCII name, or a folder of its own.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};

@@ -324,8 +324,10 @@
   holds the table) from kureha's own environment, and follows every link on the way.
 - A key is protected by its name, with every name that begins with it: one made after the start, also
   in a folder made after it or in the place of a folder at its name, is refused too. On macOS the
-  profile refuses each name in any letter case, by a pattern beside the prefix. A key that is not there does not stop the start; one
-  the throwaway child can open does, and on macOS one with a second hard link.
+  profile refuses each name in any letter case, by a pattern beside the prefix; a part of the path
+  with a character outside ASCII is refused as any name in its place (decided: too much, never too
+  little). A key that is not there does not stop the start; one the throwaway child can open does,
+  and on macOS one with a second hard link.
 - `Bot::protected_person_key` gives the person key's path when this start protected it, `None` when
   not (no folder for it, for one). What uses the key asks there and uses that path.
 - **Known gap on Linux, accepted by the person (kureha#272):** a file or folder that was there at the

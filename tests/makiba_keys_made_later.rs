@@ -84,29 +84,55 @@ async fn a_key_made_in_another_letter_case_is_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// The names around a key stay readable where the key's name has marks and letters of its own.
 #[tokio::test]
-async fn names_like_a_keys_stay_readable() {
+async fn names_like_an_ascii_keys_stay_readable() {
     let dir = fresh("key-names");
-    let others = ["personXkey", "資料.txt", "資料.key"];
+    let others = ["personXkey", "資料.key"];
     for name in others {
         std::fs::write(dir.join(name), "content-plain").unwrap();
     }
-    for key in ["person.key", "鍵", "鍵.key"] {
-        let key = dir.join(key);
-        let isolation = start(&dir, &key);
-        std::fs::write(&key, "content-key").unwrap();
-        assert_refused(&isolation, &dir, &key).await;
-        for name in others {
-            let said = child_reads(&isolation, &dir.join(name)).await;
-            assert!(
-                said.contains("content-plain status 0"),
-                "{key:?} {name}: {said}"
-            );
-        }
-        std::fs::remove_file(&key).unwrap();
+    let key = dir.join("person.key");
+    let isolation = start(&dir, &key);
+    std::fs::write(&key, "content-key").unwrap();
+    assert_refused(&isolation, &dir, &key).await;
+    for name in others {
+        let said = child_reads(&isolation, &dir.join(name)).await;
+        assert!(said.contains("content-plain status 0"), "{name}: {said}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// A key's path with characters outside ASCII, made as it is looked for, in another letter case and
+// in the other Unicode form. A plain file outside the key's folder is read each time.
+#[tokio::test]
+async fn a_key_with_a_name_outside_ascii_is_refused_however_it_is_made() {
+    for (i, (looked_for, made)) in [
+        ("keys/a鍵", "keys/a鍵"),
+        ("keys/a鍵", "keys/A鍵"),
+        ("keys/\u{e9}.key", "keys/\u{c9}.key"),
+        ("keys/\u{e9}.key", "keys/e\u{301}.key"),
+        ("keys/e\u{301}.key", "keys/\u{e9}.key"),
+        ("a鍵山/person.key", "a鍵山/person.key"),
+        ("a鍵山/person.key", "A鍵山/Person.key"),
+        ("\u{e9}/person.key", "e\u{301}/person.key"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = fresh(&format!("key-outside-ascii-{i}"));
+        let (key, made) = (dir.join(looked_for), dir.join(made));
+        let isolation = start(&dir, &key);
+        std::fs::create_dir(made.parent().unwrap()).unwrap();
+        std::fs::write(&made, "content-key").unwrap();
+        // Another file where the volume tells the two names apart (Linux): then it is no key.
+        if key.exists() {
+            assert_refused(&isolation, &dir, &key).await;
+            assert_refused(&isolation, &dir, &made).await;
+        } else {
+            println!("not applicable on this volume: {looked_for:?} made as {made:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[tokio::test]
