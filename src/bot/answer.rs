@@ -463,6 +463,19 @@ const GONE: &str = "(EXISTS (SELECT 1 FROM notice_entry WHERE notice_id = n.id)
          JOIN present p ON p.source_id = o.source_id
          WHERE ne.notice_id = n.id))";
 
+/// [`DRAWN`] of card `c` of notice `n` in a run whose answer buttons are `on` or not: a card that
+/// may be pressed is drawn otherwise without them, so its message is behind once they are turned
+/// off or on. Not that of a DM whose entries are gone, which has none.
+fn drawn_now(on: bool) -> String {
+    if on {
+        return DRAWN.to_string();
+    }
+    format!(
+        "{DRAWN} || CASE WHEN ({DRAWN} = 'open' OR {DRAWN} LIKE '%:not_sent') AND NOT {GONE}
+         THEN ':off' ELSE '' END"
+    )
+}
+
 struct CardRow {
     name: String,
     drawn: String,
@@ -490,11 +503,12 @@ impl Message {
 
 /// Notice `notice`'s message; `None` when it has no answer card, is not known to be sent, went
 /// out as plain text (which offers no answer), or was emptied by a forget.
-fn message(conn: &Connection, notice: i64) -> Result<Option<Message>, Error> {
+fn message(conn: &Connection, notice: i64, on: bool) -> Result<Option<Message>, Error> {
+    let now = drawn_now(on);
     let cards = conn
         .prepare(&format!(
-            "SELECT c.name, c.drawn, {DRAWN}, l.state, l.answer, l.pressed_at
-             FROM answer_card c LEFT JOIN person_action l ON l.id =
+            "SELECT c.name, c.drawn, {now}, l.state, l.answer, l.pressed_at
+             FROM answer_card c JOIN notice n ON n.id = c.notice_id LEFT JOIN person_action l ON l.id =
                  (SELECT max(id) FROM person_action
                   WHERE entry_id = c.entry_id AND version = c.version)
              WHERE c.notice_id = ?1 ORDER BY c.id"
@@ -541,12 +555,13 @@ fn message(conn: &Connection, notice: i64) -> Result<Option<Message>, Error> {
 }
 
 /// The notices with a card whose message does not show its state.
-fn behind(conn: &Connection) -> Result<Vec<i64>, Error> {
+fn behind(conn: &Connection, on: bool) -> Result<Vec<i64>, Error> {
+    let now = drawn_now(on);
     let rows = conn
         .prepare(&format!(
-            "SELECT DISTINCT c.notice_id FROM answer_card c
+            "SELECT DISTINCT c.notice_id FROM answer_card c JOIN notice n ON n.id = c.notice_id
              JOIN notice_message m ON m.notice_id = c.notice_id AND m.form = 'laid'
-             WHERE c.drawn <> {DRAWN} ORDER BY c.notice_id"
+             WHERE c.drawn <> {now} ORDER BY c.notice_id"
         ))?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
@@ -594,7 +609,8 @@ impl<D, M> Inner<D, M> {
     }
 }
 
-/// The count of stops asked for and of the cancels they made: either moves when a stop comes.
+/// The count of stops asked for and of the cancels they made: either moves when a stop comes, and
+/// the first when the process shuts down.
 type StopCount = (u64, u64);
 
 fn stops_now<D, M>(inner: &Inner<D, M>) -> StopCount {
@@ -695,7 +711,7 @@ async fn answer<D: Discord, M: Model>(
         let (inner, notice) = (inner.clone(), action.notice);
         tokio::spawn(async move {
             draw(&inner, notice).await;
-            draw_others(&inner, Some(notice)).await;
+            draw_others(&inner, Some(notice));
         })
     };
     let call = Call {
@@ -721,7 +737,7 @@ async fn answer<D: Discord, M: Model>(
     }
     let _ = sending.await;
     draw(inner, action.notice).await;
-    draw_others(inner, Some(action.notice)).await;
+    draw_others(inner, Some(action.notice));
     None
 }
 
@@ -742,13 +758,43 @@ async fn end_left<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>) -> bool {
     *ended
 }
 
+/// How long a read of makiba waits for the DMs that are behind to be drawn.
+const REDRAW_WAIT: Duration = Duration::from_secs(5);
+
 /// Draws every DM, but `notice`'s, that does not show the state of its cards: an entry that came
-/// back after being put off is on two of them.
-async fn draw_others<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice: Option<i64>) {
+/// back after being put off is on two of them. In a task of its own, one at a time: when the
+/// buttons are turned off or on many DMs are behind at once, and neither a read of makiba nor the
+/// result of a press is to wait for all of them when Discord does not answer.
+/// While that task is running, it is asked to do it once more.
+fn draw_others<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice: Option<i64>) {
+    {
+        let mut redrawing = inner.redrawing.lock().unwrap();
+        if let Some(again) = redrawing.as_mut() {
+            *again = true;
+            return;
+        }
+        *redrawing = Some(false);
+    }
+    let (inner, mut but) = (inner.clone(), notice);
+    tokio::spawn(async move {
+        loop {
+            draw_behind(&inner, but.take()).await;
+            let mut redrawing = inner.redrawing.lock().unwrap();
+            if *redrawing != Some(true) {
+                *redrawing = None;
+                return;
+            }
+            *redrawing = Some(false);
+        }
+    });
+}
+
+async fn draw_behind<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice: Option<i64>) {
     let Some(events) = inner.events.clone() else {
         return;
     };
-    match on_conn(&events, behind).await {
+    let on = inner.answering().is_some();
+    match on_conn(&events, move |c| behind(c, on)).await {
         Ok(notices) => {
             for other in notices.into_iter().filter(|n| Some(*n) != notice) {
                 draw(inner, other).await;
@@ -819,9 +865,8 @@ async fn carry<D: Discord, M: Model>(
     }
     let (events, asked) = (events.clone(), inner.clone());
     let started = tokio::task::spawn_blocking(move || {
-        // The gate too: the process's own shutdown closes it and is no stop.
         start_unless_stopped(&events, makiba.as_ref(), &call, || {
-            stops_now(&asked) != stops || !asked.children.is_open()
+            stops_now(&asked) != stops
         })
     })
     .await;
@@ -867,7 +912,8 @@ pub(super) async fn draw<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice:
         return;
     };
     let _one = inner.drawing.lock().await;
-    let message = match on_conn(&events, move |c| message(c, notice)).await {
+    let on = inner.answering().is_some();
+    let message = match on_conn(&events, move |c| message(c, notice, on)).await {
         Ok(Some(m)) if m.is_behind() => m,
         Ok(_) => return,
         Err(e) => {
@@ -884,7 +930,7 @@ pub(super) async fn draw<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice:
         } else {
             l
         };
-        if inner.answering().is_none() {
+        if !on {
             l.take_buttons_off();
         }
         for card in &message.cards {
@@ -1019,10 +1065,17 @@ impl<D: Discord, M: Model> Bot<D, M> {
         others
     }
 
-    /// Makes the edits again that Discord did not take, or that a killed run left.
+    /// Makes the edits again that Discord did not take, or that a killed run left. The read that
+    /// asks for them waits [`REDRAW_WAIT`] at most; they go on without it.
     pub(super) async fn redraw_cards(&self) {
         end_left(&self.inner).await;
-        draw_others(&self.inner, None).await;
+        draw_others(&self.inner, None);
+        let drawn = async {
+            while self.inner.redrawing.lock().unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let _ = tokio::time::timeout(REDRAW_WAIT, drawn).await;
     }
 }
 

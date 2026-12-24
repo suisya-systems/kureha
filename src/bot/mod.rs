@@ -314,6 +314,8 @@ struct Inner<D, M> {
     answers: Mutex<Option<Arc<dyn answer::Makiba>>>,
     /// Held across the edit of a DM with answer buttons, so that its edits go out one by one.
     drawing: tokio::sync::Mutex<()>,
+    /// Set while every such DM that is behind is drawn; `true` when it is to be done once more.
+    redrawing: Mutex<Option<bool>>,
     /// Whether the presses an earlier run left on their way were ended; none is taken before.
     answers_ended: tokio::sync::Mutex<bool>,
     stops: stop::Stops,
@@ -592,6 +594,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 checks: Mutex::new(checks::Checks::program()),
                 answers: Mutex::new(None),
                 drawing: tokio::sync::Mutex::new(()),
+                redrawing: Mutex::new(None),
                 answers_ended: tokio::sync::Mutex::new(answers_ended),
                 stops: stop::Stops::default(),
             }),
@@ -722,6 +725,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
 
     /// Stops every model process and closes the gate; for the process's own shutdown.
     pub async fn shutdown(&self) -> Stopped {
+        self.inner.stops.shut_down();
         self.inner
             .children
             .stop_all(self.inner.config.stop_limit)

@@ -30,6 +30,12 @@ impl Stops {
         self.asked.load(Ordering::SeqCst)
     }
 
+    /// The process ends: a stop that is never over, so that a resume, which can open the gate
+    /// again meanwhile, lets no press through.
+    pub(super) fn shut_down(&self) {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Whether a stop was asked for that has not closed the gate yet.
     pub(super) fn on_the_way(&self) -> bool {
         self.closed.load(Ordering::SeqCst) != self.asked()

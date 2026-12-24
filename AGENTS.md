@@ -156,10 +156,13 @@
   arrives while the gate is closed is refused, also when a resume comes before Discord
   took its acknowledgement. A stop counts from its arrival (`stop::start`), not from when Discord
   takes its acknowledgement or the gate closes. It is too late once `answer::start_unless_stopped`
-  has started makiba; the DM then says what became of the answer. That last check asks the live gate
-  too, which the process's own shutdown closes.
+  has started makiba; the DM then says what became of the answer. The process's own
+  shutdown counts as a stop that is never over, since a resume can open the gate meanwhile.
 - What became of a press is said whether or not buttons may be shown now, also `not_sent`, and also
-  once the entry is gone.
+  once the entry is gone. A DM shows the buttons only in a run that can use them: the end `:off` of
+  `answer_card.drawn` (`answer::drawn_now`) has it drawn again, once, when that changes and
+  one of its entries still waits. These edits are made beside the reads and the presses
+  (`answer::draw_others`): a read waits 5 s for them at most, and a press for one at a time.
 - A card's state is that of the latest press on its entry and version, on whichever card. The
   message is drawn from it by `answer::draw` alone, one edit at a time; `answer_card.drawn` says
   what Discord last took, so an edit that failed is made again after the next read.

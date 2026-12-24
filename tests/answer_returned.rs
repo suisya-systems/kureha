@@ -50,6 +50,13 @@ struct StandIn {
     refuse_frames: AtomicBool,
     /// Never answers an edit that is asked for while this is on.
     hangs_edits: AtomicBool,
+    /// Never answers an edit of one of this many first messages.
+    hangs_first: AtomicUsize,
+    /// Takes the next edit only once `holds_edit` is off; the ones after it at once.
+    holds_next: AtomicBool,
+    holds_edit: AtomicBool,
+    /// How many edits it was asked for.
+    edits: AtomicUsize,
 }
 
 impl StandIn {
@@ -94,8 +101,15 @@ impl Discord for StandIn {
         Ok(Some(id))
     }
     async fn edit_laid(&self, _: u64, id: u64, msg: Laid) -> Result<(), LaidError> {
-        if self.hangs_edits.load(Ordering::SeqCst) {
+        self.edits.fetch_add(1, Ordering::SeqCst);
+        let first = id as usize <= self.hangs_first.load(Ordering::SeqCst);
+        if first || self.hangs_edits.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
+        }
+        if self.holds_next.swap(false, Ordering::SeqCst) {
+            while self.holds_edit.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
         let framed = |p: &Value| p["type"] == 17;
         let parts = msg.components.as_array().unwrap();
@@ -718,6 +732,149 @@ async fn a_shutdown_while_the_press_waits_to_be_written_ends_it() {
     let rig = rig.restart("2026-12-24T09:30:00Z", true);
     rig.press(901, &yes).await;
     assert_eq!(rig.states(), ["not_sent", "taken"]);
+}
+
+/// The shutdown waits for a model's process, and the person resumes meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_resume_during_the_shutdown_lets_no_press_through() {
+    let rig = Rig::of("resume-in-shutdown", asked("v1")).await;
+    let yes = buttons(&rig.discord.now(1))[0].clone();
+    let pressed = press_held_at_its_write(&rig, &yes).await;
+    rig.bot.shutdown().await;
+    // As a resume does it, which cannot run here: the press holds its lock until the write ends.
+    rig.bot.children().set_open(true);
+    rig.makiba.write.lock().unwrap().take();
+    pressed.await.unwrap();
+    assert_eq!(rig.calls(), []);
+    assert_eq!(rig.states(), ["not_sent"]);
+
+    rig.press(901, &yes).await;
+    assert_eq!(rig.calls(), []);
+    assert_eq!(rig.states(), ["not_sent"]);
+}
+
+fn with_id(id: i64) -> Value {
+    let mut e = asked("v1");
+    e["id"] = json!(id);
+    e
+}
+
+/// The switch is turned off while three DMs that wait are ones Discord never answers an edit of,
+/// and then on again.
+#[tokio::test(start_paused = true)]
+async fn edits_that_discord_never_answers_hold_back_no_read_no_other_dm_and_no_press() {
+    let rig = Rig::of("many-behind", with_id(1)).await;
+    let all = [with_id(1), with_id(2), with_id(3), with_id(4)];
+    for n in 2..=4 {
+        rig.show(&all[..n]);
+        rig.read().await;
+        assert_eq!(rig.discord.sent(), n);
+    }
+    let ids = buttons(&rig.discord.now(4));
+    assert_eq!(ids.len(), 2);
+    rig.discord.hangs_first.store(3, Ordering::SeqCst);
+
+    let rig = rig.restart("2026-12-24T09:30:00Z", false);
+    let began = tokio::time::Instant::now();
+    rig.read().await;
+    // 5 s of it are `read`'s own.
+    assert!(began.elapsed() < Duration::from_secs(15), "the read waited");
+    tokio::time::sleep(Duration::from_secs(200)).await;
+    assert_eq!(buttons(&rig.discord.now(4)), NONE);
+
+    let rig = rig.restart("2026-12-24T10:30:00Z", true);
+    rig.read().await;
+    let pressed = rig.pressing(900, &ids[0]);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!((rig.calls().len(), rig.states()), (1, vec!["taken".into()]));
+    // Behind the one edit on its way at most, and not behind all three.
+    tokio::time::sleep(Duration::from_secs(125)).await;
+    assert!(says(&rig.discord.now(4), "answer_taken_title"));
+    pressed.await.unwrap();
+}
+
+/// The DM is being drawn for a change of the switch when a press on it gets its result.
+#[tokio::test(start_paused = true)]
+async fn an_older_drawing_under_way_never_replaces_the_result_of_a_press() {
+    let rig = Rig::of("older-drawing", asked("v1")).await;
+    let yes = buttons(&rig.discord.now(1))[0].clone();
+    let rig = rig.restart("2026-12-24T09:30:00Z", false);
+    rig.read().await;
+    assert_eq!(buttons(&rig.discord.now(1)), NONE);
+
+    let rig = rig.restart("2026-12-24T10:30:00Z", true);
+    rig.discord.holds_edit.store(true, Ordering::SeqCst);
+    rig.discord.holds_next.store(true, Ordering::SeqCst);
+    let edits = || rig.discord.edits.load(Ordering::SeqCst);
+    let before = edits();
+    rig.read().await;
+    let pressed = rig.pressing(900, &yes);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(rig.states(), ["taken"]);
+    assert_eq!(edits(), before + 1, "the next edit waits for the held one");
+
+    rig.discord.holds_edit.store(false, Ordering::SeqCst);
+    pressed.await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let dm = rig.discord.now(1);
+    assert!(says(&dm, "answer_taken_title"), "{}", words(&dm));
+    let drawn: String = rig
+        .conn()
+        .query_row("SELECT drawn FROM answer_card", [], |r| r.get(0))
+        .unwrap();
+    assert!(drawn.ends_with(":taken"), "{drawn}");
+}
+
+/// One DM with a press that was not sent and an entry nobody pressed; the first DM's entry is
+/// gone. A change of the switch is one edit, and only of the DM that waits.
+#[tokio::test(start_paused = true)]
+async fn a_dm_shows_the_buttons_only_in_a_run_where_they_can_be_used() {
+    for off in ["switch", "key"] {
+        let rig = Rig::of(&format!("on-off-{off}"), asked("v0")).await;
+        let both = [with_id(8), with_id(9)];
+        rig.show(&both);
+        rig.read().await;
+        let ids = buttons(&rig.discord.now(2));
+        assert_eq!(ids.len(), 4);
+        *rig.makiba.model.lock().unwrap() = json!("not a model");
+        rig.press(900, &ids[0]).await;
+        assert_eq!(rig.states(), ["not_sent"]);
+        assert_eq!(buttons(&rig.discord.now(2)), ids);
+        rig.show(&both);
+        rig.read().await;
+
+        let edits = || rig.discord.edits.load(Ordering::SeqCst);
+        let before = edits();
+        let (path, discord, makiba) = (&rig.path, &rig.discord, &rig.makiba);
+        let run = |at: &str, on: bool| {
+            let switch = on || off == "key";
+            let run = start(path.clone(), discord.clone(), makiba.clone(), at, switch);
+            if !on {
+                let held = (off == "switch").then(key);
+                run.bot.set_protected_person_key(held);
+            }
+            run
+        };
+        for at in ["2026-12-24T09:30:00Z", "2026-12-24T09:40:00Z"] {
+            run(at, false).read().await;
+            assert_eq!(edits(), before + 1, "{off}: once, not at each start");
+        }
+        let dm = discord.now(2);
+        assert_eq!(buttons(&dm), NONE, "{off}");
+        assert!(words(&dm).contains("は送っていません。回答は"), "{off}");
+        assert!(!words(&dm).contains("もう一度押せます"), "{off}");
+        assert!(says(&dm, "pending_footer"), "{off}: {}", words(&dm));
+
+        for at in ["2026-12-24T10:30:00Z", "2026-12-24T10:40:00Z"] {
+            run(at, true).read().await;
+            assert_eq!(edits(), before + 2, "{off}: once, not at each start");
+        }
+        assert_eq!(buttons(&rig.discord.now(2)), ids, "{off}");
+        let rig = run("2026-12-24T10:50:00Z", true);
+        rig.press(901, &ids[2]).await;
+        assert_eq!(rig.states(), ["not_sent", "taken"]);
+        assert_eq!(buttons(&rig.discord.now(2)), ids[..2], "{off}");
+    }
 }
 
 /// What a press left is told in its DM also by a run that offers no buttons.
