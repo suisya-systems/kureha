@@ -27,6 +27,8 @@ const MAIL_NAME: usize = 60;
 pub(super) enum Own {
     List(List),
     Returned(Returned),
+    /// One entry, with the explanation of it that the person asked for (kureha#276).
+    Explained,
 }
 
 /// Which entry a returned frame shows, beside its one card, which holds the id and the list.
@@ -379,14 +381,36 @@ impl Layout {
         }
     }
 
-    /// The heading and the line above the put-off buttons of a returned entry.
-    pub(super) fn returned_words(&self) -> Option<(Md, Md)> {
-        matches!(self.own, Some(Own::Returned(_))).then(|| {
-            (
-                Md::word("laid_returned_head"),
-                Md::word("laid_returned_later").after("-# "),
-            )
+    /// The DM of one entry with `text`, the explanation of it that the person asked for; `why` is
+    /// the model's "why now" of it. `None` when nothing of `text` can be shown.
+    pub(in crate::bot) fn explained(item: &Item, text: &str, why: Option<&str>) -> Option<Layout> {
+        let mut card = Card::of(1, item, true, true, why);
+        card.explanation = Part::of(Some(text), EXPLANATION);
+        if card.explanation.is_empty() {
+            return None;
+        }
+        Some(Layout {
+            form: FORM,
+            state: State::Waiting,
+            new: 1,
+            put_off: 1,
+            total: 1,
+            ordered: false,
+            cards: vec![card],
+            own: Some(Own::Explained),
         })
+    }
+
+    /// The heading and the line above the put-off buttons of a DM of one entry: a returned one, or
+    /// one that was explained.
+    pub(super) fn returned_words(&self) -> Option<(Md, Md)> {
+        let head = match self.own {
+            Some(Own::Returned(_)) => "laid_returned_head",
+            Some(Own::Explained) => "explain_head",
+            _ => return None,
+        };
+        let later = Md::word("laid_returned_later").after("-# ");
+        Some((Md::word(head), later))
     }
 
     /// The lines of a returned entry whose words were not at hand: what the record holds, and

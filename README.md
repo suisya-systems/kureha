@@ -273,6 +273,12 @@ question that could have them shows none in these cases too. The DM then names t
 
 The morning list has no such buttons.
 
+With the buttons on, an entry that makiba can explain further also has the blue button `もっと説明`,
+even where it has no `はい` and `いいえ`. A press asks makiba for more explanation, once for each
+version of a question, and answers nothing. When the explanation is there, the entry comes as a new
+DM with the explanation open to read, and the older DM loses its buttons. An AI wrote the
+explanation.
+
 #### Answering with a PIN
 
 Two of makiba's own stops can be answered from the DM with a PIN: copying a file you handed over to

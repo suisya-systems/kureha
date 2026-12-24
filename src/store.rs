@@ -3,7 +3,7 @@
 use crate::Error;
 use crate::screen::{self, Pending};
 use jiff::Timestamp;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 
 /// The migrations, in order; the database's `user_version` counts those applied.
@@ -269,7 +269,7 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX IF NOT EXISTS person_action_entry ON person_action (entry_id, version);
     CREATE UNIQUE INDEX IF NOT EXISTS person_action_once ON person_action (entry_id, version)
-        WHERE state IN ('pressed', 'calling', 'taken', 'unknown');",
+        WHERE answer <> 'explain' AND state IN ('pressed', 'calling', 'taken', 'unknown');",
     // kureha#277: the PIN that answers an entry which lets something through, as a salted hash of
     // `rounds` rounds (`bot/pin.rs` alone writes it). At most one row, never deleted. `wrong`: the
     // tries since the last right one; `locked_at`, and it alone, says that the answer buttons are
@@ -286,7 +286,44 @@ const MIGRATIONS: &[&str] = &[
         locked_at TEXT,
         notice_id INTEGER
     );",
+    // kureha#276: a press that asks for more explanation is a `person_action` with the answer
+    // `explain`, allowed once for an entry and version beside a yes or no, so each has an index of
+    // its own. `explained_notice`: the notice that brings the explanation a request asked for.
+    // `add_yes_no_column` adds `answer_card.yes_no` after this SQL. As above, `account` is in no
+    // key and a database put back to an older version may have the table; for such a one, which can
+    // hold both kinds of press, `person_action_once` above leaves `explain` out as well.
+    "DROP INDEX IF EXISTS person_action_once;
+    CREATE UNIQUE INDEX IF NOT EXISTS person_action_answered_once
+        ON person_action (entry_id, version)
+        WHERE answer <> 'explain' AND state IN ('pressed', 'calling', 'taken', 'unknown');
+    CREATE UNIQUE INDEX IF NOT EXISTS person_action_explain_once
+        ON person_action (entry_id, version)
+        WHERE answer = 'explain' AND state IN ('pressed', 'calling', 'taken', 'unknown');
+    CREATE TABLE IF NOT EXISTS explained_notice (
+        id        INTEGER PRIMARY KEY AUTOINCREMENT,
+        account   INTEGER NOT NULL,
+        action_id INTEGER NOT NULL,
+        notice_id INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS explained_notice_action ON explained_notice (action_id);",
 ];
+
+/// The version whose migration adds `answer_card.yes_no`.
+const YES_NO_VERSION: i64 = 22;
+
+/// Adds `answer_card.yes_no`: whether the card has yes and no buttons, as every older one has, or
+/// only the one that asks for more explanation. One that is there already is left as it is.
+fn add_yes_no_column(tx: &rusqlite::Transaction) -> Result<(), Error> {
+    let there: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('answer_card') WHERE name = 'yes_no')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !there {
+        tx.execute_batch("ALTER TABLE answer_card ADD COLUMN yes_no INTEGER NOT NULL DEFAULT 1;")?;
+    }
+    Ok(())
+}
 
 /// The version whose migration adds the columns of a laid-out DM.
 const LAYOUT_VERSION: i64 = 19;
@@ -813,6 +850,65 @@ pub struct Event {
 /// The reference of the notice announcing the observations recorded at `at`.
 pub fn notice_ref(at: Timestamp) -> String {
     format!("pending-dm@{at}")
+}
+
+/// The reference of the notice that brings an explanation of the observation of `entry`
+/// (`<part>:<id>`) recorded at `at`: another than [`notice_ref`], since one read can queue both
+/// (kureha#276).
+pub fn explained_ref(at: Timestamp, entry: &str) -> String {
+    format!("explained-dm@{at}#{entry}")
+}
+
+/// The reference of the queued notice `notice`, created at `at`, as it was queued.
+pub fn queued_ref(conn: &Connection, notice: i64, at: Timestamp) -> Result<String, Error> {
+    let explained: Option<(String, String)> = conn
+        .query_row(
+            "SELECT o.observed_at, o.part || ':' || o.source_id FROM notice_entry ne
+             JOIN observation o ON o.id = ne.observation_id
+             WHERE ne.notice_id = ?1
+               AND EXISTS (SELECT 1 FROM explained_notice WHERE notice_id = ?1)",
+            [notice],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match explained {
+        Some((at, entry)) => explained_ref(parse_time(&at)?, &entry),
+        None => notice_ref(at),
+    })
+}
+
+/// When the person was told of an observation, from the events alone.
+pub struct Told<'a> {
+    queued: std::collections::HashMap<&'a str, Timestamp>,
+    sent: std::collections::HashMap<&'a str, Timestamp>,
+}
+
+impl<'a> Told<'a> {
+    pub fn of(events: &[&'a Event]) -> Told<'a> {
+        let first = |kind: &str| {
+            let mut first = std::collections::HashMap::new();
+            for e in events.iter().filter(|e| e.kind == kind) {
+                first.entry(e.reference.as_str()).or_insert(e.at);
+            }
+            first
+        };
+        Told {
+            queued: first(kind::NOTICE_QUEUED),
+            sent: first(kind::NOTICE_SENT),
+        }
+    }
+
+    /// When the notice that announced the observation of `entry` recorded at `at` was first sent:
+    /// the one of its explanation where the same write queued that one, else the one of the new
+    /// entries of that read.
+    pub fn at(&self, at: Timestamp, entry: &str) -> Option<Timestamp> {
+        let explained = explained_ref(at, entry);
+        let reference = match self.queued.get(explained.as_str()) {
+            Some(queued) if *queued == at => explained,
+            _ => notice_ref(at),
+        };
+        self.sent.get(reference.as_str()).copied()
+    }
 }
 
 /// Appends one event. The only write of the `event` table.
@@ -1947,6 +2043,9 @@ fn migrate(conn: &mut Connection) -> Result<(), Error> {
         if version == LAYOUT_VERSION {
             add_layout_columns(&tx)?;
         }
+        if version == YES_NO_VERSION {
+            add_yes_no_column(&tx)?;
+        }
         tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;
     }
@@ -1973,13 +2072,13 @@ pub fn record(
 }
 
 /// How many observations [`record`] would add for these entries now, by the same rule; nothing
-/// is kept.
+/// is kept. It waits for another writer, as [`record_and_queue_explained`] does.
 pub fn would_record(
     conn: &mut Connection,
     entries: &[Pending],
     observed_at: Timestamp,
 ) -> Result<usize, Error> {
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let added = record_in(&tx, entries, observed_at)?.len();
     tx.rollback()?;
     Ok(added)
@@ -2036,15 +2135,24 @@ pub struct AnswerCard {
     pub name: String,
     pub entry_id: i64,
     pub version: String,
+    /// Whether they are yes and no, or only the one that asks for more explanation (kureha#276).
+    pub yes_no: bool,
 }
 
 /// Writes the answer cards of notice `notice`, in the transaction that queues it.
 fn add_cards(tx: &Connection, notice: i64, cards: &[AnswerCard]) -> Result<(), Error> {
     for card in cards {
         tx.execute(
-            "INSERT INTO answer_card (account, name, notice_id, entry_id, version, drawn)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5)",
-            params![card.name, notice, card.entry_id, card.version, DRAWN_OPEN],
+            "INSERT INTO answer_card (account, name, notice_id, entry_id, version, drawn, yes_no)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                card.name,
+                notice,
+                card.entry_id,
+                card.version,
+                DRAWN_OPEN,
+                card.yes_no
+            ],
         )?;
     }
     Ok(())
@@ -2075,67 +2183,161 @@ pub fn record_and_queue_laid(
     detail: impl FnOnce(usize) -> String,
     body: impl FnOnce(&[Observed]) -> NoticeBody,
 ) -> Result<(usize, Option<Queued>), Error> {
-    let tx = conn.transaction()?;
-    let new = record_in(&tx, entries, observed_at)?;
+    let done = record_and_queue_explained(
+        conn,
+        entries,
+        observed_at,
+        durable,
+        detail,
+        body,
+        &[],
+        |_| None,
+    )?;
+    Ok((done.new, done.announced))
+}
+
+/// What one read recorded, and the notices queued with it.
+#[derive(Debug)]
+pub struct Recorded {
+    /// How many observations were new.
+    pub new: usize,
+    pub announced: Option<Queued>,
+    /// One for each explanation that arrived.
+    pub explained: Vec<Queued>,
+}
+
+/// As [`record_and_queue_laid`]; `held` are the entries of which makiba holds an explanation, and
+/// when the request it answers was made. One that a press asked for, and that no notice brought yet, gets a
+/// notice of its own from `explained`, whether its version is new or not. A new version of it is
+/// then left out of the notice of `body`: the person gets the entry once (kureha#276).
+#[allow(clippy::too_many_arguments)]
+pub fn record_and_queue_explained(
+    conn: &mut Connection,
+    entries: &[Pending],
+    observed_at: Timestamp,
+    durable: bool,
+    detail: impl FnOnce(usize) -> String,
+    body: impl FnOnce(&[Observed]) -> NoticeBody,
+    held: &[(i64, Timestamp)],
+    mut explained: impl FnMut(&Observed) -> Option<NoticeBody>,
+) -> Result<Recorded, Error> {
+    // One that reads before it writes is refused at once while a DM is drawn again, and the screen
+    // of this read may be the last that holds the explanation. This one waits.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut new = record_in(&tx, entries, observed_at)?;
     let added = new.len();
-    let queued = if added > 0 {
-        let observed: Vec<Observed> = new
-            .iter()
-            .map(|obs| {
-                tx.query_row(
-                    "SELECT source_id, part, version FROM observation WHERE id = ?1",
-                    [obs],
-                    |r| {
-                        Ok(Observed {
-                            id: r.get(0)?,
-                            part: r.get(1)?,
-                            version: r.get(2)?,
-                        })
-                    },
-                )
-            })
-            .collect::<Result<_, _>>()?;
-        let NoticeBody {
-            text: body,
-            layout,
-            cards,
-        } = body(&observed);
+    let mut arrived = Vec::new();
+    for (entry, at) in held.iter().filter(|_| durable) {
+        let asked = crate::bot::answer::asked_before(&tx, *entry, *at)?;
+        if asked.is_empty() {
+            continue;
+        }
+        let obs = tx.query_row(
+            "SELECT observation_id FROM present WHERE source_id = ?1",
+            [entry],
+            |r| r.get(0),
+        )?;
+        if let Some(body) = explained(&observed(&tx, obs)?) {
+            new.retain(|n| *n != obs);
+            arrived.push((obs, asked, body));
+        }
+    }
+    let announced = if new.is_empty() {
+        None
+    } else {
+        let of = new.iter().map(|obs| observed(&tx, *obs));
+        let body = body(&of.collect::<Result<Vec<_>, _>>()?);
+        let detail = detail(new.len());
         let reference = notice_ref(observed_at);
-        let id = if durable {
-            tx.execute(
-                "INSERT INTO notice (state, body, created_at, layout)
-                 VALUES ('queued', ?1, ?2, ?3)",
-                params![body, observed_at.to_string(), layout],
-            )?;
-            let id = tx.last_insert_rowid();
-            for obs in &new {
-                tx.execute(
-                    "INSERT INTO notice_entry (notice_id, observation_id) VALUES (?1, ?2)",
-                    params![id, obs],
-                )?;
-            }
-            add_cards(&tx, id, &cards)?;
-            Some(id)
-        } else {
-            None
-        };
-        append(
+        Some(queue(
             &tx,
             observed_at,
-            kind::NOTICE_QUEUED,
-            &reference,
-            &detail(added),
-        )?;
-        Some(Queued {
-            id,
-            body,
             reference,
-        })
+            durable,
+            &new,
+            body,
+            &detail,
+        )?)
+    };
+    let mut queued = Vec::new();
+    for (obs, asked, body) in arrived {
+        let detail = format!("the explanation asked for by action(s) {asked:?}");
+        let (seen, entry): (String, String) = tx.query_row(
+            "SELECT observed_at, part || ':' || source_id FROM observation WHERE id = ?1",
+            [obs],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let reference = explained_ref(parse_time(&seen)?, &entry);
+        let q = queue(&tx, observed_at, reference, durable, &[obs], body, &detail)?;
+        for action in asked {
+            tx.execute(
+                "INSERT INTO explained_notice (account, action_id, notice_id) VALUES (1, ?1, ?2)",
+                params![action, q.id],
+            )?;
+        }
+        queued.push(q);
+    }
+    tx.commit()?;
+    Ok(Recorded {
+        new: added,
+        announced,
+        explained: queued,
+    })
+}
+
+fn observed(tx: &Connection, observation: i64) -> Result<Observed, Error> {
+    Ok(tx.query_row(
+        "SELECT source_id, part, version FROM observation WHERE id = ?1",
+        [observation],
+        |r| {
+            Ok(Observed {
+                id: r.get(0)?,
+                part: r.get(1)?,
+                version: r.get(2)?,
+            })
+        },
+    )?)
+}
+
+/// Queues one notice that names the `observations`, in the caller's transaction.
+fn queue(
+    tx: &Connection,
+    at: Timestamp,
+    reference: String,
+    durable: bool,
+    observations: &[i64],
+    body: NoticeBody,
+    detail: &str,
+) -> Result<Queued, Error> {
+    let NoticeBody {
+        text: body,
+        layout,
+        cards,
+    } = body;
+    let id = if durable {
+        tx.execute(
+            "INSERT INTO notice (state, body, created_at, layout)
+             VALUES ('queued', ?1, ?2, ?3)",
+            params![body, at.to_string(), layout],
+        )?;
+        let id = tx.last_insert_rowid();
+        for obs in observations {
+            tx.execute(
+                "INSERT INTO notice_entry (notice_id, observation_id) VALUES (?1, ?2)",
+                params![id, obs],
+            )?;
+        }
+        add_cards(tx, id, &cards)?;
+        Some(id)
     } else {
         None
     };
-    tx.commit()?;
-    Ok((added, queued))
+    append(tx, at, kind::NOTICE_QUEUED, &reference, detail)?;
+    Ok(Queued {
+        id,
+        body,
+        reference,
+    })
 }
 
 /// The observations of one read, inside the caller's transaction; returns the ids of the new
@@ -2345,6 +2547,52 @@ fn parse_time(s: &str) -> Result<Timestamp, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The other writer ends only once this one waits for it, so one that does not wait fails.
+    #[test]
+    fn a_read_of_the_screen_waits_for_another_writer() {
+        let name = format!("kureha-waits-{}.db", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&path);
+        let mut conn = open(&path).unwrap();
+        let entry = Pending {
+            part: "answer",
+            id: 7,
+            task_id: None,
+            project: None,
+            age_s: None,
+            version: "v1".into(),
+            asked_at: None,
+            issue_at: None,
+            recommended_answer: None,
+            stop_kind: None,
+            heading: None,
+            issue: None,
+            words: screen::Words::default(),
+        };
+        let entries = [entry];
+        let write = |conn: &mut Connection| {
+            let other = Connection::open(&path).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let mut other = Some(other);
+            conn.busy_handler(Some(move |_| other.take().is_some()))
+                .unwrap();
+        };
+        let now = Timestamp::now();
+        write(&mut conn);
+        assert_eq!(would_record(&mut conn, &entries, now).unwrap(), 1);
+        write(&mut conn);
+        let body = |_: &[Observed]| NoticeBody {
+            text: "x".into(),
+            layout: None,
+            cards: Vec::new(),
+        };
+        let detail = |_| String::new();
+        let done = record_and_queue_laid(&mut conn, &entries, now, true, detail, body);
+        assert_eq!(done.unwrap().0, 1);
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn a_database_of_a_newer_schema_is_refused() {

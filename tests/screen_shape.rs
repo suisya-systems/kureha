@@ -113,12 +113,23 @@ fn every_screen_fixture_carries_its_capture_line_and_the_wrapper() {
 
 /// Fields `src/screen.rs` reads that no real capture carries yet: they exist only in fixtures
 /// whose `_captured` line says "set by hand". Each names the work that will make it real.
-const ONLY_IN_HAND_SET_FIXTURES: &[(&str, &str)] = &[(
-    "number",
-    // The sample of `makiba screen model --sample` states no issue on its answer entries, so the
-    // `number` of an entry's `issue` object is in the fixtures set by hand only.
-    "follow-up: capture a real output with an answer entry that names its issue",
-)];
+const ONLY_IN_HAND_SET_FIXTURES: &[(&str, &str)] = &[
+    (
+        "number",
+        // The sample of `makiba screen model --sample` states no issue on its answer entries, so the
+        // `number` of an entry's `issue` object is in the fixtures set by hand only.
+        "follow-up: capture a real output with an answer entry that names its issue",
+    ),
+    // Of `explain.asked` and `explain.explained`, which are null in every capture (kureha#276).
+    (
+        "at",
+        "follow-up: capture a real output with an answer entry that was explained",
+    ),
+    (
+        "text",
+        "follow-up: capture a real output with an answer entry that was explained",
+    ),
+];
 
 /// Every field name `src/screen.rs` reads: the fields of its serde structs and each literal key
 /// given to `.get("...")`.

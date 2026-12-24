@@ -129,12 +129,7 @@ pub fn count(events: &[Event], until: Timestamp) -> Numbers {
         gone: bool,
     }
     let events: Vec<&Event> = events.iter().filter(|e| e.at <= until).collect();
-    let mut sent: HashMap<&str, Timestamp> = HashMap::new();
-    for e in &events {
-        if e.kind == kind::NOTICE_SENT {
-            sent.entry(&e.reference).or_insert(e.at);
-        }
-    }
+    let notices = store::Told::of(&events);
     let mut obs: Vec<Obs> = Vec::new();
     let mut latest: HashMap<&str, usize> = HashMap::new();
     let mut starts = 0usize;
@@ -161,8 +156,8 @@ pub fn count(events: &[Event], until: Timestamp) -> Numbers {
     let mut ask_told = Vec::new();
     let (mut told, mut gone_untold) = (HashSet::new(), HashSet::new());
     for o in &obs {
-        match sent.get(store::notice_ref(o.at).as_str()) {
-            Some(&t) => {
+        match notices.at(o.at, o.reference) {
+            Some(t) => {
                 told.insert(o.reference);
                 ask_told.push(t.duration_since(o.asked).as_secs());
             }
@@ -178,7 +173,7 @@ pub fn count(events: &[Event], until: Timestamp) -> Numbers {
         .iter()
         .filter(|(r, i)| {
             let o = &obs[**i];
-            !o.gone && !told.contains(*r) && !sent.contains_key(store::notice_ref(o.at).as_str())
+            !o.gone && !told.contains(*r) && notices.at(o.at, r).is_none()
         })
         .map(|(r, i)| (*r, until.duration_since(obs[*i].asked).as_secs()))
         .collect();
