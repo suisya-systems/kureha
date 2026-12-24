@@ -509,6 +509,61 @@ const TABLE: &[Entry] = &[
         "answer_failed",
         "記録に書けなかったため、回答は送っていません。詳細は kureha のログにあります。",
     ),
+    // The buttons that ask for the PIN, their form, and the lock (`pin.rs`).
+    e("answer_pin_yes", "はい（PIN）"),
+    e("answer_pin_no", "いいえ（PIN）"),
+    e(
+        "answer_pin_needed",
+        "🔑 この判断待ちの回答には PIN が要ります。ボタンを押すと、PIN の入力欄が開きます。",
+    ),
+    e(
+        "answer_footer_pin",
+        "PIN を入れて送ると makiba に送られ、取り消せません。PIN は Discord を通って届き、PIN を知った人は誰でも回答できます。あなた自身のシェルでの `makiba answer` でも回答できます。",
+    ),
+    e(
+        "answer_footer_pin_mixed",
+        "PIN を入れて送ると makiba に送られ、取り消せません。PIN は Discord を通って届き、PIN を知った人は誰でも回答できます。ボタンのない判断待ちは、ここからは回答できません。回答は、あなた自身のシェルでの `makiba answer` で行います。",
+    ),
+    e(
+        "answer_footer_both",
+        "「はい」「いいえ」のボタンは、押すとすぐ makiba に送られます。「（PIN）」の付いたボタンは、PIN を入れて送ると makiba に送られます。どちらも取り消せません。PIN は Discord を通って届き、PIN を知った人は誰でも回答できます。あなた自身のシェルでの `makiba answer` でも回答できます。",
+    ),
+    e(
+        "answer_footer_both_mixed",
+        "「はい」「いいえ」のボタンは、押すとすぐ makiba に送られます。「（PIN）」の付いたボタンは、PIN を入れて送ると makiba に送られます。どちらも取り消せません。PIN は Discord を通って届き、PIN を知った人は誰でも回答できます。ボタンのない判断待ちは、ここからは回答できません。回答は、あなた自身のシェルでの `makiba answer` で行います。",
+    ),
+    e("answer_form_title", "#{id} に「{answer}」と回答"),
+    e("answer_form_label", "PIN（6桁以上の数字）"),
+    e("answer_form_hint", "この欄だけに入れてください"),
+    e(
+        "answer_pin_wrong",
+        "PIN が違います。回答は送っていません。あと{n}回続けて間違えると、回答のボタンがすべて使えなくなります。",
+    ),
+    e(
+        "answer_pin_locked",
+        "回答は送っていません。PIN が5回続けて違ったため、回答のボタンはすべて使えなくしてあります。元に戻すには、kureha が動いている端末で `kureha pin unlock` を実行してください。",
+    ),
+    e(
+        "answer_form_old",
+        "回答は送っていません。この入力欄はもう使えません。もう一度ボタンを押してください。",
+    ),
+    e(
+        "answer_pin_gone",
+        "回答は送っていません。PIN がいま変更されました。もう一度押してください。",
+    ),
+    e("answer_locked_state", "🔴 回答のボタンを停止中"),
+    e(
+        "answer_locked_title",
+        "回答のボタンを、すべて使えなくしました",
+    ),
+    e(
+        "answer_locked",
+        "PIN が5回続けて違いました。心当たりがなければ、誰かがあなたの Discord を使っているかもしれません。元に戻すには、kureha が動いている端末で `kureha pin unlock` を実行してください。PIN も変えるなら `kureha pin set` です。それまで、回答はあなた自身のシェルでの `makiba answer` で行います。",
+    ),
+    e(
+        "pin_in_dm",
+        "数字だけのメッセージは PIN かもしれないため、記録せず、AI にも渡していません。PIN は、回答のボタンで開く入力欄にだけ入れてください。PIN を送ってしまったときは、このメッセージを消し、kureha が動いている端末で `kureha pin set` を実行して変えてください。",
+    ),
     // The returned entry (`layout_morning.rs`).
     e(
         "laid_returned_head",

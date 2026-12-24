@@ -18,6 +18,9 @@
 //!
 //! `kureha doctor`: check, in one run, everything the bot needs to start; one line per check.
 //!
+//! `kureha pin set`: set the PIN that answers an entry which lets something through from Discord;
+//! `kureha pin unlock`: turn the answer buttons on again after five wrong ones (`bot::pin`).
+//!
 //! `kureha service install`: write a systemd user unit that runs this executable's `bot` and
 //! print the two `systemctl --user` lines to run; `kureha service uninstall` removes it. On macOS
 //! it is a LaunchAgent and `launchctl` lines (`launchd.rs`), and the service runs
@@ -75,6 +78,12 @@ fn main() -> ExitCode {
     {
         return run_service_bot(Path::new(path));
     }
+    if let [a, what] = args.as_slice()
+        && a == "pin"
+        && let Some(code) = bot::pin::run(what)
+    {
+        return code;
+    }
     let result = match args.as_slice() {
         [] => run(false),
         [a] if a == "order" => run(true),
@@ -97,7 +106,7 @@ fn main() -> ExitCode {
         _ => {
             eprintln!(
                 "usage: kureha [order | bot | doctor | events [--since <time>] | \
-                 week [--json] [--until <time>] | ready | forget --before <time> | spend | sends | checks | schema proposal | service install | \
+                 week [--json] [--until <time>] | ready | forget --before <time> | spend | sends | checks | pin set | pin unlock | schema proposal | service install | \
                  service uninstall]"
             );
             return ExitCode::from(2);
@@ -439,6 +448,8 @@ fn run_bot() -> Result<(), Error> {
         let money_bot = bot.clone();
         let money_db = db.clone();
         let money = tokio::spawn(async move { money_bot.money_loop(money_db).await });
+        let pin_bot = bot.clone();
+        let pin = tokio::spawn(async move { pin_bot.pin_loop().await });
         let backup = tokio::spawn(kureha::backup::daily_loop(
             db,
             events_for_backup,
@@ -451,6 +462,7 @@ fn run_bot() -> Result<(), Error> {
         mail.abort();
         notices.abort();
         money.abort();
+        pin.abort();
         backup.abort();
         egress.abort();
         result

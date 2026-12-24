@@ -17,7 +17,7 @@ use super::text::Text;
 use super::{Children, Clock, Discord, Log, Outgoing};
 use crate::store::{EventLog, Took, kind};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -303,6 +303,8 @@ pub struct Outbox {
     turns: Mutex<HashMap<&'static str, u64>>,
     /// The order of the replies sent past the queue; a queued link stands in it while it is sent.
     pub(super) replies: Replies,
+    /// Whether this run can act on an answer button; asked at each send of a DM that has some.
+    pub(super) answers: AtomicBool,
 }
 
 /// Takes a notice's row out of [`Outbox::in_flight`] when its send is over.
@@ -330,6 +332,7 @@ impl Outbox {
             flying: Mutex::new(std::collections::HashSet::new()),
             turns: Mutex::new(HashMap::new()),
             replies: Replies::default(),
+            answers: AtomicBool::new(false),
         }
     }
 
@@ -1100,16 +1103,23 @@ pub(super) fn spawn_sender<D: Discord>(
                 // process, drops the row of a DM that can hold text of the forgotten mail
                 // (kureha#205). When the row cannot be read the DM waits like a failed send.
                 if let (Some(Notice { id: Some(id), .. }), Some(events)) = (&notice, &events) {
+                    let on = outbox.answers.load(Ordering::SeqCst);
                     let ready = events.with_conn(|c| {
-                        if let Laying::Laid(layout) = &mut laying {
-                            super::answer::before_send(c, *id, layout)?;
-                        }
-                        crate::store::notice_queued(c, *id)
+                        let now = match &mut laying {
+                            Laying::Laid(layout) => super::answer::before_send(c, *id, layout, on)?,
+                            _ => None,
+                        };
+                        Ok::<_, crate::Error>((crate::store::notice_queued(c, *id)?, now))
                     });
                     again.laying = laying.clone();
                     match ready {
-                        Ok(true) => {}
-                        Ok(false) => continue,
+                        // What this one send shows; a later one is asked anew.
+                        Ok((true, now)) => {
+                            if let Some(now) = now {
+                                laying = Laying::Laid(Box::new(now));
+                            }
+                        }
+                        Ok((false, _)) => continue,
                         Err(e) => {
                             log.line(&format!("notice {id} could not be read, not sent yet: {e}"));
                             outbox.retry(again, generation);

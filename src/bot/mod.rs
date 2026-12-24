@@ -66,6 +66,7 @@ mod notify;
 mod outbox;
 #[path = "../page.rs"]
 pub mod page;
+pub mod pin;
 pub mod readiness;
 mod replies;
 mod resume;
@@ -80,7 +81,7 @@ pub mod weekly;
 pub mod why;
 mod workroot;
 
-pub use event::{Button, Incoming, InteractionRef, Outgoing};
+pub use event::{Button, Form, Incoming, InteractionRef, Outgoing};
 pub use filter::{Ignored, filter};
 pub use later::{Clock, SystemClock};
 pub use layout::{Laid, LaidError};
@@ -180,6 +181,15 @@ pub trait Discord: Send + Sync + 'static {
         interaction: &InteractionRef,
     ) -> impl Future<Output = Result<(), String>> + Send {
         self.defer(interaction)
+    }
+    /// Answers a button press with a form (kureha#277), which comes back as [`Incoming::Form`].
+    /// Only the first answer to a press can be one.
+    fn ask_pin(
+        &self,
+        _interaction: &InteractionRef,
+        _form: Form,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        async { Err("this Discord cannot open a form".to_string()) }
     }
     /// Sends the answer to an interaction acknowledged with [`Discord::defer`] or
     /// [`Discord::acknowledge`].
@@ -318,6 +328,12 @@ struct Inner<D, M> {
     redrawing: Mutex<Option<bool>>,
     /// Whether the presses an earlier run left on their way were ended; none is taken before.
     answers_ended: tokio::sync::Mutex<bool>,
+    /// The forms for the PIN that are open, oldest first (kureha#277).
+    pin_forms: Mutex<std::collections::VecDeque<answer::Opened>>,
+    /// Held while one PIN is tried, so that each try is counted and answered before the next.
+    pin_try: tokio::sync::Mutex<()>,
+    /// Wakes the loop that follows the lock: a wrong PIN turned the answer buttons off.
+    pin_wake: tokio::sync::Notify,
     stops: stop::Stops,
 }
 
@@ -486,6 +502,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
     /// Sets makiba's person key as this start's isolation protected it (kureha#272).
     pub fn set_protected_person_key(&self, path: Option<std::path::PathBuf>) {
         *self.inner.person_key.lock().unwrap() = path;
+        self.tell_sender();
     }
 
     /// makiba's person key, when no model child of this run can read it; `None` when that was not
@@ -547,6 +564,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     "could not end the answer presses of an earlier run: {e}"
                 ));
             }
+            // The loop tries it again.
+            if let Err(e) = events.with_conn(|c| pin::settle_left(c, jiff::Timestamp::now())) {
+                log.line(&format!("could not look for an unfinished PIN try: {e}"));
+            }
         }
         // Every send of the bot, its outbox's too, goes through the one bound on length.
         let discord = Arc::new(bound::Bounded(discord));
@@ -596,6 +617,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 drawing: tokio::sync::Mutex::new(()),
                 redrawing: Mutex::new(None),
                 answers_ended: tokio::sync::Mutex::new(answers_ended),
+                pin_forms: Mutex::default(),
+                pin_try: tokio::sync::Mutex::new(()),
+                pin_wake: tokio::sync::Notify::new(),
                 stops: stop::Stops::default(),
             }),
         }
@@ -665,7 +689,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         if let Some(events) = &inner.events {
             let what = match &ev {
                 Incoming::Message { .. } => "message",
-                Incoming::Button { .. } => "button",
+                Incoming::Button { .. } | Incoming::Form { .. } => "button",
             };
             weekly::acted(events.clone(), what, inner.now());
         }
@@ -704,15 +728,17 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 let (when, notice) = later::parse(&custom_id).expect("checked by the guard");
                 tokio::spawn(later::run(inner, interaction, when, notice))
             }
-            Incoming::Button { interaction, .. } => tokio::spawn(async move {
-                if let Err(e) = inner
-                    .discord
-                    .respond(&interaction, Outgoing::fixed(Text::UnknownButton))
-                    .await
-                {
-                    inner.log.line(&format!("respond failed: {e}"));
-                }
-            }),
+            Incoming::Button { interaction, .. } | Incoming::Form { interaction, .. } => {
+                tokio::spawn(async move {
+                    if let Err(e) = inner
+                        .discord
+                        .respond(&interaction, Outgoing::fixed(Text::UnknownButton))
+                        .await
+                    {
+                        inner.log.line(&format!("respond failed: {e}"));
+                    }
+                })
+            }
             Incoming::Message { channel, text, .. } => {
                 let mut work = self.inner.work.lock().unwrap();
                 work.retain(|h| !h.is_finished());
@@ -737,6 +763,12 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
     // A message at a closed gate is refused before any record: it is not part of a conversation
     // kureha takes part in.
     if tell_closed(&inner, channel).await {
+        return;
+    }
+    // It may be the PIN, typed in the wrong place: it is neither recorded nor handed on.
+    if pin::may_be_one(&text) && pin::may_be_set(&inner).await {
+        let said = Outgoing::composed(text::laid("pin_in_dm", &[]));
+        inner.outbox.enqueue_dm(channel, said.into());
         return;
     }
     // What the person said is recorded and the prompt built from the turns before it, by the

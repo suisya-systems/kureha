@@ -28,7 +28,7 @@ use super::{
     text,
 };
 use crate::order::Item;
-use crate::screen::Offer;
+use crate::screen::{Offer, Pending};
 use crate::store::{AnswerCard, Observed};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -52,6 +52,9 @@ const FRAMES: usize = 3;
 const OTHERS: usize = 20;
 /// The most characters of a background that are kept and shown.
 const BACKGROUND: usize = 1500;
+/// The most units of the background and of the text as asked, together, of an entry answered with
+/// the PIN: its frame shows both whole, always (kureha#277).
+const PIN_FOLDS: usize = 900;
 /// The least of a background a frame shows beside others, unless it is shorter.
 const BACKGROUND_LEAST: usize = 300;
 
@@ -157,6 +160,31 @@ fn clean_line(line: &str) -> String {
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     visible.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether each line of what a frame shows of `p` is drawn just as makiba wrote it: no space is
+/// lost and no character is there that shows nothing or changes how another looks, also not where
+/// [`hidden_in`] lets one be, in an emoji or a keycap. Asked of an entry answered with the PIN: a
+/// yes to a path is a yes to that very path (kureha#277).
+pub(super) fn drawn_as_written(p: &Pending) -> bool {
+    let w = &p.words;
+    let texts = [
+        &p.heading,
+        &w.question,
+        &w.if_yes,
+        &w.if_no,
+        &w.background,
+        &w.original,
+    ];
+    let as_is = |line: &str| {
+        clean_line(line) == line
+            && hidden_in(line, Place::Line).is_empty()
+            && !line.chars().any(may_stay)
+    };
+    texts
+        .into_iter()
+        .flatten()
+        .all(|text| text.split('\n').all(as_is))
 }
 
 /// Words from outside with every character escaped that Discord could read as formatting, a
@@ -323,7 +351,7 @@ fn frame(colour: u32, parts: Vec<Value>) -> Value {
 /// place that decides it.
 pub(super) fn button_style(custom_id: &str) -> u8 {
     use super::{approval, gate, notice};
-    if let Some((yes, _)) = answer::parse(custom_id) {
+    if let Some((yes, _)) = answer::parse(custom_id).or_else(|| answer::parse_pin(custom_id)) {
         return if yes { 3 } else { 4 };
     }
     let is = |prefixes: &[&str]| prefixes.iter().any(|p| custom_id.starts_with(p));
@@ -494,6 +522,9 @@ struct Card {
     /// The random name its yes and no buttons carry (kureha#9); `None`: it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     button: Option<String>,
+    /// They ask for the PIN (kureha#277), and the background and the original stand whole.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pin: bool,
     /// The buttons are off now: it shows none.
     #[serde(skip)]
     buttons_off: bool,
@@ -727,6 +758,7 @@ impl Card {
             alone: item.alone,
             why: Part::of(why.map(clean_heading).as_deref(), LAID.why),
             button: None,
+            pin: false,
             buttons_off: false,
             press: None,
         }
@@ -747,7 +779,20 @@ impl Card {
     /// Whether its frame shows all that a yes or a no is given to.
     fn shows_all(&self) -> bool {
         let line = |part: &Part| !part.is_empty() && fitted(part, "> ", LAID.reason).whole;
-        self.framed && self.whole && line(&self.if_yes) && line(&self.if_no)
+        self.framed
+            && self.whole
+            && line(&self.if_yes)
+            && line(&self.if_no)
+            && (!self.pin || self.folds_whole())
+    }
+
+    /// Whether [`PIN_FOLDS`] holds the background and the text as asked, both whole.
+    fn folds_whole(&self) -> bool {
+        let [background, original] =
+            [&self.background, &self.original].map(|part| fitted(part, "> ", PIN_FOLDS));
+        background.whole
+            && original.whole
+            && units(&background.text.0) + units(&original.text.0) <= PIN_FOLDS
     }
 
     /// The name its buttons carry, while they may be shown.
@@ -889,6 +934,19 @@ impl Card {
     /// The background and the original, folded, and the words on what is not here.
     fn folded(&self, room: Room) -> (Vec<Folded>, Vec<Md>) {
         let (mut items, mut said) = (Vec::new(), Vec::new());
+        // Whatever room there is: with too little, another entry loses its frame.
+        let (room, original) = match self.pin {
+            true => (
+                Room {
+                    alone: true,
+                    original: true,
+                    background: PIN_FOLDS,
+                    ..room
+                },
+                PIN_FOLDS,
+            ),
+            false => (room, LAID.original),
+        };
         let cut_note = || Md::word("laid_cut").after("-# ");
         let all = self.background.total;
         if all == 0 {
@@ -919,7 +977,7 @@ impl Card {
         }
         if !self.original.is_empty() {
             if room.alone && room.original {
-                let shown = fitted(&self.original, "> ", LAID.original);
+                let shown = fitted(&self.original, "> ", original);
                 let mut body = vec![Md::quoted(shown.text)];
                 if !shown.whole {
                     body.push(cut_note());
@@ -1028,14 +1086,17 @@ impl Card {
         if let Some(press) = &self.press {
             parts.push(text_display(Md::lines(self.pressed(press))));
         }
+        let (id, yes, no): (fn(bool, &str) -> String, _, _) = if self.pin {
+            parts.push(text_display(Md::word("answer_pin_needed")));
+            (answer::pin_button_id, "answer_pin_yes", "answer_pin_no")
+        } else {
+            (answer::button_id, "laid_yes", "laid_no")
+        };
         let button = |yes, label| Button {
-            custom_id: answer::button_id(yes, name),
+            custom_id: id(yes, name),
             label: Md::word(label).0,
         };
-        parts.extend(button_rows(&[
-            button(true, "laid_yes"),
-            button(false, "laid_no"),
-        ]));
+        parts.extend(button_rows(&[button(true, yes), button(false, no)]));
         parts
     }
 
@@ -1233,11 +1294,13 @@ impl Layout {
     pub(super) fn offer(&mut self, offers: &BTreeMap<i64, Offer>) -> Vec<AnswerCard> {
         let mut given = Vec::new();
         for card in &mut self.cards {
-            let offer = offers.get(&card.id).filter(|o| o.by_button);
-            let Some(version) = offer.and_then(|o| o.version.clone()) else {
+            let offer = offers.get(&card.id).filter(|o| o.by_button || o.by_pin);
+            let Some((version, pin)) = offer.and_then(|o| Some((o.version.clone()?, o.by_pin)))
+            else {
                 continue;
             };
             let mut asked = card.clone();
+            asked.pin = pin;
             asked.show_hidden();
             if !asked.is_answer() || !asked.shows_all() {
                 continue;
@@ -1262,13 +1325,19 @@ impl Layout {
     }
 
     /// Has the buttons of entry `id` carry `name`, whichever they carry: a DM queued twice has two
-    /// layouts, and a send of one renames the other's. Without `open` they are not drawn.
-    pub(super) fn rename_buttons(&mut self, id: i64, name: &str, open: bool) {
+    /// layouts, and a send of one renames the other's.
+    pub(super) fn rename_buttons(&mut self, id: i64, name: &str) {
         for card in &mut self.cards {
             if card.id == id && card.button.is_some() {
                 card.button = Some(name.to_string());
-                card.buttons_off |= !open;
             }
+        }
+    }
+
+    /// Draws no answer button of entry `id`.
+    pub(super) fn take_buttons_of(&mut self, id: i64) {
+        for card in self.cards.iter_mut().filter(|c| c.id == id) {
+            card.buttons_off = true;
         }
     }
 
@@ -1294,12 +1363,18 @@ impl Layout {
     fn how_to_answer(&self, framed: &[&Card]) -> Option<Md> {
         let closed = framed.iter().filter(|c| c.closed().is_some()).count();
         let with = self.buttons_in(framed);
-        let name = match (with, self.total - closed - with) {
-            (0, 0) => return None,
-            (0, _) if closed == 0 => "pending_footer",
-            (0, _) => "answer_footer_others",
-            (_, 0) => "answer_footer",
-            _ => "answer_footer_mixed",
+        let shown = |c: &&&Card| c.pin && c.open_button().is_some() && c.closed().is_none();
+        let pins = framed.iter().filter(shown).count();
+        let name = match (with - pins, pins, self.total - closed - with) {
+            (0, 0, 0) => return None,
+            (0, 0, _) if closed == 0 => "pending_footer",
+            (0, 0, _) => "answer_footer_others",
+            (_, 0, 0) => "answer_footer",
+            (_, 0, _) => "answer_footer_mixed",
+            (0, _, 0) => "answer_footer_pin",
+            (0, _, _) => "answer_footer_pin_mixed",
+            (_, _, 0) => "answer_footer_both",
+            _ => "answer_footer_both_mixed",
         };
         Some(Md::word(name).after("-# "))
     }
@@ -1860,12 +1935,15 @@ mod tests {
         #[test]
         fn a_dm_with_answer_buttons_keeps_discords_limits(
             text in "(?s).{0,120}", times in 1usize..4, count in 1i64..6, state in 0usize..9,
-            pressed in 0usize..8, switched_off in any::<bool>(),
+            pressed in 0usize..8, switched_off in any::<bool>(), by_pin in 0u8..64,
         ) {
             let text = text.repeat(times);
             let items: Vec<Item> = (1..=count).map(|id| item(id, "answer", &text)).collect();
             let offer = |i: &Item| {
-                (i.pending.id, Offer { version: Some("v".into()), by_button: true })
+                // Some by a press, some with the PIN, by the bit of the entry.
+                let by_pin = by_pin >> i.pending.id & 1 == 1;
+                let version = Some("v".into());
+                (i.pending.id, Offer { version, by_button: !by_pin, by_pin })
             };
             let mut layout = Layout::pending(&items, &seen(&items), &BTreeMap::new());
             let cards = layout.offer(&items.iter().map(offer).collect());
@@ -1885,6 +1963,15 @@ mod tests {
                 let components = drawn.laid(plain()).components;
                 check(&components)?;
                 let said = readable(&components);
+                // A card with PIN buttons has nothing cut or left out.
+                for frame in components.as_array().unwrap() {
+                    let json = frame.to_string();
+                    if json.contains("kureha:answer-pin:") {
+                        for cut in ["laid_cut", "laid_question_cut", "laid_original_left_out"] {
+                            prop_assert!(!json.contains(&Md::word(cut).0), "{cut}: {json}");
+                        }
+                    }
+                }
                 // One line of these in each frame of a closed card.
                 let heads = ["回答済み：", "に送っています", "は記録していません", "されたかどうか"];
                 let told = said.lines().filter(|l| heads.iter().any(|h| l.contains(h))).count();

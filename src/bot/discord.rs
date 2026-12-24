@@ -4,14 +4,16 @@
 //! Only the DIRECT_MESSAGES intent is asked for: Discord delivers a DM's text to a bot without
 //! the privileged MESSAGE_CONTENT intent, and no guild event is wanted.
 
-use super::{Bot, Discord, Incoming, InteractionRef, Laid, LaidError, Model, Outgoing};
+use super::pin::Typed;
+use super::{Bot, Discord, Form, Incoming, InteractionRef, Laid, LaidError, Model, Outgoing};
 use crate::Error;
 use crate::bot::config::Token;
 use serenity::all::{
-    ButtonStyle, ChannelId, Context, CreateActionRow, CreateAllowedMentions, CreateButton,
-    CreateInteractionResponse, CreateInteractionResponseFollowup, CreateInteractionResponseMessage,
-    CreateMessage, EditMessage, EventHandler, GatewayIntents, Http, Interaction, InteractionId,
-    InteractionResponseFlags, Message, MessageFlags, MessageId,
+    ActionRowComponent, ButtonStyle, ChannelId, Context, CreateActionRow, CreateAllowedMentions,
+    CreateButton, CreateInputText, CreateInteractionResponse, CreateInteractionResponseFollowup,
+    CreateInteractionResponseMessage, CreateMessage, CreateModal, EditMessage, EventHandler,
+    GatewayIntents, Http, InputTextStyle, Interaction, InteractionId, InteractionResponseFlags,
+    Message, MessageFlags, MessageId, ModalInteraction,
 };
 use serenity::builder::Builder;
 use std::sync::Arc;
@@ -202,6 +204,16 @@ impl Discord for SerenityDiscord {
             .map_err(|e| e.to_string())
     }
 
+    async fn ask_pin(&self, interaction: &InteractionRef, form: Form) -> Result<(), String> {
+        modal(form)
+            .execute(
+                &*self.http,
+                (InteractionId::new(interaction.id), &interaction.token),
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     async fn followup(&self, interaction: &InteractionRef, msg: Outgoing) -> Result<(), String> {
         self.ensure_application_id().await?;
         followup_body(&msg)
@@ -243,6 +255,46 @@ impl Discord for SerenityDiscord {
     }
 }
 
+/// The custom id of the one field of a form.
+const FIELD: &str = "typed";
+
+fn modal(form: Form) -> CreateInteractionResponse {
+    let field = CreateInputText::new(InputTextStyle::Short, form.label, FIELD)
+        .placeholder(form.hint)
+        .min_length(form.least)
+        .max_length(form.most)
+        .required(true);
+    CreateInteractionResponse::Modal(
+        CreateModal::new(form.custom_id, form.title)
+            .components(vec![CreateActionRow::InputText(field)]),
+    )
+}
+
+/// A form that came back. What was typed goes into [`Typed`] at once and is printed nowhere.
+fn submitted(m: ModalInteraction) -> Incoming {
+    let typed = m
+        .data
+        .components
+        .into_iter()
+        .flat_map(|row| row.components)
+        .find_map(|c| match c {
+            ActionRowComponent::InputText(t) if t.custom_id == FIELD => t.value,
+            _ => None,
+        })
+        .unwrap_or_default();
+    Incoming::Form {
+        author: m.user.id.get(),
+        guild: m.guild_id.map(|g| g.get()),
+        channel: m.channel_id.get(),
+        interaction: InteractionRef {
+            id: m.id.get(),
+            token: m.token,
+        },
+        custom_id: m.data.custom_id,
+        typed: Typed::new(&typed),
+    }
+}
+
 /// The plain answer to an interaction.
 fn response(msg: &Outgoing) -> CreateInteractionResponseMessage {
     CreateInteractionResponseMessage::new()
@@ -278,8 +330,13 @@ impl<M: Model> EventHandler for Handler<M> {
     }
 
     async fn interaction_create(&self, _ctx: Context, interaction: Interaction) {
-        let Interaction::Component(c) = interaction else {
-            return;
+        let c = match interaction {
+            Interaction::Component(c) => c,
+            Interaction::Modal(m) if !m.user.bot => {
+                self.bot.handle(submitted(m));
+                return;
+            }
+            _ => return,
         };
         if c.user.bot {
             return;
@@ -319,6 +376,47 @@ pub async fn run<M: Model>(token: Token, bot: Bot<SerenityDiscord, M>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As Discord sends it back from a DM whose message is laid out in components.
+    #[test]
+    fn a_submitted_form_is_read_and_what_was_typed_does_not_print() {
+        let user = serde_json::json!({"id": "1", "username": "person", "discriminator": "0",
+                                      "avatar": null});
+        let frame = serde_json::json!({"type": 17, "accent_color": 1, "components": [
+            {"type": 10, "content": "x"},
+            {"type": 1, "components": [
+                {"type": 2, "style": 3, "label": "x", "custom_id": "kureha:answer-pin:yes:x"}]}]});
+        let raw = serde_json::json!({
+            "id": "901", "application_id": "5", "type": 5, "token": "interaction-token",
+            "version": 1, "channel_id": "1001", "user": user, "locale": "ja",
+            "app_permissions": "0", "entitlements": [], "attachment_size_limit": 1,
+            "channel": {"id": "1001", "type": 1},
+            "message": {"id": "500", "channel_id": "1001", "content": "", "author": user,
+                "timestamp": "2026-01-01T00:00:00.000000+00:00", "edited_timestamp": null,
+                "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
+                "attachments": [], "embeds": [], "pinned": false, "type": 0, "flags": 32768,
+                "components": [frame]},
+            "data": {"custom_id": "kureha:answer-form:t", "components": [
+                {"type": 1, "components": [
+                    {"type": 4, "custom_id": "typed", "value": "482913"}]}]}});
+        let Interaction::Modal(m) = serde_json::from_str(&raw.to_string()).unwrap() else {
+            panic!("not read as a form");
+        };
+        let ev = submitted(m);
+        assert!(!format!("{ev:?}").contains("482913"));
+        let want = Incoming::Form {
+            author: 1,
+            guild: None,
+            channel: 1001,
+            interaction: InteractionRef {
+                id: 901,
+                token: "interaction-token".into(),
+            },
+            custom_id: "kureha:answer-form:t".into(),
+            typed: Typed::new("482913"),
+        };
+        assert!(ev == want);
+    }
 
     /// A warning can name a mail's subject, and that a stranger's address.
     #[test]

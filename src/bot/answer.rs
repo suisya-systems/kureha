@@ -6,14 +6,19 @@
 //! `calling` and `makiba answer` is started; its exit decides the last state. The message shows
 //! the state of the row alone, and an edit Discord did not take is made again after the next read.
 //!
+//! An entry that lets something through has buttons of their own, which open a form for the PIN
+//! (kureha#277). The form is acknowledged, its PIN is tried (`pin.rs`), and only a right one goes on
+//! as a press does. No other press goes on for such an entry.
+//!
 //! This file alone writes `person_action` and builds the arguments of the answer command, from a
-//! button event that passed the filter on the person's id. No model's words reach either.
+//! button or form event that passed the filter on the person's id. No model's words reach either.
 
 use super::later;
 use super::layout::{self, LaidError, Layout};
 use super::outbox::EDIT_WAIT;
+use super::pin::{self, Tried, Typed};
 use super::text;
-use super::{Bot, Discord, Incoming, Inner, InteractionRef, Model, Outgoing};
+use super::{Bot, Discord, Form, Incoming, Inner, InteractionRef, Model, Outgoing};
 use crate::Error;
 use crate::screen::{self, Offer};
 use crate::store::{self, EventLog};
@@ -24,11 +29,18 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
 /// The prefix of an answer button's custom id: `kureha:answer:<yes|no>:<card name>`.
 const PREFIX: &str = "kureha:answer:";
+/// That of one which asks for the PIN: `kureha:answer-pin:<yes|no>:<card name>`.
+const PIN_PREFIX: &str = "kureha:answer-pin:";
+/// The prefix of the custom id of the form it opens: `kureha:answer-form:<ticket>`.
+const FORM_PREFIX: &str = "kureha:answer-form:";
+/// How many opened forms are remembered: the newest.
+const FORMS: usize = 32;
 
 /// How long one `makiba answer` may take before it is killed and its result is unknown.
 pub const ANSWER_DEADLINE: Duration = Duration::from_secs(60);
@@ -46,9 +58,23 @@ pub(super) fn button_id(yes: bool, name: &str) -> String {
     format!("{PREFIX}{}:{name}", word(yes))
 }
 
+/// As [`button_id`], for the buttons that ask for the PIN.
+pub(super) fn pin_button_id(yes: bool, name: &str) -> String {
+    format!("{PIN_PREFIX}{}:{name}", word(yes))
+}
+
 /// The answer and the card's name a custom id carries, if it is an answer button's.
 pub(super) fn parse(custom_id: &str) -> Option<(bool, &str)> {
-    let (answer, name) = custom_id.strip_prefix(PREFIX)?.split_once(':')?;
+    parse_after(PREFIX, custom_id)
+}
+
+/// As [`parse`], for the buttons that ask for the PIN.
+pub(super) fn parse_pin(custom_id: &str) -> Option<(bool, &str)> {
+    parse_after(PIN_PREFIX, custom_id)
+}
+
+fn parse_after<'a>(prefix: &str, custom_id: &'a str) -> Option<(bool, &'a str)> {
+    let (answer, name) = custom_id.strip_prefix(prefix)?.split_once(':')?;
     match answer {
         "yes" => Some((true, name)),
         "no" => Some((false, name)),
@@ -262,7 +288,16 @@ struct Action {
 
 enum Begun {
     Pressed(Action),
+    Refused(Refused),
+    /// The same interaction, delivered again.
+    Repeated,
+}
+
+/// Why no answer may be given on a card.
+enum Refused {
     GateClosed,
+    /// Wrong PINs turned every answer button off.
+    Locked,
     /// No card has this name, or its DM was dropped or emptied.
     NoCard,
     /// The DM is not yet written down as sent: it was pressed at once, or Discord took it and
@@ -272,8 +307,27 @@ enum Begun {
     Closed {
         notice: i64,
     },
-    /// The same interaction, delivered again.
-    Repeated,
+}
+
+impl Refused {
+    /// The text entry that says so.
+    fn words(&self) -> &'static str {
+        match self {
+            Refused::GateClosed => "answer_gate_closed",
+            Refused::Locked => "answer_pin_locked",
+            Refused::NoCard => "answer_no_card",
+            Refused::NotYetSent => "answer_not_yet_sent",
+            Refused::Closed { .. } => "answer_card_closed",
+        }
+    }
+}
+
+/// A card an answer may be given on now.
+struct OpenCard {
+    id: i64,
+    notice: i64,
+    entry_id: i64,
+    version: String,
 }
 
 /// Whether no press on this entry in this version, on any card, stands in the way of another.
@@ -289,35 +343,55 @@ pub fn may_press(conn: &Connection, entry_id: i64, version: &str) -> Result<bool
     Ok(last.is_none_or(|s| State::of(&s).reopens()))
 }
 
+/// Whether answer buttons are shown and acted on: the run has them (`on`), and no wrong PINs
+/// turned them off. A record that cannot be read counts as turned off.
+fn usable(conn: &Connection, on: bool) -> bool {
+    on && !pin::locked(conn).unwrap_or(true)
+}
+
 /// Makes the cards of the queued notice `notice` ready for one send of `layout`, and writes them
 /// down. Each gets a new name: Discord may have taken an earlier send without kureha knowing, and
-/// that copy is never edited, so its buttons are to find nothing. One that a press on another DM
-/// of the entry closed loses its buttons.
+/// that copy is never edited, so its buttons are to find nothing.
+///
+/// Returns what this one send shows: `layout` with no buttons while they cannot be used (`on`: the
+/// run has them), and none on a card that a press on another DM of the entry closed. `layout`
+/// itself keeps them, for a send that is made again later. `None`: it is as `layout`.
 pub(super) fn before_send(
     conn: &Connection,
     notice: i64,
     layout: &mut Layout,
-) -> Result<(), Error> {
+    on: bool,
+) -> Result<Option<Layout>, Error> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     // One that is not to be sent keeps its names: they are those of the message it has.
     if !store::notice_queued(&tx, notice)? {
-        return Ok(());
+        return Ok(None);
     }
     let cards: Vec<(i64, i64, String)> = tx
         .prepare("SELECT id, entry_id, version FROM answer_card WHERE notice_id = ?1")?
         .query_map([notice], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
     if cards.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
+    let usable = usable(&tx, on);
+    // As `drawn_now` writes it, so that the DM is drawn again once they can be used.
+    let drawn = match usable {
+        true => store::DRAWN_OPEN.to_string(),
+        false => format!("{}{OFF}", store::DRAWN_OPEN),
+    };
     let mut renamed = layout.clone();
+    let mut closed = Vec::new();
     for (id, entry_id, version) in cards {
         let name = super::approval::random_hex();
         tx.execute(
-            "UPDATE answer_card SET name = ?2 WHERE id = ?1",
-            params![id, name],
+            "UPDATE answer_card SET name = ?2, drawn = ?3 WHERE id = ?1",
+            params![id, name, drawn],
         )?;
-        renamed.rename_buttons(entry_id, &name, may_press(&tx, entry_id, &version)?);
+        renamed.rename_buttons(entry_id, &name);
+        if !may_press(&tx, entry_id, &version)? {
+            closed.push(entry_id);
+        }
     }
     // A forget that emptied the notice meanwhile is not undone.
     tx.execute(
@@ -326,7 +400,62 @@ pub(super) fn before_send(
     )?;
     tx.commit()?;
     *layout = renamed;
-    Ok(())
+    let mut shown = layout.clone();
+    if !usable {
+        shown.take_buttons_off();
+    }
+    for entry_id in closed {
+        shown.take_buttons_of(entry_id);
+    }
+    Ok(Some(shown))
+}
+
+/// The card `name`, when an answer may be given on it now.
+fn open_card(tx: &Connection, name: &str) -> Result<Result<OpenCard, Refused>, Error> {
+    let open: bool = tx.query_row("SELECT open FROM gate WHERE id = 1", [], |r| r.get(0))?;
+    if !open {
+        return Ok(Err(Refused::GateClosed));
+    }
+    if pin::locked(tx)? {
+        return Ok(Err(Refused::Locked));
+    }
+    // Only on a DM that `message` finds, so that the result can be shown: Discord can take one and
+    // report it as failed, and a forget can empty one.
+    let card: Option<OpenCard> = tx
+        .query_row(
+            "SELECT c.id, c.notice_id, c.entry_id, c.version FROM answer_card c
+             JOIN notice n ON n.id = c.notice_id AND n.state = 'sent' AND n.body <> ''
+             JOIN notice_message m ON m.notice_id = c.notice_id AND m.form = 'laid'
+             WHERE c.name = ?1",
+            [name],
+            |r| {
+                Ok(OpenCard {
+                    id: r.get(0)?,
+                    notice: r.get(1)?,
+                    entry_id: r.get(2)?,
+                    version: r.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(card) = card else {
+        let waits: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM answer_card c JOIN notice n ON n.id = c.notice_id
+                            WHERE c.name = ?1 AND n.state = 'queued')",
+            [name],
+            |r| r.get(0),
+        )?;
+        return Ok(Err(match waits {
+            true => Refused::NotYetSent,
+            false => Refused::NoCard,
+        }));
+    };
+    if !may_press(tx, card.entry_id, &card.version)? {
+        return Ok(Err(Refused::Closed {
+            notice: card.notice,
+        }));
+    }
+    Ok(Ok(card))
 }
 
 /// Writes a press down, when the gate and its card are open.
@@ -346,37 +475,15 @@ fn begin(
     if repeated {
         return Ok(Begun::Repeated);
     }
-    let open: bool = tx.query_row("SELECT open FROM gate WHERE id = 1", [], |r| r.get(0))?;
-    if !open {
-        return Ok(Begun::GateClosed);
-    }
-    // Only on a DM that `message` finds, so that the result can be shown: Discord can take one and
-    // report it as failed, and a forget can empty one.
-    let card: Option<(i64, i64, i64, String)> = tx
-        .query_row(
-            "SELECT c.id, c.notice_id, c.entry_id, c.version FROM answer_card c
-             JOIN notice n ON n.id = c.notice_id AND n.state = 'sent' AND n.body <> ''
-             JOIN notice_message m ON m.notice_id = c.notice_id AND m.form = 'laid'
-             WHERE c.name = ?1",
-            [name],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    let Some((card, notice, entry_id, version)) = card else {
-        let waits: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM answer_card c JOIN notice n ON n.id = c.notice_id
-                            WHERE c.name = ?1 AND n.state = 'queued')",
-            [name],
-            |r| r.get(0),
-        )?;
-        return Ok(match waits {
-            true => Begun::NotYetSent,
-            false => Begun::NoCard,
-        });
+    let OpenCard {
+        id: card,
+        notice,
+        entry_id,
+        version,
+    } = match open_card(&tx, name)? {
+        Ok(card) => card,
+        Err(refused) => return Ok(Begun::Refused(refused)),
     };
-    if !may_press(&tx, entry_id, &version)? {
-        return Ok(Begun::Closed { notice });
-    }
     // The index refuses a second one for the entry and version, whichever card it is on.
     let written = tx.execute(
         "INSERT OR IGNORE INTO person_action
@@ -392,7 +499,7 @@ fn begin(
         ],
     )?;
     if written == 0 {
-        return Ok(Begun::Closed { notice });
+        return Ok(Begun::Refused(Refused::Closed { notice }));
     }
     let id = tx.last_insert_rowid();
     tx.commit()?;
@@ -463,16 +570,19 @@ const GONE: &str = "(EXISTS (SELECT 1 FROM notice_entry WHERE notice_id = n.id)
          JOIN present p ON p.source_id = o.source_id
          WHERE ne.notice_id = n.id))";
 
-/// [`DRAWN`] of card `c` of notice `n` in a run whose answer buttons are `on` or not: a card that
+/// The end of `answer_card.drawn` for a card that may be pressed and is drawn without buttons.
+const OFF: &str = ":off";
+
+/// [`DRAWN`] of card `c` of notice `n` while the answer buttons are `usable` or not: a card that
 /// may be pressed is drawn otherwise without them, so its message is behind once they are turned
 /// off or on. Not that of a DM whose entries are gone, which has none.
-fn drawn_now(on: bool) -> String {
-    if on {
+fn drawn_now(usable: bool) -> String {
+    if usable {
         return DRAWN.to_string();
     }
     format!(
         "{DRAWN} || CASE WHEN ({DRAWN} = 'open' OR {DRAWN} LIKE '%:not_sent') AND NOT {GONE}
-         THEN ':off' ELSE '' END"
+         THEN '{OFF}' ELSE '' END"
     )
 }
 
@@ -503,8 +613,8 @@ impl Message {
 
 /// Notice `notice`'s message; `None` when it has no answer card, is not known to be sent, went
 /// out as plain text (which offers no answer), or was emptied by a forget.
-fn message(conn: &Connection, notice: i64, on: bool) -> Result<Option<Message>, Error> {
-    let now = drawn_now(on);
+fn message(conn: &Connection, notice: i64, usable: bool) -> Result<Option<Message>, Error> {
+    let now = drawn_now(usable);
     let cards = conn
         .prepare(&format!(
             "SELECT c.name, c.drawn, {now}, l.state, l.answer, l.pressed_at
@@ -555,8 +665,8 @@ fn message(conn: &Connection, notice: i64, on: bool) -> Result<Option<Message>, 
 }
 
 /// The notices with a card whose message does not show its state.
-fn behind(conn: &Connection, on: bool) -> Result<Vec<i64>, Error> {
-    let now = drawn_now(on);
+fn behind(conn: &Connection, usable: bool) -> Result<Vec<i64>, Error> {
+    let now = drawn_now(usable);
     let rows = conn
         .prepare(&format!(
             "SELECT DISTINCT c.notice_id FROM answer_card c JOIN notice n ON n.id = c.notice_id
@@ -589,7 +699,7 @@ fn drawn(conn: &Connection, notice: i64, message: &Message, shown: &str) -> Resu
 // ---- the press
 
 /// Runs `f` on the event log's connection, off the runtime.
-async fn on_conn<T: Send + 'static>(
+pub(super) async fn on_conn<T: Send + 'static>(
     events: &Arc<EventLog>,
     f: impl FnOnce(&Connection) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, String> {
@@ -617,11 +727,23 @@ fn stops_now<D, M>(inner: &Inner<D, M>) -> StopCount {
     (inner.stops.asked(), inner.outbox.cancels())
 }
 
-/// Takes a press on an answer button; `None` for any other event.
+/// Takes a press on an answer button, or the form one opened; `None` for any other event.
 pub(super) fn press<D: Discord, M: Model>(
     inner: &Arc<Inner<D, M>>,
     ev: &Incoming,
 ) -> Option<JoinHandle<()>> {
+    if let Incoming::Form {
+        interaction,
+        custom_id,
+        typed,
+        ..
+    } = ev
+    {
+        // Taken out at once: however often Discord delivers the form, it is tried once.
+        let opened = take_form(inner, custom_id.strip_prefix(FORM_PREFIX)?);
+        let task = form(inner.clone(), interaction.clone(), opened, typed.clone());
+        return Some(tokio::spawn(task));
+    }
     let Incoming::Button {
         interaction,
         custom_id,
@@ -630,21 +752,207 @@ pub(super) fn press<D: Discord, M: Model>(
     else {
         return None;
     };
+    let (inner, interaction) = (inner.clone(), interaction.clone());
+    if let Some((yes, name)) = parse_pin(custom_id) {
+        let stops = stops_at_press(&inner);
+        let task = ask(inner, interaction, yes, name.to_string(), stops);
+        return Some(tokio::spawn(task));
+    }
     let (yes, name) = parse(custom_id)?;
-    // Read before anything waits, the counts first: a stop that comes after the press ends it, and
-    // a resume does not let through one that came while the gate was closed or closing (`None`).
-    let stops = stops_now(inner);
-    let open = inner.children.is_open() && !inner.stops.on_the_way();
-    let stops = open.then_some(stops);
-    let task = run(
-        inner.clone(),
-        interaction.clone(),
-        yes,
-        name.to_string(),
-        stops,
-    );
+    let stops = stops_at_press(&inner);
+    let task = run(inner, interaction, yes, name.to_string(), stops);
     Some(tokio::spawn(task))
 }
+
+/// The counts at a press. Read before anything waits, the counts first: a stop that comes after
+/// the press ends it, and a resume does not let through one that came while the gate was closed or
+/// closing (`None`).
+fn stops_at_press<D, M>(inner: &Inner<D, M>) -> Option<StopCount> {
+    let stops = stops_now(inner);
+    let open = inner.children.is_open() && !inner.stops.on_the_way();
+    open.then_some(stops)
+}
+
+// ---- the form for the PIN
+
+/// A form that a press opened, until it comes back. Kept in memory alone: one of an earlier run
+/// finds nothing.
+pub(super) struct Opened {
+    ticket: String,
+    name: String,
+    yes: bool,
+    stops: StopCount,
+}
+
+fn take_form<D, M>(inner: &Inner<D, M>, ticket: &str) -> Option<Opened> {
+    let mut forms = inner.pin_forms.lock().unwrap();
+    let at = forms.iter().position(|f| f.ticket == ticket)?;
+    forms.remove(at)
+}
+
+/// Why card `name` cannot be answered now; else the number of its entry.
+async fn refused<D: Discord, M: Model>(
+    inner: &Arc<Inner<D, M>>,
+    name: &str,
+) -> Result<i64, &'static str> {
+    let (Some(events), Some(_)) = (&inner.events, inner.answering()) else {
+        return Err("answer_off");
+    };
+    if !inner.children.is_open() {
+        return Err("answer_gate_closed");
+    }
+    let name = name.to_string();
+    match on_conn(events, move |c| open_card(c, &name)).await {
+        Ok(Ok(card)) => Ok(card.entry_id),
+        Ok(Err(refused)) => {
+            if let Refused::Closed { notice } = refused {
+                let inner = inner.clone();
+                tokio::spawn(async move { draw(&inner, notice).await });
+            }
+            Err(refused.words())
+        }
+        Err(e) => {
+            let line = format!("could not read the card of an answer press: {e}");
+            inner.log.line(&line);
+            Err("answer_failed")
+        }
+    }
+}
+
+/// Answers a press on a button that asks for the PIN: with the form, or with why there is none.
+/// Discord takes a form only as the first answer, so nothing is acknowledged before.
+async fn ask<D: Discord, M: Model>(
+    inner: Arc<Inner<D, M>>,
+    interaction: InteractionRef,
+    yes: bool,
+    name: String,
+    stops: Option<StopCount>,
+) {
+    let may = refused(&inner, &name).await;
+    let answered = match (may, stops) {
+        (Ok(entry_id), Some(stops)) => {
+            let ticket = super::approval::random_hex();
+            let form = form_for(entry_id, yes, &ticket);
+            {
+                let mut forms = inner.pin_forms.lock().unwrap();
+                if forms.len() == FORMS {
+                    forms.pop_front();
+                }
+                forms.push_back(Opened {
+                    ticket,
+                    name,
+                    yes,
+                    stops,
+                });
+            }
+            inner.discord.ask_pin(&interaction, form).await
+        }
+        (may, _) => {
+            // With no counts the gate was closed at the press, whatever it is now.
+            let words = may.err().unwrap_or("answer_gate_closed");
+            let msg = Outgoing::composed(text::laid(words, &[]));
+            inner.discord.respond(&interaction, msg).await
+        }
+    };
+    if let Err(e) = answered {
+        inner
+            .log
+            .line(&format!("a press for the PIN could not be answered: {e}"));
+    }
+}
+
+fn form_for(entry_id: i64, yes: bool, ticket: &str) -> Form {
+    let answer = text::laid(if yes { "laid_yes" } else { "laid_no" }, &[]);
+    let holes = [("id", entry_id.to_string()), ("answer", answer)];
+    Form {
+        custom_id: format!("{FORM_PREFIX}{ticket}"),
+        title: text::laid("answer_form_title", &holes),
+        label: text::laid("answer_form_label", &[]),
+        hint: text::laid("answer_form_hint", &[]),
+        least: *pin::DIGITS.start() as u16,
+        most: *pin::DIGITS.end() as u16,
+    }
+}
+
+/// Tries the PIN of a form that came back, and carries the answer out when it is right.
+async fn form<D: Discord, M: Model>(
+    inner: Arc<Inner<D, M>>,
+    interaction: InteractionRef,
+    opened: Option<Opened>,
+    typed: Typed,
+) {
+    // Before anything waits: Discord gives 3 seconds, and tells the person when it fails.
+    if let Err(e) = inner.discord.acknowledge(&interaction).await {
+        let line = format!("a form was not acknowledged, its PIN was not tried: {e}");
+        inner.log.line(&line);
+        return;
+    }
+    let words = match opened {
+        Some(opened) => try_form(&inner, interaction.id, opened, typed).await,
+        None => Some(text::laid("answer_form_old", &[])),
+    };
+    if let Some(words) = words {
+        reply(&inner, &interaction, words).await;
+    }
+}
+
+/// Returns the words to reply with; `None` when the DM says what became of it.
+async fn try_form<D: Discord, M: Model>(
+    inner: &Arc<Inner<D, M>>,
+    interaction: u64,
+    opened: Opened,
+    typed: Typed,
+) -> Option<String> {
+    let word = |name| Some(text::laid(name, &[]));
+    let Opened {
+        name, yes, stops, ..
+    } = opened;
+    let right = {
+        let _one = inner.pin_try.lock().await;
+        // Asked now, after any wait for another form: one that may not go on uses no try.
+        if let Err(why) = refused(inner, &name).await {
+            return word(why);
+        }
+        if stops_now(inner) != stops {
+            return word("answer_form_old");
+        }
+        let events = inner.events.clone()?;
+        match pin::tried(&events, typed, inner.now()).await {
+            Ok(Tried::Right(right)) => right,
+            Ok(Tried::Wrong { left }) => {
+                let holes = [("n", left.to_string())];
+                return Some(text::laid("answer_pin_wrong", &holes));
+            }
+            Ok(Tried::Locked) => {
+                // The DMs lose their buttons, and the person is told, beside this reply.
+                inner.pin_wake.notify_one();
+                return word("answer_pin_locked");
+            }
+            Ok(Tried::Changed) => return word("answer_pin_gone"),
+            Err(e) => {
+                inner
+                    .log
+                    .line(&format!("a PIN could not be tried, nothing was sent: {e}"));
+                return word("answer_failed");
+            }
+        }
+    };
+    let why = answer(inner, interaction, yes, name, Some(stops), Some(right)).await?;
+    word(why)
+}
+
+async fn reply<D: Discord, M: Model>(
+    inner: &Inner<D, M>,
+    interaction: &InteractionRef,
+    words: String,
+) {
+    let msg = Outgoing::composed(words);
+    if let Err(e) = inner.discord.followup(interaction, msg).await {
+        inner.log.line(&format!("answer reply failed: {e}"));
+    }
+}
+
+// ---- what a press does
 
 async fn run<D: Discord, M: Model>(
     inner: Arc<Inner<D, M>>,
@@ -660,22 +968,20 @@ async fn run<D: Discord, M: Model>(
         inner.log.line(&line);
         return;
     }
-    let Some(reply) = answer(&inner, interaction.id, yes, name, stops).await else {
-        return;
-    };
-    let msg = Outgoing::composed(text::laid(reply, &[]));
-    if let Err(e) = inner.discord.followup(&interaction, msg).await {
-        inner.log.line(&format!("answer reply failed: {e}"));
+    if let Some(why) = answer(&inner, interaction.id, yes, name, stops, None).await {
+        reply(&inner, &interaction, text::laid(why, &[])).await;
     }
 }
 
-/// Carries a press out; returns the text entry to reply with when it was not even written down.
+/// Carries a press out, with `pin` when the right one was typed for it; returns the text entry to
+/// reply with when it was not even written down.
 async fn answer<D: Discord, M: Model>(
     inner: &Arc<Inner<D, M>>,
     interaction: u64,
     yes: bool,
     name: String,
     stops: Option<StopCount>,
+    pin: Option<pin::Right>,
 ) -> Option<&'static str> {
     let (Some(events), Some((makiba, person_key))) = (inner.events.clone(), inner.answering())
     else {
@@ -691,12 +997,11 @@ async fn answer<D: Discord, M: Model>(
     let begun = on_conn(&events, move |c| begin(c, &name, interaction, yes, now)).await;
     let action = match begun {
         Ok(Begun::Pressed(action)) => action,
-        Ok(Begun::GateClosed) => return Some("answer_gate_closed"),
-        Ok(Begun::NoCard) => return Some("answer_no_card"),
-        Ok(Begun::NotYetSent) => return Some("answer_not_yet_sent"),
-        Ok(Begun::Closed { notice }) => {
-            draw(inner, notice).await;
-            return Some("answer_card_closed");
+        Ok(Begun::Refused(refused)) => {
+            if let Refused::Closed { notice } = refused {
+                draw(inner, notice).await;
+            }
+            return Some(refused.words());
         }
         Ok(Begun::Repeated) => return None,
         Err(e) => {
@@ -721,7 +1026,7 @@ async fn answer<D: Discord, M: Model>(
         action: action.id,
         person_key,
     };
-    let (state, exit) = carry(inner, &events, makiba, call, stops).await;
+    let (state, exit) = carry(inner, &events, makiba, call, stops, pin).await;
     let (id, now) = (action.id, inner.now());
     // Until it is written, the DM says that the answer is being sent and no other press is taken.
     // So it is tried until it is; after a restart `on_start` ends the press. makiba is not called
@@ -766,7 +1071,7 @@ const REDRAW_WAIT: Duration = Duration::from_secs(5);
 /// buttons are turned off or on many DMs are behind at once, and neither a read of makiba nor the
 /// result of a press is to wait for all of them when Discord does not answer.
 /// While that task is running, it is asked to do it once more.
-fn draw_others<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice: Option<i64>) {
+pub(super) fn draw_others<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice: Option<i64>) {
     {
         let mut redrawing = inner.redrawing.lock().unwrap();
         if let Some(again) = redrawing.as_mut() {
@@ -794,7 +1099,7 @@ async fn draw_behind<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice: Opt
         return;
     };
     let on = inner.answering().is_some();
-    match on_conn(&events, move |c| behind(c, on)).await {
+    match on_conn(&events, move |c| behind(c, usable(c, on))).await {
         Ok(notices) => {
             for other in notices.into_iter().filter(|n| Some(*n) != notice) {
                 draw(inner, other).await;
@@ -831,6 +1136,7 @@ async fn carry<D: Discord, M: Model>(
     makiba: Arc<dyn Makiba>,
     call: Call,
     stops: StopCount,
+    pin: Option<pin::Right>,
 ) -> (State, Option<i32>) {
     let id = call.action;
     let log = |line: String| inner.log.line(&format!("answer press {id}: {line}"));
@@ -852,8 +1158,9 @@ async fn carry<D: Discord, M: Model>(
         Some(o) if o.version.as_deref() != Some(call.version.as_str()) => {
             return (State::RefusedChanged, None);
         }
-        Some(o) if !o.by_button => return (State::RefusedGone, None),
-        Some(_) => {}
+        // What it is now decides, not the button: one that lets something through needs the PIN.
+        Some(o) if o.by_button || (o.by_pin && pin.is_some()) => {}
+        Some(_) => return (State::RefusedGone, None),
     }
 
     // A stop holds this lock while it closes the gate, so it comes before the command starts, and
@@ -913,8 +1220,12 @@ pub(super) async fn draw<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice:
     };
     let _one = inner.drawing.lock().await;
     let on = inner.answering().is_some();
-    let message = match on_conn(&events, move |c| message(c, notice, on)).await {
-        Ok(Some(m)) if m.is_behind() => m,
+    let read = on_conn(&events, move |c| {
+        let usable = usable(c, on);
+        Ok((message(c, notice, usable)?, usable))
+    });
+    let (message, usable) = match read.await {
+        Ok((Some(m), usable)) if m.is_behind() => (m, usable),
         Ok(_) => return,
         Err(e) => {
             inner
@@ -930,7 +1241,7 @@ pub(super) async fn draw<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice:
         } else {
             l
         };
-        if !on {
+        if !usable {
             l.take_buttons_off();
         }
         for card in &message.cards {
@@ -1024,19 +1335,41 @@ impl<D: Discord, M: Model> Bot<D, M> {
             );
         }
         *self.inner.answers.lock().unwrap() = makiba;
+        self.tell_sender();
     }
 
-    /// What of `view` a DM may offer buttons on; nothing while they are off.
+    /// Tells the outbox's sender, which asks it at each send, whether this run has the buttons.
+    pub(super) fn tell_sender(&self) {
+        let on = self.inner.answering().is_some();
+        self.inner.outbox.answers.store(on, Ordering::SeqCst);
+    }
+
+    /// What of `view` a DM may offer buttons on; nothing while they are off. Those that ask for
+    /// the PIN need one that is set, and an entry that is drawn just as makiba wrote it. While
+    /// wrong PINs hold the buttons back it is the same: they come once the lock is taken off.
     pub(super) fn offers(&self, view: &screen::View) -> BTreeMap<i64, Offer> {
-        if self.inner.events.is_none() || self.inner.answering().is_none() {
+        let (Some(events), Some(_)) = (&self.inner.events, self.inner.answering()) else {
             return BTreeMap::new();
+        };
+        let mut offers = view.offers.clone();
+        if offers.values().any(|o| o.by_pin) {
+            let set = events.with_conn(pin::is_set).unwrap_or_else(|e| {
+                let line = format!("could not read whether a PIN is set: {e}");
+                self.inner.log.line(&line);
+                false
+            });
+            let exact = |id: &i64| {
+                let mut same = view
+                    .entries
+                    .iter()
+                    .filter(|p| p.part == "answer" && p.id == *id);
+                same.next().is_some_and(layout::drawn_as_written)
+            };
+            for (id, offer) in &mut offers {
+                offer.by_pin = offer.by_pin && set && exact(id);
+            }
         }
-        view.offers.clone()
-    }
-
-    /// Whether buttons may be shown.
-    pub(super) fn offers_answers(&self) -> bool {
-        self.inner.answering().is_some()
+        offers
     }
 
     /// Edits those of `due`, the DMs whose entries are gone, that have answer buttons: only here is
@@ -1088,6 +1421,10 @@ mod tests {
         for yes in [true, false] {
             let id = button_id(yes, "5f0c");
             assert_eq!(parse(&id), Some((yes, "5f0c")));
+            assert_eq!(parse_pin(&id), None);
+            let id = pin_button_id(yes, "5f0c");
+            assert_eq!(parse_pin(&id), Some((yes, "5f0c")));
+            assert_eq!(parse(&id), None);
         }
         for other in [
             "kureha:stop",

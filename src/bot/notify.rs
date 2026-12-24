@@ -508,15 +508,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 match store::notice_layout(conn, q.id)? {
                     None => plain.into(),
                     Some(stored) => match Layout::read(&stored) {
-                        Some(mut layout) => {
-                            if !self.offers_answers() {
-                                layout.take_buttons_off();
-                            }
-                            Dm {
-                                plain,
-                                laying: Laying::Laid(Box::new(layout)),
-                            }
-                        }
+                        // Whether its answer buttons go with it is asked at the send.
+                        Some(layout) => Dm {
+                            plain,
+                            laying: Laying::Laid(Box::new(layout)),
+                        },
                         None => layout::unreadable(entries, plain.buttons),
                     },
                 }
