@@ -467,20 +467,27 @@ pub(in crate::bot) fn link(waits: Waits, forwarded: bool, url: &str, plain: Stri
 }
 
 /// Whether an address with a scheme (`https:`) begins `target`, the only kind Discord opens. `<`
-/// can stand before one and `\` in one; what does not show is passed over.
+/// can stand before one, and `\` before any of its characters but a letter or a digit; what does
+/// not show is passed over. Read no further than the scheme, so an answer full of `](` costs no
+/// more than its length.
 fn has_scheme(target: &str) -> bool {
-    let word: String = target
-        .trim_start()
-        .chars()
-        .take_while(|c| !c.is_whitespace() && *c != ')')
-        .filter(|c| c.is_ascii_graphic() && !"<\\".contains(*c))
-        .collect();
-    word.split_once(':').is_some_and(|(scheme, rest)| {
-        let of_scheme = |c: char| c.is_ascii_alphanumeric() || "+.-".contains(c);
-        !rest.is_empty()
-            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-            && scheme.chars().all(of_scheme)
-    })
+    let unseen = |c: char| !c.is_ascii_graphic() && !c.is_whitespace();
+    let mut chars = target.chars().filter(|c| !unseen(*c)).peekable();
+    while chars.next_if(|c| c.is_whitespace()).is_some() {}
+    let mut length = 0;
+    while let Some(c) = chars.next() {
+        match c {
+            ':' if length > 0 => {
+                return chars.next().is_some_and(|c| !c.is_whitespace() && c != ')');
+            }
+            'a'..='z' | 'A'..='Z' => length += 1,
+            '0'..='9' | '+' | '.' | '-' if length > 0 => length += 1,
+            '<' if length == 0 => {}
+            '\\' if chars.peek().is_some_and(char::is_ascii_punctuation) => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// `answer` with every link that hides its address made one that shows it: `[text](address)`
@@ -645,12 +652,22 @@ mod tests {
             ("[a](\u{200b}https://x)", "[a] (\u{200b}https://x)"),
             // Not addresses.
             ("`[a-z](\\d+)`", "`[a-z](\\d+)`"),
+            ("`[a-z](\\w+:\\d+)`", "`[a-z](\\w+:\\d+)`"),
             ("`[a-z](?:x|y)`", "`[a-z](?:x|y)`"),
             ("`f[i](a / b, x: 1)`", "`f[i](a / b, x: 1)`"),
             ("`f[i](&x, <T>, 5%)`", "`f[i](&x, <T>, 5%)`"),
         ] {
             assert_eq!(links_written_out(answer), shown);
             assert_eq!(links_written_out(shown), shown);
+        }
+    }
+
+    /// Read again from each `](` to the end, this would take minutes and more memory than there is.
+    #[test]
+    fn a_long_answer_of_open_links_is_read_once() {
+        for piece in ["[a](", "[a](x\\", "[a](https", "[a](<<"] {
+            let answer = piece.repeat(500_000);
+            assert_eq!(links_written_out(&answer), answer);
         }
     }
 
