@@ -375,6 +375,8 @@
   to `kureha doctor`'s probe through its `refusal`, and to the README's forward lines.
 - A page accepts requests from its bind on (its start's other work runs beside the accept loop):
   `kureha doctor` asks a taken port what it is and waits 2 seconds.
+- That question is `src/port_probe.rs`, which takes a port number alone and so reaches only the
+  loopback; `tests/sender.rs` holds it to that. Whether a port is free is `page::free`.
 - Through an SSH forwarding the peer is loopback too, so the peer check says nothing about which
   machine the person is at; the token and the nonces are what stop others.
 

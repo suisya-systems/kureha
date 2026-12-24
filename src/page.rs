@@ -361,6 +361,12 @@ pub async fn bind_at(port: u16) -> Result<TcpListener, Error> {
     Ok(TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)).await?)
 }
 
+/// Whether `port` of the loopback can be had now: it is taken and let go at once, for `kureha
+/// doctor` (kureha#261).
+pub(crate) fn free(port: u16) -> std::io::Result<()> {
+    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map(drop)
+}
+
 /// The four pages, in the order of their ports from `KUREHA_PAGE_PORT` on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Page {

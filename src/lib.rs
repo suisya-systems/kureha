@@ -12,6 +12,7 @@ pub mod error;
 pub mod launchd;
 pub mod model_tools;
 pub mod order;
+mod port_probe;
 pub mod proposal;
 pub mod screen;
 pub mod service;
