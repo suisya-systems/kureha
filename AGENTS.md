@@ -6,6 +6,17 @@
   It is the target kureha is meant to reach, not a description of what is built. Check a proposal
   against it first: it may already hold what the proposal adds.
 
+## The trust list
+
+`.github/trust-paths` names the files that guard what only the person may decide: sending and who it
+goes to, approvals and their pages, the answers to makiba and the PIN, keys and settings, what shuts
+in the model's child process, the stop, the tables of the record, and the tests of these. makiba puts
+a design that touches a listed file, and an edit of a listed test, before the person; what the list
+does not name may land without them. So a change that adds a file that guards one of these, or moves
+such a guard to another file, adds that file to the list, and one that removes or renames a listed
+file corrects its line. A file under `.github/` lands by the person's own hand, in a change of its
+own when the work is test-first.
+
 ## What kureha reads from makiba
 
 - kureha reads makiba only through `makiba screen model`, never makiba's database or files. At the
