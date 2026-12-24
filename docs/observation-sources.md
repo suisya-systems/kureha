@@ -166,7 +166,10 @@ Discord may draw as a link) and is not handed to a model.
 
 A row stored before this has `detail` `{}`: it is not judged, and a later read of the same message
 fills its `detail` (nothing else of the row changes). A row whose `detail` lacks `subject` is given
-that key alone by a later read of its message. A thread is awaited when its newest message
+that key alone by a later read of its message. Neither gets a subject with a hidden or
+direction-changing character (kureha#290): the row's version stays the same, so an approval given
+while it had no subject would hold beside one the person never saw. Such a row stays without a
+subject. A thread is awaited when its newest message
 (by `date`) is from one of the person's own addresses (`KUREHA_MAIL_SELF`) and is at least
 `KUREHA_AWAITED_DAYS` (default 3) days old; a newer message from anyone else answers it. The list
 is made by the program at each morning-list time; no model decides it and no body is read.
