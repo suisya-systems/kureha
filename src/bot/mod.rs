@@ -265,6 +265,9 @@ struct Inner<D, M> {
     page_port: Mutex<config::PagePort>,
     /// makiba's person key, when the start protected it from the model children (kureha#272).
     person_key: Mutex<Option<std::path::PathBuf>>,
+    /// makiba's screen as last read well in this run, for the words of a returned entry
+    /// (kureha#273).
+    last_view: Mutex<Option<crate::screen::View>>,
     /// Where the localhost page listens and the tokens it hands out, once it runs (kureha#133).
     page: Mutex<Option<page::Link>>,
     /// Where the about-you page listens, once it runs, so a page word can issue a link to it
@@ -506,6 +509,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 handover_model: Mutex::new(None),
                 page_port: Mutex::new(config::PagePort::Unset),
                 person_key: Mutex::new(None),
+                last_view: Mutex::new(None),
                 page: Mutex::new(None),
                 about_you: Mutex::new(None),
                 checks: Mutex::new(checks::Checks::program()),

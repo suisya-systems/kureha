@@ -1235,8 +1235,8 @@ impl EventLog {
     }
 
     /// Fires every `waiting` promise due at `now`, in one transaction. An entry still present is
-    /// `returned`, with its `promise_due` event and one queued return notice of its own (body
-    /// from `body`, given the entry's present observation); one no longer present is `gone`,
+    /// `returned`, with its `promise_due` event and one queued return notice of its own (body and
+    /// layout from `body`, given the entry's present observation); one no longer present is `gone`,
     /// with its `promise_gone` event. Returns how many notices were queued.
     ///
     /// A return that would pass the day's cap of non-urgent notices (`cap`) queues no notice and
@@ -1246,7 +1246,7 @@ impl EventLog {
         &self,
         now: Timestamp,
         cap: Option<DayCap>,
-        body: impl Fn(&Observation) -> String,
+        body: impl Fn(&Observation) -> (String, Option<String>),
     ) -> Result<usize, Error> {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn.transaction()?;
@@ -1312,10 +1312,11 @@ impl EventLog {
                 )?;
                 continue;
             }
-            let text = body(&observation_by_id(&tx, obs)?);
+            let (text, layout) = body(&observation_by_id(&tx, obs)?);
             tx.execute(
-                "INSERT INTO notice (state, body, created_at) VALUES ('queued', ?1, ?2)",
-                params![text, now.to_string()],
+                "INSERT INTO notice (state, body, created_at, layout)
+                 VALUES ('queued', ?1, ?2, ?3)",
+                params![text, now.to_string(), layout],
             )?;
             let notice = tx.last_insert_rowid();
             let reference = format!("promise-dm@{now}#{notice}");
@@ -1402,7 +1403,7 @@ impl EventLog {
         body: &str,
     ) -> Result<Morning, Error> {
         let mail = MailLines::default();
-        self.queue_morning_with_awaited(slot, now, cap, sources, mail, None, body)
+        self.queue_morning_with_awaited(slot, now, cap, sources, mail, None, body, None)
     }
 
     /// As [`EventLog::queue_morning`], where the mail lines (threads awaiting a reply, kureha#101,
@@ -1411,7 +1412,8 @@ impl EventLog {
     /// `sources` only.
     ///
     /// `forgets` is [`last_forget`] from before the mail was read: when a mail was forgotten since
-    /// (kureha#205), `body` may name it, so nothing is written and the slot stays open.
+    /// (kureha#205), `body` may name it, so nothing is written and the slot stays open. `layout` is
+    /// the list's layout as it is to be stored (kureha#273).
     #[allow(clippy::too_many_arguments)]
     pub fn queue_morning_with_awaited(
         &self,
@@ -1422,6 +1424,7 @@ impl EventLog {
         mail: MailLines,
         forgets: Option<i64>,
         body: &str,
+        layout: Option<&str>,
     ) -> Result<Morning, Error> {
         let MailLines {
             awaited,
@@ -1463,8 +1466,8 @@ impl EventLog {
             return Ok(Morning::Capped);
         }
         tx.execute(
-            "INSERT INTO notice (state, body, created_at) VALUES ('queued', ?1, ?2)",
-            params![body, now.to_string()],
+            "INSERT INTO notice (state, body, created_at, layout) VALUES ('queued', ?1, ?2, ?3)",
+            params![body, now.to_string(), layout],
         )?;
         let id = tx.last_insert_rowid();
         tx.execute(
@@ -1511,7 +1514,7 @@ impl EventLog {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let rows = conn
             .prepare(
-                "SELECT n.id, n.body, s.slot FROM notice n
+                "SELECT n.id, n.body, s.slot, n.layout FROM notice n
                  JOIN list_slot s ON s.notice_id = n.id
                  WHERE n.state = 'queued' ORDER BY n.id",
             )?
@@ -1522,6 +1525,7 @@ impl EventLog {
                     id,
                     body: r.get(1)?,
                     reference: format!("morning-list@{slot}#{id}"),
+                    layout: lossy(r, 3)?,
                 })
             })?
             .collect::<Result<_, _>>()?;
@@ -1533,7 +1537,7 @@ impl EventLog {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let rows = conn
             .prepare(
-                "SELECT n.id, n.body, r.\"ref\" FROM notice n
+                "SELECT n.id, n.body, r.\"ref\", n.layout FROM notice n
                  JOIN return_notice r ON r.notice_id = n.id
                  WHERE n.state = 'queued' ORDER BY n.id",
             )?
@@ -1542,6 +1546,7 @@ impl EventLog {
                     id: r.get(0)?,
                     body: r.get(1)?,
                     reference: r.get(2)?,
+                    layout: lossy(r, 3)?,
                 })
             })?
             .collect::<Result<_, _>>()?;
@@ -1677,6 +1682,8 @@ pub struct QueuedReturn {
     pub body: String,
     /// Its event reference, `promise-dm@<time>#<id>`.
     pub reference: String,
+    /// The stored layout, as it is; `None` for a row of a kureha that wrote none.
+    pub layout: Option<String>,
 }
 
 /// Whether notice `id` names any observation, that is, whether it carries the put-off buttons.

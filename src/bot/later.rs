@@ -6,6 +6,8 @@
 //! so a restart rebuilds it; at the time, an entry still pending comes back as a DM of its own,
 //! with the same two buttons.
 
+use super::layout::Layout;
+use super::layout::reminders::{Reminder, from_row};
 use super::outbox::{Notice, NoticeKind};
 use super::text::{Text, returned_text};
 use super::{Bot, Button, Discord, Inner, InteractionRef, Model, Outgoing};
@@ -206,8 +208,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 // the due promises stay `waiting`.
                 match super::morning::day_cap(now, &self.inner.zone(), limit) {
                     Ok(cap) => {
+                        let view = self.inner.last_view.lock().unwrap().clone();
                         let fired = tokio::task::spawn_blocking(move || {
-                            ev.return_due(now, Some(cap), returned_text)
+                            ev.return_due(now, Some(cap), |o| {
+                                let layout = Layout::returned(o, view.as_ref(), now);
+                                (returned_text(o), layout.stored())
+                            })
                         })
                         .await;
                         if let Some(e) = blocking_error(fired) {
@@ -298,10 +304,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 id: Some(row.id),
                 reference: row.reference,
             };
-            if !self
-                .enqueue_or_drop(channel, with_buttons(row.body, row.id), notice)
-                .await
-            {
+            let plain = with_buttons(row.body, row.id);
+            let msg = from_row(plain, row.layout.as_deref(), Reminder::Return);
+            if !self.enqueue_or_drop(channel, msg, notice).await {
                 return true;
             }
             handed.insert(row.id);

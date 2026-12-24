@@ -163,12 +163,16 @@ impl AwaitedPart<'_> {
 /// kureha#101: with `view` `None` (makiba could not be read) or nothing left to list from it,
 /// the list is the awaited section alone; with both, the section comes after the entries and
 /// before the footer, in the characters the entries leave.
+///
+/// Its layout (kureha#273) is made from the same entries; the text is what a Discord without
+/// layouts shows.
 pub(super) fn morning_message(
     view: Option<&screen::View>,
     put_off: &std::collections::HashSet<i64>,
     marks: &BTreeMap<i64, String>,
     awaited: &AwaitedPart,
-) -> Option<(String, Vec<i64>)> {
+    now: Timestamp,
+) -> Option<(String, Vec<i64>, Layout)> {
     let items: Vec<_> = view
         .map(|v| {
             order::items(v)
@@ -181,9 +185,11 @@ pub(super) fn morning_message(
         if awaited.is_empty() {
             return None;
         }
-        return Some((awaited.sections(LIMIT), Vec::new()));
+        let layout = Layout::list(&[], marks, awaited, now);
+        return Some((awaited.sections(LIMIT), Vec::new(), layout));
     }
     let ranked = order::ranked(&items);
+    let layout = Layout::list(&ranked, marks, awaited, now);
     let ordered = ranked
         .iter()
         .any(|i| i.affects.is_some() || i.alone.is_some());
@@ -198,6 +204,7 @@ pub(super) fn morning_message(
         return Some((
             list_text(&ranked, head, &BTreeMap::new(), marks, LIMIT),
             ids,
+            layout,
         ));
     }
     let text = list_text(
@@ -212,7 +219,7 @@ pub(super) fn morning_message(
     let body = text.strip_suffix(&foot).unwrap_or(&text);
     let budget = LIMIT.saturating_sub(text.chars().count() + 1);
     let section = awaited.sections(budget);
-    Some((format!("{body}\n{section}{foot}"), ids))
+    Some((format!("{body}\n{section}{foot}"), ids, layout))
 }
 
 /// `head`, one line per ranked entry (with its "why now" and its stalled mark when given) and
@@ -282,6 +289,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 return Err(e);
             }
         };
+        *self.inner.last_view.lock().unwrap() = Some(view.clone());
         self.source_read(source.name(), view.entries.len()).await;
         // The DM is opened before anything is recorded: when it cannot be opened nothing is
         // recorded, so the next read still sees the entries as new.
