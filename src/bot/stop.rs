@@ -211,7 +211,12 @@ async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
     // The notes are taken while the lock is held, so none belongs to work begun after a resume.
     let ended = inner.outbox.end_all_notes(Text::NoteStopped);
     // Under the lock too: the replies come in the order in which the gate moved.
-    let mut turn = inner.outbox.replies.turn();
+    // A button's reply also waits for the acknowledgement, so those behind it wait longer.
+    let longer = match origin {
+        Origin::Interaction(..) => ACK_WAIT,
+        Origin::Channel(_) => Duration::ZERO,
+    };
+    let mut turn = inner.outbox.replies.turn_of_slow(longer);
     drop(op);
 
     let mut replies = vec![stop_reply_naming(

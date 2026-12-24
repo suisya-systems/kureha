@@ -13,7 +13,11 @@ use tokio::time::Instant;
 const WAIT: Duration = Duration::from_secs(5);
 
 /// Tells that a reply is over; one given up while it still waited passes on what it waited for.
-struct Before(oneshot::Receiver<Option<Before>>);
+struct Before {
+    over: oneshot::Receiver<Option<Before>>,
+    /// How much longer than [`WAIT`] the next reply waits for this one.
+    longer: Duration,
+}
 
 /// The line the replies stand in.
 #[derive(Default)]
@@ -28,8 +32,14 @@ pub(super) struct Turn {
 impl Replies {
     /// Takes the next place. To be called where what the reply says is decided, and not later.
     pub(super) fn turn(&self) -> Turn {
+        self.turn_of_slow(Duration::ZERO)
+    }
+
+    /// [`Replies::turn`] for a reply that may first wait `longer` for something else: the next
+    /// reply waits that much longer for it.
+    pub(super) fn turn_of_slow(&self, longer: Duration) -> Turn {
         let mut last = self.0.lock().unwrap();
-        next(&mut last)
+        next(&mut last, longer)
     }
 
     /// Runs `decide` and takes the next place for what it answers, if anything: no other reply
@@ -37,14 +47,14 @@ impl Replies {
     pub(super) fn turn_for<T>(&self, decide: impl FnOnce() -> Option<T>) -> Option<(Turn, T)> {
         let mut last = self.0.lock().unwrap();
         let decided = decide()?;
-        Some((next(&mut last), decided))
+        Some((next(&mut last, Duration::ZERO), decided))
     }
 }
 
-fn next(last: &mut Option<Before>) -> Turn {
-    let (done, after) = oneshot::channel();
+fn next(last: &mut Option<Before>, longer: Duration) -> Turn {
+    let (done, over) = oneshot::channel();
     Turn {
-        before: last.replace(Before(after)),
+        before: last.replace(Before { over, longer }),
         done: Some(done),
     }
 }
@@ -54,7 +64,7 @@ impl Turn {
     pub(super) async fn come(&mut self) {
         let until = Instant::now() + WAIT;
         while let Some(before) = &mut self.before {
-            let over = tokio::time::timeout_at(until, &mut before.0).await;
+            let over = tokio::time::timeout_at(until + before.longer, &mut before.over).await;
             self.before = over.ok().and_then(Result::ok).flatten();
         }
     }
