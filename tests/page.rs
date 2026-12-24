@@ -167,7 +167,7 @@ fn the_page_shows_pending_put_off_and_told_today_in_japanese_and_writes_nothing(
     assert_eq!(r.status, 200);
     let body = r.body;
     assert!(body.contains("lang=\"ja\""));
-    for heading in ["保留中", "後回し", "今日お伝えしたこと"] {
+    for heading in ["判断待ち", "後回し", "今日お伝えしたこと"] {
         assert!(body.contains(heading), "{heading}");
     }
     assert!(body.contains("task-pending") && body.contains("yes, merge it"));

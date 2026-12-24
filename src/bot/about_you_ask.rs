@@ -17,7 +17,9 @@
 //! person's confirmation reach no prompt.
 
 use super::about_you::{self, Tokens};
-use super::{Bot, Discord, Model, ModelError, Outgoing};
+use super::layout::said::{self, Waits};
+use super::outbox::Made;
+use super::{Bot, Discord, Model, ModelError};
 use crate::Error;
 use crate::store::{self, EventLog};
 use jiff::Timestamp;
@@ -364,15 +366,17 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 )
             })?;
             let url = format!("http://{addr}/?t={}", tokens.issue());
-            let words = if super::page::forwarded(&self.inner) {
+            let forwarded = super::page::forwarded(&self.inner);
+            let words = if forwarded {
                 WAITING_DM_FORWARDED
             } else {
                 WAITING_DM
             };
             let text = format!("{}{url}", words.replace("{n}", &waiting.to_string()));
-            let msg = Outgoing::model_answer(text);
+            let waits = Waits::AboutYou(usize::try_from(waiting).ok());
+            let msg = said::link(waits, forwarded, &url, text);
             let turn = self.inner.outbox.supersede("about-you");
-            self.send_once(Some(turn), Arc::new(move || Some(msg.clone())))
+            self.send_once(Some(turn), Made::dm(move || Some(msg.clone())))
                 .await;
         }
         Ok(Pass::Stored(stored))

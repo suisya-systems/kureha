@@ -3,8 +3,9 @@
 //! directly, past the closed gate. The closed gate is written down, so that a restart keeps it
 //! closed until the person's resume word (`resume.rs`).
 
+use super::layout::said;
 use super::text::{Text, stop_reply_naming};
-use super::{Discord, Inner, InteractionRef, Model, Outgoing};
+use super::{Discord, Inner, InteractionRef, Model};
 use crate::store::{Dropped, kind};
 use std::sync::Arc;
 
@@ -148,11 +149,9 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
     // The aborted work cannot edit its note: no note keeps a stop button for work that is gone.
     // The notes are taken while the lock is held, so none belongs to work begun after a resume.
     let ended = inner.outbox.end_all_notes(Text::NoteStopped);
+    // Under the lock too: the replies come in the order in which the gate moved.
+    let mut turn = inner.outbox.replies.turn();
     drop(op);
-
-    for (channel, id) in ended {
-        super::edit_ended(&inner, channel, id, Text::NoteStopped).await;
-    }
 
     let mut replies = vec![stop_reply_naming(
         &stopped,
@@ -168,24 +167,36 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
     if count_unsaved {
         replies.push(Text::StopCountUnsaved);
     }
+    // Each in a task of its own: an edit that Discord does not answer holds back neither the
+    // other notes' edits, nor a reply, nor the record of the stop.
+    let edits: Vec<_> = ended
+        .into_iter()
+        .map(|note| {
+            let inner = inner.clone();
+            tokio::spawn(async move { super::edit_ended(&inner, note, Text::NoteStopped).await })
+        })
+        .collect();
+    // So that the edits are asked for first.
+    tokio::task::yield_now().await;
+    turn.come().await;
     for text in replies {
-        let msg = Outgoing::fixed(text);
-        let sent = match &origin {
-            Origin::Channel(channel) => inner.discord.send(*channel, msg).await,
-            Origin::Interaction(i) => inner.discord.followup(i, msg).await,
-        };
+        let sent = super::answer_past_stop(&inner, &origin, said::fixed(text)).await;
         if let Err(e) = sent {
             inner.log.line(&format!("stop reply failed: {e}"));
         }
     }
+    drop(turn);
 
-    // Written last and off the async runtime, so a slow or contended log delays neither the
-    // stop nor its reply.
+    // Written after the reply and off the async runtime, so a slow or contended log delays
+    // neither the stop nor its reply.
     if let Some(events) = inner.events.clone() {
         let how = match &origin {
             Origin::Channel(_) => "stop word",
             Origin::Interaction(_) => "stop button",
         };
         let _ = tokio::task::spawn_blocking(move || events.record(kind::STOP, "bot", how)).await;
+    }
+    for edit in edits {
+        let _ = edit.await;
     }
 }

@@ -18,8 +18,10 @@
 //! The page is opened with a one-time token handed to the person in the DM, as the read-only page
 //! (`page.rs`) is. Its texts are here, in the person's language (Japanese).
 
+use super::layout::Dm;
+use super::layout::said::{self, Waits};
 use super::page::Response;
-use super::{Bot, Discord, Model, Outgoing};
+use super::{Bot, Discord, Model};
 use crate::Error;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -523,8 +525,8 @@ pub(crate) fn refusal() -> String {
 }
 
 /// The words before the link, with the ports fixed or not.
-fn dm_link<D, M>(inner: &super::Inner<D, M>) -> &'static str {
-    if super::page::forwarded(inner) {
+fn dm_link(forwarded: bool) -> &'static str {
+    if forwarded {
         DM_LINK_FORWARDED
     } else {
         DM_LINK
@@ -657,7 +659,7 @@ pub(super) struct Link {
 /// is in state `proposed` or `confirmed`; with none, or while the page is not running, nothing is
 /// sent. Sent whatever the gate (no model is asked).
 pub(super) async fn send_link<D: Discord, M: Model>(inner: &super::Inner<D, M>, channel: u64) {
-    let url = {
+    let (turn, dm) = {
         let link = inner.about_you.lock().unwrap();
         let Some(link) = link.as_ref() else {
             return;
@@ -665,14 +667,29 @@ pub(super) async fn send_link<D: Discord, M: Model>(inner: &super::Inner<D, M>, 
         if !proposals_waiting(&link.db) {
             return;
         }
-        format!("http://{}/?t={}", link.addr, link.tokens.issue())
+        // This link's token ends an earlier one: a queued link that is not out yet is dropped, and
+        // under this lock, which each issue for a page word takes, the newest link comes last.
+        inner.outbox.supersede("about-you");
+        let turn = inner.outbox.replies.turn();
+        let url = format!("http://{}/?t={}", link.addr, link.tokens.issue());
+        let dm = link_dm(&link.db, super::page::forwarded(inner), &url);
+        (turn, dm)
     };
-    super::send_direct(
-        inner,
-        channel,
-        Outgoing::model_answer(format!("{}{url}", dm_link(inner))),
-    )
-    .await;
+    super::send_direct(inner, turn, channel, dm).await;
+}
+
+/// The DM with the link `url`, saying how many rows wait for the person's yes.
+fn link_dm(db: &Path, forwarded: bool, url: &str) -> Dm {
+    let proposed = Connection::open(db).and_then(|conn| {
+        conn.query_row(
+            "SELECT count(*) FROM about_you WHERE account = ?1 AND state = 'proposed'",
+            params![ACCOUNT],
+            |r| r.get::<_, i64>(0),
+        )
+    });
+    let proposed = proposed.ok().and_then(|n| usize::try_from(n).ok());
+    let plain = format!("{}{url}", dm_link(forwarded));
+    said::link(Waits::AboutYou(proposed), forwarded, url, plain)
 }
 
 /// Runs the page for a bot: binds the loopback interface, hands the person one link in the DM and
@@ -701,17 +718,17 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
         // The link is sent only when a row waits in state `proposed` or `confirmed`: nothing to
         // decide or correct, no DM.
         if proposals_waiting(&start_db) {
-            let words = dm_link(&bot.inner);
+            let forwarded = super::page::forwarded(&bot.inner);
             let link_tokens = start_tokens.clone();
-            let build: super::outbox::Build = Arc::new(move || {
+            let made = super::outbox::Made::dm(move || {
                 // Asked again when it is sent: nothing left to decide or correct, no DM.
                 proposals_waiting(&start_db).then(|| {
                     let url = format!("http://{addr}/?t={}", link_tokens.issue());
-                    Outgoing::model_answer(format!("{words}{url}"))
+                    link_dm(&start_db, forwarded, &url)
                 })
             });
             let turn = bot.inner.outbox.supersede("about-you");
-            bot.send_once(Some(turn), build).await;
+            bot.send_once(Some(turn), made).await;
         }
         // kureha#142: the pass that asks the model for proposals hands out links to this page.
         tokio::spawn(super::about_you_ask::run(

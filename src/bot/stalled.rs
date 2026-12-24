@@ -47,6 +47,12 @@ pub(super) fn marks(view: &screen::View, put_offs: &HashMap<i64, u32>) -> BTreeM
         .collect()
 }
 
+/// The reasons alone of a `mark`, for the laid-out list, which has words of its own around them.
+pub(super) fn reasons(mark: &str) -> &str {
+    let before = MARK.split('{').next().unwrap_or_default();
+    mark.strip_prefix(before).unwrap_or(mark)
+}
+
 /// The mark of an entry `age_s` old that was put off `put_offs` times, when it is stalled: its
 /// age is at least `after` seconds, or it was put off at least twice. The text says which.
 fn mark(age_s: Option<i64>, put_offs: u32, after: i64) -> Option<String> {

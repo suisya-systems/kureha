@@ -132,6 +132,13 @@ impl<D: Discord> Discord for Bounded<D> {
     ) -> impl Future<Output = Result<(), LaidError>> + Send {
         self.0.answer_deferred(interaction, fit_laid(msg))
     }
+    fn followup_laid(
+        &self,
+        interaction: &InteractionRef,
+        msg: Laid,
+    ) -> impl Future<Output = Result<(), LaidError>> + Send {
+        self.0.followup_laid(interaction, fit_laid(msg))
+    }
 }
 
 #[cfg(test)]

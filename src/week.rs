@@ -177,9 +177,9 @@ fn dur(s: Option<i64>) -> String {
 pub fn render(w: &Week, zone: &TimeZone) -> String {
     let at = |t: Timestamp| zone.to_datetime(t).strftime("%Y-%m-%d %H:%M").to_string();
     format!(
-        "期間\t{} から {} まで\nお知らせした makiba の保留\t{}件\n\
+        "期間\t{} から {} まで\nお知らせした makiba の判断待ち\t{}件\n\
          依頼からお知らせまで（中央値）\t{}\n依頼からお知らせまで（最長）\t{}\n\
-         お知らせから片付くまで（中央値）\t{}\nお知らせの前に片付いた保留\t{}件\n\
+         お知らせから片付くまで（中央値）\t{}\nお知らせの前に片付いた判断待ち\t{}件\n\
          停止した回数\t{}回\n再起動した回数\t{}回\nmakiba を読めなかった時間\t{}\n",
         at(w.from),
         at(w.until),

@@ -1014,7 +1014,8 @@ impl EventLog {
     ///
     /// `message` is the (channel, message id) the send became, for a notice that carries the
     /// put-off buttons: kept so that they can be taken off later ([`EventLog::gone_buttons`]).
-    /// `took` is what Discord took, for a notice that has a layout.
+    /// `took` is what Discord took, for a notice that has a layout. Its words are not kept when a
+    /// forget emptied the notice while Discord was taking it (kureha#273).
     pub fn notice_sent(
         &self,
         id: i64,
@@ -1035,7 +1036,9 @@ impl EventLog {
                 // A notice sent twice (a kill before the mark) is the newer message.
                 tx.execute(
                     "INSERT OR REPLACE INTO notice_message
-                     (notice_id, channel, message_id, form, shown) VALUES (?1, ?2, ?3, ?4, ?5)",
+                     (notice_id, channel, message_id, form, shown)
+                     SELECT ?1, ?2, ?3, ?4, CASE WHEN EXISTS (
+                         SELECT 1 FROM notice WHERE id = ?1 AND body <> '') THEN ?5 END",
                     params![
                         id,
                         channel as i64,
@@ -1086,11 +1089,12 @@ impl EventLog {
     }
 
     /// Writes down that notice `id`'s message was edited to carry no buttons, and the words it
-    /// has now when they changed.
+    /// has now when they changed; none are kept once a forget emptied the notice.
     pub fn buttons_taken_off(&self, id: i64, shown: Option<&str>) -> Result<(), Error> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         conn.execute(
-            "UPDATE notice_message SET buttons_off = 1, shown = coalesce(?2, shown)
+            "UPDATE notice_message SET buttons_off = 1, shown = CASE WHEN EXISTS (
+                 SELECT 1 FROM notice WHERE id = ?1 AND body <> '') THEN coalesce(?2, shown) END
              WHERE notice_id = ?1",
             params![id, shown],
         )?;
@@ -1235,8 +1239,8 @@ impl EventLog {
     }
 
     /// Fires every `waiting` promise due at `now`, in one transaction. An entry still present is
-    /// `returned`, with its `promise_due` event and one queued return notice of its own (body
-    /// from `body`, given the entry's present observation); one no longer present is `gone`,
+    /// `returned`, with its `promise_due` event and one queued return notice of its own (body and
+    /// layout from `body`, given the entry's present observation); one no longer present is `gone`,
     /// with its `promise_gone` event. Returns how many notices were queued.
     ///
     /// A return that would pass the day's cap of non-urgent notices (`cap`) queues no notice and
@@ -1246,7 +1250,7 @@ impl EventLog {
         &self,
         now: Timestamp,
         cap: Option<DayCap>,
-        body: impl Fn(&Observation) -> String,
+        body: impl Fn(&Observation) -> (String, Option<String>),
     ) -> Result<usize, Error> {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn.transaction()?;
@@ -1312,10 +1316,11 @@ impl EventLog {
                 )?;
                 continue;
             }
-            let text = body(&observation_by_id(&tx, obs)?);
+            let (text, layout) = body(&observation_by_id(&tx, obs)?);
             tx.execute(
-                "INSERT INTO notice (state, body, created_at) VALUES ('queued', ?1, ?2)",
-                params![text, now.to_string()],
+                "INSERT INTO notice (state, body, created_at, layout)
+                 VALUES ('queued', ?1, ?2, ?3)",
+                params![text, now.to_string(), layout],
             )?;
             let notice = tx.last_insert_rowid();
             let reference = format!("promise-dm@{now}#{notice}");
@@ -1402,7 +1407,7 @@ impl EventLog {
         body: &str,
     ) -> Result<Morning, Error> {
         let mail = MailLines::default();
-        self.queue_morning_with_awaited(slot, now, cap, sources, mail, None, body)
+        self.queue_morning_with_awaited(slot, now, cap, sources, mail, None, body, None)
     }
 
     /// As [`EventLog::queue_morning`], where the mail lines (threads awaiting a reply, kureha#101,
@@ -1411,7 +1416,8 @@ impl EventLog {
     /// `sources` only.
     ///
     /// `forgets` is [`last_forget`] from before the mail was read: when a mail was forgotten since
-    /// (kureha#205), `body` may name it, so nothing is written and the slot stays open.
+    /// (kureha#205), `body` may name it, so nothing is written and the slot stays open. `layout` is
+    /// the list's layout as it is to be stored (kureha#273).
     #[allow(clippy::too_many_arguments)]
     pub fn queue_morning_with_awaited(
         &self,
@@ -1422,6 +1428,7 @@ impl EventLog {
         mail: MailLines,
         forgets: Option<i64>,
         body: &str,
+        layout: Option<&str>,
     ) -> Result<Morning, Error> {
         let MailLines {
             awaited,
@@ -1463,8 +1470,8 @@ impl EventLog {
             return Ok(Morning::Capped);
         }
         tx.execute(
-            "INSERT INTO notice (state, body, created_at) VALUES ('queued', ?1, ?2)",
-            params![body, now.to_string()],
+            "INSERT INTO notice (state, body, created_at, layout) VALUES ('queued', ?1, ?2, ?3)",
+            params![body, now.to_string(), layout],
         )?;
         let id = tx.last_insert_rowid();
         tx.execute(
@@ -1511,7 +1518,7 @@ impl EventLog {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let rows = conn
             .prepare(
-                "SELECT n.id, n.body, s.slot FROM notice n
+                "SELECT n.id, n.body, s.slot, n.layout FROM notice n
                  JOIN list_slot s ON s.notice_id = n.id
                  WHERE n.state = 'queued' ORDER BY n.id",
             )?
@@ -1522,6 +1529,7 @@ impl EventLog {
                     id,
                     body: r.get(1)?,
                     reference: format!("morning-list@{slot}#{id}"),
+                    layout: lossy(r, 3)?,
                 })
             })?
             .collect::<Result<_, _>>()?;
@@ -1533,7 +1541,7 @@ impl EventLog {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let rows = conn
             .prepare(
-                "SELECT n.id, n.body, r.\"ref\" FROM notice n
+                "SELECT n.id, n.body, r.\"ref\", n.layout FROM notice n
                  JOIN return_notice r ON r.notice_id = n.id
                  WHERE n.state = 'queued' ORDER BY n.id",
             )?
@@ -1542,6 +1550,7 @@ impl EventLog {
                     id: r.get(0)?,
                     body: r.get(1)?,
                     reference: r.get(2)?,
+                    layout: lossy(r, 3)?,
                 })
             })?
             .collect::<Result<_, _>>()?;
@@ -1678,6 +1687,8 @@ pub struct QueuedReturn {
     pub body: String,
     /// Its event reference, `promise-dm@<time>#<id>`.
     pub reference: String,
+    /// The stored layout, as it is; `None` for a row of a kureha that wrote none.
+    pub layout: Option<String>,
 }
 
 /// Whether notice `id` names any observation, that is, whether it carries the put-off buttons.
@@ -1704,6 +1715,16 @@ pub fn last_forget(conn: &Connection) -> Result<i64, Error> {
 pub fn notice_queued(conn: &Connection, id: i64) -> Result<bool, Error> {
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM notice WHERE id = ?1 AND state = 'queued')",
+        params![id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether notice `id` still has its text: asked right before its message is edited, since a
+/// forget may have emptied it after it was read.
+pub fn notice_has_text(conn: &Connection, id: i64) -> Result<bool, Error> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM notice WHERE id = ?1 AND body <> '')",
         params![id],
         |r| r.get(0),
     )?)

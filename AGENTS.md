@@ -93,7 +93,6 @@
   through the queue, so the stop, the gate and the row are asked again; `layout_refused` is
   written. `notice_message.form` keeps how Discord took the message, since a laid-out one can never
   be edited to plain text; `notice_message.shown` keeps its words for the page.
-- A `Discord` without layouts (the tests' stand-ins) gets the plain text of `notify::message`.
 - Drafts, the gate's offers, warnings and outcomes, refusals to draft and the partner's notices are
   each a `Sheet` (`src/bot/layout/sheet.rs`, kureha#274): one frame whose first line says the state
   in words, its colour taken from that line's mark. Plain text and frame are made from the same
@@ -107,6 +106,33 @@
   the pending list's by its shape.
 - The answer to a deferred press goes through `Inner::answer`: an edit of the deferred answer
   (`Discord::answer_deferred`), and once more as plain text when Discord refuses its layout.
+- The morning list and the return of a put-off entry are laid out too (`src/bot/layout_morning.rs`,
+  kureha#273), by the same way out. The list has a frame for the pending entries, with what yes and
+  no lead to in a closed fold each, and one for the mail sections; the heading, the first row and
+  the "more" line of every mail section are set aside before the entries get their room. A returned
+  entry stands in the frame of a new one, in makiba's words from the last screen read in this run.
+  Its stored layout says which version it shows and whether the words are makiba's
+  (`own.Returned`); with no such words the frame says why and shows the record alone.
+- A `Discord` without layouts (the tests' stand-ins) gets the plain text of `notify::message`,
+  `notify::morning_message` or `returned_text`.
+- What kureha says itself (`src/bot/layout/said.rs`, kureha#275) is one frame: the notices, the
+  replies to stop and resume, the "working" note and the page links. Its first line says the state
+  in words with a mark of the frame's colour (`say_*` in the text table). An error text and a
+  refused host stand in a code block they cannot leave. The older plain text of each stays in the
+  record and is what a `Discord` without layouts gets.
+- A frame means kureha's own word. So an answer of the model has none, a link in it that hides its
+  address is written out (`links_written_out`; the record keeps the answer as it was), and plain
+  messages go with Discord's link previews off, since a preview is a frame made of a stranger's
+  words.
+- A reply past the queue (`answer_past_stop` in `src/bot/mod.rs`: stop, resume, a closed gate, the
+  page word) gives a layout 3 seconds; refused, failed or not answered for, the same words go at
+  once as plain text. Discord may have taken the first, so such a reply can come twice. The edits
+  of the "working" notes run beside a stop's reply and never hold it back.
+- These replies go in the order in which what they say was decided (`src/bot/replies.rs`), so a
+  late "stopped" never follows "resumed", nor a dead link the one that opens. A reply waits at most
+  5 seconds for those before it.
+- The "working" note keeps the form Discord took it in, so that the edit that takes its stop button
+  off is one Discord accepts; a refused edit is made once more in its smallest form.
 
 ## The "why now" under a DM entry
 
@@ -241,11 +267,11 @@
   in a charset other than UTF-8 decodes only when it is all ASCII (such as ISO-2022-JP): the
   connector stores the message as UTF-8 with replacement characters, so other bytes are lost.
 - The needs-reply pass cuts the decoded text to 4000 characters; the draft executor hands it whole.
-- The morning list shows the open ones before the awaited section: `返信が必要なメール {n}件（…）`
-  and one line `・{subject} ({from}) — {M月D日}に受信` each, from the record only. A list with only
+- The morning list shows the open ones before the awaited section: `返信が必要なメール {n}件`
+  and the subject, the sender and the day of each, from the record only. A list with only
   these lines goes out, also when makiba cannot be read.
 - The morning list also names the mails kureha could not read and so did not judge (kureha#150),
-  between the needs-reply section and the awaited section: `読めずに判断できなかったメール {n}件（…）`
+  between the needs-reply section and the awaited section: `読めずに判断できなかったメール {n}件`
   and at most 5 lines of the same form (newest first), then `…ほか{N}件`. A thread counts while
   its newest message is not the person's, has a kept body, is at most 7 days old and its row has a
   `needs_reply_judged` event with `outcome=undecodable` (`needs_reply::undecodable_rows`), so it

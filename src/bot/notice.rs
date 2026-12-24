@@ -775,7 +775,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
         .await;
         let current = match reread {
             Ok(Ok(Ok(text))) => match screen::read(&text) {
-                Ok(view) => handed.current(&view),
+                Ok(view) => {
+                    self.saw(&view);
+                    handed.current(&view)
+                }
                 Err(_) => BTreeSet::new(),
             },
             _ => BTreeSet::new(),
@@ -887,6 +890,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             .map_err(|e| e.to_string())
             .and_then(|r| r.map_err(|e| e.to_string()))
             .and_then(|text| screen::read(&text).map_err(|e| e.to_string()))
+            .inspect(|view| self.saw(view))
     }
 
     fn log_notice(&self, what: &str, why: &str) {

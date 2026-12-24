@@ -10,6 +10,7 @@
 //! nothing else, so words from outside make no heading, link, button or label of kureha's.
 //!
 //! The DMs of drafts, sends and the partner are drawn from the same pieces in `layout/sheet.rs`.
+//! What kureha says itself, notices and replies, is laid out in [`said`].
 
 mod sheet;
 
@@ -18,6 +19,9 @@ pub(super) use sheet::{
     draft_hides,
 };
 
+#[path = "layout_morning.rs"]
+pub(super) mod reminders;
+
 use super::event::{Button, Outgoing};
 use super::text;
 use crate::order::Item;
@@ -25,6 +29,8 @@ use crate::store::Observed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) mod said;
 
 /// Discord's limits of one message with components.
 const TEXT_LIMIT: usize = 4000;
@@ -359,6 +365,7 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 /// Something long that stays closed until the person opens it.
+#[derive(Clone)]
 struct Folded {
     label: Md,
     /// Plain text to Discord: nothing in it is read as formatting.
@@ -495,6 +502,9 @@ pub struct Layout {
     /// Whether the entries are ranked by what they unblock, not only by age.
     ordered: bool,
     cards: Vec<Card>,
+    /// Set for a morning list and for a returned entry (kureha#273).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    own: Option<reminders::Own>,
 }
 
 /// A laid-out message as it goes to Discord, and what a Discord without layouts shows instead.
@@ -530,11 +540,59 @@ pub(super) enum Laying {
     Plain,
     Laid(Box<Layout>),
     Sheet(Box<Sheet>),
-    /// As the plain stand-in of a layout that Discord refused or that does not read. `page`:
-    /// its words may be kept for the page (see [`Sheet::page`]).
-    StandIn {
-        page: bool,
-    },
+    /// What kureha says itself (kureha#275).
+    Said(Box<said::Said>),
+    /// As the plain stand-in of a layout that Discord refused or that does not read.
+    StandIn,
+    /// The same, of a [`Sheet`] whose words are kept nowhere (see [`Sheet::page`]).
+    StandInUnkept,
+}
+
+impl Laying {
+    /// The laid-out message, with the buttons of `plain`; `None` for one without a layout.
+    pub(super) fn laid(&self, plain: Outgoing) -> Option<Laid> {
+        match self {
+            Laying::Laid(layout) => Some(layout.laid(plain)),
+            Laying::Sheet(sheet) => Some(sheet.laid(plain)),
+            Laying::Said(said) => Some(said.laid(plain)),
+            Laying::Plain | Laying::StandIn | Laying::StandInUnkept => None,
+        }
+    }
+
+    /// The plain message that goes in place of a layout Discord refused. `None` also for a
+    /// [`Sheet`], whose stand-in can be its plain text itself: see [`Laying::refused`].
+    pub(super) fn stand_in(&self, buttons: Vec<Button>) -> Option<Outgoing> {
+        match self {
+            Laying::Laid(layout) => Some(layout.stand_in(buttons)),
+            Laying::Said(said) => Some(said.stand_in(buttons)),
+            Laying::Plain | Laying::Sheet(_) | Laying::StandIn | Laying::StandInUnkept => None,
+        }
+    }
+
+    /// What goes next once Discord refused the layout of `plain`, and how; `None` for a message
+    /// without a layout.
+    pub(super) fn refused(&self, plain: Outgoing) -> Option<(Outgoing, Laying)> {
+        match self {
+            Laying::Sheet(sheet) => {
+                let next = if sheet.page() {
+                    Laying::StandIn
+                } else {
+                    Laying::StandInUnkept
+                };
+                Some((sheet.stand_in(plain), next))
+            }
+            _ => Some((self.stand_in(plain.buttons)?, Laying::StandIn)),
+        }
+    }
+
+    /// Whether the words of the message may be kept beside its notice, for the page.
+    pub(super) fn kept(&self) -> bool {
+        match self {
+            Laying::Sheet(sheet) => sheet.page(),
+            Laying::StandInUnkept => false,
+            Laying::Plain | Laying::Laid(_) | Laying::Said(_) | Laying::StandIn => true,
+        }
+    }
 }
 
 /// A message with its layout, if it has one.
@@ -1003,6 +1061,7 @@ impl Layout {
                 .iter()
                 .any(|i| i.affects.is_some() || i.alone.is_some()),
             cards,
+            own: None,
         }
     }
 
@@ -1036,6 +1095,10 @@ impl Layout {
     /// The message as laid out. `plain` carries its buttons, and is what a Discord without
     /// layouts shows.
     pub(super) fn laid(&self, plain: Outgoing) -> Laid {
+        if let Some(list) = self.as_list() {
+            let components = Value::Array(self.list_components(list, &plain.buttons));
+            return Laid { components, plain };
+        }
         let framed: Vec<&Card> = self.cards.iter().filter(|c| c.framed).collect();
         let components = (0..=framed.len())
             .rev()
@@ -1112,6 +1175,9 @@ impl Layout {
 
     /// How many entries are new and in all, and their order; `framed`: new ones are in frames.
     fn head(&self, framed: bool) -> Md {
+        if let Some((head, _)) = self.returned_words() {
+            return head;
+        }
         let mut head = vec![Md::fixed(
             "laid_head",
             vec![("new", Hole::N(self.new)), ("total", Hole::N(self.total))],
@@ -1149,6 +1215,9 @@ impl Layout {
     }
 
     fn later(&self) -> Md {
+        if let Some((_, later)) = self.returned_words() {
+            return later;
+        }
         Md::fixed("laid_later", vec![("n", Hole::N(self.put_off))]).after("-# ")
     }
 
@@ -1170,12 +1239,19 @@ impl Layout {
         leads: bool,
     ) -> Vec<Value> {
         if let State::Gone(at) = &self.state {
-            let mut parts: Vec<Value> = framed.iter().map(|c| c.gone(at, room)).collect();
+            let gone = |c: &&Card| {
+                self.frame_from_record(c)
+                    .unwrap_or_else(|| c.gone(at, room))
+            };
+            let mut parts: Vec<Value> = framed.iter().map(gone).collect();
             parts.extend(self.gone_rest(framed.len()).map(text_display));
             return parts;
         }
         let mut parts = vec![text_display(self.head(!framed.is_empty()))];
-        parts.extend(framed.iter().map(|c| c.waiting(self.total > 1, room)));
+        parts.extend(framed.iter().map(|c| {
+            self.frame_from_record(c)
+                .unwrap_or_else(|| c.waiting(self.total > 1, room))
+        }));
         let others = self.others(framed);
         let count = self.total - framed.len();
         if count > 0 {
@@ -1213,6 +1289,10 @@ impl Layout {
     /// The plain message that goes out in place of a layout Discord refused: the same words,
     /// escaped the same way, without frames and folds.
     pub(super) fn stand_in(&self, buttons: Vec<Button>) -> Outgoing {
+        if let Some(list) = self.as_list() {
+            let text = self.list_plain(list, &buttons);
+            return Outgoing { text, buttons };
+        }
         let framed: Vec<&Card> = self.cards.iter().filter(|c| c.framed).collect();
         let most = self.cards.len();
         let text = (0..=framed.len())
@@ -1233,6 +1313,10 @@ impl Layout {
         }
         parts.push(self.head(false));
         for c in framed {
+            if let Some(lines) = self.recorded_words(c, &PLAIN) {
+                parts.extend(lines);
+                continue;
+            }
             parts.push(c.state_line("laid_waiting", self.total > 1, &PLAIN));
             parts.extend(c.question(&PLAIN));
             parts.extend(c.recommendation(&PLAIN));
@@ -1273,7 +1357,7 @@ pub(super) fn unreadable(n: usize, buttons: Vec<Button>) -> Dm {
             text: Md::fixed("laid_unreadable", vec![("n", Hole::N(n))]).0,
             buttons,
         },
-        laying: Laying::StandIn { page: true },
+        laying: Laying::StandIn,
     }
 }
 
@@ -1351,7 +1435,7 @@ mod tests {
     use crate::screen::{Pending, Words};
     use proptest::prelude::*;
 
-    fn item(id: i64, part: &'static str, text: &str) -> Item {
+    pub(super) fn item(id: i64, part: &'static str, text: &str) -> Item {
         let t = || Some(text.to_string());
         let answer = part == "answer";
         Item {
@@ -1402,11 +1486,11 @@ mod tests {
         Layout::pending(&[item], &new, why)
     }
 
-    fn buttons() -> Vec<Button> {
+    pub(super) fn buttons() -> Vec<Button> {
         super::super::later::buttons(i64::MAX)
     }
 
-    fn plain() -> Outgoing {
+    pub(super) fn plain() -> Outgoing {
         Outgoing {
             text: "plain".into(),
             buttons: buttons(),
@@ -1414,7 +1498,7 @@ mod tests {
     }
 
     /// Discord's limits, on every part of the message.
-    fn check(components: &Value) -> Result<(), TestCaseError> {
+    pub(super) fn check(components: &Value) -> Result<(), TestCaseError> {
         let parts = components.as_array().unwrap();
         prop_assert!(fits(parts), "{:?}", measure(parts));
         let mut left: Vec<&Value> = parts.iter().collect();

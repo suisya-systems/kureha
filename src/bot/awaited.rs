@@ -11,6 +11,7 @@
 //! (default 3). A thread whose newest message is older than the window
 //! (`KUREHA_MAIL_WINDOW_DAYS`, see `mail.rs`) is not listed.
 
+use super::layout::said;
 use super::{Bot, Discord, Model, connector, mail};
 use crate::Error;
 use crate::store::EventLog;
@@ -392,7 +393,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
             return;
         };
         for stale in due {
-            let msg = super::Outgoing::composed(connector::words(&stale));
+            let plain = super::Outgoing::composed(connector::words(&stale));
+            let msg = said::stale(&stale, &self.inner.zone(), plain);
             self.inner.outbox.enqueue_stale(channel, msg, stale);
         }
     }
@@ -430,7 +432,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let Some(channel) = self.dm_channel().await else {
             return;
         };
-        let msg = super::Outgoing::composed(dm.words(&self.inner.zone()));
+        let zone = self.inner.zone();
+        let msg = said::silence(&dm, &zone, super::Outgoing::composed(dm.words(&zone)));
         let clock = self.inner.clock.lock().unwrap().clone();
         self.inner
             .outbox
