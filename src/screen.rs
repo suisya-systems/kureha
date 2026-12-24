@@ -429,19 +429,15 @@ fn only(object: &Value, known: &[&str]) -> bool {
 }
 
 /// Whether the DM, which shows the words of `plain`, asks what the entry itself asks: `plain`
-/// states the question, and whatever it states of the question and of what yes and no lead to is
-/// the entry's own text in the same place. No field is there that kureha does not know.
+/// states the question and what yes and no lead to, each as the entry's own text in the same
+/// place. No field is there that kureha does not know.
 fn says_itself(e: &Value) -> bool {
     let Some(plain) = e.get("plain") else {
         return false;
     };
-    let same = |key: &str| {
-        let shown = plain.get(key).filter(|v| !v.is_null());
-        shown.is_none_or(|v| e.get(key) == Some(v))
-    };
+    let same = |key: &str| stated(plain.get(key)).is_some() && e.get(key) == plain.get(key);
     only(e, KNOWN)
         && only(plain, KNOWN_PLAIN)
-        && stated(plain.get("question")).is_some()
         && ["question", "if_yes", "if_no"].into_iter().all(same)
 }
 

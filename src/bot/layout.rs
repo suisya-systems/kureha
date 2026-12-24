@@ -162,7 +162,7 @@ fn clean_line(line: &str) -> String {
     visible.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Whether each line of what a frame shows of `p` is drawn just as makiba wrote it: no space is
+/// Whether each line of every text a frame shows of `p` is drawn as makiba wrote it: no space is
 /// lost and no character is there that shows nothing or changes how another looks, also not where
 /// [`hidden_in`] lets one be, in an emoji or a keycap. Asked of an entry answered with the PIN: a
 /// yes to a path is a yes to that very path (kureha#277).
@@ -170,9 +170,13 @@ pub(super) fn drawn_as_written(p: &Pending) -> bool {
     let w = &p.words;
     let texts = [
         &p.heading,
+        &p.project,
+        &p.recommended_answer,
         &w.question,
         &w.if_yes,
         &w.if_no,
+        &w.recommend,
+        &w.why,
         &w.background,
         &w.original,
     ];
@@ -1823,6 +1827,31 @@ mod tests {
     use super::*;
     use crate::screen::{Pending, Words};
     use proptest::prelude::*;
+
+    #[test]
+    fn every_text_of_a_card_is_drawn_as_written_or_the_card_has_no_pin_buttons() {
+        let plain = item(1, "answer", "/a を読ませますか？").pending;
+        assert!(drawn_as_written(&plain));
+        let texts: [fn(&mut Pending) -> &mut Option<String>; 10] = [
+            |p| &mut p.heading,
+            |p| &mut p.project,
+            |p| &mut p.recommended_answer,
+            |p| &mut p.words.question,
+            |p| &mut p.words.if_yes,
+            |p| &mut p.words.if_no,
+            |p| &mut p.words.recommend,
+            |p| &mut p.words.why,
+            |p| &mut p.words.background,
+            |p| &mut p.words.original,
+        ];
+        for (n, text) in texts.into_iter().enumerate() {
+            for bad in ["/a  b", "/a\u{200b}b", "/❤\u{fe0f}"] {
+                let mut p = plain.clone();
+                *text(&mut p) = Some(bad.into());
+                assert!(!drawn_as_written(&p), "text {n}: {bad:?}");
+            }
+        }
+    }
 
     pub(super) fn item(id: i64, part: &'static str, text: &str) -> Item {
         let t = || Some(text.to_string());

@@ -162,12 +162,8 @@ pub fn unlock(conn: &Connection, now: Timestamp) -> Result<Unlock, Error> {
     if !is_set(&tx)? {
         return Ok(Unlock::NoPin);
     }
-    // A fifth wrong try a killed run did not finish is the lock, too.
-    let was_locked: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM answer_pin WHERE locked_at IS NOT NULL OR wrong >= ?1)",
-        [TRIES],
-        |r| r.get(0),
-    )?;
+    // A fifth try with no result is no lock yet: it may still be right.
+    let was_locked = locked(&tx)?;
     tx.execute("UPDATE answer_pin SET wrong = 0, locked_at = NULL", [])?;
     if was_locked {
         unlocked(&tx, now)?;
@@ -384,7 +380,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let Some(events) = self.inner.events.clone() else {
             return;
         };
-        // The rows handed to the outbox in this run; its own retries deal with a refusal.
+        // The rows handed to the outbox in this run, each with its count of cancels then. The
+        // outbox's own retries deal with a refusal, but not with one that a stop met on its way:
+        // that one is handed over again. If it was sent after all, its row is no longer `queued`.
         let mut handed = HashSet::new();
         loop {
             let now = self.inner.now();
@@ -410,14 +408,16 @@ impl<D: Discord, M: Model> Bot<D, M> {
         self.inner.log.line(&format!("answer PIN: {line}"));
     }
 
-    async fn tell_locked(&self, events: &Arc<EventLog>, handed: &mut HashSet<i64>) {
+    async fn tell_locked(&self, events: &Arc<EventLog>, handed: &mut HashSet<(i64, u64)>) {
         let now = self.inner.now();
+        // Read before the row and the send: a stop after it only makes one hand-over too many.
+        let cancels = self.inner.outbox.cancels();
         let (id, body) = match answer::on_conn(events, move |c| notice_to_send(c, now)).await {
             Ok(Some(row)) => row,
             Ok(None) => return,
             Err(e) => return self.log_pin(&format!("could not read the DM on the lock: {e}")),
         };
-        if handed.contains(&id) {
+        if handed.contains(&(id, cancels)) {
             return;
         }
         let Some(channel) = self.dm_channel().await else {
@@ -430,7 +430,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         let msg = said::locked(Outgoing::composed(body));
         if self.enqueue_or_drop(channel, msg, notice).await {
-            handed.insert(id);
+            handed.insert((id, cancels));
         }
     }
 }
