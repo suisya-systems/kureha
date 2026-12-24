@@ -471,7 +471,7 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "answer_no_buttons",
-        "🔒 この判断待ちには、ボタンがありません。回答は、あなた自身のシェルでの `makiba answer` で行います。",
+        "🔒 この判断待ちには、「はい」「いいえ」のボタンがありません。回答は、あなた自身のシェルでの `makiba answer` で行います。",
     ),
     e(
         "answer_footer",
@@ -479,7 +479,7 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "answer_footer_mixed",
-        "「はい」「いいえ」のボタンは、押すとすぐ makiba に送られ、取り消せません。ボタンのない判断待ちは、ここからは回答できません。回答は、あなた自身のシェルでの `makiba answer` で行います。",
+        "「はい」「いいえ」のボタンは、押すとすぐ makiba に送られ、取り消せません。「はい」「いいえ」が付いていない判断待ちは、ここからは回答できません。回答は、あなた自身のシェルでの `makiba answer` で行います。",
     ),
     e(
         "answer_footer_others",
@@ -514,7 +514,7 @@ const TABLE: &[Entry] = &[
     e("answer_pin_no", "いいえ（PIN）"),
     e(
         "answer_pin_needed",
-        "🔑 この判断待ちの回答には PIN が要ります。ボタンを押すと、PIN の入力欄が開きます。",
+        "🔑 この判断待ちの回答には PIN が要ります。「はい（PIN）」か「いいえ（PIN）」を押すと、PIN の入力欄が開きます。",
     ),
     e(
         "answer_footer_pin",
@@ -522,7 +522,7 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "answer_footer_pin_mixed",
-        "PIN を入れて送ると makiba に送られ、取り消せません。PIN は Discord を通って届き、PIN を知った人は誰でも回答できます。ボタンのない判断待ちは、ここからは回答できません。回答は、あなた自身のシェルでの `makiba answer` で行います。",
+        "PIN を入れて送ると makiba に送られ、取り消せません。PIN は Discord を通って届き、PIN を知った人は誰でも回答できます。「はい（PIN）」「いいえ（PIN）」が付いていない判断待ちは、ここからは回答できません。回答は、あなた自身のシェルでの `makiba answer` で行います。",
     ),
     e(
         "answer_footer_both",
@@ -530,7 +530,7 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "answer_footer_both_mixed",
-        "「はい」「いいえ」のボタンは、押すとすぐ makiba に送られます。「（PIN）」の付いたボタンは、PIN を入れて送ると makiba に送られます。どちらも取り消せません。PIN は Discord を通って届き、PIN を知った人は誰でも回答できます。ボタンのない判断待ちは、ここからは回答できません。回答は、あなた自身のシェルでの `makiba answer` で行います。",
+        "「はい」「いいえ」のボタンは、押すとすぐ makiba に送られます。「（PIN）」の付いたボタンは、PIN を入れて送ると makiba に送られます。どちらも取り消せません。PIN は Discord を通って届き、PIN を知った人は誰でも回答できます。どちらのボタンも付いていない判断待ちは、ここからは回答できません。回答は、あなた自身のシェルでの `makiba answer` で行います。",
     ),
     e("answer_form_title", "#{id} に「{answer}」と回答"),
     e("answer_form_label", "PIN（6桁以上の数字）"),
@@ -563,6 +563,88 @@ const TABLE: &[Entry] = &[
     e(
         "pin_in_dm",
         "数字だけのメッセージは PIN かもしれないため、記録せず、AI にも渡していません。PIN は、回答のボタンで開く入力欄にだけ入れてください。PIN を送ってしまったときは、このメッセージを消し、kureha が動いている端末で `kureha pin set` を実行して変えてください。",
+    ),
+    // The button that asks for more explanation, and the DM that brings it (kureha#276).
+    e("explain_button", "もっと説明"),
+    e("explain_state", "もっと詳しい説明"),
+    e("explain_state_newer", "💬 新しい通知に移しました"),
+    e(
+        "explain_sending",
+        "💬 もっと詳しい説明を、makiba に頼んでいます。",
+    ),
+    e(
+        "explain_asked",
+        "💬 {at}、もっと詳しい説明を makiba に頼みました。届いたら、新しい通知でお知らせします。",
+    ),
+    e(
+        "explain_unknown",
+        "❓ {at}、もっと詳しい説明を頼みましたが、makiba に届いたかどうかわかりません。kureha からは頼み直しません。説明が届けば、新しい通知でお知らせします。",
+    ),
+    e(
+        "explain_refused_changed",
+        "↩️ 説明は頼んでいません。この DM のあとで、質問の内容が変わりました。今の内容は、あなた自身のシェルで確かめられます：`makiba answer`",
+    ),
+    e(
+        "explain_refused",
+        "↩️ makiba は、説明の依頼を受け付けませんでした。あなた自身のシェルで確かめてください：`makiba answer`",
+    ),
+    e(
+        "explain_not_sent",
+        "⚠️ 説明は、まだ頼んでいません。もう一度押せます。",
+    ),
+    e("explain_not_sent_off", "⚠️ 説明は、まだ頼んでいません。"),
+    e(
+        "explain_newer",
+        "頼んだ説明が届きました。この判断待ちは、説明の付いた新しい通知から回答してください。",
+    ),
+    e("explain_head", "**💬 頼んだ説明が届きました**"),
+    e("explain_fold", "頼んだ説明を読む（AI の文、{n}文字）"),
+    e(
+        "explain_fold_cut",
+        "頼んだ説明を読む（AI の文、{n}文字のうち、はじめの{kept}文字）",
+    ),
+    e(
+        "explain_cut",
+        "長いため、ここで切りました。続きは、あなた自身のシェルでの `makiba answer` で読めます。",
+    ),
+    e("explain_plain", "**頼んだ説明**（AI の文）"),
+    // The replies to a press that was not even written down.
+    e(
+        "explain_off",
+        "説明は頼んでいません。ボタンは、いま使えない設定です。あなた自身のシェルでの `makiba answer` で頼めます。",
+    ),
+    e(
+        "explain_gate_closed",
+        "説明は頼んでいません。kureha は停止しています。再び開くには「resume」か「再開」と送り、そのあとでもう一度押してください。",
+    ),
+    e(
+        "explain_locked",
+        "説明は頼んでいません。PIN が5回続けて違ったため、このボタンも使えなくしてあります。元に戻すには、kureha が動いている端末で `kureha pin unlock` を実行してください。",
+    ),
+    e(
+        "explain_no_card",
+        "説明は頼んでいません。このボタンは、いまの kureha の記録にありません。同じ通知が2つ届いているときは、新しいほうのボタンを使ってください。",
+    ),
+    e(
+        "explain_not_yet_sent",
+        "説明は頼んでいません。この通知が届いたことを、kureha がまだ記録していません。少し待ってから、もう一度押してください。",
+    ),
+    e(
+        "explain_closed",
+        "この判断待ちには、もう回答のボタンが押されています。説明は頼んでいません。",
+    ),
+    e(
+        "explain_already",
+        "この判断待ちの説明は、もう頼んであります。もう一度は頼んでいません。",
+    ),
+    // Said to yes and no as well.
+    e(
+        "explain_replaced",
+        "説明の付いた新しい通知が届いています。そちらのボタンを使ってください。",
+    ),
+    e(
+        "explain_failed",
+        "記録に書けなかったため、説明は頼んでいません。詳細は kureha のログにあります。",
     ),
     // The returned entry (`layout_morning.rs`).
     e(

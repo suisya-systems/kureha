@@ -6,7 +6,8 @@
 //! Reading of the log:
 //! - An entry is *asked* at the `asked_at=` its `observation_recorded` event carries (the event's
 //!   own time for an event written before that detail existed) and *told* when the notice queued
-//!   in the same write (`notice_queued`, ref `pending-dm@<time>`) is first `notice_sent`.
+//!   in the same write (`notice_queued`, ref `pending-dm@<time>`, or that of the entry's
+//!   explanation, `store::explained_ref`) is first `notice_sent`.
 //! - An entry is *gone* at the first `gone` event for its ref after its latest observation.
 //! - The window is the seven days up to `until`; its cohort is the observations recorded in it.
 
@@ -71,12 +72,7 @@ pub fn compute(events: &[Event], until: Timestamp) -> Week {
         .unwrap_or(Timestamp::MIN);
     let events: Vec<&Event> = events.iter().filter(|e| e.at <= until).collect();
 
-    let mut sent: HashMap<&str, Timestamp> = HashMap::new();
-    for e in &events {
-        if e.kind == kind::NOTICE_SENT {
-            sent.entry(&e.reference).or_insert(e.at);
-        }
-    }
+    let notices = store::Told::of(&events);
 
     let mut obs: Vec<Obs> = Vec::new();
     let mut latest: HashMap<&str, usize> = HashMap::new();
@@ -134,7 +130,7 @@ pub fn compute(events: &[Event], until: Timestamp) -> Week {
     let mut told_refs = HashSet::new();
     let mut gone_before_told = 0;
     for o in &obs {
-        let told = sent.get(store::notice_ref(o.at).as_str()).copied();
+        let told = notices.at(o.at, &o.reference);
         if let Some(t) = told {
             told_refs.insert(o.reference.as_str());
             ask_told.push(secs(o.asked, t));

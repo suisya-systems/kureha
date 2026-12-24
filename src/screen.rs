@@ -107,6 +107,19 @@ pub struct View {
     pub not_ready: Option<Vec<NotReady>>,
     /// Its answer entries, by id, as [`offers`] tells of them.
     pub offers: BTreeMap<i64, Offer>,
+    /// The answer entries that state a version and share their id with no other entry, by id.
+    pub explains: BTreeMap<i64, Explain>,
+}
+
+/// What the screen says of the explanation of an answer entry (kureha#276).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Explain {
+    pub version: String,
+    /// Whether makiba takes a request for more explanation of it: `lines.explain` is stated.
+    pub asked_by_button: bool,
+    /// The explanation makiba holds, and when the request it answers was made; `None` also while
+    /// makiba waits for a newer one.
+    pub explained: Option<(jiff::Timestamp, String)>,
 }
 
 impl Pending {
@@ -350,10 +363,12 @@ pub fn read(text: &str) -> Result<View, Error> {
                 })
                 .collect()
         });
+    let (offers, explains) = offers_in(&serde_json::from_str(text)?);
     Ok(View {
         entries,
         not_ready,
-        offers: offers_in(&serde_json::from_str(text)?),
+        offers,
+        explains,
     })
 }
 
@@ -449,7 +464,25 @@ pub fn offers(text: &str) -> Result<BTreeMap<i64, Offer>, Error> {
     Ok(read(text)?.offers)
 }
 
-fn offers_in(output: &Value) -> BTreeMap<i64, Offer> {
+/// The [`Explain`] of the answer entry `e`, read leniently; `None` without a version.
+fn explain_of(e: &Value) -> Option<Explain> {
+    let version = stated(e.get("version"))?;
+    // makiba tells by `waiting`, from the order of its events and not from their times, whether the
+    // newest explanation came after the newest request.
+    let done = e.get("explain");
+    let done = done.filter(|x| x.get("waiting") == Some(&Value::Bool(false)));
+    let explained = done.and_then(|x| {
+        let asked = text_of(x.get("asked")?.get("at"))?.parse().ok()?;
+        Some((asked, stated(x.get("explained")?.get("text"))?))
+    });
+    Some(Explain {
+        version,
+        asked_by_button: stated(e.get("lines").and_then(|l| l.get("explain"))).is_some(),
+        explained,
+    })
+}
+
+fn offers_in(output: &Value) -> (BTreeMap<i64, Offer>, BTreeMap<i64, Explain>) {
     let model = output.get("model");
     let list = |v: Option<&Value>| v.and_then(Value::as_array).cloned().unwrap_or_default();
     let answers = list(
@@ -494,7 +527,14 @@ fn offers_in(output: &Value) -> BTreeMap<i64, Offer> {
         };
         Some((id, offer))
     };
-    answers.iter().filter_map(offer).collect()
+    let explain = |e: &Value| {
+        let id = id_of(e).filter(|id| times.get(id) == Some(&1))?;
+        Some((id, explain_of(e)?))
+    };
+    (
+        answers.iter().filter_map(offer).collect(),
+        answers.iter().filter_map(explain).collect(),
+    )
 }
 
 fn text_of(value: Option<&Value>) -> Option<String> {
