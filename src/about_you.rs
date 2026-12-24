@@ -277,10 +277,13 @@ fn escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// The page has forms, so its referrer policy, here and in [`to_bytes`], is `same-origin`: under
+/// `no-referrer` a browser posts them with `Origin: null`, which is refused. The address, with its
+/// token, still goes to no other site.
 fn html(body: &str) -> String {
     format!(
         "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\">\
-         <meta name=\"referrer\" content=\"no-referrer\"><title>{TITLE}</title></head>\
+         <meta name=\"referrer\" content=\"same-origin\"><title>{TITLE}</title></head>\
          <body><h1>{TITLE}</h1>{body}</body></html>"
     )
 }
@@ -521,7 +524,7 @@ fn to_bytes(r: &Response) -> Vec<u8> {
     };
     format!(
         "HTTP/1.1 {} {reason}\r\nContent-Type: text/html; charset=utf-8\r\n\
-         Content-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
+         Content-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: same-origin\r\n\
          Connection: close\r\n\r\n{}",
         r.status,
         r.body.len(),
