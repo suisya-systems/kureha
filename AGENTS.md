@@ -24,6 +24,12 @@
     entry's DM line, and an entry without one (or with a non-text one) keeps the line without it.
     `issue` is an object (`number`, `repo`, ...); kureha's ref is `<project>#<number>`, and
     `(repo, number)` is what `blocked_by` names the entry by.
+    The DM's layout also shows `question`, `if_yes`, `if_no`, `recommend`, `why` and
+    `background`, each from the entry's `plain` (the person's language) where that is an object
+    with a text `question`, else from the entry itself (as it was asked). Beside `plain`, the
+    entry's own `background` is the question and background as asked. Of merges it shows `card`
+    (`ask_words`, `title`, `if_yes_words`, `if_no_words`, `gate_words`, `warnings_words`), of hand
+    merges `row.title`, `if_yes_words` and `if_no_words`. All are read leniently.
   - `model.merges[]` and `model.hand_merges[]`: pending merges (`id`, `version`, `asked_at`,
     `task_id`, `project`, `age_s`). `hand_merges` is sent only when it has something to say, so it
     can be absent. They state no issue, so what they unblock is not known.
@@ -36,7 +42,8 @@
   memory: each carries a `_captured` line (makiba version, date), and `tests/screen_shape.rs`
   refuses a fixture without it, or without the `model` wrapper. `screen_model_real.json` comes
   from `makiba screen model --sample` through `scripts/capture-screen-model.sh --stdin`
-  (a worker can run makiba only for the sample). A fixture whose values had to be set by hand
+  (a worker can run makiba only for the sample); `screen_model_cards.json` is the same of a newer
+  makiba, cut to four lists. A fixture whose values had to be set by hand
   keeps the real shape and says so in its capture line.
 - No name, path or host of anyone's machine goes into a fixture.
 
@@ -66,6 +73,26 @@
     once something was done.
   - `KUREHA_MAIL_SELF` and `KUREHA_TIME_ZONE`, where the shell does not set them, are read from
     the settings file of the service. One set to nothing in the shell stays so.
+
+## How a DM is laid out
+
+- The DM of new pending entries is laid out in Discord's message components (`src/bot/layout.rs`,
+  kureha#271): a frame per new entry (at most 3, in rank order), the others in short form. The
+  question with all its lines, the recommendation, and what yes and no lead to stand outside the
+  fold; the background is in a closed fold. What is cut or left out says so. An id that two of
+  makiba's lists share gets no frame.
+- Words from outside go through `Outside`, which escapes them; every other word is an entry of the
+  text table (`laid_*`). The module alone builds the JSON and measures it against Discord's limits.
+- `folds` is the one place that knows how something is folded, `button_style` the one that gives
+  a button its colour.
+- `notice.layout` holds the DM's data as JSON with a version, so a replay and an edit are laid out
+  too; one that does not read is replaced by fixed words, never by `notice.body`. `forget` empties
+  it with `body`.
+- A layout Discord refuses (status 400) goes out once as a plain stand-in from the same data, back
+  through the queue, so the stop, the gate and the row are asked again; `layout_refused` is
+  written. `notice_message.form` keeps how Discord took the message, since a laid-out one can never
+  be edited to plain text; `notice_message.shown` keeps its words for the page.
+- A `Discord` without layouts (the tests' stand-ins) gets the plain text of `notify::message`.
 
 ## The "why now" under a DM entry
 
@@ -390,7 +417,7 @@
 
 - A pending DM of a bot with an event log carries two buttons, "1時間後" and "明日9:00"
   (`src/bot/later.rs`). A press puts off the entries that DM announced as new and still pending:
-  one `promise` row each (`observation_id`, absolute `review_at`, `state`, `made_by`), with a
+  one `promise` row for each makiba id (`observation_id`, absolute `review_at`, `state`, `made_by`), with a
   `promise_made` event. The same interaction twice is one row; a later press on the same entry
   replaces its waiting promise. The press is deferred at once and answered by a followup, also
   while the gate is closed.
@@ -401,7 +428,8 @@
   `promise-dm@...`) with the same two buttons; a gone one is marked `gone`. Nothing fires while
   the gate is closed. Return notices are sent by this loop alone, never by `resend_queued`.
 - A sent DM with the buttons keeps its message id (`notice_message`). After each read, a sent DM
-  none of whose entries is still present is edited to its same text with no buttons, once
+  none of whose entries is still present is edited to have no buttons, once: a laid-out one, or its
+  stand-in, to say that the entries it announced are gone, any other to its same text
   (`buttons_off` marks it, so also across a restart; an edit Discord refused is tried at the next
   read). A press on a button of a DM not yet edited answers that the entry is no longer pending
   and writes nothing.

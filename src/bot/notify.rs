@@ -7,6 +7,7 @@
 //! bot with an event log, which can keep that promise, shows them.
 
 use super::health::HealthDm;
+use super::layout::{self, Dm, LaidError, Laying, Layout};
 use super::outbox::{Notice, NoticeKind};
 use super::text::{Text, pending_line, with_why};
 use super::{Bot, Discord, Model, ModelError, Outgoing, later, why};
@@ -305,20 +306,28 @@ impl<D: Discord, M: Model> Bot<D, M> {
         // event log writes the notice's row: that log is what marks it `sent` or `dropped`.
         let durable = self.inner.events.is_some();
         let at = Timestamp::now();
-        let (new, queued) = store::record_and_queue(
+        let mut laying = Laying::Plain;
+        let (new, queued) = store::record_and_queue_laid(
             conn,
             &view.entries,
             at,
             durable,
             |new| format!("{new} new observation(s), to channel {channel}"),
-            |new| message_with(&view, new, &why).text,
+            |new| {
+                let ranked = order::ranked(&order::items(&view));
+                let layout = Layout::pending(&ranked, new, &why);
+                let stored = layout.stored();
+                laying = Laying::Laid(Box::new(layout));
+                (message_with(&view, new.len(), &why).text, stored)
+            },
         )?;
         if let Some(q) = queued {
             // A notice with a row names its new observations: it carries the put-off buttons.
-            let msg = match q.id {
+            let plain = match q.id {
                 Some(id) => later::with_buttons(q.body, id),
                 None => Outgoing::composed(q.body),
             };
+            let msg = Dm { plain, laying };
             // A gate closed since the check refuses it; its row is then dropped.
             self.enqueue_or_drop(
                 channel,
@@ -336,10 +345,54 @@ impl<D: Discord, M: Model> Bot<D, M> {
         Ok(new)
     }
 
-    /// Edits each sent DM whose entries are all gone to the same text with no buttons, and
-    /// writes that down so that it is done once, also across a restart. An edit Discord refused
-    /// stays unwritten, so the next read tries again. A bot without an event log keeps no
-    /// message ids and has none to edit.
+    /// Edits a sent DM whose entries are all gone, in the form Discord took it: a laid-out one
+    /// cannot become plain again, and a plain one stays plain. One without a layout keeps its
+    /// text. Returns the words it has now, when they changed.
+    async fn edit_gone(&self, d: &store::GoneButtons) -> Result<Option<String>, String> {
+        let discord = &self.inner.discord;
+        let (channel, id) = (d.channel, d.message_id);
+        let same = Outgoing::composed(d.body.clone());
+        let Some(laid) = d.laid else {
+            return discord.edit(channel, id, same).await.map(|()| None);
+        };
+        let at = later::local(self.inner.now(), &self.inner.zone());
+        let gone = d.layout.as_deref().and_then(Layout::read);
+        let gone = gone.map(|l| l.gone(at));
+        if !laid {
+            let msg = gone.map_or_else(layout::gone_words, |l| l.stand_in(Vec::new()));
+            let shown = layout::readable_text(&msg.text);
+            return discord.edit(channel, id, msg).await.map(|()| Some(shown));
+        }
+        if let Some(gone) = gone {
+            let msg = gone.laid(same.clone());
+            let shown = layout::readable(&msg.components);
+            match discord.edit_laid(channel, id, msg).await {
+                Ok(()) => return Ok(Some(shown)),
+                Err(LaidError::Failed(e)) => return Err(e),
+                Err(LaidError::Refused(e)) => {
+                    let line = format!("the layout of an edit was refused: {e}");
+                    self.inner.log.line(&line);
+                    if let Some(events) = self.inner.events.clone() {
+                        let reference = format!("notice@{}", d.notice_id);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            events.record(store::kind::LAYOUT_REFUSED, &reference, "")
+                        })
+                        .await;
+                    }
+                }
+            }
+        }
+        // Whatever is wrong with its layout, the buttons go.
+        let msg = layout::smallest_gone(same);
+        let shown = layout::readable(&msg.components);
+        let edited = discord.edit_laid(channel, id, msg).await;
+        edited.map(|()| Some(shown)).map_err(|e| e.to_string())
+    }
+
+    /// Edits each sent DM whose entries are all gone so that it has no buttons
+    /// ([`Bot::edit_gone`]), and writes that down so that it is done once, also across a
+    /// restart. An edit Discord refused stays unwritten, so the next read tries again. A bot
+    /// without an event log keeps no message ids and has none to edit.
     async fn take_off_gone_buttons(&self) {
         let Some(events) = self.inner.events.clone() else {
             return;
@@ -361,23 +414,22 @@ impl<D: Discord, M: Model> Bot<D, M> {
             }
         };
         for d in due {
-            if let Err(e) = self
-                .inner
-                .discord
-                .edit(d.channel, d.message_id, Outgoing::composed(d.body))
-                .await
-            {
-                self.inner
-                    .log
-                    .line(&format!("could not take the buttons off: {e}"));
-                continue;
-            }
+            let shown = match self.edit_gone(&d).await {
+                Ok(shown) => shown,
+                Err(e) => {
+                    self.inner
+                        .log
+                        .line(&format!("could not take the buttons off: {e}"));
+                    continue;
+                }
+            };
             let ev = events.clone();
             let id = d.notice_id;
-            let written = tokio::task::spawn_blocking(move || ev.buttons_taken_off(id))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r.map_err(|e| e.to_string()));
+            let written =
+                tokio::task::spawn_blocking(move || ev.buttons_taken_off(id, shown.as_deref()))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()));
             if let Err(e) = written {
                 self.inner
                     .log
@@ -416,12 +468,23 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 reference: store::notice_ref(q.created_at),
             };
             // Its buttons come back with it: put-off, or "no reply needed" on a draft's refusal.
-            let msg = if store::notice_has_entries(conn, q.id)? {
-                later::with_buttons(q.body, q.id)
+            let entries = store::notice_entries(conn, q.id)?;
+            let msg = if entries > 0 {
+                let plain = later::with_buttons(q.body, q.id);
+                match store::notice_layout(conn, q.id)? {
+                    None => plain.into(),
+                    Some(stored) => match Layout::read(&stored) {
+                        Some(layout) => Dm {
+                            plain,
+                            laying: Laying::Laid(Box::new(layout)),
+                        },
+                        None => layout::unreadable(entries, plain.buttons),
+                    },
+                }
             } else if let Some(msg) = super::draft::replayed(conn, q.id, &q.body)? {
-                msg
+                msg.into()
             } else {
-                Outgoing::composed(q.body)
+                Outgoing::composed(q.body).into()
             };
             if !self.enqueue_or_drop(channel, msg, notice).await {
                 break;
@@ -540,7 +603,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
     pub(super) async fn enqueue_or_drop(
         &self,
         channel: u64,
-        msg: Outgoing,
+        msg: impl Into<Dm>,
         notice: Notice,
     ) -> bool {
         let (id, reference) = (notice.id, notice.reference.clone());

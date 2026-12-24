@@ -103,7 +103,7 @@ pub(super) fn parse(custom_id: &str) -> Option<(When, i64)> {
 }
 
 /// `t` as the person reads it: month, day and time in their zone.
-fn local(t: Timestamp, zone: &TimeZone) -> String {
+pub(super) fn local(t: Timestamp, zone: &TimeZone) -> String {
     zone.to_datetime(t).strftime("%-m月%-d日 %H:%M").to_string()
 }
 

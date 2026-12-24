@@ -295,11 +295,14 @@ fn read_page(db: &Path, now: Timestamp, zone: &TimeZone) -> Result<String, Error
         })?
         .collect::<Result<_, _>>()?;
     let day = zone.to_datetime(now).date();
-    // A body a forget emptied (kureha#205) has nothing left to show.
+    // A body a forget emptied (kureha#205) has nothing left to show. A laid-out DM's words are
+    // kept with its message (kureha#271), as Discord last took them.
     let told: Vec<String> = conn
         .prepare(
-            "SELECT body, sent_at FROM notice WHERE state = 'sent' AND body <> ''
-             ORDER BY sent_at, id",
+            "SELECT coalesce(m.shown, n.body), n.sent_at FROM notice n
+             LEFT JOIN notice_message m ON m.notice_id = n.id
+             WHERE n.state = 'sent' AND n.body <> ''
+             ORDER BY n.sent_at, n.id",
         )?
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<Result<Vec<_>, _>>()?

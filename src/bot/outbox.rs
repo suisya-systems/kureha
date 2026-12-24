@@ -11,9 +11,10 @@ use super::approval::{self, Offer};
 use super::connector::{self, Silence, Stale};
 use super::health::{Health, HealthDm};
 use super::history::Delivery;
+use super::layout::{self, Dm, LaidError, Laying};
 use super::text::Text;
 use super::{Children, Clock, Discord, Log, Outgoing};
-use crate::store::{EventLog, kind};
+use crate::store::{EventLog, Took, kind};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -109,6 +110,8 @@ struct Item {
     late: Option<Late>,
     channel: u64,
     msg: Outgoing,
+    /// How `msg` is laid out, if it is.
+    laying: Laying,
     note: Option<NoteToken>,
     /// A notice (see [`Outbox::enqueue_notice`]).
     notice: Option<Notice>,
@@ -315,15 +318,16 @@ impl Outbox {
     }
 
     /// Puts an item taken at `generation` back at the head of the queue; one that a stop
-    /// cancelled since is dropped.
-    fn requeue(&self, item: Item, generation: u64) {
+    /// cancelled since is dropped. Returns whether it was put back.
+    fn requeue(&self, item: Item, generation: u64) -> bool {
         let mut queue = self.queue.lock().unwrap();
         if self.generation.load(Ordering::SeqCst) != generation {
-            return;
+            return false;
         }
         queue.push_front(item);
         drop(queue);
         self.ready.notify_one();
+        true
     }
 
     /// As [`Outbox::requeue`], for an item taken while it waited for the DM channel: its message
@@ -382,6 +386,7 @@ impl Outbox {
             late: None,
             channel,
             msg,
+            laying: Laying::Plain,
             note: None,
             notice: None,
             health: Some(dm),
@@ -432,6 +437,7 @@ impl Outbox {
             late: None,
             channel,
             msg,
+            laying: Laying::Plain,
             note: None,
             notice: None,
             health: None,
@@ -459,6 +465,7 @@ impl Outbox {
             late: None,
             channel: channel.unwrap_or(UNOPENED),
             msg,
+            laying: Laying::Plain,
             note: None,
             notice: None,
             health: None,
@@ -522,6 +529,7 @@ impl Outbox {
             late: Some(late),
             channel: UNOPENED,
             msg: Outgoing::composed(String::new()),
+            laying: Laying::Plain,
             note: None,
             notice,
             health: None,
@@ -549,6 +557,7 @@ impl Outbox {
             late: None,
             channel,
             msg,
+            laying: Laying::Plain,
             note: None,
             notice: None,
             health: None,
@@ -580,6 +589,7 @@ impl Outbox {
             late: None,
             channel,
             msg,
+            laying: Laying::Plain,
             note: None,
             notice: None,
             health: None,
@@ -597,7 +607,8 @@ impl Outbox {
     /// Queues a notice whose queueing is already written down. Returns false, leaving it out,
     /// when the gate is closed; its row, if it has one, is then still `queued`, and the caller
     /// marks it `dropped` (`Bot::enqueue_or_drop`), as a stop does for the ones it finds.
-    pub(super) fn enqueue_notice(&self, channel: u64, msg: Outgoing, notice: Notice) -> bool {
+    pub(super) fn enqueue_notice(&self, channel: u64, msg: impl Into<Dm>, notice: Notice) -> bool {
+        let Dm { plain: msg, laying } = msg.into();
         // A bot with no event log writes no row, so a kind may lack one; a row-less kind never
         // has one.
         debug_assert!(
@@ -614,6 +625,7 @@ impl Outbox {
             late: None,
             channel,
             msg,
+            laying,
             note: None,
             notice: Some(notice),
             health: None,
@@ -648,6 +660,7 @@ impl Outbox {
             late: None,
             channel,
             msg,
+            laying: Laying::Plain,
             note: Some(token),
             notice: None,
             health: None,
@@ -837,6 +850,7 @@ pub(super) fn spawn_sender<D: Discord>(
                 late,
                 channel,
                 msg,
+                laying,
                 note,
                 notice,
                 health: dm,
@@ -858,6 +872,7 @@ pub(super) fn spawn_sender<D: Discord>(
                     late: None,
                     channel,
                     msg,
+                    laying,
                     note,
                     notice,
                     health: dm,
@@ -907,6 +922,7 @@ pub(super) fn spawn_sender<D: Discord>(
                     late: None,
                     channel,
                     msg: msg.clone(),
+                    laying: laying.clone(),
                     note: None,
                     notice: notice.clone(),
                     health: dm.clone(),
@@ -966,12 +982,55 @@ pub(super) fn spawn_sender<D: Discord>(
                 let keeps_id = !msg.buttons.is_empty()
                     && notice.as_ref().is_some_and(|n| n.id.is_some())
                     && events.is_some();
-                let sent = if keeps_id {
-                    discord.send_note(channel, msg).await
-                } else {
-                    discord.send(channel, msg).await.map(|()| None)
+                // What Discord takes with this send, for a DM that has a layout.
+                let mut took = None;
+                let sent = match &laying {
+                    Laying::Laid(layout) => {
+                        let laid = layout.laid(msg);
+                        took = Some(Took {
+                            laid: true,
+                            shown: layout::readable(&laid.components),
+                        });
+                        if keeps_id {
+                            discord.send_laid_note(channel, laid).await
+                        } else {
+                            discord.send_laid(channel, laid).await.map(|()| None)
+                        }
+                    }
+                    _ => {
+                        if matches!(laying, Laying::StandIn) {
+                            took = Some(Took {
+                                laid: false,
+                                shown: layout::readable_text(&msg.text),
+                            });
+                        }
+                        let sent = if keeps_id || took.is_some() {
+                            discord.send_note(channel, msg).await
+                        } else {
+                            discord.send(channel, msg).await.map(|()| None)
+                        };
+                        sent.map_err(LaidError::Failed)
+                    }
                 };
-                match sent {
+                // Discord took nothing of a layout it refused, and never will: its plain
+                // stand-in goes instead. It is queued like any send, so that a stop, the gate
+                // and the row are asked again before the second request.
+                if let (Err(LaidError::Refused(e)), Laying::Laid(layout)) = (&sent, &laying) {
+                    log.line(&format!("a layout was refused, sent as plain text: {e}"));
+                    event(kind::LAYOUT_REFUSED, &reference, "");
+                    again.msg = layout.stand_in(again.msg.buttons);
+                    again.laying = Laying::StandIn;
+                    // A stop that cancelled meanwhile left the row to this send, which is over.
+                    if !outbox.requeue(again, generation)
+                        && let (Some(Notice { id: Some(id), .. }), Some(events)) =
+                            (&notice, &events)
+                        && let Err(e) = events.notices_dropped(&[(*id, reference)])
+                    {
+                        log.line(&format!("could not mark notice {id} dropped: {e}"));
+                    }
+                    continue;
+                }
+                match sent.map_err(|e| e.to_string()) {
                     // Discord accepted it: only now is the row marked `sent`, or the health DM's
                     // source marked, or the answer recorded (when this was its last part). A
                     // kill before the mark leaves the row `queued`, so the person may get this
@@ -1003,6 +1062,7 @@ pub(super) fn spawn_sender<D: Discord>(
                             reference,
                             &format!("channel {channel}"),
                             message.map(|m| (channel, m)),
+                            took.as_ref(),
                         ),
                         (Some(_), _, _) => {
                             event(kind::NOTICE_SENT, &reference, &format!("channel {channel}"))

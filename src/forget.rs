@@ -388,7 +388,14 @@ fn forget_notices(
                 "withdrawn by forget",
             )?;
         }
-        tx.execute("UPDATE notice SET body = '' WHERE id = ?1", [id])?;
+        tx.execute(
+            "UPDATE notice SET body = '', layout = NULL WHERE id = ?1",
+            [id],
+        )?;
+        tx.execute(
+            "UPDATE notice_message SET shown = NULL WHERE notice_id = ?1",
+            [id],
+        )?;
     }
     Ok(named.len())
 }
