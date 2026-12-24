@@ -419,7 +419,7 @@ pub(super) async fn open<D: Discord, M: Model>(
         PagePort::At(first) => page.port(first),
         PagePort::Wrong => {
             if page == Page::Screen {
-                tell(bot, Text::PagePortWrong).await;
+                tell(bot, Text::PagePortWrong);
             }
             return None;
         }
@@ -437,19 +437,24 @@ pub(super) async fn open<D: Discord, M: Model>(
                         Text::PagePortTakenProposals { page: name, port }
                     }
                 };
-                tell(bot, text).await;
+                tell(bot, text);
             }
             None
         }
     }
 }
 
-async fn tell<D: Discord, M: Model>(bot: &Bot<D, M>, text: Text) {
+/// Logs `text` and sends it to the person. The DM is opened in a task of its own: a start's other
+/// work, such as voiding the approvals that no longer hold, does not wait for Discord.
+fn tell<D: Discord, M: Model>(bot: &Bot<D, M>, text: Text) {
     let line = text.render();
     bot.inner.log.line(&line);
-    if let Some(channel) = bot.dm_channel().await {
-        bot.inner.outbox.enqueue(channel, Outgoing::fixed(text));
-    }
+    let bot = bot.clone();
+    tokio::spawn(async move {
+        if let Some(channel) = bot.dm_channel().await {
+            bot.inner.outbox.enqueue(channel, Outgoing::fixed(text));
+        }
+    });
 }
 
 /// Serves requests from `listener` until the task is dropped.

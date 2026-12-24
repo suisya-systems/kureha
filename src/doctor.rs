@@ -373,11 +373,21 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
     if let Some(raw) = get(config::PAGE_PORT) {
         match config::parse_page_port(&raw.to_string_lossy()) {
             PagePort::At(first) => {
-                let taken = Page::ALL
+                let ports: Vec<(Page, u16, Held)> = Page::ALL
                     .into_iter()
-                    .map(|page| (page, page.port(first)))
-                    .find(|&(page, port)| held(page, port) == Held::Other);
-                if let Some((page, port)) = taken {
+                    .map(|page| (page, page.port(first), held(page, page.port(first))))
+                    .collect();
+                // A holder that says nothing may be anything: a warning, as on `page ports`.
+                if let Some(&(_, port, _)) = ports.iter().find(|p| p.2 == Held::Silent) {
+                    warnings.push(if systemd_unit {
+                        "画面のポート（KUREHA_PAGE_PORT から4つ）の1つが使われていますが、応答がないため、何が使っているか確かめられません".to_string()
+                    } else {
+                        format!(
+                            "画面のポート {port} 番は使われていますが、応答がないため、何が使っているか確かめられません"
+                        )
+                    });
+                }
+                if let Some(&(page, port, _)) = ports.iter().find(|p| p.2 == Held::Other) {
                     lacks.push(if systemd_unit {
                         "空いている画面のポート（KUREHA_PAGE_PORT から4つ）".to_string()
                     } else {
@@ -480,10 +490,18 @@ fn ask(page: Page, addr: SocketAddr) -> Held {
     }
     let mut answer = Vec::new();
     let mut chunk = [0u8; 1024];
+    // A page closes its connection after the answer: one that answered and keeps it open is not one.
+    let late = |answer: &[u8]| {
+        if answer.is_empty() {
+            Held::Silent
+        } else {
+            Held::Other
+        }
+    };
     while answer.len() < ASK_BYTES {
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
-            return Held::Silent;
+            return late(&answer);
         }
         match stream.read(&mut chunk) {
             Ok(0) => break,
@@ -494,7 +512,7 @@ fn ask(page: Page, addr: SocketAddr) -> Held {
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                return Held::Silent;
+                return late(&answer);
             }
             Err(_) => return Held::Other,
         }
