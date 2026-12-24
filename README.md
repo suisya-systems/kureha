@@ -244,8 +244,9 @@ is emptied `KUREHA_BODY_DAYS` after it was read.
 ### Answering makiba from the DM
 
 By default a makiba entry is answered only with `makiba answer` in your own shell. To get the
-buttons `はい` and `いいえ` on the DM of a new entry, add `KUREHA_ANSWER_BUTTONS=on` to the settings
-file and restart kureha. It needs a makiba whose `makiba answer` knows `--shown`.
+buttons `はい` and `いいえ` on the DM of a new entry, and of one that comes back after you put it
+off, add `KUREHA_ANSWER_BUTTONS=on` to the settings file and restart kureha. It needs a makiba whose
+`makiba answer` knows `--shown`.
 
 - A press answers at once, as you, with your own makiba key, and kureha cannot take it back. The DM
   says when makiba has recorded it. If the question changed after the DM, nothing is sent.
@@ -257,13 +258,17 @@ file and restart kureha. It needs a makiba whose `makiba answer` knows `--shown`
 A merge never gets buttons, nor does one of makiba's own stops that lets a file out or gives an
 agent more. What the secretary asks you does, and there a yes can go far: to a design it may let
 tests be edited, to a hold it may let work go on to a merge. A question that could have buttons
-shows none in three cases, and the DM then names the command as before:
+shows none in four cases, and the DM then names the command as before:
 
 1. It has no frame of its own in the DM: a DM frames at most three new entries.
 2. The question, or what yes or no leads to, was too long to show whole.
 3. kureha could not protect makiba's person key from the AI at its start, for one because makiba's
    folder (`~/.config/makiba`) was not there; the log says so at the start. Make the folder, then
    start kureha again.
+4. It comes back after being put off, and kureha does not have makiba's own words of it now, or you
+   already pressed a button for this same question. A press the DM calls not sent does not count.
+
+The morning list has no such buttons.
 
 ### Opening the pages from another machine
 

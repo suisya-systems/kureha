@@ -105,6 +105,8 @@ pub struct View {
     pub entries: Vec<Pending>,
     /// `ready.not_ready`; `None` when `ready` or its `not_ready` is absent or not a list.
     pub not_ready: Option<Vec<NotReady>>,
+    /// Its answer entries, by id, as [`offers`] tells of them.
+    pub offers: BTreeMap<i64, Offer>,
 }
 
 impl Pending {
@@ -348,7 +350,11 @@ pub fn read(text: &str) -> Result<View, Error> {
                 })
                 .collect()
         });
-    Ok(View { entries, not_ready })
+    Ok(View {
+        entries,
+        not_ready,
+        offers: offers_in(&serde_json::from_str(text)?),
+    })
 }
 
 /// What the screen says of one of its answer entries, for the yes and no buttons (kureha#9).
@@ -370,8 +376,10 @@ const BUTTON_STOPS: &[&str] = &["ended", "budget", "decision", "starved_project"
 /// would no longer show that its id is shared. A field that is missing or of another type is
 /// never taken for null.
 pub fn offers(text: &str) -> Result<BTreeMap<i64, Offer>, Error> {
-    read(text)?;
-    let output: Value = serde_json::from_str(text)?;
+    Ok(read(text)?.offers)
+}
+
+fn offers_in(output: &Value) -> BTreeMap<i64, Offer> {
     let model = output.get("model");
     let list = |v: Option<&Value>| v.and_then(Value::as_array).cloned().unwrap_or_default();
     let answers = list(
@@ -409,7 +417,7 @@ pub fn offers(text: &str) -> Result<BTreeMap<i64, Offer>, Error> {
             && stop;
         Some((id, Offer { version, by_button }))
     };
-    Ok(answers.iter().filter_map(offer).collect())
+    answers.iter().filter_map(offer).collect()
 }
 
 fn text_of(value: Option<&Value>) -> Option<String> {

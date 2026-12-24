@@ -1,0 +1,541 @@
+//! kureha#9: an entry that comes back after being put off has the yes and no buttons a new one has,
+//! by the same rules, and its two DMs never answer it twice. Discord and makiba are stand-ins; no
+//! test binds a port. The bot runs on tokio's paused clock.
+
+use jiff::civil::Time;
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
+use kureha::Error;
+use kureha::bot::answer::{Call, Makiba, Outcome, Running};
+use kureha::bot::text;
+use kureha::bot::{
+    Bot, Children, Clock, Config, Discord, Incoming, InteractionRef, Laid, LaidError, Log, Model,
+    ModelError, Outgoing, Source,
+};
+use kureha::store::{self, EventLog};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const PERSON: u64 = 7;
+const DM: u64 = 1007;
+const CAPTURE: &str = include_str!("fixtures/screen_model_answers.json");
+const NONE: Vec<String> = Vec::new();
+
+// ---- the stand-ins
+
+/// Discord: the components of each laid-out message as it is now; its id is its place from 1.
+#[derive(Default)]
+struct StandIn {
+    laid: Mutex<Vec<Value>>,
+    replies: Mutex<Vec<String>>,
+}
+
+impl StandIn {
+    fn now(&self, id: usize) -> Value {
+        self.laid.lock().unwrap()[id - 1].clone()
+    }
+    fn sent(&self) -> usize {
+        self.laid.lock().unwrap().len()
+    }
+}
+
+impl Discord for StandIn {
+    async fn send(&self, _: u64, msg: Outgoing) -> Result<(), String> {
+        panic!("a plain message: {msg:?}");
+    }
+    async fn open_dm(&self, _: u64) -> Result<u64, String> {
+        Ok(DM)
+    }
+    async fn send_laid(&self, channel: u64, msg: Laid) -> Result<(), LaidError> {
+        self.send_laid_note(channel, msg).await.map(|_| ())
+    }
+    async fn send_laid_note(&self, _: u64, msg: Laid) -> Result<Option<u64>, LaidError> {
+        let mut laid = self.laid.lock().unwrap();
+        laid.push(msg.components);
+        Ok(Some(laid.len() as u64))
+    }
+    async fn edit_laid(&self, _: u64, id: u64, msg: Laid) -> Result<(), LaidError> {
+        self.laid.lock().unwrap()[id as usize - 1] = msg.components;
+        Ok(())
+    }
+    async fn respond(&self, _: &InteractionRef, _: Outgoing) -> Result<(), String> {
+        Ok(())
+    }
+    async fn defer(&self, _: &InteractionRef) -> Result<(), String> {
+        Ok(())
+    }
+    async fn acknowledge(&self, _: &InteractionRef) -> Result<(), String> {
+        Ok(())
+    }
+    async fn followup(&self, _: &InteractionRef, msg: Outgoing) -> Result<(), String> {
+        self.replies.lock().unwrap().push(msg.text);
+        Ok(())
+    }
+}
+
+struct NoModel;
+impl Model for NoModel {
+    async fn ask(&self, _: &Arc<Children>, _: String) -> Result<String, ModelError> {
+        Err(ModelError::Failed("not used".into()))
+    }
+}
+
+struct Quiet;
+impl Log for Quiet {
+    fn line(&self, _: &str) {}
+}
+
+struct Ticking {
+    base: Timestamp,
+    start: tokio::time::Instant,
+}
+
+impl Clock for Ticking {
+    fn now(&self) -> Timestamp {
+        self.base + SignedDuration::try_from(self.start.elapsed()).unwrap()
+    }
+}
+
+/// makiba: the lists a test gives it, and each answer it was asked to record.
+#[derive(Default)]
+struct StandInMakiba {
+    model: Mutex<Value>,
+    calls: Mutex<Vec<Call>>,
+    /// The exit of the next answers.
+    exit: Mutex<i32>,
+    /// The next answers end only once every message here says that one is being sent.
+    until_shown: Mutex<Option<Arc<StandIn>>>,
+}
+
+struct Ends(i32, Option<Arc<StandIn>>);
+impl Running for Ends {
+    fn finish(self: Box<Self>) -> Outcome {
+        let began = Instant::now();
+        while let Some(discord) = &self.1 {
+            let laid = discord.laid.lock().unwrap().clone();
+            if laid.iter().all(|dm| says(dm, "answer_sending")) {
+                break;
+            }
+            let late = began.elapsed() > Duration::from_secs(60);
+            assert!(!late, "watchdog: a DM never said it was being sent");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Outcome {
+            exit: Some(self.0),
+            said: String::new(),
+        }
+    }
+}
+
+impl Source for StandInMakiba {
+    fn read(&self) -> Result<String, Error> {
+        let model = self.model.lock().unwrap().clone();
+        Ok(json!({"interface": 3, "model": model}).to_string())
+    }
+}
+
+impl Makiba for StandInMakiba {
+    fn screen(&self) -> Result<String, Error> {
+        self.read()
+    }
+    fn start(&self, call: &Call) -> std::io::Result<Box<dyn Running>> {
+        self.calls.lock().unwrap().push(call.clone());
+        let until = self.until_shown.lock().unwrap().clone();
+        Ok(Box::new(Ends(*self.exit.lock().unwrap(), until)))
+    }
+}
+
+// ---- the entries
+
+/// The captured entry as entry 7 in `version`, asking `question`.
+fn entry(version: &str, question: &str) -> Value {
+    let capture: Value = serde_json::from_str(CAPTURE).unwrap();
+    let mut e = capture["model"]["answers"]["entries"][0].clone();
+    e["id"] = json!(7);
+    e["version"] = json!(version);
+    e["plain"]["question"] = json!(question);
+    e["plain"]["if_yes"] = json!("作業者が作り始めます。");
+    e["plain"]["if_no"] = json!("作業は止まります。");
+    e
+}
+
+fn asked(version: &str) -> Value {
+    entry(version, "この設計で進めますか？")
+}
+
+fn answers(entries: &[Value]) -> Value {
+    json!({"answers": {"entries": entries}, "merges": [], "hand_merges": []})
+}
+
+// ---- the bot
+
+struct Rig {
+    path: PathBuf,
+    discord: Arc<StandIn>,
+    makiba: Arc<StandInMakiba>,
+    bot: Bot<StandIn, NoModel>,
+}
+
+fn key() -> PathBuf {
+    "/keys/person.key".into()
+}
+
+fn start(
+    path: PathBuf,
+    discord: Arc<StandIn>,
+    makiba: Arc<StandInMakiba>,
+    at: &str,
+    on: bool,
+) -> Rig {
+    let config = Config {
+        person: PERSON,
+        defer_after: Duration::from_secs(60),
+        stop_limit: Duration::from_secs(5),
+    };
+    let events = Arc::new(EventLog::open(&path).unwrap());
+    let bot = Bot::with_events(config, discord.clone(), NoModel, Arc::new(Quiet), events);
+    bot.set_clock(Arc::new(Ticking {
+        base: at.parse().unwrap(),
+        start: tokio::time::Instant::now(),
+    }));
+    bot.set_time_zone(TimeZone::UTC);
+    bot.set_list_times(vec![Time::constant(9, 0, 0, 0)]);
+    if on {
+        bot.set_protected_person_key(Some(key()));
+        bot.set_answer_buttons(Some(makiba.clone()));
+    }
+    Rig {
+        path,
+        discord,
+        makiba,
+        bot,
+    }
+}
+
+impl Rig {
+    /// The DM of `entry`, by a bot whose clock starts at 08:00 on 2026-12-24.
+    async fn of(name: &str, entry: Value) -> Rig {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("answer-back-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kureha.db");
+        store::open(&path).unwrap();
+        let at = "2026-12-24T08:00:00Z";
+        let rig = start(path, Arc::default(), Arc::default(), at, true);
+        rig.show(&[entry]);
+        rig.read().await;
+        assert_eq!(rig.discord.sent(), 1);
+        rig
+    }
+
+    /// The DM of entry 7 in version `v1`, put off for an hour.
+    async fn put_off(name: &str) -> Rig {
+        let rig = Rig::of(name, asked("v1")).await;
+        rig.press(50, "kureha:later:1h:1").await;
+        rig
+    }
+
+    /// Another run on the same record, Discord and makiba.
+    fn restart(self, at: &str, on: bool) -> Rig {
+        start(self.path, self.discord, self.makiba, at, on)
+    }
+
+    fn show(&self, entries: &[Value]) {
+        *self.makiba.model.lock().unwrap() = answers(entries);
+    }
+
+    async fn read(&self) {
+        let mut conn = store::open(&self.path).unwrap();
+        self.bot
+            .announce_pending(&self.makiba, &mut conn)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+
+    async fn press(&self, interaction: u64, id: &str) {
+        let pressed = self.bot.handle(Incoming::Button {
+            author: PERSON,
+            guild: None,
+            channel: DM,
+            interaction: InteractionRef {
+                id: interaction,
+                token: "interaction-token".into(),
+            },
+            custom_id: id.into(),
+        });
+        pressed.await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+
+    /// Runs the promise loop for longer than an hour; returns the DM of the entry that came back.
+    async fn returned(&self) -> Value {
+        let before = self.discord.sent();
+        self.promises(65 * 60).await;
+        assert_eq!(self.discord.sent(), before + 1, "one DM of the return");
+        let dm = self.discord.now(before + 1);
+        assert!(says(&dm, "laid_returned_head"), "{}", words(&dm));
+        dm
+    }
+
+    async fn promises(&self, seconds: u64) {
+        let bot = self.bot.clone();
+        let running = tokio::spawn(async move { bot.promise_loop().await });
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+        running.abort();
+    }
+
+    fn conn(&self) -> Connection {
+        let c = Connection::open(&self.path).unwrap();
+        c.busy_timeout(Duration::from_secs(10)).unwrap();
+        c
+    }
+
+    /// The state of each press, oldest first.
+    fn states(&self) -> Vec<String> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare("SELECT state FROM person_action ORDER BY id")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        self.makiba.calls.lock().unwrap().clone()
+    }
+}
+
+/// The custom id of every answer button in `parts`: yes, then no.
+fn buttons(parts: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in parts.as_array().into_iter().flatten() {
+        if let Some(id) = p["custom_id"].as_str()
+            && id.starts_with("kureha:answer:")
+        {
+            out.push(id.to_string());
+        }
+        out.extend(buttons(&p["components"]));
+    }
+    out
+}
+
+/// Every text in `parts`.
+fn words(parts: &Value) -> String {
+    let mut out = String::new();
+    for p in parts.as_array().into_iter().flatten() {
+        if let Some(text) = p["content"].as_str() {
+            out.push_str(text);
+            out.push('\n');
+        }
+        out.push_str(&words(&p["components"]));
+    }
+    out
+}
+
+/// The longest run of the table's text `name` that has no hole in it.
+fn text_of(name: &str) -> &'static str {
+    let entry = text::table().iter().find(|e| e.name == name);
+    let ja = entry.unwrap_or_else(|| panic!("no text {name}")).ja;
+    let parts = ja.split('{').map(|p| p.split('}').next_back().unwrap());
+    let longest = parts.max_by_key(|p| p.chars().count()).unwrap();
+    assert!(longest.chars().count() > 4, "{name} is too short to tell");
+    longest
+}
+
+fn says(parts: &Value, name: &str) -> bool {
+    words(parts).contains(text_of(name))
+}
+
+/// No button answers the entry in `dm`, and the DM names the command instead.
+fn names_the_command(dm: &Value, case: &str) {
+    assert_eq!(buttons(dm), NONE, "{case}");
+    assert!(says(dm, "pending_footer"), "{case}: {}", words(dm));
+    assert!(!says(dm, "answer_footer"), "{case}: {}", words(dm));
+}
+
+// ---- the tests
+
+#[tokio::test(start_paused = true)]
+async fn a_returned_entry_is_answered_once_with_the_version_shown() {
+    let rig = Rig::put_off("once").await;
+    let back = rig.returned().await;
+    let ids = buttons(&back);
+    assert_eq!(ids.len(), 2, "{back}");
+    assert_ne!(ids, buttons(&rig.discord.now(1)), "a card of its own");
+    assert!(says(&back, "answer_footer"), "{}", words(&back));
+    assert!(!says(&back, "pending_footer"), "{}", words(&back));
+
+    rig.press(900, &ids[0]).await;
+
+    let want = Call {
+        entry_id: 7,
+        yes: true,
+        version: "v1".into(),
+        action: 1,
+        person_key: key(),
+    };
+    assert_eq!(rig.calls(), [want]);
+    assert_eq!(rig.states(), ["taken"]);
+    assert!(says(&rig.discord.now(2), "answer_taken_title"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_live_cards_of_an_entry_answer_once_and_both_show_the_result() {
+    // Whichever of the two is pressed first.
+    for (first, second) in [(1, 2), (2, 1)] {
+        let rig = Rig::put_off(&format!("two-{first}")).await;
+        rig.returned().await;
+        let (pressed, other) = (
+            buttons(&rig.discord.now(first)),
+            buttons(&rig.discord.now(second)),
+        );
+        assert_eq!((pressed.len(), other.len()), (2, 2), "both are live");
+        *rig.makiba.until_shown.lock().unwrap() = Some(rig.discord.clone());
+
+        rig.press(900, &pressed[0]).await;
+        for dm in [1, 2] {
+            let card = rig.discord.now(dm);
+            assert_eq!(buttons(&card), NONE, "DM {dm}");
+            assert!(says(&card, "answer_taken_title"), "{}", words(&card));
+        }
+
+        // The other one's button, pressed before its edit was seen.
+        rig.press(901, &other[1]).await;
+        assert_eq!(rig.calls().len(), 1);
+        assert_eq!(rig.states(), ["taken"]);
+        let replies = rig.discord.replies.lock().unwrap().clone();
+        assert_eq!(replies.last().unwrap(), text_of("answer_card_closed"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_entry_that_changed_while_it_was_put_off_gets_no_call_on_the_old_version() {
+    // Changed and read: it comes back as it is now, and the older DM's button calls nothing.
+    let rig = Rig::put_off("changed-read").await;
+    let old = buttons(&rig.discord.now(1));
+    rig.show(&[entry("v2", "別の設計で進めますか？")]);
+    rig.read().await;
+    let back = rig.returned().await;
+    assert!(words(&back).contains("別の設計"), "{}", words(&back));
+    rig.press(900, &old[0]).await;
+    assert_eq!(rig.calls(), []);
+    assert_eq!(rig.states(), ["refused_changed"]);
+    rig.press(901, &buttons(&back)[0]).await;
+    let versions: Vec<String> = rig.calls().into_iter().map(|c| c.version).collect();
+    assert_eq!(versions, ["v2"]);
+
+    // Changed after the last read: only the press finds out.
+    let rig = Rig::put_off("changed-unread").await;
+    let back = rig.returned().await;
+    rig.show(&[entry("v2", "別の設計で進めますか？")]);
+    rig.press(900, &buttons(&back)[0]).await;
+    assert_eq!(rig.calls(), []);
+    assert_eq!(rig.states(), ["refused_changed"]);
+    let card = rig.discord.now(2);
+    assert_eq!(buttons(&card), NONE);
+    assert!(says(&card, "answer_refused_changed"), "{}", words(&card));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_returned_entry_without_makibas_words_names_the_command() {
+    // Nothing was read since the start.
+    let rig = Rig::put_off("not-read").await;
+    let rig = rig.restart("2026-12-24T09:30:00Z", true);
+    names_the_command(&rig.returned().await, "not read");
+
+    // The morning list read makiba, which states it no more, or in another version than the one
+    // that is recorded.
+    for (name, now) in [("unstated", vec![]), ("other-version", vec![asked("v2")])] {
+        let rig = Rig::put_off(name).await;
+        rig.show(&now);
+        let (bot, makiba) = (rig.bot.clone(), rig.makiba.clone());
+        let running = tokio::spawn(async move { bot.morning_loop(makiba).await });
+        tokio::time::sleep(Duration::from_secs(61 * 60)).await;
+        running.abort();
+        rig.promises(5 * 60).await;
+        let back = rig.discord.now(rig.discord.sent());
+        assert!(says(&back, "laid_returned_head"), "{name}");
+        names_the_command(&back, name);
+    }
+
+    // Two of makiba's lists hold its id.
+    let rig = Rig::put_off("shared").await;
+    let mut model = answers(&[asked("v1")]);
+    model["merges"] = json!([{"id": 7}]);
+    *rig.makiba.model.lock().unwrap() = model;
+    rig.read().await;
+    names_the_command(&rig.returned().await, "shared");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_returned_entry_that_is_cut_or_lets_something_through_names_the_command() {
+    let long = "長".repeat(500);
+    let mut cut_yes = asked("v1");
+    cut_yes["plain"]["if_yes"] = json!(long);
+    let mut cut_no = asked("v1");
+    cut_no["plain"]["if_no"] = json!(long);
+    let mut grants = asked("v1");
+    grants["stop_line"] = json!("transfer");
+    for (name, entry) in [
+        ("cut-question", entry("v1", &long)),
+        ("cut-yes", cut_yes),
+        ("cut-no", cut_no),
+        ("grants", grants),
+    ] {
+        let rig = Rig::of(name, entry).await;
+        rig.press(50, "kureha:later:1h:1").await;
+        names_the_command(&rig.returned().await, name);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_entry_whose_button_was_pressed_already_comes_back_without_buttons() {
+    let rig = Rig::put_off("unknown").await;
+    // makiba's reply is lost, and it still states the entry.
+    *rig.makiba.exit.lock().unwrap() = 70;
+    rig.press(900, &buttons(&rig.discord.now(1))[0]).await;
+    assert_eq!(rig.states(), ["unknown"]);
+    names_the_command(&rig.returned().await, "unknown");
+    assert_eq!(rig.calls().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_return_left_queued_loses_its_buttons_when_they_were_turned_off() {
+    for on in [true, false] {
+        let rig = Rig::put_off(&format!("queued-{on}")).await;
+        rig.returned().await;
+        // As a kill before the send leaves it.
+        rig.conn()
+            .execute_batch(
+                "UPDATE notice SET state = 'queued', sent_at = NULL WHERE id = 2;
+                 DELETE FROM notice_message WHERE notice_id = 2;",
+            )
+            .unwrap();
+        let rig = rig.restart("2026-12-24T09:30:00Z", on);
+        rig.promises(60).await;
+        assert_eq!(rig.discord.sent(), 3);
+        let again = rig.discord.now(3);
+        if on {
+            assert_eq!(buttons(&again), buttons(&rig.discord.now(2)));
+        } else {
+            names_the_command(&again, "turned off");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_morning_list_has_no_answer_buttons() {
+    let rig = Rig::of("list", asked("v1")).await;
+    let (bot, makiba) = (rig.bot.clone(), rig.makiba.clone());
+    let running = tokio::spawn(async move { bot.morning_loop(makiba).await });
+    tokio::time::sleep(Duration::from_secs(70 * 60)).await;
+    running.abort();
+    assert_eq!(rig.discord.sent(), 2);
+    let list = rig.discord.now(2);
+    assert!(words(&list).contains("この設計で進めますか？"));
+    names_the_command(&list, "list");
+}

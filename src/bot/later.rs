@@ -4,14 +4,14 @@
 //! within Discord's 3 seconds, also while the gate is closed; the same interaction twice is one
 //! row. The promise loop wakes at the earliest review time, read from the table at every wake,
 //! so a restart rebuilds it; at the time, an entry still pending comes back as a DM of its own,
-//! with the same two buttons.
+//! with the same two buttons, and with those that answer it as a new one has (kureha#9).
 
-use super::layout::Layout;
 use super::layout::reminders::{Reminder, from_row};
+use super::layout::{Laying, Layout};
 use super::outbox::{Notice, NoticeKind};
 use super::text::{Text, returned_text};
 use super::{Bot, Button, Discord, Inner, InteractionRef, Model, Outgoing};
-use crate::store::PutOff;
+use crate::store::{NoticeBody, PutOff};
 use crate::{Error, order};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
@@ -210,12 +210,23 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 match super::morning::day_cap(now, &self.inner.zone(), limit) {
                     Ok(cap) => {
                         let view = self.inner.last_view.lock().unwrap().clone();
+                        // Of the same read as the words.
+                        let offers = view.as_ref().map(|v| self.offers(v)).unwrap_or_default();
                         let fired = tokio::task::spawn_blocking(move || {
                             // Worked out once, and only when an entry is due.
                             let held = LazyCell::new(|| view.as_ref().map(order::items));
-                            ev.return_due(now, Some(cap), |o| {
-                                let layout = Layout::returned(o, held.as_deref(), now);
-                                (returned_text(o), layout.stored())
+                            ev.return_due(now, Some(cap), |o, open| {
+                                let mut layout = Layout::returned(o, held.as_deref(), now);
+                                // One already answered by a button gets none again.
+                                let cards = match open {
+                                    true => layout.offer(&offers),
+                                    false => Vec::new(),
+                                };
+                                NoticeBody {
+                                    text: returned_text(o),
+                                    layout: layout.stored(),
+                                    cards,
+                                }
                             })
                         })
                         .await;
@@ -308,7 +319,13 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 reference: row.reference,
             };
             let plain = with_buttons(row.body, row.id);
-            let msg = from_row(plain, row.layout.as_deref(), Reminder::Return);
+            let mut msg = from_row(plain, row.layout.as_deref(), Reminder::Return);
+            // One an earlier run queued, when the buttons were on.
+            if let Laying::Laid(layout) = &mut msg.laying
+                && !self.offers_answers()
+            {
+                layout.take_buttons_off();
+            }
             if !self.enqueue_or_drop(channel, msg, notice).await {
                 return true;
             }

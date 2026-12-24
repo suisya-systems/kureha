@@ -275,7 +275,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             .await
             .map_err(|e| Error::Command(e.to_string()))
             .and_then(|r| r)
-            .and_then(|text| Ok((screen::read(&text)?, self.offers(&text))));
+            .and_then(|text| screen::read(&text));
         // What `kureha week` counts as the time the source was unreadable: a durable event on
         // each change, beside (not instead of) the in-memory health marks below, which decide
         // when the person is told.
@@ -283,8 +283,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
             let readable = read.is_ok();
             let _ = tokio::task::spawn_blocking(move || events.source_read(readable)).await;
         }
-        let (view, offers) = match read {
-            Ok(read) => read,
+        let view = match read {
+            Ok(view) => view,
             Err(e) => {
                 self.source_failed(source.name(), &e).await;
                 return Err(e);
@@ -315,6 +315,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         // event log writes the notice's row: that log is what marks it `sent` or `dropped`.
         let durable = self.inner.events.is_some();
         let at = Timestamp::now();
+        let offers = self.offers(&view);
         let mut laying = Laying::Plain;
         let (new, queued) = store::record_and_queue_laid(
             conn,

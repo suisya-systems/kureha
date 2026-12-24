@@ -1275,9 +1275,10 @@ impl EventLog {
     }
 
     /// Fires every `waiting` promise due at `now`, in one transaction. An entry still present is
-    /// `returned`, with its `promise_due` event and one queued return notice of its own (body and
-    /// layout from `body`, given the entry's present observation); one no longer present is `gone`,
-    /// with its `promise_gone` event. Returns how many notices were queued.
+    /// `returned`, with its `promise_due` event and one queued return notice of its own (from
+    /// `body`, given the entry's present observation and whether a button may still answer it, as
+    /// far as earlier presses go); one no longer present is `gone`, with its `promise_gone` event.
+    /// Returns how many notices were queued.
     ///
     /// A return that would pass the day's cap of non-urgent notices (`cap`) queues no notice and
     /// writes a `capped` event; its promise is `returned` all the same, and the entry is in the
@@ -1286,7 +1287,7 @@ impl EventLog {
         &self,
         now: Timestamp,
         cap: Option<DayCap>,
-        body: impl Fn(&Observation) -> (String, Option<String>),
+        body: impl Fn(&Observation, bool) -> NoticeBody,
     ) -> Result<usize, Error> {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn.transaction()?;
@@ -1352,7 +1353,13 @@ impl EventLog {
                 )?;
                 continue;
             }
-            let (text, layout) = body(&observation_by_id(&tx, obs)?);
+            let o = observation_by_id(&tx, obs)?;
+            let open = crate::bot::answer::may_press(&tx, o.source_id, &o.version)?;
+            let NoticeBody {
+                text,
+                layout,
+                cards,
+            } = body(&o, open);
             tx.execute(
                 "INSERT INTO notice (state, body, created_at, layout)
                  VALUES ('queued', ?1, ?2, ?3)",
@@ -1368,6 +1375,7 @@ impl EventLog {
                 "INSERT INTO notice_entry (notice_id, observation_id) VALUES (?1, ?2)",
                 params![notice, obs],
             )?;
+            add_cards(&tx, notice, &cards)?;
             append(
                 &tx,
                 now,
@@ -1996,6 +2004,18 @@ pub struct AnswerCard {
     pub version: String,
 }
 
+/// Writes the answer cards of notice `notice`, in the transaction that queues it.
+fn add_cards(tx: &Connection, notice: i64, cards: &[AnswerCard]) -> Result<(), Error> {
+    for card in cards {
+        tx.execute(
+            "INSERT INTO answer_card (account, name, notice_id, entry_id, version, drawn)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+            params![card.name, notice, card.entry_id, card.version, DRAWN_OPEN],
+        )?;
+    }
+    Ok(())
+}
+
 /// What a new observation is of. Two of makiba's lists can share an id, so the id alone does not
 /// tell which entry is new.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2060,13 +2080,7 @@ pub fn record_and_queue_laid(
                     params![id, obs],
                 )?;
             }
-            for card in &cards {
-                tx.execute(
-                    "INSERT INTO answer_card (account, name, notice_id, entry_id, version, drawn)
-                     VALUES (1, ?1, ?2, ?3, ?4, ?5)",
-                    params![card.name, id, card.entry_id, card.version, DRAWN_OPEN],
-                )?;
-            }
+            add_cards(&tx, id, &cards)?;
             Some(id)
         } else {
             None

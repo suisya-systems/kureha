@@ -107,9 +107,10 @@
 
 ## The answer buttons (kureha#9)
 
-- With `KUREHA_ANSWER_BUTTONS=on` a new entry's frame carries yes and no buttons. A press runs
-  `makiba answer <id> <yes|no> --shown <version>` as the person. `src/bot/answer.rs` alone writes
-  `person_action` and builds that command, from a button event; a test scans `src/` for both.
+- With `KUREHA_ANSWER_BUTTONS=on` the frame of a new or a returned entry carries yes and no buttons.
+  A press runs `makiba answer <id> <yes|no> --shown <version>` as the person. `src/bot/answer.rs`
+  alone writes `person_action` and builds that command, from a button event; a test scans `src/`
+  for both.
 - Which entries: `screen::offers`, on makiba's raw lists (an entry `screen::read` drops can still
   share an id), and `Layout::offer` (a frame of its own; the question and the yes and no lines
   whole). A `stop_line` it does not know, or a field that is missing, means no buttons. Both
@@ -123,6 +124,9 @@
 - A card's state is that of the latest press on its entry and version, on whichever card. The
   message is drawn from it by `answer::draw` alone, one edit at a time; `answer_card.drawn` says
   what Discord last took, so an edit that failed is made again after the next read.
+- A returned entry is offered buttons from the same screen read as its words (`View::offers`), and
+  not when `answer::may_press` says that a press on it stands. It is on two DMs then, so a press
+  draws every DM that is behind, not its own alone. The morning list has no answer buttons.
 - A DM names buttons only where it has some, and else the command (`Layout::how_to_answer`).
 
 ## The "why now" under a DM entry

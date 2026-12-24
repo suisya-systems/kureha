@@ -272,6 +272,19 @@ enum Begun {
     Repeated,
 }
 
+/// Whether no press on this entry in this version, on any card, stands in the way of another.
+pub fn may_press(conn: &Connection, entry_id: i64, version: &str) -> Result<bool, Error> {
+    let last: Option<String> = conn
+        .query_row(
+            "SELECT state FROM person_action WHERE entry_id = ?1 AND version = ?2
+             ORDER BY id DESC LIMIT 1",
+            params![entry_id, version],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(last.is_none_or(|s| State::of(&s).reopens()))
+}
+
 /// Writes a press down, when the gate and its card are open.
 fn begin(
     conn: &Connection,
@@ -303,15 +316,7 @@ fn begin(
     let Some((card, notice, entry_id, version)) = card else {
         return Ok(Begun::NoCard);
     };
-    let last: Option<String> = tx
-        .query_row(
-            "SELECT state FROM person_action WHERE entry_id = ?1 AND version = ?2
-             ORDER BY id DESC LIMIT 1",
-            params![entry_id, version],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if last.is_some_and(|s| !State::of(&s).reopens()) {
+    if !may_press(&tx, entry_id, &version)? {
         return Ok(Begun::Closed { notice });
     }
     // The index refuses a second one for the entry and version, whichever card it is on.
@@ -616,7 +621,10 @@ async fn answer<D: Discord, M: Model>(
     // Beside the work: a slow edit delays no answer. The last one waits for it.
     let sending = {
         let (inner, notice) = (inner.clone(), action.notice);
-        tokio::spawn(async move { draw(&inner, notice).await })
+        tokio::spawn(async move {
+            draw(&inner, notice).await;
+            draw_others(&inner, Some(notice)).await;
+        })
     };
     let call = Call {
         entry_id: action.entry_id,
@@ -636,7 +644,27 @@ async fn answer<D: Discord, M: Model>(
     }
     let _ = sending.await;
     draw(inner, action.notice).await;
+    draw_others(inner, Some(action.notice)).await;
     None
+}
+
+/// Draws every DM, but `notice`'s, that does not show the state of its cards: an entry that came
+/// back after being put off is on two of them.
+async fn draw_others<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice: Option<i64>) {
+    let Some(events) = inner.events.clone() else {
+        return;
+    };
+    match on_conn(&events, behind).await {
+        Ok(notices) => {
+            for other in notices.into_iter().filter(|n| Some(*n) != notice) {
+                draw(inner, other).await;
+            }
+        }
+        Err(e) => {
+            let line = format!("could not read the cards to draw again: {e}");
+            inner.log.line(&line);
+        }
+    }
 }
 
 /// Reads the screen again and, when the entry is as it was shown, calls makiba, once.
@@ -827,13 +855,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
         *self.inner.answers.lock().unwrap() = makiba;
     }
 
-    /// What of `text`, a screen that was read, the DM may offer buttons on; nothing while they
-    /// are off.
-    pub(super) fn offers(&self, text: &str) -> BTreeMap<i64, Offer> {
+    /// What of `view` a DM may offer buttons on; nothing while they are off.
+    pub(super) fn offers(&self, view: &screen::View) -> BTreeMap<i64, Offer> {
         if self.inner.events.is_none() || self.inner.answering().is_none() {
             return BTreeMap::new();
         }
-        screen::offers(text).unwrap_or_default()
+        view.offers.clone()
     }
 
     /// Whether buttons may be shown.
@@ -863,20 +890,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
 
     /// Makes the edits again that Discord did not take, or that a killed run left.
     pub(super) async fn redraw_cards(&self) {
-        let Some(events) = self.inner.events.clone() else {
-            return;
-        };
-        match on_conn(&events, behind).await {
-            Ok(notices) => {
-                for notice in notices {
-                    draw(&self.inner, notice).await;
-                }
-            }
-            Err(e) => {
-                let line = format!("could not read the cards to draw again: {e}");
-                self.inner.log.line(&line);
-            }
-        }
+        draw_others(&self.inner, None).await;
     }
 }
 
