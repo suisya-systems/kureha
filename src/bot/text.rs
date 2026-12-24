@@ -281,7 +281,7 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "laid_original_left_out",
-        "makiba の元の質問と背景（原文）は、長さのためここに出していません。makiba の画面で読めます。",
+        "makiba の元の質問と背景（原文）は、ここに出していません。makiba の画面で読めます。",
     ),
     e(
         "laid_cut",

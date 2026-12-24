@@ -45,6 +45,7 @@ struct Caps {
     question: usize,
     /// The lines below the question, together.
     rest: usize,
+    subject: usize,
     answer: usize,
     /// The recommendation's reason, and what yes and no lead to, each.
     reason: usize,
@@ -60,6 +61,7 @@ const LAID: Caps = Caps {
     name: 60,
     question: 400,
     rest: 600,
+    subject: 200,
     answer: 60,
     reason: 350,
     checks: 200,
@@ -74,6 +76,7 @@ const PLAIN: Caps = Caps {
     name: 60,
     question: 250,
     rest: 250,
+    subject: 100,
     answer: 60,
     reason: 170,
     checks: 100,
@@ -395,8 +398,6 @@ enum Below {
     Rest,
     /// The title is makiba's heading; this is the question itself.
     Question,
-    /// What a merge merges.
-    Subject,
 }
 
 impl Below {
@@ -404,7 +405,6 @@ impl Below {
         match self {
             Below::Rest => "laid_question_rest",
             Below::Question => "laid_question",
-            Below::Subject => "laid_subject",
         }
     }
 }
@@ -425,6 +425,8 @@ struct Card {
     below: Below,
     rest: Part,
     rest_lines: usize,
+    /// What a merge merges.
+    subject: Part,
     /// Whether the laid-out frame shows the question whole. An answer may be offered only on a
     /// frame that does.
     whole: bool,
@@ -528,8 +530,12 @@ impl Card {
         let mut lines = question.lines().map(clean_line).filter(|l| !l.is_empty());
         let heading = p.heading.as_deref().map(clean_heading).unwrap_or_default();
         let (title, below, rest) = if !w.plain && !heading.is_empty() {
-            // Only what the heading does not already say.
-            let first = lines.next().filter(|l| !heading.contains(l.as_str()));
+            // Only what the heading does not already say, in every form it is shown whole in.
+            let shown = Part::of(Some(&heading), LAID.question);
+            let shown = fitted(&shown, "", PLAIN.question).whole;
+            let first = lines
+                .next()
+                .filter(|l| !(shown && heading.contains(l.as_str())));
             let below = if first.is_some() {
                 Below::Question
             } else {
@@ -538,10 +544,7 @@ impl Card {
             (heading, below, first.into_iter().chain(lines).collect())
         } else {
             let title = lines.next().unwrap_or_default();
-            match &w.subject {
-                Some(s) => (title, Below::Subject, vec![clean_heading(s)]),
-                None => (title, Below::Rest, lines.collect::<Vec<_>>()),
-            }
+            (title, Below::Rest, lines.collect::<Vec<_>>())
         };
         let title = Part::of(Some(&title), LAID.question);
         let rest_lines = rest.len();
@@ -572,6 +575,10 @@ impl Card {
             below,
             rest,
             rest_lines,
+            subject: Part::of(
+                w.subject.as_deref().map(clean_heading).as_deref(),
+                LAID.subject,
+            ),
             whole,
             answer: Part::of(
                 p.recommended_answer
@@ -636,13 +643,15 @@ impl Card {
 
     /// The question, whole or with the words that it was cut.
     fn question(&self, caps: &Caps) -> Vec<Md> {
+        let mut out = Vec::new();
         if self.title.is_empty() {
-            return vec![Md::word("laid_question_none").after("## ")];
-        }
-        let title = fitted(&self.title, "", caps.question);
-        let mut out = vec![Md(title.text.0).after("## ")];
-        if !title.whole {
-            out.push(Md::word("laid_question_cut").after("-# "));
+            out.push(Md::word("laid_question_none").after("## "));
+        } else {
+            let title = fitted(&self.title, "", caps.question);
+            out.push(Md(title.text.0).after("## "));
+            if !title.whole {
+                out.push(Md::word("laid_question_cut").after("-# "));
+            }
         }
         if !self.rest.is_empty() {
             let rest = fitted(&self.rest, "> ", caps.rest);
@@ -652,6 +661,10 @@ impl Card {
                 let n = self.rest_lines.saturating_sub(rest.lines).max(1);
                 out.push(Md::fixed("laid_rest_cut", vec![("n", Hole::N(n))]).after("-# "));
             }
+        }
+        if !self.subject.is_empty() {
+            out.push(Md::word("laid_subject"));
+            out.push(quoted(&self.subject, caps.subject));
         }
         out
     }
@@ -744,8 +757,8 @@ impl Card {
                 });
             }
         }
-        if !self.original.is_empty() && room.alone {
-            if room.original {
+        if !self.original.is_empty() {
+            if room.alone && room.original {
                 let shown = fitted(&self.original, "> ", LAID.original);
                 let mut body = vec![Md::quoted(shown.text)];
                 if !shown.whole {
@@ -844,9 +857,10 @@ impl Card {
             Hole::N(n) => n.to_string(),
         };
         let mut out = vec![Md(format!("**{}. {title}**", self.rank))];
-        if self.below == Below::Subject {
-            out.push(quoted(&self.rest, caps.short));
-        } else if self.rest_lines > 0 {
+        if !self.subject.is_empty() {
+            out.push(quoted(&self.subject, caps.subject));
+        }
+        if self.rest_lines > 0 {
             let holes = vec![("n", Hole::N(self.rest_lines))];
             out.push(Md::fixed("laid_short_rest", holes).after("-# "));
         }
@@ -951,7 +965,14 @@ impl Layout {
     pub(super) fn read(stored: &str) -> Option<Layout> {
         serde_json::from_str(stored)
             .ok()
-            .filter(|l: &Layout| l.form == FORM)
+            .filter(|l: &Layout| l.form == FORM && l.adds_up())
+    }
+
+    /// Whether its counts fit its cards, which the drawing relies on.
+    fn adds_up(&self) -> bool {
+        let framed = self.cards.iter().filter(|c| c.framed).count();
+        let ranks: BTreeSet<usize> = self.cards.iter().map(|c| c.rank).collect();
+        framed <= FRAMES && ranks.len() == self.cards.len() && self.cards.len() <= self.total
     }
 
     /// The same DM once none of the entries it announced is pending, as read at `at`.
@@ -1170,6 +1191,12 @@ impl Layout {
             if !c.background.is_empty() {
                 parts.push(c.background_left_out());
             }
+            if !c.original.is_empty() {
+                parts.push(Md::word("laid_original_left_out").after("-# "));
+            }
+            if !c.why.is_empty() {
+                parts.push(Md::word("laid_why_left_out").after("-# "));
+            }
         }
         let others = self.others(framed);
         let count = self.total - framed.len();
@@ -1226,7 +1253,16 @@ pub(super) fn readable(components: &Value) -> String {
             walk(&p["components"], out);
             for item in p["items"].as_array().into_iter().flatten() {
                 out.extend(item["label"].as_str().map(str::to_string));
-                walk(&item["components"], out);
+                let mut body = Vec::new();
+                walk(&item["components"], &mut body);
+                // A description that is only the first words of the text is not said twice.
+                let text = body.join(" ").replace('\n', " ");
+                if let Some(d) = item["description"].as_str()
+                    && !text.starts_with(d.trim_end_matches('…'))
+                {
+                    out.push(d.to_string());
+                }
+                out.append(&mut body);
             }
         }
     }
@@ -1412,5 +1448,83 @@ mod tests {
         layout.form = FORM + 1;
         assert_eq!(Layout::read(&layout.stored().unwrap()), None);
         assert_eq!(Layout::read("{"), None);
+    }
+
+    /// One whose counts do not fit its cards would end the one sender task when drawn.
+    #[test]
+    fn a_stored_layout_whose_counts_do_not_add_up_does_not_read() {
+        let good = Layout::pending(&[item(1, "answer", "x")], &[1], &BTreeMap::new());
+        assert_eq!(Layout::read(&good.stored().unwrap()).as_ref(), Some(&good));
+        let mut fewer = good.clone();
+        fewer.total = 0;
+        let mut twice = good.clone();
+        twice.total = 2;
+        twice.cards.push(good.cards[0].clone());
+        for bad in [fewer, twice] {
+            assert_eq!(Layout::read(&bad.stored().unwrap()), None);
+        }
+    }
+
+    fn drawn(item: Item, why: &str) -> (String, String) {
+        let why = BTreeMap::from([(1, why.to_string())]);
+        let layout = Layout::pending(&[item], &[1], &why);
+        let laid = readable(&layout.laid(plain()).components);
+        (laid, layout.stand_in(buttons()).text)
+    }
+
+    #[test]
+    fn a_merge_keeps_every_line_of_its_question_and_its_subject() {
+        let mut merge = item(1, "merge", "x");
+        merge.pending.words.question = Some("よいですか？\n対象： a.py".into());
+        merge.pending.words.subject = Some("送料の計算".into());
+        let (laid, stand_in) = drawn(merge.clone(), "");
+        for text in [&laid, &stand_in] {
+            for part in ["よいですか？", "a.py", "送料の計算"] {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+        }
+        merge.pending.words.question = None;
+        let (laid, stand_in) = drawn(merge, "");
+        assert!(laid.contains("送料の計算") && stand_in.contains("送料の計算"));
+    }
+
+    /// The question is left out only where the heading says it in sight.
+    #[test]
+    fn a_heading_that_is_cut_does_not_stand_for_the_question() {
+        let mut asked = item(1, "answer", "x");
+        asked.pending.words.plain = false;
+        asked.pending.words.question = Some("消してよいですか？".into());
+        for (before, times) in [(0, 1), (300, 2), (500, 1)] {
+            let heading = format!("{}消してよいですか？", "あ".repeat(before));
+            asked.pending.heading = Some(heading);
+            let (laid, stand_in) = drawn(asked.clone(), "");
+            assert_eq!(
+                laid.matches("消してよいですか？").count(),
+                times,
+                "{before}"
+            );
+            assert_eq!(stand_in.matches("消してよいですか？").count(), 1);
+        }
+    }
+
+    #[test]
+    fn the_stand_in_says_what_it_leaves_out_and_the_page_text_keeps_the_folds_words() {
+        let mut asked = item(1, "answer", "x");
+        asked.pending.words.background = Some("背景の文".into());
+        let (laid, stand_in) = drawn(asked, "今夜までです");
+        for part in ["背景（4文字）", "元の質問と背景", "AI の見立ては"] {
+            assert!(stand_in.contains(part), "{part}: {stand_in}");
+        }
+        assert!(laid.contains("回答は、この元の質問への回答になります"));
+        assert_eq!(laid.matches("背景の文").count(), 1, "{laid}");
+    }
+
+    #[test]
+    fn with_several_entries_each_frame_says_that_the_original_is_not_here() {
+        let items = [item(1, "answer", "x"), item(2, "answer", "x")];
+        let layout = Layout::pending(&items, &[1, 2], &BTreeMap::new());
+        let laid = readable(&layout.laid(plain()).components);
+        let said = "元の質問と背景（原文）は、ここに出していません";
+        assert_eq!(laid.matches(said).count(), 2, "{laid}");
     }
 }
