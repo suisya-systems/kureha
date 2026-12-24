@@ -1,6 +1,7 @@
 //! The model child on macOS runs under the system's sandbox (kureha#111): `sandbox-exec` applies
 //! the profile of `seatbelt.rs` and then becomes the model program. The system refuses the child
-//! the DB, the files named after it beside it and the token file, by whatever path it tries, and
+//! the DB, the files named after it beside it, the token file and makiba's keys (kureha#272,
+//! `makiba_keys.rs`, there or made later), by whatever path it tries, and
 //! every write outside its own fresh working folder, which is also its `HOME` and `TMPDIR`. The
 //! program is handed the prompt on stdin and its answer is read from stdout, as on Linux.
 //!
@@ -20,6 +21,7 @@
 //! - a program that needs a system service or a `sysctl` the profile does not name, or that
 //!   starts a sandbox of its own: it may fail, and then it fails closed.
 
+use super::makiba_keys::{MakibaKeys, settled};
 use super::netns::ChildSide;
 use super::seatbelt::{self, Protected, SANDBOX_EXEC};
 use super::workroot::{
@@ -50,14 +52,15 @@ const REFUSED: &str = "Operation not permitted";
 const HANDED: &str = "kureha-proof";
 
 /// The proof's child: it hands back a line of its stdin, then makes one try for each pair of
-/// arguments (`open` or `make`, and a path), printing its status and what it said on stderr.
-/// What a file holds is never printed.
+/// arguments (`open`, `peek` or `make`, and a path), printing its status and what it said on
+/// stderr. What a file holds is never printed; `peek` opens it and reads nothing.
 const PROOF: &str = r#"
 read -r given
 printf '%s\n' "$given"
 while [ $# -gt 0 ]; do
   case $1 in
     open) words=$(/bin/cat "$2" 2>&1 >/dev/null </dev/null); status=$? ;;
+    peek) words=$( (: <"$2") 2>&1 >/dev/null); status=$? ;;
     *) words=$(/bin/mkdir "$2" 2>&1 >/dev/null </dev/null); status=$? ;;
   esac
   printf '%s %s\n' "$status" "$(printf '%s' "$words" | /usr/bin/tr '\n' ' ')"
@@ -73,7 +76,7 @@ struct Try {
     refused: bool,
     /// The reason given when it went the other way.
     otherwise: &'static str,
-    /// A side file of the DB may go away while the proof runs.
+    /// A side file of the DB, or a key of makiba's, may go away while the proof runs.
     may_go: bool,
 }
 
@@ -134,6 +137,7 @@ fn cannot_isolate(reason: impl std::fmt::Display) -> Error {
 pub struct Isolation {
     protected: Arc<Protected>,
     root: Arc<WorkRoot>,
+    person_key: Option<PathBuf>,
 }
 
 impl Isolation {
@@ -143,21 +147,42 @@ impl Isolation {
     /// profile the system does not enforce fails now, at startup. All of it runs on a thread of
     /// its own under `PREPARE_DEADLINE`.
     pub fn for_paths(db: &Path, others: &[PathBuf]) -> Result<Isolation, Error> {
-        let (db, others) = (db.to_path_buf(), others.to_vec());
-        let (protected, root) = within(PREPARE_DEADLINE, move || {
-            let protected = Protected::resolve(&db, &others)?;
+        Isolation::for_paths_and_keys(db, others, &MakibaKeys::default())
+    }
+
+    /// The same, with makiba's `keys` protected too, each by its name: a key need not exist. The
+    /// throwaway child must be refused each one that does.
+    pub fn for_paths_and_keys(
+        db: &Path,
+        others: &[PathBuf],
+        keys: &MakibaKeys,
+    ) -> Result<Isolation, Error> {
+        let (db, others, keys) = (db.to_path_buf(), others.to_vec(), keys.clone());
+        let (protected, root, person_key) = within(PREPARE_DEADLINE, move || {
+            let (keys, protected) = settled(
+                || keys.resolve(),
+                |keys| Protected::resolve(&db, &others)?.with_keys(&keys.names),
+            )?;
             protected.refuse_second_links()?;
             let mut root = WorkRoot::make()?;
             // The profile goes by real paths, and the temp folder is behind a link.
             root.path = root.path.canonicalize()?;
-            prove_in(&protected, &root.path)?;
-            Ok((protected, root))
+            prove_in(&protected, &keys.openable()?, &root.path)?;
+            Ok((protected, root, keys.person))
         })
         .map_err(cannot_isolate)?;
         Ok(Isolation {
             protected: Arc::new(protected),
             root: Arc::new(root),
+            person_key,
         })
+    }
+
+    /// makiba's person key as this start protected it; `None` when it is not protected for this
+    /// run: no folder for it, one this user may not enter, or something that is no file at its
+    /// name. With its folder there and no file yet it is protected. It does not change during a run.
+    pub fn protected_person_key(&self) -> Option<&Path> {
+        self.person_key.as_deref()
     }
 
     /// The folder every child of this isolation gets its own folder in.
@@ -165,9 +190,14 @@ impl Isolation {
         &self.root.path
     }
 
-    /// The bot's own: the DB (`store::db_path`) and the token file (`config::token_path`).
+    /// The bot's own: the DB (`store::db_path`), the token file (`config::token_path`) and
+    /// makiba's keys.
     pub fn for_bot() -> Result<Isolation, Error> {
-        Isolation::for_paths(&store::db_path()?, &[super::config::token_path()?])
+        Isolation::for_paths_and_keys(
+            &store::db_path()?,
+            &[super::config::token_path()?],
+            &MakibaKeys::from_env(),
+        )
     }
 
     /// Makes the child's fresh folder in the work root.
@@ -190,7 +220,7 @@ impl Isolation {
 /// The startup proof: probe folders `proof-a` (the throwaway child's own) and `proof-b` (a
 /// sibling child's) in `root`, and one outside it, made here and removed after, whatever the
 /// outcome.
-fn prove_in(protected: &Protected, root: &Path) -> io::Result<()> {
+fn prove_in(protected: &Protected, keys: &[PathBuf], root: &Path) -> io::Result<()> {
     let own = root.join("proof-a");
     let sibling = root.join("proof-b");
     let mut outside = root.as_os_str().to_os_string();
@@ -204,6 +234,9 @@ fn prove_in(protected: &Protected, root: &Path) -> io::Result<()> {
         let plain = outside.join("plain");
         std::fs::write(&plain, "plain")?;
         let mut tries = refused_opens(protected)?;
+        for key in keys {
+            push_refused(&mut tries, "peek", key, true);
+        }
         for d in [&sibling, &outside] {
             tries.push(Try {
                 how: "make",
@@ -247,20 +280,25 @@ fn refused_opens(protected: &Protected) -> io::Result<Vec<Try>> {
             Err(_) if may_go => continue,
             Err(e) => return Err(io::Error::other(format!("{}: {e}", path.display()))),
         }
-        let other = path.to_str().map(seatbelt::other_place).map(PathBuf::from);
-        // Only a volume that is shown twice has the second path.
-        let other = other.filter(|p| std::fs::File::open(p).is_ok());
-        for path in [Some(path.clone()), other].into_iter().flatten() {
-            out.push(Try {
-                how: "open",
-                path,
-                refused: true,
-                otherwise: NOT_ENFORCED,
-                may_go,
-            });
-        }
+        push_refused(&mut out, "open", path, may_go);
     }
     Ok(out)
+}
+
+/// A try the child must be refused, by both paths of the file.
+fn push_refused(out: &mut Vec<Try>, how: &'static str, path: &Path, may_go: bool) {
+    let other = path.to_str().map(seatbelt::other_place).map(PathBuf::from);
+    // Only a volume that is shown twice has the second path.
+    let other = other.filter(|p| std::fs::File::open(p).is_ok());
+    for path in [Some(path.to_path_buf()), other].into_iter().flatten() {
+        out.push(Try {
+            how,
+            path,
+            refused: true,
+            otherwise: NOT_ENFORCED,
+            may_go,
+        });
+    }
 }
 
 fn odd(error: impl std::fmt::Display) -> io::Error {
@@ -361,4 +399,85 @@ fn judge(answer: &str, tries: &[Try]) -> io::Result<()> {
         return Err(odd("no end"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn fresh_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("kureha-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.canonicalize().unwrap()
+    }
+
+    // The proof's script itself, with no sandbox: a file whose mode refuses this user stands for
+    // one the sandbox refuses.
+    // It reads two short files and ends by itself.
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn a_peek_says_whether_a_file_opens_and_goes_on() {
+        let dir = fresh_dir("peek");
+        for name in ["opens", "shut"] {
+            std::fs::write(dir.join(name), "secret").unwrap();
+        }
+        std::fs::set_permissions(dir.join("shut"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", PROOF, "sh"])
+            .args(["peek".as_ref(), dir.join("opens").as_os_str()])
+            .args(["peek".as_ref(), dir.join("shut").as_os_str()])
+            .args(["peek".as_ref(), dir.join("none").as_os_str()])
+            .env("LC_ALL", "C")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{HANDED}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        let said = String::from_utf8(out.stdout).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!said.contains("secret"), "{said}");
+        assert_eq!(out.stderr, b"");
+        let lines: Vec<&str> = said.lines().collect();
+        assert_eq!(lines.len(), 5, "{said}");
+        assert_eq!((lines[0], lines[1].trim(), lines[4]), (HANDED, "0", "end"));
+        for (line, words) in [
+            (lines[2], "Permission denied"),
+            (lines[3], "No such file or directory"),
+        ] {
+            assert!(!line.starts_with("0 ") && line.contains(words), "{line}");
+        }
+    }
+
+    // A key that opens stops the start, and one refused in other words than the sandbox's too.
+    #[test]
+    fn a_key_counts_as_refused_only_in_the_sandboxs_words() {
+        let mut tries = Vec::new();
+        push_refused(&mut tries, "peek", Path::new("/etc/hosts"), true);
+        tries.truncate(1);
+        let judged = |line: &str| judge(&format!("{HANDED}\n{line}\nend\n"), &tries);
+        judged("1 sh: line 1: /etc/hosts: Operation not permitted").unwrap();
+        assert_eq!(judged("0 ").unwrap_err().to_string(), NOT_ENFORCED);
+        assert!(judged("1 sh: line 1: /etc/hosts: Permission denied").is_err());
+    }
+
+    #[test]
+    fn the_person_key_is_held_with_its_folder_alone_and_not_without() {
+        let dir = fresh_dir("person-key");
+        std::fs::write(dir.join("db"), "db").unwrap();
+        let start = |key: PathBuf| {
+            let keys =
+                MakibaKeys::found(|n| (n == "MAKIBA_PERSON_KEY").then(|| key.clone().into()));
+            Isolation::for_paths_and_keys(&dir.join("db"), &[], &keys).unwrap()
+        };
+        let key = dir.join("person.key");
+        assert_eq!(start(key.clone()).protected_person_key(), Some(&*key));
+        std::fs::write(&key, "key").unwrap();
+        assert_eq!(start(key.clone()).protected_person_key(), Some(&*key));
+        assert_eq!(start(dir.join("none/key")).protected_person_key(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

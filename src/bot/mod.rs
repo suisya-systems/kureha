@@ -48,6 +48,7 @@ pub mod ladder;
 mod later;
 pub mod mail;
 pub mod mail_text;
+pub mod makiba_keys;
 pub mod methods;
 mod model;
 pub mod money;
@@ -225,6 +226,8 @@ struct Inner<D, M> {
     handover_model: Mutex<Option<String>>,
     /// Where the pages listen (`KUREHA_PAGE_PORT`, kureha#261).
     page_port: Mutex<config::PagePort>,
+    /// makiba's person key, when the start protected it from the model children (kureha#272).
+    person_key: Mutex<Option<std::path::PathBuf>>,
     /// Where the localhost page listens and the tokens it hands out, once it runs (kureha#133).
     page: Mutex<Option<page::Link>>,
     /// Where the about-you page listens, once it runs, so a page word can issue a link to it
@@ -370,6 +373,17 @@ impl<D: Discord, M: Model> Bot<D, M> {
         *self.inner.page_port.lock().unwrap() = port;
     }
 
+    /// Sets makiba's person key as this start's isolation protected it (kureha#272).
+    pub fn set_protected_person_key(&self, path: Option<std::path::PathBuf>) {
+        *self.inner.person_key.lock().unwrap() = path;
+    }
+
+    /// makiba's person key, when no model child of this run can read it; `None` when that was not
+    /// held at the start. What uses the key uses it at this path.
+    pub fn protected_person_key(&self) -> Option<std::path::PathBuf> {
+        self.inner.person_key.lock().unwrap().clone()
+    }
+
     /// Makes the bot and starts its outbox sender. Must be called inside a tokio runtime.
     pub fn new(config: Config, discord: Arc<D>, model: M, log: Arc<dyn Log>) -> Self {
         Self::build(config, discord, model, log, None)
@@ -454,6 +468,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 mail_gate: tokio::sync::Mutex::new(()),
                 handover_model: Mutex::new(None),
                 page_port: Mutex::new(config::PagePort::Unset),
+                person_key: Mutex::new(None),
                 page: Mutex::new(None),
                 about_you: Mutex::new(None),
                 checks: Mutex::new(checks::Checks::program()),

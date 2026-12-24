@@ -8,7 +8,8 @@
 
 ## What kureha reads from makiba
 
-- kureha reads makiba only through `makiba screen model`, never makiba's database or files.
+- kureha reads makiba only through `makiba screen model`, never makiba's database or files. At the
+  start it opens makiba's key files for the isolation's proof, and reads nothing of them (below).
 - The output is `{"interface": N, "model": {...}}`. kureha reads interface 3 only and refuses any other
   (interface 2 included), and an output with no `"model"` part, saying which it got and which it
   reads (`src/error.rs`).
@@ -315,6 +316,24 @@
   `--strict-mcp-config` (MCP servers of the child's own home can add tools). The bot does not
   check it at start.
 
+## makiba's keys and the model child (kureha#272)
+
+- The protected files are the DB with the files named after it, the token, and makiba's five key
+  files: `person.key`, `operator.key`, `approval.key`, `gate.key`, `reader.token`.
+  `src/bot/makiba_keys.rs` finds them by makiba's rule (its `src/cli.rs` at ccb3b96d; a unit test
+  holds the table) from kureha's own environment, and follows every link on the way.
+- A key is protected by its name, with every name that begins with it: one made after the start, also
+  in a folder made after it or in the place of a folder at its name, is refused too. On macOS the
+  profile refuses each name in any letter case, by a pattern beside the prefix; a part of the path
+  with a character outside ASCII is refused as any name in its place (decided: too much, never too
+  little). A key that is not there does not stop the start; one the throwaway child can open does,
+  and on macOS one with a second hard link.
+- `Bot::protected_person_key` gives the person key's path when this start protected it, `None` when
+  not (no folder for it, for one). What uses the key asks there and uses that path.
+- **Known gap on Linux, accepted by the person (kureha#272):** a file or folder that was there at the
+  start and is moved to a key's name or a key folder's place keeps its reading until the next start.
+  The other limits are at the head of `src/bot/makiba_keys.rs`.
+
 ## The model child on macOS (kureha#111, kureha#221)
 
 - `src/bot/mod.rs` picks the modules by system: `isolate.rs` and `netns.rs` on Linux,
@@ -322,8 +341,8 @@
   in `workroot.rs`. A test that needs one system says so with `cfg(target_os)`.
 - On macOS the child's command line starts with `/usr/bin/sandbox-exec` and a profile
   (`src/bot/seatbelt.rs`, built on every system so that Linux CI holds its text). It reads
-  everything but the DB, the files whose names begin with the DB's, and the token; it writes its own
-  folder and `/dev/null`; of the network it has one port (below).
+  everything but the DB, the files whose names begin with the DB's, the token and makiba's keys; it
+  writes its own folder and `/dev/null`; of the network it has one port (below).
 - The deny of the protected files names the same operations as the allows (`file-read*`,
   `file-write*`) and stands last. `(deny file* ...)` beside `(allow file-read*)` refused nothing
   (macOS 26.7.5, Intel, 2026-12-22). `job-creation` is not granted: with it, launchd copied the DB for

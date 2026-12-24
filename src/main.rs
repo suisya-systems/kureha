@@ -369,11 +369,13 @@ fn run_bot() -> Result<(), Error> {
             stop_limit: Duration::from_secs(5),
         };
         let discord = Arc::new(bot::discord::SerenityDiscord::new(&token));
+        let isolation = bot::isolate::Isolation::for_bot()?;
+        let person_key = isolation.protected_person_key().map(Path::to_path_buf);
         let bot = Bot::with_events(
             config,
             discord,
             bot::money::Priced::from_env(
-                ChildModel::isolated(argv, bot::isolate::Isolation::for_bot()?)
+                ChildModel::isolated(argv, isolation)
                     .with_bound(bot::netns::Bound::for_bot(api_hosts.clone())?)
                     .with_env(model_env),
                 &db,
@@ -381,6 +383,7 @@ fn run_bot() -> Result<(), Error> {
             Arc::new(StderrLog),
             events,
         );
+        bot.set_protected_person_key(person_key);
         bot.set_page_port(bot::config::page_port());
         bot.set_daily_cap(daily_cap);
         bot.set_mail_share(mail_daily_cap);
