@@ -3,8 +3,9 @@
 //! directly, past the closed gate. The closed gate is written down, so that a restart keeps it
 //! closed until the person's resume word (`resume.rs`).
 
+use super::layout::said;
 use super::text::{Text, stop_reply_naming};
-use super::{Discord, Inner, InteractionRef, Model, Outgoing};
+use super::{Discord, Inner, InteractionRef, Model};
 use crate::store::{Dropped, kind};
 use std::sync::Arc;
 
@@ -150,10 +151,6 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
     let ended = inner.outbox.end_all_notes(Text::NoteStopped);
     drop(op);
 
-    for (channel, id) in ended {
-        super::edit_ended(&inner, channel, id, Text::NoteStopped).await;
-    }
-
     let mut replies = vec![stop_reply_naming(
         &stopped,
         cancelled + record_cancelled,
@@ -168,16 +165,21 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: O
     if count_unsaved {
         replies.push(Text::StopCountUnsaved);
     }
-    for text in replies {
-        let msg = Outgoing::fixed(text);
-        let sent = match &origin {
-            Origin::Channel(channel) => inner.discord.send(*channel, msg).await,
-            Origin::Interaction(i) => inner.discord.followup(i, msg).await,
-        };
-        if let Err(e) = sent {
-            inner.log.line(&format!("stop reply failed: {e}"));
+    // Side by side: an edit that Discord does not answer holds no reply back.
+    let edits = async {
+        for note in ended {
+            super::edit_ended(&inner, note, Text::NoteStopped).await;
         }
-    }
+    };
+    let answers = async {
+        for text in replies {
+            let sent = super::answer_past_stop(&inner, &origin, said::fixed(text)).await;
+            if let Err(e) = sent {
+                inner.log.line(&format!("stop reply failed: {e}"));
+            }
+        }
+    };
+    tokio::join!(edits, answers);
 
     // Written last and off the async runtime, so a slow or contended log delays neither the
     // stop nor its reply.

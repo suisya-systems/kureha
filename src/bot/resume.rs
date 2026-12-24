@@ -3,8 +3,9 @@
 //! gate stays closed. The reply says what the stops had dropped; nothing dropped is sent, except
 //! notices whose drop the stop could not write down and said so.
 
+use super::layout::said;
 use super::text::Text;
-use super::{Discord, Inner, Model, Outgoing};
+use super::{Discord, Inner, Model};
 use crate::store::Dropped;
 use std::sync::Arc;
 
@@ -43,5 +44,5 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: 
     };
     // Released before the reply: a slow or hung send must not hold back a stop.
     drop(op);
-    super::send_direct(&inner, channel, Outgoing::fixed(reply)).await;
+    super::send_direct(&inner, channel, said::fixed(reply)).await;
 }

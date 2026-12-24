@@ -11,7 +11,7 @@ use serenity::all::{
     ButtonStyle, ChannelId, Context, CreateActionRow, CreateAllowedMentions, CreateButton,
     CreateInteractionResponse, CreateInteractionResponseFollowup, CreateInteractionResponseMessage,
     CreateMessage, EditMessage, EventHandler, GatewayIntents, Http, Interaction, InteractionId,
-    Message, MessageId,
+    Message, MessageFlags, MessageId,
 };
 use serenity::builder::Builder;
 use std::sync::Arc;
@@ -123,8 +123,11 @@ impl Discord for SerenityDiscord {
             .map_err(laid_error)
     }
 
+    // Neither this nor `send_note` lets Discord draw a link's preview: it is a box with a coloured
+    // edge, made of a stranger's words, and a frame is to be kureha's own word (kureha#275).
     async fn send(&self, channel: u64, msg: Outgoing) -> Result<(), String> {
         let builder = CreateMessage::new()
+            .flags(MessageFlags::SUPPRESS_EMBEDS)
             .content(msg.text.clone())
             .components(rows(&msg));
         ChannelId::new(channel)
@@ -145,6 +148,7 @@ impl Discord for SerenityDiscord {
     // A layout's plain stand-in is sent and edited by these two: they mention no one either.
     async fn send_note(&self, channel: u64, msg: Outgoing) -> Result<Option<u64>, String> {
         let builder = CreateMessage::new()
+            .flags(MessageFlags::SUPPRESS_EMBEDS)
             .content(msg.text.clone())
             .allowed_mentions(CreateAllowedMentions::new())
             .components(rows(&msg));
@@ -199,6 +203,21 @@ impl Discord for SerenityDiscord {
             .await
             .map(|_| ())
             .map_err(|e| e.to_string())
+    }
+
+    async fn followup_laid(
+        &self,
+        interaction: &InteractionRef,
+        msg: Laid,
+    ) -> Result<(), LaidError> {
+        self.ensure_application_id()
+            .await
+            .map_err(LaidError::Failed)?;
+        self.http
+            .create_followup_message(&interaction.token, &laid_body(&msg), Vec::new())
+            .await
+            .map(|_| ())
+            .map_err(laid_error)
     }
 }
 

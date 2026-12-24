@@ -17,9 +17,13 @@
 //! The page's own texts are here, in the person's language (Japanese).
 
 use super::config::PagePort;
+use super::layout::Dm;
+use super::layout::said::{self, Waits};
+use super::outbox::Made;
 use super::text::Text;
-use super::{Bot, Discord, Inner, Model, Outgoing, send_direct};
+use super::{Bot, Discord, Inner, Model, send_direct};
 use crate::Error;
+use crate::store::EventLog;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rusqlite::{Connection, OpenFlags};
@@ -253,34 +257,40 @@ pub fn respond_session(
     (page(body), Some(tokens.open_session(now)))
 }
 
+/// An entry's label and its recommended answer.
+fn entry(r: &rusqlite::Row) -> rusqlite::Result<(String, Option<String>)> {
+    let task: Option<String> = r.get(0)?;
+    let project: Option<String> = r.get(1)?;
+    let rec: Option<String> = r.get(2)?;
+    let label = match (project, task) {
+        (Some(p), Some(t)) => format!("{p} {t}"),
+        (None, Some(t)) | (Some(t), None) => t,
+        (None, None) => "-".to_string(),
+    };
+    Ok((label, rec))
+}
+
+/// The entries of the page's first section: pending, and not put off by the person.
+fn pending(conn: &Connection) -> rusqlite::Result<Vec<(String, Option<String>)>> {
+    conn.prepare(
+        "SELECT o.task_id, o.project, o.recommended_answer FROM present p
+         JOIN observation o ON o.id = p.observation_id
+         WHERE NOT EXISTS (SELECT 1 FROM promise pr
+             JOIN observation o2 ON o2.id = pr.observation_id
+             WHERE pr.state = 'waiting' AND o2.source_id = o.source_id)
+         ORDER BY o.id",
+    )?
+    .query_map([], entry)?
+    .collect()
+}
+
 /// The three sections, read from the record through a read-only handle.
 fn read_page(db: &Path, now: Timestamp, zone: &TimeZone) -> Result<String, Error> {
     let conn = Connection::open_with_flags(
         db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    let entry = |r: &rusqlite::Row| -> rusqlite::Result<(String, Option<String>)> {
-        let task: Option<String> = r.get(0)?;
-        let project: Option<String> = r.get(1)?;
-        let rec: Option<String> = r.get(2)?;
-        let label = match (project, task) {
-            (Some(p), Some(t)) => format!("{p} {t}"),
-            (None, Some(t)) | (Some(t), None) => t,
-            (None, None) => "-".to_string(),
-        };
-        Ok((label, rec))
-    };
-    let pending: Vec<(String, Option<String>)> = conn
-        .prepare(
-            "SELECT o.task_id, o.project, o.recommended_answer FROM present p
-             JOIN observation o ON o.id = p.observation_id
-             WHERE NOT EXISTS (SELECT 1 FROM promise pr
-                 JOIN observation o2 ON o2.id = pr.observation_id
-                 WHERE pr.state = 'waiting' AND o2.source_id = o.source_id)
-             ORDER BY o.id",
-        )?
-        .query_map([], entry)?
-        .collect::<Result<_, _>>()?;
+    let pending = pending(&conn)?;
     let later: Vec<(String, Option<String>, String)> = conn
         .prepare(
             "SELECT o.task_id, o.project, o.recommended_answer, pr.review_at FROM promise pr
@@ -461,7 +471,7 @@ fn tell<D: Discord, M: Model>(bot: &Bot<D, M>, text: Text) {
     let bot = bot.clone();
     tokio::spawn(async move {
         // No key: a port taken for two pages is told for each.
-        bot.send_once(None, Arc::new(move || Some(Outgoing::fixed(text.clone()))))
+        bot.send_once(None, Made::dm(move || Some(said::fixed(text.clone()))))
             .await;
     });
 }
@@ -525,19 +535,23 @@ fn fresh_url<D, M>(inner: &Inner<D, M>) -> Option<String> {
 pub(super) async fn send_link<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64) {
     // This link's token ends an earlier one, so the start's link, if it still waits, is dropped.
     inner.outbox.supersede("screen");
-    let text = match fresh_url(&inner) {
-        Some(url) => link_text(&inner, url),
-        None => Text::PageUnavailable,
+    let dm = match fresh_url(&inner) {
+        Some(url) => link_dm(inner.events.as_deref(), forwarded(&inner), url),
+        None => said::fixed(Text::PageUnavailable),
     };
-    send_direct(&inner, channel, Outgoing::fixed(text)).await;
+    send_direct(&inner, channel, dm).await;
 }
 
-fn link_text<D, M>(inner: &Inner<D, M>, url: String) -> Text {
-    if forwarded(inner) {
-        Text::PageLinkForwarded { url }
+/// The DM with the link `url`, saying how many entries the page shows as pending.
+fn link_dm(events: Option<&EventLog>, forwarded: bool, url: String) -> Dm {
+    let pending = events.and_then(|e| e.with_conn(|c| pending(c).ok()));
+    let waits = Waits::Pending(pending.map(|p| p.len()));
+    let text = if forwarded {
+        Text::PageLinkForwarded { url: url.clone() }
     } else {
-        Text::PageLink { url }
-    }
+        Text::PageLink { url: url.clone() }
+    };
+    said::link(waits, forwarded, &url, text.render())
 }
 
 /// Runs the page for a bot: binds the loopback interface, hands the person one link in the DM and
@@ -560,17 +574,13 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
     });
     let zone = bot.inner.zone();
     let forwarded = forwarded(&bot.inner);
-    let link_tokens = tokens.clone();
+    let (link_tokens, events) = (tokens.clone(), bot.inner.events.clone());
     // Issued when it is sent: a link asked for in the meantime replaces an earlier token.
-    let build: super::outbox::Build = Arc::new(move || {
+    let made = Made::dm(move || {
         let url = format!("http://{addr}/?t={}", link_tokens.issue());
-        Some(Outgoing::fixed(if forwarded {
-            Text::PageLinkForwarded { url }
-        } else {
-            Text::PageLink { url }
-        }))
+        Some(link_dm(events.as_deref(), forwarded, url))
     });
-    let hand = bot.send_once(Some(turn), build);
+    let hand = bot.send_once(Some(turn), made);
     // Served while the link is handed over, so that a request is answered from the bind on.
     tokio::join!(serve(listener, db, tokens, zone), hand);
 }
