@@ -1,0 +1,37 @@
+{
+ "_captured": "makiba 0.8.1 shape, 2026-12-24, set by hand, not captured: explain is built from makiba's source at 0db0a5ff (explain_state, offer_explain); the other fields are those of screen_model_answers.json",
+ "interface": 3,
+ "model": {
+  "answers": {
+   "entries": [
+    {
+     "age_s": 120,
+     "asked_at": "2026-12-24T19:00:00.000Z",
+     "explain": {
+      "asked": {"age_s": 60, "at": "2026-12-24T19:30:00.123Z", "note": null},
+      "explained": {"age_s": 0, "at": "2026-12-24T19:31:00.456Z", "language": "ja", "text": "<text>"},
+      "waiting": false
+     },
+     "heading": "<text>",
+     "id": 7,
+     "issue": null,
+     "lines": {
+      "explain": "makiba answer 7 explain",
+      "no": "makiba answer 7 no",
+      "yes": "makiba answer 7 yes"
+     },
+     "project": "example",
+     "question": "<text>",
+     "recommended_answer": null,
+     "shell": null,
+     "stop_kind": null,
+     "stop_line": null,
+     "task_id": "example-7",
+     "version": "v1"
+    }
+   ]
+  },
+  "hand_merges": [],
+  "merges": []
+ }
+}

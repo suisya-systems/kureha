@@ -316,8 +316,15 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let durable = self.inner.events.is_some();
         let at = Timestamp::now();
         let offers = self.offers(&view);
-        let mut laying = Laying::Plain;
-        let (new, queued) = store::record_and_queue_laid(
+        let explains = self.explains(&view);
+        let held = view.explains.iter();
+        let held: Vec<(i64, Timestamp)> = held
+            .filter_map(|(id, e)| Some((*id, e.explained.as_ref()?.0)))
+            .collect();
+        // The layouts of the notices queued below: that of the new entries, then one for each
+        // explanation.
+        let (mut laying, mut layings) = (Laying::Plain, Vec::new());
+        let done = store::record_and_queue_explained(
             conn,
             &view.entries,
             at,
@@ -326,7 +333,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             |new| {
                 let ranked = order::ranked(&order::items(&view));
                 let mut layout = Layout::pending(&ranked, new, &why);
-                let cards = layout.offer(&offers);
+                let cards = layout.offer_all(&offers, &explains);
                 let stored = layout.stored();
                 laying = Laying::Laid(Box::new(layout));
                 store::NoticeBody {
@@ -335,8 +342,25 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     cards,
                 }
             },
+            &held,
+            |entry| {
+                let items = order::items(&view);
+                let item = items.iter().find(|i| entry.is(&i.pending))?;
+                let (_, text) = view.explains.get(&entry.id)?.explained.as_ref()?;
+                let why = why.get(&entry.id).map(String::as_str);
+                let mut layout = Layout::explained(item, text, why)?;
+                let cards = layout.offer_all(&offers, &explains);
+                let body = store::NoticeBody {
+                    text: layout.stand_in(Vec::new()).text,
+                    layout: layout.stored(),
+                    cards,
+                };
+                layings.push(Laying::Laid(Box::new(layout)));
+                Some(body)
+            },
         )?;
-        if let Some(q) = queued {
+        let queued = done.announced.map(|q| (q, laying)).into_iter();
+        for (q, laying) in queued.chain(done.explained.into_iter().zip(layings)) {
             // A notice with a row names its new observations: it carries the put-off buttons.
             let plain = match q.id {
                 Some(id) => later::with_buttons(q.body, id),
@@ -358,7 +382,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         // A read that recorded `gone` may have left a sent DM with nothing for its buttons.
         self.take_off_gone_buttons().await;
         self.redraw_cards().await;
-        Ok(new)
+        Ok(done.new)
     }
 
     /// Keeps `view` as the last screen read; every read of makiba that succeeds comes here, so
@@ -389,7 +413,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             let shown = layout::readable_text(&msg.text);
             return discord.edit(channel, id, msg).await.map(|()| Some(shown));
         }
-        if let Some(gone) = gone {
+        if let Some(gone) = &gone {
             let msg = gone.laid(same.clone());
             let shown = layout::readable(&msg.components);
             match discord.edit_laid(channel, id, msg).await {
@@ -409,7 +433,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
             }
         }
         // Whatever is wrong with its layout, the buttons go.
-        let msg = layout::smallest_gone(same);
+        let msg = match &gone {
+            Some(gone) => layout::least(Some(gone), true, same),
+            None => layout::smallest_gone(same),
+        };
         let shown = layout::readable(&msg.components);
         let edited = discord.edit_laid(channel, id, msg).await;
         edited.map(|()| Some(shown)).map_err(|e| e.to_string())
@@ -503,7 +530,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 // A refusal of a draft is replayed here too: it is `queued` and no loop owns it.
                 kind: NoticeKind::PendingList,
                 id: Some(q.id),
-                reference: store::notice_ref(q.created_at),
+                reference: store::queued_ref(conn, q.id, q.created_at)?,
             };
             // Its buttons come back with it: put-off, or "no reply needed" on a draft's refusal.
             let entries = store::notice_entries(conn, q.id)?;

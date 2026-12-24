@@ -213,6 +213,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
                         let view = self.inner.last_view.lock().unwrap().clone();
                         // Of the same read as the words.
                         let offers = view.as_ref().map(|v| self.offers(v)).unwrap_or_default();
+                        let explains = view.as_ref().map(|v| self.explains(v));
+                        let explains = explains.unwrap_or_default();
                         let fired = tokio::task::spawn_blocking(move || {
                             // Worked out once, and only when an entry is due.
                             let held = LazyCell::new(|| view.as_ref().map(order::items));
@@ -220,7 +222,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                                 let mut layout = Layout::returned(o, held.as_deref(), now);
                                 // One already answered by a button gets none again.
                                 let cards = match open {
-                                    true => layout.offer(&offers),
+                                    true => layout.offer_all(&offers, &explains),
                                     false => Vec::new(),
                                 };
                                 NoticeBody {

@@ -33,6 +33,9 @@
     entry's own `background` is the question and background as asked. Of merges it shows `card`
     (`ask_words`, `title`, `if_yes_words`, `if_no_words`, `gate_words`, `warnings_words`), of hand
     merges `row.title`, `if_yes_words` and `if_no_words`. All are read leniently.
+    Of an answer entry's explanation it reads `lines.explain` (makiba takes a request for one),
+    `explain.asked.at`, `explain.explained.text` and `explain.waiting`. While `waiting` is not
+    `false`, the one makiba holds is older than its newest request and is not used.
   - `model.merges[]` and `model.hand_merges[]`: pending merges (`id`, `version`, `asked_at`,
     `task_id`, `project`, `age_s`). `hand_merges` is sent only when it has something to say, so it
     can be absent. They state no issue, so what they unblock is not known.
@@ -185,6 +188,28 @@
   the same reason a press counts only on a DM that `answer::message` finds: `sent`, laid out, with a
   known message, not emptied by a forget.
 - A DM names buttons only where it has some, and else the command (`Layout::how_to_answer`).
+
+## The button for more explanation (kureha#276)
+
+- It stands on each open frame of an entry with `lines.explain` while the answer buttons are on, also
+  on one without yes and no: `answer_card.yes_no` is 0 there, and `answer::open_card` takes no yes or
+  no on such a card. It answers nothing, so it asks for no PIN; the lock turns it off all the same.
+- A press is a `person_action` with the answer `explain`, and goes the way of yes and no
+  (`answer::Asks`). It is allowed once for an entry and version, beside a yes or no: each has an index
+  of its own, and every question about one of them (`may_press`, `DRAWN`, `asking_sql`) leaves the other
+  out. Only a request that found the question changed takes the yes and no off its card.
+- `store::record_and_queue_explained` queues the DM with the explanation in the write of the read
+  that found it, and `explained_notice` names the requests it answers, so it comes once, also across a
+  restart. The entry is then left out of the DM of new entries. A notice that was dropped (a stop)
+  answers none: the next read queues another.
+- The explanation's fold is open from the start and has its label alone, since the person asked for
+  the text; every other fold of a card is closed (`Folded::open`).
+- An explanation belongs to a press when makiba states a request made at the press or later: one that
+  never reached makiba matches nothing.
+- That notice has a reference of its own (`store::explained_ref`), so `store::Told` can say by which
+  of a read's notices an entry was told.
+- From the moment the new DM is sent, a press on an older DM of the entry is refused by the record
+  (`answer::REPLACED`); the next read takes its buttons off.
 
 ## The PIN for an answer (kureha#277)
 
