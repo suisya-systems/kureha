@@ -61,6 +61,7 @@ const BAD_REQUEST: &str = "この操作は受け付けられません。";
 const NO_RECORD: &str = "記録を読めませんでした。";
 const DM_LINK: &str = "「あなたについて」の確認ページです（1度だけ、この端末の中でだけ開けます）：";
 const PROMPT_HEAD: &str = "About the person (confirmed by the person):";
+const DM_LINK_FORWARDED: &str = "「あなたについて」の確認ページです（1度だけ開けます。kureha が動いている端末か、そこへ SSH 転送をつないだ端末で開けます）：";
 
 /// What the partner may hand over: one field. Any other field refuses the whole output.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -513,6 +514,20 @@ fn list_page(db: &Path, tokens: &Tokens, lead: &str) -> Result<String, Error> {
     Ok(html(&out))
 }
 
+/// The page's answer to a request with no token.
+pub(crate) fn refusal() -> String {
+    text(403, REFUSED).body
+}
+
+/// The words before the link, with the ports fixed or not.
+fn dm_link<D, M>(inner: &super::Inner<D, M>) -> &'static str {
+    if super::page::forwarded(inner) {
+        DM_LINK_FORWARDED
+    } else {
+        DM_LINK
+    }
+}
+
 fn to_bytes(r: &Response) -> Vec<u8> {
     let reason = match r.status {
         200 => "OK",
@@ -652,23 +667,19 @@ pub(super) async fn send_link<D: Discord, M: Model>(inner: &super::Inner<D, M>, 
     super::send_direct(
         inner,
         channel,
-        Outgoing::model_answer(format!("{DM_LINK}{url}")),
+        Outgoing::model_answer(format!("{}{url}", dm_link(inner))),
     )
     .await;
 }
 
 /// Runs the page for a bot: binds the loopback interface, hands the person one link in the DM and
-/// serves until dropped. A start that cannot bind or cannot send is a log line.
+/// serves until dropped. A start that cannot send is a log line; one that cannot bind is told by
+/// `page::open`, and then no proposal is asked for until a start that can.
 pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
-    // The loopback listener is the read-only page's (`page::bind`); this module only answers on it.
-    let listener = match super::page::bind().await {
-        Ok(l) => l,
-        Err(e) => {
-            bot.inner
-                .log
-                .line(&format!("the about-you page could not start: {e}"));
-            return;
-        }
+    // The loopback listener is the read-only page's (`page::open`); this module only answers on it.
+    let page = super::page::Page::AboutYou;
+    let Some(listener) = super::page::open(&bot, page, "the about-you page").await else {
+        return;
     };
     let Ok(addr) = listener.local_addr() else {
         return;
@@ -679,28 +690,32 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
         tokens: tokens.clone(),
         db: db.clone(),
     });
-    // The link is sent only when a row waits in state `proposed` or `confirmed`: nothing to
-    // decide or correct, no DM.
-    if proposals_waiting(&db) {
-        let url = format!("http://{addr}/?t={}", tokens.issue());
-        match bot.dm_channel().await {
-            Some(channel) => {
-                let msg = Outgoing::model_answer(format!("{DM_LINK}{url}"));
-                bot.inner.outbox.enqueue(channel, msg);
-            }
-            None => bot
-                .inner
-                .log
-                .line("the about-you link could not be sent: no DM channel"),
-        }
-    }
-    // kureha#142: the pass that asks the model for proposals hands out links to this page.
-    tokio::spawn(super::about_you_ask::run(
-        bot.clone(),
-        tokens.clone(),
-        addr.to_string(),
-    ));
     let zone = bot.inner.zone();
+    let (start_db, start_tokens) = (db.clone(), tokens.clone());
+    // In a task of its own, so that a wait for the database or for Discord holds no request up.
+    tokio::spawn(async move {
+        // The link is sent only when a row waits in state `proposed` or `confirmed`: nothing to
+        // decide or correct, no DM.
+        if proposals_waiting(&start_db) {
+            let url = format!("http://{addr}/?t={}", start_tokens.issue());
+            match bot.dm_channel().await {
+                Some(channel) => {
+                    let msg = Outgoing::model_answer(format!("{}{url}", dm_link(&bot.inner)));
+                    bot.inner.outbox.enqueue(channel, msg);
+                }
+                None => bot
+                    .inner
+                    .log
+                    .line("the about-you link could not be sent: no DM channel"),
+            }
+        }
+        // kureha#142: the pass that asks the model for proposals hands out links to this page.
+        tokio::spawn(super::about_you_ask::run(
+            bot.clone(),
+            start_tokens,
+            addr.to_string(),
+        ));
+    });
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
             continue;

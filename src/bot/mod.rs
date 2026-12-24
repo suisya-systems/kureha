@@ -223,6 +223,8 @@ struct Inner<D, M> {
     mail_gate: tokio::sync::Mutex<()>,
     /// The model's name `handover` records for the mail handed to it (kureha#139).
     handover_model: Mutex<Option<String>>,
+    /// Where the pages listen (`KUREHA_PAGE_PORT`, kureha#261).
+    page_port: Mutex<config::PagePort>,
     /// Where the localhost page listens and the tokens it hands out, once it runs (kureha#133).
     page: Mutex<Option<page::Link>>,
     /// Where the about-you page listens, once it runs, so a page word can issue a link to it
@@ -363,6 +365,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
         *self.inner.checks.lock().unwrap() = checks;
     }
 
+    /// Sets where the pages listen (default: ports the system picks). To be set before they run.
+    pub fn set_page_port(&self, port: config::PagePort) {
+        *self.inner.page_port.lock().unwrap() = port;
+    }
+
     /// Makes the bot and starts its outbox sender. Must be called inside a tokio runtime.
     pub fn new(config: Config, discord: Arc<D>, model: M, log: Arc<dyn Log>) -> Self {
         Self::build(config, discord, model, log, None)
@@ -444,6 +451,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 mail_read: Mutex::new(awaited::MailRead::default()),
                 mail_gate: tokio::sync::Mutex::new(()),
                 handover_model: Mutex::new(None),
+                page_port: Mutex::new(config::PagePort::Unset),
                 page: Mutex::new(None),
                 about_you: Mutex::new(None),
                 checks: Mutex::new(checks::Checks::program()),

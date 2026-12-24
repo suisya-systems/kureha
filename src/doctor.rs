@@ -11,7 +11,10 @@
 //! shell was not given warns and does not fail (kureha#251).
 
 use crate::model_tools::{self, Verdict};
+use crate::port_probe::{self, Held};
 use crate::{Error, bot, launchd, screen, service as systemd, store};
+use bot::config::{self, PagePort};
+use bot::page::Page;
 use bot::{awaited, mail, money};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
@@ -92,6 +95,7 @@ pub fn run() -> Vec<Check> {
     let mut checks = vec![person(), model(), token(), makiba(), database()];
     let shell = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
     checks.extend(week(&shell, Path::new(""), false));
+    checks.extend(shell(config::PAGE_PORT).map(|raw| page_ports(&raw)));
     let service = if cfg!(target_os = "macos") {
         Some(installed_service())
     } else {
@@ -362,6 +366,39 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
                 .to_string(),
         );
     }
+    // Where the service's pages would listen (kureha#261). A port that answers like a page of
+    // kureha's is the running service's, as far as can be told: not something the service lacks.
+    if let Some(raw) = get(config::PAGE_PORT) {
+        match config::parse_page_port(&raw.to_string_lossy()) {
+            PagePort::At(first) => {
+                let ports: Vec<(Page, u16, Held)> = Page::ALL
+                    .into_iter()
+                    .map(|page| (page, page.port(first), held(page, page.port(first))))
+                    .collect();
+                // A holder that says nothing may be anything: a warning, as on `page ports`.
+                if let Some(&(_, port, _)) = ports.iter().find(|p| p.2 == Held::Silent) {
+                    warnings.push(if systemd_unit {
+                        "画面のポート（KUREHA_PAGE_PORT から4つ）の1つが使われていますが、応答がないため、何が使っているか確かめられません".to_string()
+                    } else {
+                        format!(
+                            "画面のポート {port} 番は使われていますが、応答がないため、何が使っているか確かめられません"
+                        )
+                    });
+                }
+                if let Some(&(page, port, _)) = ports.iter().find(|p| p.2 == Held::Other) {
+                    lacks.push(if systemd_unit {
+                        "空いている画面のポート（KUREHA_PAGE_PORT から4つ）".to_string()
+                    } else {
+                        format!(
+                            "空いている画面のポート（{port} 番（{}）は、ほかのプログラムが使っています）",
+                            page.name()
+                        )
+                    });
+                }
+            }
+            _ => lacks.push("1024 から 49148 までの数字の KUREHA_PAGE_PORT".to_string()),
+        }
+    }
     // Only a database the file names: the `database` line opens the shell's (kureha#256).
     if let Some(db) = get("KUREHA_DB") {
         let db = root.join(db);
@@ -409,6 +446,74 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
         judged: true,
         hosts,
     }
+}
+
+fn held(page: Page, port: u16) -> Held {
+    match bot::page::free(port) {
+        Ok(()) => Held::Free,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            port_probe::ask(port, &page.refusal())
+        }
+        Err(_) => Held::Other,
+    }
+}
+
+/// The `page ports` line, for a shell that sets `KUREHA_PAGE_PORT` (kureha#261).
+fn page_ports(raw: &OsStr) -> Check {
+    const WHAT: &str = "page ports";
+    let PagePort::At(first) = config::parse_page_port(&raw.to_string_lossy()) else {
+        return fail(
+            WHAT,
+            "KUREHA_PAGE_PORT を番号として使えません",
+            "1024 から 49148 までの数字（ブラウザが使わせない番号を除く）を1つ書いてください（4つの画面がそこから順に4つの番号を使います）",
+        );
+    };
+    let held: Vec<(Page, u16, Held)> = Page::ALL
+        .into_iter()
+        .map(|page| (page, page.port(first), held(page, page.port(first))))
+        .collect();
+    let range = format!("{first}〜{}", first + 3);
+    if let Some((page, port, _)) = held.iter().find(|h| h.2 == Held::Other) {
+        return fail(
+            WHAT,
+            format!(
+                "{port} 番（{}）は、ほかのプログラムが使っています",
+                page.name()
+            ),
+            "そのプログラムを止めるか、KUREHA_PAGE_PORT を別の番号にして kureha を再起動し、パソコン側の転送の番号も合わせてください",
+        );
+    }
+    let warn = |found: String| Check {
+        what: WHAT,
+        found,
+        todo: None,
+        warn: true,
+        shell_lacks: false,
+    };
+    if let Some((_, port, _)) = held.iter().find(|h| h.2 == Held::Silent) {
+        return warn(format!(
+            "{port} 番は使われていますが、応答がないため、何が使っているか確かめられません"
+        ));
+    }
+    let answering: Vec<String> = held
+        .iter()
+        .filter(|h| h.2 == Held::Kureha)
+        .map(|h| h.1.to_string())
+        .collect();
+    if !answering.is_empty() {
+        let which = if answering.len() == held.len() {
+            range
+        } else {
+            answering.join("、")
+        };
+        return warn(format!(
+            "{which} 番は、kureha の画面と同じ応答を返しています。いま動いているこの kureha かどうかは確かめられません。この kureha を動かしていないのにこう出るときは、別の kureha が使っています。KUREHA_PAGE_PORT を別の番号にしてください"
+        ));
+    }
+    pass(
+        WHAT,
+        format!("画面は 127.0.0.1 の {range} 番で開きます。どの番号も空いています"),
+    )
 }
 
 fn person() -> Check {

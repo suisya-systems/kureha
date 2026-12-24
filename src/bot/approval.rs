@@ -90,6 +90,7 @@ const GONE: &str = "この下書きは、もう承認待ちではありません
 const NOT_WRITTEN: &str = "記録に書けなかったため、承認していません。";
 const LINK: &str = "承認の画面です（1度だけ、この端末の中でだけ開けます）：";
 const NO_PAGE: &str = "承認の画面を開けません。";
+const LINK_FORWARDED: &str = "承認の画面です（1度だけ開けます。kureha が動いている端末か、そこへ SSH 転送をつないだ端末で開けます）：";
 
 // The page's texts.
 const TITLE: &str = "下書きの承認";
@@ -785,8 +786,13 @@ async fn run_press<D: Discord, M: Model>(
                     .find(|(p, _, _)| *p == k)
                     .map(|(_, addr, tokens)| (addr.clone(), tokens.clone()))
             });
+            let link = if super::page::forwarded(&inner) {
+                LINK_FORWARDED
+            } else {
+                LINK
+            };
             match page {
-                Some((addr, tokens)) => format!("{LINK}http://{addr}/?t={}", tokens.issue()),
+                Some((addr, tokens)) => format!("{link}http://{addr}/?t={}", tokens.issue()),
                 None => NO_PAGE.to_string(),
             }
         }
@@ -1173,53 +1179,57 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
     let _ = stream.shutdown().await;
 }
 
+/// The page's answer to a request with no token.
+pub(crate) fn refusal() -> String {
+    text(403, REFUSED).body
+}
+
 /// Runs the approval page for a bot: binds the loopback interface, makes the page reachable from
 /// the DM's page button, voids the approvals that no longer hold, offers each draft that waits
-/// and whose DM Discord has not accepted, and serves until dropped. A start that cannot bind is a log line.
+/// and whose DM Discord has not accepted, and serves until dropped. A page that cannot bind is
+/// told by `page::open`; the voiding and the offers go on without it.
 pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
     let Some(events) = bot.inner.events.clone() else {
         return;
     };
-    // The loopback listener is the read-only page's (`page::bind`); this module only answers.
-    let listener = match super::page::bind().await {
-        Ok(l) => l,
-        Err(e) => {
-            bot.inner
-                .log
-                .line(&format!("the approval page could not start: {e}"));
-            return;
-        }
-    };
-    let Ok(addr) = listener.local_addr() else {
-        return;
-    };
+    // The loopback listener is the read-only page's (`page::open`); this module only answers.
+    let page = super::page::Page::Approval;
+    let listener = super::page::open(&bot, page, "the approval page").await;
     let tokens = Arc::new(Tokens::new());
     {
         let mut pages = pages().lock().unwrap();
         let k = key(&events);
         pages.retain(|(p, _, _)| *p != k);
-        pages.push((k, addr.to_string(), tokens.clone()));
+        if let Some(Ok(addr)) = listener.as_ref().map(|l| l.local_addr()) {
+            pages.push((k, addr.to_string(), tokens.clone()));
+        }
     }
-    let now = bot.inner.now();
-    let ready = events.with_conn(|c| {
-        void_stale(c, now)?;
-        unoffered(c)
-    });
-    match ready {
-        Ok(ids) => {
-            for id in ids {
-                if let Err(e) = offer(&bot, id).await {
-                    bot.inner
-                        .log
-                        .line(&format!("draft {id} could not be offered: {e}"));
+    // In a task of its own, so that a wait for the database or for Discord holds no request up.
+    tokio::spawn(async move {
+        let now = bot.inner.now();
+        let ready = events.with_conn(|c| {
+            void_stale(c, now)?;
+            unoffered(c)
+        });
+        match ready {
+            Ok(ids) => {
+                for id in ids {
+                    if let Err(e) = offer(&bot, id).await {
+                        bot.inner
+                            .log
+                            .line(&format!("draft {id} could not be offered: {e}"));
+                    }
                 }
             }
+            Err(e) => bot
+                .inner
+                .log
+                .line(&format!("the drafts to approve could not be read: {e}")),
         }
-        Err(e) => bot
-            .inner
-            .log
-            .line(&format!("the drafts to approve could not be read: {e}")),
-    }
+    });
+    let Some(listener) = listener else {
+        return;
+    };
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
             continue;

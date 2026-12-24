@@ -369,6 +369,48 @@ pub fn is_host_name(name: &str) -> bool {
         && !name.contains("..")
 }
 
+/// The first of the four ports the pages listen at (kureha#261).
+pub const PAGE_PORT: &str = "KUREHA_PAGE_PORT";
+
+/// The lowest and highest first port: below the ports macOS and Windows hand out by themselves.
+const PAGE_PORTS: std::ops::RangeInclusive<u16> = 1024..=49148;
+
+/// The ports from 1024 up that a browser refuses to open (Fetch standard, port blocking).
+const BROWSER_BLOCKED: [u16; 19] = [
+    1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669,
+    6679, 6697, 10080,
+];
+
+/// Where the pages listen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PagePort {
+    /// Each at a port the system picks.
+    #[default]
+    Unset,
+    /// At four ports from this one on.
+    At(u16),
+    /// The setting does not read: no page opens.
+    Wrong,
+}
+
+/// The value of `KUREHA_PAGE_PORT`: a first port all four of whose ports a browser opens.
+pub fn parse_page_port(raw: &str) -> PagePort {
+    match raw.trim().parse::<u16>() {
+        Ok(first)
+            if PAGE_PORTS.contains(&first)
+                && !(first..first + 4).any(|p| BROWSER_BLOCKED.contains(&p)) =>
+        {
+            PagePort::At(first)
+        }
+        _ => PagePort::Wrong,
+    }
+}
+
+/// `KUREHA_PAGE_PORT`; unset or set to nothing, [`PagePort::Unset`].
+pub fn page_port() -> PagePort {
+    var("KUREHA_PAGE_PORT").map_or(PagePort::Unset, |v| parse_page_port(&v.to_string_lossy()))
+}
+
 fn var(k: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(k).filter(|v| !v.is_empty())
 }

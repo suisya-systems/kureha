@@ -2,7 +2,8 @@
 //! other sender, mail path or outside post is compiled in. The only network the crate holds is the
 //! Discord DM to the person (`src/bot/discord.rs`) and the model child's way out: the relay in the
 //! bot (`src/bot/egress.rs`, kureha#155) that carries the child's tunnel to the model provider's
-//! API host alone.
+//! API host alone; and `kureha doctor`'s question to a page port on the loopback
+//! (`src/port_probe.rs`, kureha#261).
 
 use jiff::Timestamp;
 use kureha::bot::sender::{DryRunSender, Outgoing, Sender, list_sends};
@@ -75,6 +76,7 @@ fn crate_holds_no_network_send_path() {
     let discord = root.join("src/bot/discord.rs");
     let page = root.join("src/page.rs");
     let egress = root.join("src/bot/egress.rs");
+    let probe = root.join("src/port_probe.rs");
     for f in files.iter().filter(|f| **f != discord) {
         let mut text = std::fs::read_to_string(f).unwrap();
         if *f == page {
@@ -108,6 +110,39 @@ fn crate_holds_no_network_send_path() {
                 .replace("std::net", "")
                 .replace("tokio::net", "")
                 .replace("TcpStream", "");
+        }
+        // `kureha doctor`'s question to a taken page port (kureha#261): it may name `std::net`
+        // and `TcpStream`, dials in exactly one place, an address it builds from a port alone on
+        // the loopback, and listens nowhere.
+        if *f == probe {
+            for (word, what) in [
+                ("TcpStream::connect", "dials"),
+                ("SocketAddr::from(", "makes an address"),
+                ("Ipv4Addr::LOCALHOST", "names the loopback"),
+            ] {
+                assert_eq!(
+                    text.matches(word).count(),
+                    1,
+                    "{} {what} in more than one place or not at all",
+                    f.display()
+                );
+            }
+            for word in [
+                "TcpListener",
+                "bind",
+                "UdpSocket",
+                "lookup_host",
+                "ToSocketAddrs",
+                "to_socket_addrs",
+                "parse",
+            ] {
+                assert!(
+                    !text.contains(word),
+                    "{} names `{word}`: it only asks a port of the loopback",
+                    f.display()
+                );
+            }
+            text = text.replace("std::net", "").replace("TcpStream", "");
         }
         for word in NETWORK_WORDS {
             assert!(

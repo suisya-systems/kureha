@@ -234,7 +234,46 @@ is emptied `KUREHA_BODY_DAYS` after it was read.
   yourself from your mail program. If a check doubts a draft, the button is `警告を承知で送る`.
 - **Pages.** DM `画面` or `screen` for a one-time link to a page of what is pending, put off and
   told today. A link to "about you" comes too once it has lines, and one to the proposed ways of
-  writing while one waits. The links open only on the machine kureha runs on.
+  writing while one waits. The links open only on the machine kureha runs on, unless you follow
+  "Opening the pages from another machine".
+
+### Opening the pages from another machine
+
+The page links point at `127.0.0.1`. To open them on another machine of yours (here a Windows PC,
+with kureha on a Mac), forward four ports to it over SSH. Do this only from a machine that nobody
+else signs in to.
+
+1. On the Mac, turn on System Settings > General > Sharing > Remote Login, for your account only.
+2. In the settings file, add `KUREHA_PAGE_PORT=18787`, then restart kureha:
+   `launchctl kickstart -k gui/$(id -u)/io.github.suisya-systems.kureha`
+3. On the PC, add to `%USERPROFILE%\.ssh\config`:
+
+   ```
+   Host kureha-pages
+       HostName <the Mac's name or address>
+       User <your user name on the Mac>
+       LocalForward 127.0.0.1:18787 127.0.0.1:18787
+       LocalForward 127.0.0.1:18788 127.0.0.1:18788
+       LocalForward 127.0.0.1:18789 127.0.0.1:18789
+       LocalForward 127.0.0.1:18790 127.0.0.1:18790
+       ExitOnForwardFailure yes
+       ServerAliveInterval 30
+   ```
+
+4. Run `ssh -N kureha-pages` and leave the window open. Run it again after the PC restarts or
+   sleeps. If ssh says it could not forward a port, click no link until it can. Open a link or
+   press a button only while that window is still running. If you think another program on the PC
+   got a link, restart kureha, which ends every link and open form.
+5. In the DM send `画面` for a new link. A restart of kureha keeps the tunnel and ends every
+   earlier link: close the old tabs, and open only links sent after the restart. The tunnel stays
+   up even when kureha is not listening, so if kureha tells you a port is taken, open and send
+   nothing on that page.
+
+The PC forwards the same numbers kureha listens at. If one is refused or taken on either side,
+choose another `KUREHA_PAGE_PORT` and change all four lines.
+
+Never forward with `-g`, `GatewayPorts yes` or an address other than `127.0.0.1`: anyone on your
+network could then reach the pages.
 
 ### Stop and resume
 
@@ -286,6 +325,7 @@ All are optional.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
+| `KUREHA_PAGE_PORT` | the system picks | First of the four ports on `127.0.0.1` the pages listen at (screen, about you, approval, ways of writing), 1024 to 49148 and none a browser refuses; see "Opening the pages from another machine" |
 | `KUREHA_LIST_TIMES` | `09:00` | Morning list times, `HH:MM` separated by commas |
 | `KUREHA_TIME_ZONE` | the system's | IANA name, such as `Asia/Tokyo` |
 | `KUREHA_NON_URGENT_CAP` | 3 | Morning lists and returns of put-off entries a day |

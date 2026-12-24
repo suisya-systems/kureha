@@ -367,6 +367,19 @@
   also makes the `service` line of the systemd unit (kureha#248). That one prints no value of the
   settings file: name the setting, not what it holds.
 
+## The pages' ports (kureha#261)
+
+- Four pages listen on 127.0.0.1 only. `KUREHA_PAGE_PORT` fixes their ports (`page::Page`, four in
+  a row); unset, the system picks. Every page binds through `page::open`, which tells the person
+  why a fixed port could not be had and takes no other one. A new page is added to `page::Page`,
+  to `kureha doctor`'s probe through its `refusal`, and to the README's forward lines.
+- A page accepts requests from its bind on (its start's other work runs beside the accept loop):
+  `kureha doctor` asks a taken port what it is and waits 2 seconds.
+- That question is `src/port_probe.rs`, which takes a port number alone and so reaches only the
+  loopback; `tests/sender.rs` holds it to that. Whether a port is free is `page::free`.
+- Through an SSH forwarding the peer is loopback too, so the peer check says nothing about which
+  machine the person is at; the token and the nonces are what stop others.
+
 ## Putting an entry off
 
 - A pending DM of a bot with an event log carries two buttons, "1時間後" and "明日9:00"
