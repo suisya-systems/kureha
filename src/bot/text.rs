@@ -145,14 +145,17 @@ const TABLE: &[Entry] = &[
     e("pending_why", "   なぜ今: {why}"),
     e("later_hour_label", "1時間後"),
     e("later_morning_label", "明日9:00"),
-    e("later_made", "{n}件を{at}にもう一度お知らせします。"),
+    e(
+        "later_made",
+        "⏰ 判断待ち{n}件を{at}にもう一度お知らせします。",
+    ),
     e(
         "later_gone",
-        "この保留はもう残っていないため、後回しにしませんでした。",
+        "⚪ この判断待ちはもう残っていないため、後回しにしませんでした。",
     ),
     e(
         "later_failed",
-        "後回しを記録できませんでした。詳細は kureha のログにあります。",
+        "⚠️ 後回しを記録できませんでした。詳細は kureha のログにあります。",
     ),
     e("no_reply_label", "返信不要にする"),
     e(
@@ -332,7 +335,92 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "laid_gone_all",
-        "この通知の新しい判断待ちは、もう makiba に残っていません。",
+        "この通知のボタンで後回しにできた判断待ちは、もう makiba に残っていません。",
+    ),
+    // The laid-out morning list and returned entry (`layout_morning.rs`, kureha#273).
+    e("laid_weekdays", "月火水木金土日"),
+    e("laid_list_head", "朝の一覧 ・ {day}（{weekday}）"),
+    e("laid_count_entries", "判断待ち **{n}件**"),
+    e("laid_count_replies", "返信が必要なメール **{n}件**"),
+    e("laid_count_unread", "読めなかったメール **{n}件**"),
+    e(
+        "laid_count_unjudged",
+        "まだ判断できていないメール **{n}件**",
+    ),
+    e("laid_count_awaited", "返信待ち **{n}件**"),
+    e("laid_list_entries", "🔵 判断待ち {n}件"),
+    e(
+        "laid_list_order",
+        "後回しにしたものを除き、決めると進む作業の多い順です。",
+    ),
+    e(
+        "laid_list_order_by_age",
+        "後回しにしたものを除き、依頼の古い順です。どれにも、決めると進む作業の数がないためです。",
+    ),
+    e("laid_list_stalled", "⚠ 滞留中：{reasons}"),
+    e("laid_list_alone", "（これだけを待っているもの {alone}件）"),
+    e(
+        "laid_list_leads_left_out",
+        "{n}件の「はい」「いいえ」で起きることは、ここに出していません。makiba の画面で読めます。",
+    ),
+    e("laid_list_later", "上の判断待ち {n}件を、あとで知らせ直す"),
+    e(
+        "laid_list_gone",
+        "⚪ この一覧の判断待ちは、もう makiba に残っていません",
+    ),
+    e(
+        "laid_list_unreadable",
+        "朝の一覧の内容をここに出せません。判断待ちは `kureha order` で見てください。",
+    ),
+    e("laid_mail_replies", "✉️ 返信が必要なメール {n}件"),
+    e(
+        "laid_mail_unread",
+        "⚠️ 読めずに判断できなかったメール {n}件",
+    ),
+    e(
+        "laid_mail_unread_about",
+        "本文を読み取れなかったため、返信が必要か確認していません",
+    ),
+    e(
+        "laid_mail_unjudged",
+        "🕒 まだ判断できていないメールのスレッド {n}件",
+    ),
+    e(
+        "laid_mail_unjudged_about",
+        "メールに使うモデル呼び出しの今日の分を使い切りました。明日の0時（この端末のローカル時刻）を過ぎると、順に確認します。",
+    ),
+    e("laid_mail_awaited", "⏳ 返信待ち {n}件"),
+    e(
+        "laid_mail_awaited_about",
+        "自分が最後に送って{days}日以上たったスレッド",
+    ),
+    e("laid_mail_unnamed", "件名なし"),
+    e("laid_mail_received", "{at}に受信"),
+    e("laid_mail_sent", "{at}に送信、{days}日待ち"),
+    e("laid_mail_more", "…ほか{n}件"),
+    e(
+        "laid_returned_head",
+        "**⏰ 後回しにした判断待ちの時間になりました**",
+    ),
+    e(
+        "laid_returned_later",
+        "この判断待ちを、もう一度あとで知らせ直す",
+    ),
+    e(
+        "laid_returned_unstated",
+        "この判断待ちの文は、もう makiba に出ていません。下は kureha の記録にある分だけです。",
+    ),
+    e(
+        "laid_returned_unread",
+        "kureha が起動してから makiba をまだ読めていないため、質問の文を出せません。`kureha order` で見られます。",
+    ),
+    e(
+        "laid_returned_shared",
+        "makiba の2つの一覧に同じ番号の判断待ちがあり、どちらを後回しにしたか分からないため、質問の文を出していません。`kureha order` で両方を見られます。",
+    ),
+    e(
+        "laid_returned_unreadable",
+        "後回しにした判断待ちの時間になりました。内容をここに出せないため、`kureha order` で見てください。",
     ),
     // What kureha says itself, laid out (`layout/said.rs`): the state lines first.
     e("say_unread", "🔴 読めていません ・ {what}"),

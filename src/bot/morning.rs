@@ -9,6 +9,7 @@
 //! A list time of a day is a slot (`<date> <HH:MM>` in the person's zone), written to the
 //! store when it is dealt with, so a restart does not send it twice.
 
+use super::layout::reminders::{Reminder, from_row};
 use super::notify::{AwaitedPart, Source, morning_message};
 use super::outbox::{Notice, NoticeKind};
 use super::{Bot, Discord, Model, awaited, later, needs_reply};
@@ -222,6 +223,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let mut left_out = HashSet::new();
         let mut marks = BTreeMap::new();
         if let Some(view) = &view {
+            self.saw(view);
             let ev = events.clone();
             let known = tokio::task::spawn_blocking(move || {
                 Ok::<_, Error>((ev.put_off_ids()?, ev.present_ids()?, ev.put_off_counts()?))
@@ -244,7 +246,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             );
             marks = super::stalled::marks(view, &counts);
         }
-        let listed = morning_message(view.as_ref(), &left_out, &marks, &part);
+        let listed = morning_message(view.as_ref(), &left_out, &marks, &part, now);
         // The DM is opened before anything is written: when it cannot be, the slot stays open.
         if listed.is_some() && self.dm_channel().await.is_none() {
             return;
@@ -253,7 +255,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
             Ok(cap) => cap,
             Err(e) => return self.log_morning("compute the day", &e.to_string()),
         };
-        let (body, ids) = listed.unwrap_or_default();
+        let (body, ids, layout) = match listed {
+            Some((body, ids, layout)) => (body, ids, layout.stored()),
+            None => Default::default(),
+        };
         let ev = events.clone();
         let s = slot.to_string();
         let mail = MailLines {
@@ -263,7 +268,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
             unjudged,
         };
         let queued = tokio::task::spawn_blocking(move || {
-            ev.queue_morning_with_awaited(&s, now, cap, &ids, mail, Some(forgets), &body)
+            let layout = layout.as_deref();
+            ev.queue_morning_with_awaited(&s, now, cap, &ids, mail, Some(forgets), &body, layout)
         })
         .await
         .map_err(|e| e.to_string())
@@ -320,6 +326,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             } else {
                 super::Outgoing::composed(row.body)
             };
+            let msg = from_row(msg, row.layout.as_deref(), Reminder::List);
             // A gate closed since the check refuses it; the row is dropped.
             if !self.enqueue_or_drop(channel, msg, notice).await {
                 return;
