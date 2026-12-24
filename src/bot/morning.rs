@@ -223,7 +223,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let mut left_out = HashSet::new();
         let mut marks = BTreeMap::new();
         if let Some(view) = &view {
-            *self.inner.last_view.lock().unwrap() = Some(view.clone());
+            self.saw(view);
             let ev = events.clone();
             let known = tokio::task::spawn_blocking(move || {
                 Ok::<_, Error>((ev.put_off_ids()?, ev.present_ids()?, ev.put_off_counts()?))

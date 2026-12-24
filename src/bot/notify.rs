@@ -289,7 +289,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 return Err(e);
             }
         };
-        *self.inner.last_view.lock().unwrap() = Some(view.clone());
+        self.saw(&view);
         self.source_read(source.name(), view.entries.len()).await;
         // The DM is opened before anything is recorded: when it cannot be opened nothing is
         // recorded, so the next read still sees the entries as new.
@@ -351,6 +351,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
         // A read that recorded `gone` may have left a sent DM with nothing for its buttons.
         self.take_off_gone_buttons().await;
         Ok(new)
+    }
+
+    /// Keeps `view` as the last screen read; every read of makiba that succeeds comes here, so
+    /// that a returned entry is not shown in words a later read no longer holds.
+    pub(super) fn saw(&self, view: &screen::View) {
+        *self.inner.last_view.lock().unwrap() = Some(view.clone());
     }
 
     /// Edits a sent DM whose entries are all gone, in the form Discord took it: a laid-out one
@@ -676,7 +682,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
             .and_then(Result::ok)
             .and_then(Result::ok)
             .and_then(|text| screen::read(&text).ok())
-            .map(|v| handed.current(&v));
+            .map(|v| {
+                self.saw(&v);
+                handed.current(&v)
+            });
         match current {
             Some(current) => why::shown(&answer, &handed.ids, &current),
             None => BTreeMap::new(),

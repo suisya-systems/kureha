@@ -1014,7 +1014,8 @@ impl EventLog {
     ///
     /// `message` is the (channel, message id) the send became, for a notice that carries the
     /// put-off buttons: kept so that they can be taken off later ([`EventLog::gone_buttons`]).
-    /// `took` is what Discord took, for a notice that has a layout.
+    /// `took` is what Discord took, for a notice that has a layout. Its words are not kept when a
+    /// forget emptied the notice while Discord was taking it (kureha#273).
     pub fn notice_sent(
         &self,
         id: i64,
@@ -1035,7 +1036,9 @@ impl EventLog {
                 // A notice sent twice (a kill before the mark) is the newer message.
                 tx.execute(
                     "INSERT OR REPLACE INTO notice_message
-                     (notice_id, channel, message_id, form, shown) VALUES (?1, ?2, ?3, ?4, ?5)",
+                     (notice_id, channel, message_id, form, shown)
+                     SELECT ?1, ?2, ?3, ?4, CASE WHEN EXISTS (
+                         SELECT 1 FROM notice WHERE id = ?1 AND body <> '') THEN ?5 END",
                     params![
                         id,
                         channel as i64,
@@ -1086,11 +1089,12 @@ impl EventLog {
     }
 
     /// Writes down that notice `id`'s message was edited to carry no buttons, and the words it
-    /// has now when they changed.
+    /// has now when they changed; none are kept once a forget emptied the notice.
     pub fn buttons_taken_off(&self, id: i64, shown: Option<&str>) -> Result<(), Error> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         conn.execute(
-            "UPDATE notice_message SET buttons_off = 1, shown = coalesce(?2, shown)
+            "UPDATE notice_message SET buttons_off = 1, shown = CASE WHEN EXISTS (
+                 SELECT 1 FROM notice WHERE id = ?1 AND body <> '') THEN coalesce(?2, shown) END
              WHERE notice_id = ?1",
             params![id, shown],
         )?;

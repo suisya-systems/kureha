@@ -335,7 +335,7 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "laid_gone_all",
-        "この通知の判断待ちは、もう makiba に残っていません。",
+        "この通知のボタンで後回しにできた判断待ちは、もう makiba に残っていません。",
     ),
     // The laid-out morning list and returned entry (`layout_morning.rs`, kureha#273).
     e("laid_weekdays", "月火水木金土日"),
@@ -413,6 +413,10 @@ const TABLE: &[Entry] = &[
     e(
         "laid_returned_unread",
         "kureha が起動してから makiba をまだ読めていないため、質問の文を出せません。`kureha order` で見られます。",
+    ),
+    e(
+        "laid_returned_shared",
+        "makiba の2つの一覧に同じ番号の判断待ちがあり、どちらを後回しにしたか分からないため、質問の文を出していません。`kureha order` で両方を見られます。",
     ),
     e(
         "laid_returned_unreadable",

@@ -47,6 +47,9 @@ pub(super) enum Stated {
     No,
     /// makiba's screen was not read since the bot started.
     NotRead,
+    /// Two of makiba's lists hold an entry of this id, and a put-off names the id alone, so
+    /// nothing tells which of them was put off.
+    Shared,
 }
 
 /// What a morning list shows beside its entries, which are the layout's cards.
@@ -337,13 +340,20 @@ impl Layout {
     /// last screen read.
     pub(in crate::bot) fn returned(o: &Observation, view: Option<&View>, now: Timestamp) -> Layout {
         let same = |p: &Pending| p.id == o.source_id && p.part == o.part && p.version == o.version;
-        let found = view.and_then(|v| order::items(v).into_iter().find(|i| same(&i.pending)));
-        let stated = match (&found, view) {
-            (Some(_), _) => Stated::Yes,
-            (None, Some(_)) => Stated::No,
-            (None, None) => Stated::NotRead,
+        let mut held = view.map(order::items);
+        if let Some(held) = &mut held {
+            held.retain(|i| i.pending.id == o.source_id);
+        }
+        let stated = match held.as_deref() {
+            None => Stated::NotRead,
+            Some([_, _, ..]) => Stated::Shared,
+            Some([one]) if same(&one.pending) => Stated::Yes,
+            Some(_) => Stated::No,
         };
-        let item = found.unwrap_or_else(|| recorded(o, now));
+        let own = held.and_then(|mut held| held.pop());
+        let item = own
+            .filter(|_| stated == Stated::Yes)
+            .unwrap_or_else(|| recorded(o, now));
         let mut card = Card::of(1, &item, true, true, None);
         // The record holds no question, so such a card never shows it whole.
         card.whole &= stated == Stated::Yes;
@@ -389,6 +399,7 @@ impl Layout {
             Stated::Yes => return None,
             Stated::No => "laid_returned_unstated",
             Stated::NotRead => "laid_returned_unread",
+            Stated::Shared => "laid_returned_shared",
         };
         if let State::Gone(at) = &self.state {
             return Some(vec![card.gone_top(at, caps)]);
@@ -732,6 +743,42 @@ mod tests {
                 prop_assert_eq!(Layout::read(&layout.stored().unwrap()), Some(layout));
             }
         }
+    }
+
+    /// An id of two lists: the put-off names the id alone, so neither question is shown.
+    #[test]
+    fn a_returned_entry_whose_id_two_lists_share_shows_no_question() {
+        let entry = |question: &str| {
+            json!({"id": 1, "version": "v1", "task_id": "task-1", "project": "p", "age_s": 60,
+                   "recommended_answer": "yes", "heading": null,
+                   "plain": {"question": question, "if_yes": null, "if_no": null,
+                             "recommend": null, "why": null, "background": null}})
+        };
+        let mut model = json!({"answers": {"entries": [entry("質問その一")]}});
+        let view = |model: &Value| {
+            let screen = json!({"interface": 3, "model": model});
+            crate::screen::read(&screen.to_string()).unwrap()
+        };
+        let o = Observation {
+            part: "answer".into(),
+            source_id: 1,
+            version: "v1".into(),
+            project: Some("p".into()),
+            task_id: Some("task-1".into()),
+            asked_at: None,
+            recommended_answer: None,
+            stop_kind: None,
+            observed_at: now(),
+        };
+        let shown = |model: &Value| {
+            let layout = Layout::returned(&o, Some(&view(model)), now());
+            readable(&layout.laid(plain()).components)
+        };
+        assert!(shown(&model).contains("質問その一"));
+        model["merges"] = json!([entry("質問その二")]);
+        let text = shown(&model);
+        assert!(text.contains("同じ番号の判断待ち"), "{text}");
+        assert!(!text.contains("質問その"), "{text}");
     }
 
     /// The longest words leave room for the first entry, in a frame and in the stand-in.

@@ -978,8 +978,9 @@ pub(super) fn spawn_sender<D: Discord>(
                     }
                 }
                 // A notice with a row that carries buttons keeps the id of its message, so that
-                // the buttons can be taken off when nothing is left for them to act on.
-                let keeps_id = !msg.buttons.is_empty()
+                // the buttons can be taken off when nothing is left for them to act on; so does
+                // one that is laid out, whose words are kept with the message for the page.
+                let keeps_id = (!msg.buttons.is_empty() || matches!(laying, Laying::Laid(_)))
                     && notice.as_ref().is_some_and(|n| n.id.is_some())
                     && events.is_some();
                 // What Discord takes with this send, for a DM that has a layout.
