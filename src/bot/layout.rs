@@ -28,7 +28,7 @@ use super::{
     text,
 };
 use crate::order::Item;
-use crate::screen::{Offer, Pending};
+use crate::screen::{Explain, Offer, Pending};
 use crate::store::{AnswerCard, Observed};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -57,6 +57,11 @@ const BACKGROUND: usize = 1500;
 const PIN_FOLDS: usize = 900;
 /// The least of a background a frame shows beside others, unless it is shorter.
 const BACKGROUND_LEAST: usize = 300;
+/// The most characters of an explanation that are kept, the least of it that a frame shows unless
+/// it is shorter, and the most of it in the stand-in; the last two in units (kureha#276).
+const EXPLANATION: usize = 3000;
+const EXPLANATION_LEAST: usize = 300;
+const EXPLANATION_PLAIN: usize = 300;
 
 const WAITING: u32 = 0x58_65F2;
 const OVER: u32 = 0x80_848E;
@@ -354,8 +359,8 @@ fn frame(colour: u32, parts: Vec<Value>) -> Value {
 
 /// A button's look, by what it does: stop, a cancel and a send over a warning are drawn as the
 /// ones to be careful with, the main act of a DM as the one that goes on, the page's link as a
-/// link, yes in green and no in red, the rest plainly. Its label says it in words too. The one
-/// place that decides it.
+/// link, yes in green and no in red, a request for more explanation in blue, the rest plainly. Its
+/// label says it in words too. The one place that decides it.
 pub(super) fn button_style(custom_id: &str) -> u8 {
     use super::{approval, gate, notice};
     if let Some((yes, _)) = answer::parse(custom_id).or_else(|| answer::parse_pin(custom_id)) {
@@ -370,7 +375,7 @@ pub(super) fn button_style(custom_id: &str) -> u8 {
         notice::USEFUL_PREFIX,
     ]) {
         3
-    } else if custom_id == approval::PAGE_ID {
+    } else if custom_id == approval::PAGE_ID || answer::parse_explain(custom_id).is_some() {
         1
     } else {
         2
@@ -410,10 +415,12 @@ fn clip(s: &str, max: usize) -> String {
     out
 }
 
-/// Something long that stays closed until the person opens it.
+/// Something long that the person can open and close.
 #[derive(Clone)]
 struct Folded {
     label: Md,
+    /// Open from the start: only what the person asked for.
+    open: bool,
     /// Plain text to Discord: nothing in it is read as formatting.
     description: Option<String>,
     body: Vec<Md>,
@@ -427,7 +434,7 @@ fn folds(items: Vec<Folded>) -> Vec<Value> {
         .take(FOLD_LIMIT)
         .map(|f| {
             let body: Vec<Value> = f.body.into_iter().map(text_display).collect();
-            let mut item = json!({"label": clip(&f.label.0, LABEL_LIMIT), "expanded": false,
+            let mut item = json!({"label": clip(&f.label.0, LABEL_LIMIT), "expanded": f.open,
                                   "components": body});
             if let Some(d) = f.description.filter(|d| !d.trim().is_empty()) {
                 item["description"] = json!(clip(&d, LABEL_LIMIT));
@@ -538,6 +545,27 @@ struct Card {
     /// The latest press on them. Never stored here: `person_action` holds it.
     #[serde(skip)]
     press: Option<Press>,
+    /// The name its button for more explanation carries (kureha#276): that of its yes and no
+    /// buttons, where it has them. `None`: it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    explain: Option<String>,
+    /// How the request for more explanation stands. Never stored here, as `press`.
+    #[serde(skip)]
+    asking: Option<Asking>,
+    /// The explanation the person asked for, on the DM that brings it: an AI's words.
+    #[serde(default, skip_serializing_if = "Part::is_empty")]
+    explanation: Part,
+}
+
+/// How the person's request for more explanation of an entry stands, as a card shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Asking {
+    /// It was pressed at `at`, and no explanation came yet.
+    Asked { state: Pressing, at: String },
+    /// The explanation is on a newer DM, which has the buttons now.
+    Newer,
+    /// The explanation is on this DM or came before it: nothing is left to ask or to say.
+    Over,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -768,6 +796,9 @@ impl Card {
             pin: false,
             buttons_off: false,
             press: None,
+            explain: None,
+            asking: None,
+            explanation: Part::default(),
         }
     }
 
@@ -811,9 +842,30 @@ impl Card {
             && units(&background.text.0) + units(&original.text.0) <= PIN_FOLDS
     }
 
-    /// The name its buttons carry, while they may be shown.
+    /// The name its yes and no buttons carry, while they may be shown: not once a request for more
+    /// explanation found that the question has changed.
     fn open_button(&self) -> Option<&str> {
-        self.button.as_deref().filter(|_| !self.buttons_off)
+        let changed = matches!(
+            self.asking,
+            Some(Asking::Asked {
+                state: Pressing::RefusedChanged,
+                ..
+            })
+        );
+        let off = self.buttons_off || changed || self.moved();
+        self.button.as_deref().filter(|_| !off)
+    }
+
+    /// The name its button for more explanation carries, while it may be pressed.
+    fn open_explain(&self) -> Option<&str> {
+        let may = match &self.asking {
+            None => true,
+            Some(Asking::Asked { state, .. }) => state.reopens(),
+            Some(Asking::Newer | Asking::Over) => false,
+        };
+        self.explain
+            .as_deref()
+            .filter(|_| may && !self.buttons_off && self.closed().is_none())
     }
 
     /// The latest press, when it closed the card.
@@ -821,8 +873,28 @@ impl Card {
         self.press.as_ref().filter(|p| !p.state.reopens())
     }
 
+    /// Whether a newer DM has the entry, with its explanation.
+    fn moved(&self) -> bool {
+        self.asking == Some(Asking::Newer) && self.closed().is_none()
+    }
+
+    /// Whether nothing is left to press on it.
+    fn done(&self) -> bool {
+        self.closed().is_some() || self.moved()
+    }
+
+    /// Whether only its frame says what became of a press.
+    fn has_news(&self) -> bool {
+        self.press.is_some() || self.moved() || !self.asked().is_empty()
+    }
+
     fn is_answer(&self) -> bool {
         self.part == "answer"
+    }
+
+    /// Whether its buttons, of either kind, carry `name`.
+    fn is_named(&self, name: &str) -> bool {
+        [&self.button, &self.explain].contains(&&Some(name.to_string()))
     }
 
     /// Kind, id, project and age.
@@ -947,9 +1019,33 @@ impl Card {
         out
     }
 
-    /// The background and the original, folded, and the words on what is not here.
+    /// The explanation, in an open fold.
+    fn explanation(&self, room: Room) -> Option<Folded> {
+        if self.explanation.is_empty() {
+            return None;
+        }
+        let shown = fitted(&self.explanation, "> ", room.explanation);
+        let mut holes = vec![("n", Hole::N(self.explanation.total))];
+        let mut body = vec![Md::quoted(shown.text)];
+        let label = if shown.whole {
+            "explain_fold"
+        } else {
+            holes.push(("kept", Hole::N(shown.kept)));
+            body.push(Md::word("explain_cut").after("-# "));
+            "explain_fold_cut"
+        };
+        Some(Folded {
+            label: Md::fixed(label, holes),
+            open: true,
+            // An open fold would show the same words twice.
+            description: None,
+            body: vec![Md::lines(body)],
+        })
+    }
+
+    /// The explanation, the background and the original, folded, and the words on what is not here.
     fn folded(&self, room: Room) -> (Vec<Folded>, Vec<Md>) {
-        let (mut items, mut said) = (Vec::new(), Vec::new());
+        let (mut items, mut said) = (Vec::from_iter(self.explanation(room)), Vec::new());
         // Whatever room there is: with too little, another entry loses its frame.
         let (room, original) = match self.pin {
             true => (
@@ -986,6 +1082,7 @@ impl Card {
                 };
                 items.push(Folded {
                     label,
+                    open: false,
                     description: Some(clip(&self.background.text.replace('\n', " "), 60)),
                     body,
                 });
@@ -1000,6 +1097,7 @@ impl Card {
                 }
                 items.push(Folded {
                     label: Md::word("laid_original"),
+                    open: false,
                     description: Some(Md::word("laid_original_about").0),
                     body,
                 });
@@ -1096,7 +1194,46 @@ impl Card {
         frame(colour, parts)
     }
 
-    /// The yes and no buttons, and that an earlier press on them was not sent.
+    /// The words on a request for more explanation that brought none yet.
+    fn asked(&self) -> Vec<Md> {
+        let Some(Asking::Asked { state, at }) = &self.asking else {
+            return Vec::new();
+        };
+        let at = || vec![("at", Hole::Md(Md(at.clone())))];
+        vec![match state {
+            Pressing::Pressed | Pressing::Calling => Md::word("explain_sending"),
+            Pressing::Taken => Md::fixed("explain_asked", at()),
+            Pressing::RefusedChanged => Md::word("explain_refused_changed"),
+            Pressing::RefusedGone | Pressing::RefusedDenied | Pressing::RefusedTooOld => {
+                Md::word("explain_refused")
+            }
+            Pressing::NotSent if self.open_explain().is_some() => Md::word("explain_not_sent"),
+            Pressing::NotSent => Md::word("explain_not_sent_off"),
+            Pressing::Unknown => Md::fixed("explain_unknown", at()),
+        }]
+    }
+
+    /// The entry's frame once a newer DM has it.
+    fn elsewhere(&self) -> Value {
+        let mut top = vec![self.state_line("explain_state_newer", false, &LAID)];
+        top.extend(self.question(&LAID));
+        let parts = vec![
+            text_display(Md::lines(top)),
+            separator(),
+            text_display(Md::word("explain_newer")),
+        ];
+        frame(OVER, parts)
+    }
+
+    fn explain_button(name: &str) -> Button {
+        Button {
+            custom_id: answer::explain_button_id(name),
+            label: Md::word("explain_button").0,
+        }
+    }
+
+    /// The yes and no buttons, with the one for more explanation in their row, and that an earlier
+    /// press on them was not sent.
     fn answer_buttons(&self, name: &str) -> Vec<Value> {
         let mut parts = Vec::new();
         if let Some(press) = &self.press {
@@ -1112,7 +1249,9 @@ impl Card {
             custom_id: id(yes, name),
             label: Md::word(label).0,
         };
-        parts.extend(button_rows(&[button(true, yes), button(false, no)]));
+        let mut row = vec![button(true, yes), button(false, no)];
+        row.extend(self.open_explain().map(Self::explain_button));
+        parts.extend(button_rows(&row));
         parts
     }
 
@@ -1120,6 +1259,9 @@ impl Card {
     fn waiting(&self, ranked: bool, room: Room) -> Value {
         if let Some(press) = self.closed() {
             return self.answered(press);
+        }
+        if self.moved() {
+            return self.elsewhere();
         }
         let mut top = vec![self.state_line("laid_waiting", ranked, &LAID)];
         top.extend(self.question(&LAID));
@@ -1141,6 +1283,13 @@ impl Card {
                 parts.push(text_display(Md::word("answer_no_buttons")));
             }
             (None, None) => {}
+        }
+        if let (None, Some(name)) = (self.open_button(), self.open_explain()) {
+            parts.extend(button_rows(&[Self::explain_button(name)]));
+        }
+        let asked = self.asked();
+        if !asked.is_empty() {
+            parts.push(text_display(Md::lines(asked)));
         }
         parts.extend(folds(items));
         if !under.is_empty() {
@@ -1233,10 +1382,24 @@ impl Card {
         }
         Some(Folded {
             label,
+            open: false,
             description: None,
             body: vec![Md::lines(body)],
         })
     }
+}
+
+/// The most of `low..=high` that `fits`, which `low` does.
+fn most(mut low: usize, mut high: usize, fits: impl Fn(usize) -> bool) -> usize {
+    while low < high {
+        let middle = (low + high).div_ceil(2);
+        if fits(middle) {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    low
 }
 
 /// The words `name` on a press that was not sent, for a frame without its buttons.
@@ -1259,6 +1422,8 @@ struct Room {
     why: bool,
     /// The units of a background.
     background: usize,
+    /// The units of an explanation.
+    explanation: usize,
     /// The DM has answer buttons, so a frame without them says so.
     answers: bool,
 }
@@ -1328,9 +1493,57 @@ impl Layout {
                 name,
                 entry_id: card.id,
                 version,
+                yes_no: true,
             });
         }
         given
+    }
+
+    /// As [`Layout::offer`], and gives the button for more explanation to each entry that has a
+    /// frame and whose request makiba takes, by `explains`, with yes and no or without.
+    pub(super) fn offer_all(
+        &mut self,
+        offers: &BTreeMap<i64, Offer>,
+        explains: &BTreeMap<i64, Explain>,
+    ) -> Vec<AnswerCard> {
+        let mut given = self.offer(offers);
+        let bare: Vec<bool> = self
+            .cards
+            .iter()
+            .map(|c| self.recorded_words(c, &LAID).is_some())
+            .collect();
+        for (card, bare) in self.cards.iter_mut().zip(bare) {
+            let asked = explains.get(&card.id).filter(|e| e.asked_by_button);
+            let Some(explain) = asked.filter(|_| card.framed && card.is_answer() && !bare) else {
+                continue;
+            };
+            let name = card.button.clone().unwrap_or_else(|| {
+                let name = super::approval::random_hex();
+                given.push(AnswerCard {
+                    name: name.clone(),
+                    entry_id: card.id,
+                    version: explain.version.clone(),
+                    yes_no: false,
+                });
+                name
+            });
+            card.explain = Some(name);
+        }
+        given
+    }
+
+    /// Has no button for more explanation of entry `id`: it was asked for.
+    pub(super) fn take_explain_of(&mut self, id: i64) {
+        for card in self.cards.iter_mut().filter(|c| c.id == id) {
+            card.asking = Some(Asking::Over);
+        }
+    }
+
+    /// Shows how the request for more explanation stands on the card whose buttons carry `name`.
+    pub(super) fn show_asking(&mut self, name: &str, asking: Asking) {
+        if let Some(card) = self.cards.iter_mut().find(|c| c.is_named(name)) {
+            card.asking = Some(asking);
+        }
     }
 
     /// Draws no answer button: they are off now.
@@ -1344,8 +1557,11 @@ impl Layout {
     /// layouts, and a send of one renames the other's.
     pub(super) fn rename_buttons(&mut self, id: i64, name: &str) {
         for card in &mut self.cards {
-            if card.id == id && card.button.is_some() {
-                card.button = Some(name.to_string());
+            if card.id != id {
+                continue;
+            }
+            for held in [&mut card.button, &mut card.explain].into_iter().flatten() {
+                *held = name.to_string();
             }
         }
     }
@@ -1359,25 +1575,21 @@ impl Layout {
 
     /// Shows the latest press on the card whose buttons carry `name`.
     pub(super) fn show(&mut self, name: &str, press: Press) {
-        let card = self
-            .cards
-            .iter_mut()
-            .find(|c| c.button.as_deref() == Some(name));
-        if let Some(card) = card {
+        if let Some(card) = self.cards.iter_mut().find(|c| c.is_named(name)) {
             card.press = Some(press);
         }
     }
 
-    /// Whether an entry it announced still waits for the person, as far as the DM knows.
+    /// Whether an entry it announced still waits for the person here, as far as the DM knows.
     pub(super) fn still_waits(&self) -> bool {
-        let closed = self.cards.iter().filter(|c| c.closed().is_some()).count();
-        self.state == State::Waiting && closed < self.new
+        let done = self.cards.iter().filter(|c| c.done()).count();
+        self.state == State::Waiting && done < self.new
     }
 
     /// The words on how to answer, for a DM with `framed` in frames: they name the buttons only
     /// where there are some, and say of which entries. `None` when no entry waits.
     fn how_to_answer(&self, framed: &[&Card]) -> Option<Md> {
-        let closed = framed.iter().filter(|c| c.closed().is_some()).count();
+        let closed = framed.iter().filter(|c| c.done()).count();
         let with = self.buttons_in(framed);
         let shown = |c: &&&Card| c.pin && c.open_button().is_some() && c.closed().is_none();
         let pins = framed.iter().filter(shown).count();
@@ -1437,15 +1649,15 @@ impl Layout {
         }
         let framed: Vec<&Card> = self.cards.iter().filter(|c| c.framed).collect();
         // Only a frame says what became of a press, so a pressed card keeps its own.
-        let pressed = framed.iter().filter(|c| c.press.is_some()).count();
+        let pressed = framed.iter().filter(|c| c.has_news()).count();
         let components = (pressed..=framed.len())
             .rev()
             .find_map(|n| {
                 let mut room = n - pressed;
                 let mut kept = framed.clone();
                 kept.retain(|c| {
-                    let keep = c.press.is_some() || room > 0;
-                    room -= usize::from(keep && c.press.is_none());
+                    let keep = c.has_news() || room > 0;
+                    room -= usize::from(keep && !c.has_news());
                     keep
                 });
                 self.with_frames(&kept, &plain.buttons, n <= pressed.max(1))
@@ -1485,6 +1697,7 @@ impl Layout {
             original,
             why,
             background,
+            explanation: EXPLANATION_LEAST,
             answers: self.buttons_in(framed) > 0,
         };
         let mut tries = vec![room(true, true, BACKGROUND_LEAST)];
@@ -1503,19 +1716,21 @@ impl Layout {
         if matches!(self.state, State::Gone(_)) {
             (listed, leads) = (0, false);
         }
+        // An explanation was asked for, so it comes before a background.
+        if framed.iter().any(|c| !c.explanation.is_empty()) {
+            room.explanation = most(room.explanation, 3 * EXPLANATION, |explanation| {
+                let room = Room {
+                    explanation,
+                    ..room
+                };
+                fits(&build(room, listed, leads))
+            });
+        }
         // Then the backgrounds, evenly, get what is left. Escaping at most doubles a text.
-        let (mut low, mut high) = (room.background, 3 * BACKGROUND);
-        if low > 0 {
-            while low < high {
-                let middle = (low + high).div_ceil(2);
-                room.background = middle;
-                if fits(&build(room, listed, leads)) {
-                    low = middle;
-                } else {
-                    high = middle - 1;
-                }
-            }
-            room.background = low;
+        if room.background > 0 {
+            room.background = most(room.background, 3 * BACKGROUND, |background| {
+                fits(&build(Room { background, ..room }, listed, leads))
+            });
         }
         Some(build(room, listed, leads))
     }
@@ -1683,6 +1898,14 @@ impl Layout {
             parts.extend(c.recommendation(&PLAIN));
             parts.extend(c.consequences(&PLAIN));
             parts.extend(c.checks(&PLAIN));
+            if !c.explanation.is_empty() {
+                let shown = fitted(&c.explanation, "> ", EXPLANATION_PLAIN);
+                parts.push(Md::word("explain_plain"));
+                parts.push(Md::quoted(shown.text));
+                if !shown.whole {
+                    parts.push(Md::word("explain_cut").after("-# "));
+                }
+            }
             if !c.background.is_empty() {
                 parts.push(c.background_left_out());
             }
@@ -1760,7 +1983,18 @@ pub(super) fn least(layout: Option<&Layout>, gone: bool, plain: Outgoing) -> Lai
     if unsent {
         parts.push(Md::word("answer_least_not_sent"));
     }
-    let waiting = layout.map(|l| l.new.saturating_sub(closed.len()));
+    for card in cards.iter().filter(|c| c.closed().is_none() && !gone) {
+        let words = match card.moved() {
+            true => vec![Md::word("explain_newer")],
+            false => card.asked(),
+        };
+        if !words.is_empty() {
+            parts.push(card.state_line("explain_state", false, &PLAIN));
+            parts.extend(words);
+        }
+    }
+    let done = cards.iter().filter(|c| c.done()).count();
+    let waiting = layout.map(|l| l.new.saturating_sub(done));
     match waiting {
         Some(_) if gone && unsent => parts.push(Md::word("laid_gone_all")),
         Some(n) if n > 0 && !gone => {
