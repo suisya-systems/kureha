@@ -140,107 +140,149 @@ fn takes_emoji_selector(c: char) -> bool {
         | '\u{1f6e0}'..='\u{1f6e5}' | '\u{1f6e9}' | '\u{1f6f0}' | '\u{1f6f3}')
 }
 
-/// Whether U+200D makes one emoji of `left` and `right`, as in Unicode's joined emoji. Between
-/// any other two it shows nothing.
-fn joins_emoji(left: char, right: char) -> bool {
-    let grown = |c| matches!(c, '👨' | '👩' | '🧑');
-    let person = |c| grown(c) || matches!(c, '👦' | '👧' | '🧒');
-    match right {
-        '♀' | '♂' => matches!(left, '\u{26f9}' | '\u{1f3c3}' | '\u{1f3c4}'
-            | '\u{1f3ca}'..='\u{1f3cc}' | '\u{1f46e}'..='\u{1f471}' | '\u{1f473}' | '\u{1f477}'
-            | '\u{1f481}' | '\u{1f482}' | '\u{1f486}' | '\u{1f487}' | '\u{1f575}'
-            | '\u{1f645}'..='\u{1f647}' | '\u{1f64b}' | '\u{1f64d}' | '\u{1f64e}' | '\u{1f6a3}'
-            | '\u{1f6b4}'..='\u{1f6b6}' | '\u{1f926}' | '\u{1f935}' | '\u{1f937}'..='\u{1f939}'
-            | '\u{1f93c}'..='\u{1f93e}' | '\u{1f9b8}' | '\u{1f9b9}' | '\u{1f9cd}'..='\u{1f9cf}'
-            | '\u{1f9d4}' | '\u{1f9d6}'..='\u{1f9df}'),
-        '⚕' | '⚖' | '✈' | '🌾' | '🍳' | '🍼' | '🎄' | '🎓' | '🎤' | '🎨' | '🏫' | '🏭' | '💻'
-        | '💼' | '🔧' | '🔬' | '🚀' | '🚒' | '🤝' | '🦯' | '🦼' | '🦽' | '🦰' | '🦱' | '🦲'
-        | '🦳' | '❤' => grown(left),
-        '👨' | '👩' | '🧑' => person(left) || matches!(left, '❤' | '💋' | '🤝'),
-        '👦' | '👧' | '🧒' => person(left),
-        '💋' => left == '❤',
-        '🔥' => matches!(left, '❤' | '🐦'),
-        '🩹' => left == '❤',
-        '🌈' | '⚧' => left == '🏳',
-        '☠' => left == '🏴',
-        '🦺' => left == '🐕',
-        '⬛' => matches!(left, '🐈' | '🐦'),
-        '❄' => left == '🐻',
-        '🗨' => left == '👁',
-        '🌫' => left == '😶',
-        '💨' => left == '😮',
-        '💫' => left == '😵',
-        _ => false,
-    }
-}
+/// The joined emoji that are taken as seen, each complete as Unicode has it; `+` stands for
+/// U+200D. A closed list of common ones, with those that [`joined_emoji`] makes of the lists
+/// below: what is not on it counts as hidden, and such a draft is approved on the page.
+const JOINED: &[&str] = &[
+    "❤\u{fe0f}+🔥",
+    "❤\u{fe0f}+🩹",
+    "🏳\u{fe0f}+🌈",
+    "🏳\u{fe0f}+⚧\u{fe0f}",
+    "🏴+☠\u{fe0f}",
+    "👁\u{fe0f}+🗨\u{fe0f}",
+    "😶+🌫\u{fe0f}",
+    "😮+💨",
+    "😵+💫",
+    "🐕+🦺",
+    "🐈+⬛",
+    "🐻+❄\u{fe0f}",
+    "🧑+🤝+🧑",
+    "👩+❤\u{fe0f}+👨",
+    "👨+❤\u{fe0f}+👨",
+    "👩+❤\u{fe0f}+👩",
+    "👩+❤\u{fe0f}+💋+👨",
+    "👨+❤\u{fe0f}+💋+👨",
+    "👩+❤\u{fe0f}+💋+👩",
+    "👨+👦",
+    "👨+👧",
+    "👨+👦+👦",
+    "👨+👧+👦",
+    "👨+👧+👧",
+    "👩+👦",
+    "👩+👧",
+    "👩+👦+👦",
+    "👩+👧+👦",
+    "👩+👧+👧",
+    "👨+👩+👦",
+    "👨+👩+👧",
+    "👨+👩+👦+👦",
+    "👨+👩+👧+👦",
+    "👨+👩+👧+👧",
+    "👨+👨+👦",
+    "👨+👨+👧",
+    "👨+👨+👦+👦",
+    "👨+👨+👧+👦",
+    "👨+👨+👧+👧",
+    "👩+👩+👦",
+    "👩+👩+👧",
+    "👩+👩+👦+👦",
+    "👩+👩+👧+👦",
+    "👩+👩+👧+👧",
+];
 
-/// Whether `joiner` (U+200C or U+200D) changes how the letters around it are drawn: either behind
-/// a virama, and U+200C between two Arabic letters that would join (RFC 5892, appendix A).
-fn shapes_letters(left: char, joiner: char, right: char) -> bool {
-    let virama = matches!(
-        left,
-        '\u{94d}'
-            | '\u{9cd}'
-            | '\u{a4d}'
-            | '\u{acd}'
-            | '\u{b4d}'
-            | '\u{bcd}'
-            | '\u{c4d}'
-            | '\u{ccd}'
-            | '\u{d4d}'
-            | '\u{dca}'
-    );
-    let joins_on = |c: char| {
-        matches!(c, '\u{626}' | '\u{628}' | '\u{62a}'..='\u{62e}' | '\u{633}'..='\u{63f}'
-            | '\u{641}'..='\u{647}' | '\u{649}' | '\u{64a}' | '\u{66e}' | '\u{66f}'
-            | '\u{678}'..='\u{687}' | '\u{69a}'..='\u{6bf}' | '\u{6c1}' | '\u{6c2}'
-            | '\u{6cc}' | '\u{6ce}' | '\u{6d0}' | '\u{6d1}')
+/// A grown person, of any skin tone, joined with one of [`THINGS`]: at work, or with their hair.
+const GROWN: &[&str] = &["👨", "👩", "🧑"];
+const THINGS: &[&str] = &[
+    "⚕\u{fe0f}",
+    "⚖\u{fe0f}",
+    "✈\u{fe0f}",
+    "🌾",
+    "🍳",
+    "🍼",
+    "🎓",
+    "🎤",
+    "🎨",
+    "🏫",
+    "🏭",
+    "💻",
+    "💼",
+    "🔧",
+    "🔬",
+    "🚀",
+    "🚒",
+    "🦯",
+    "🦼",
+    "🦽",
+    "🦰",
+    "🦱",
+    "🦲",
+    "🦳",
+];
+
+/// A person who does something, of any skin tone, joined with one of [`SIGNS`].
+const ACTING: &[&str] = &[
+    "🏃", "🏄", "🏊", "👮", "👱", "👳", "👷", "💁", "💂", "💆", "💇", "🙅", "🙆", "🙇", "🙋", "🙍",
+    "🙎", "🚣", "🚴", "🚵", "🚶", "🤦", "🤷", "🤸", "🤹",
+];
+const SIGNS: &[&str] = &["♀\u{fe0f}", "♂\u{fe0f}"];
+
+/// How many characters the joined emoji at the start of `text` has, if one of the lists is there
+/// as a whole. A joiner before it or behind it is no part of it.
+fn joined_emoji(text: &[char]) -> Option<usize> {
+    let starts = |text: &[char], entry: &str| {
+        let entry = entry.chars().map(|c| if c == '+' { '\u{200d}' } else { c });
+        let length = entry.clone().count();
+        (text.len() >= length && entry.eq(text[..length].iter().copied())).then_some(length)
     };
-    let joined = |c: char| {
-        joins_on(c)
-            || matches!(c, '\u{622}'..='\u{625}' | '\u{627}' | '\u{629}' | '\u{62f}'..='\u{632}'
-                | '\u{648}' | '\u{671}'..='\u{673}' | '\u{675}'..='\u{677}'
-                | '\u{688}'..='\u{699}' | '\u{6c0}' | '\u{6c3}'..='\u{6cb}' | '\u{6cd}'
-                | '\u{6cf}' | '\u{6d2}' | '\u{6d3}' | '\u{6d5}')
-    };
-    (virama && right.is_alphabetic()) || (joiner == '\u{200c}' && joins_on(left) && joined(right))
+    // The longest: a family's list entry may start another's.
+    if let Some(length) = JOINED.iter().filter_map(|e| starts(text, e)).max() {
+        return Some(length);
+    }
+    let toned = matches!(text.get(1), Some('\u{1f3fb}'..='\u{1f3ff}'));
+    let joiner = 1 + usize::from(toned);
+    if text.get(joiner) != Some(&'\u{200d}') {
+        return None;
+    }
+    let rest = &text[joiner + 1..];
+    [(GROWN, THINGS), (ACTING, SIGNS)]
+        .iter()
+        .filter(|(first, _)| first.iter().any(|f| starts(text, f).is_some()))
+        .find_map(|(_, second)| second.iter().find_map(|s| starts(rest, s)))
+        .map(|length| joiner + 1 + length)
 }
 
 /// Whether `s` has a character that shows nothing, or that turns the order of others, so that
-/// what is read is not what is recorded. Line breaks and tabs are none in a body. A joiner or a
-/// selector is none only where it changes what is drawn: [`joins_emoji`], [`shapes_letters`] (in
-/// a body), [`takes_emoji_selector`], a keycap, and the variant of an ideograph, which Japanese
-/// names use. What is not known to be seen counts as hidden; whether the person's font draws such
-/// a variant or joined emoji in its own way is not known here.
+/// what is read is not what is recorded. Line breaks and tabs are none in a body. A joiner is
+/// none only inside a whole [`joined_emoji`], U+FE0F also behind a sign that
+/// [`takes_emoji_selector`] and in a keycap. Every other joiner or selector counts as hidden, also
+/// where it may change what is drawn (between letters, the variant of an ideograph): whether the
+/// person would see that is not known here.
 fn hides(s: &str, place: Place) -> bool {
     let chars: Vec<char> = s.chars().collect();
-    let ideograph = |c: &char| {
-        matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'
-            | '\u{20000}'..='\u{3ffff}')
-    };
-    // The emoji a joiner at `i` stands behind, without its selector or skin tone.
-    let emoji_before = |i: usize| {
-        let mut before = chars[..i].iter().rev();
-        before.find(|c| !matches!(c, '\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}'))
-    };
-    chars.iter().enumerate().any(|(i, c)| match c {
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some(length) = joined_emoji(&chars[i..]) {
+            i += length;
+        } else if unseen(&chars, i, place) {
+            return true;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Whether the character at `i`, in no joined emoji, is one that [`hides`] looks for.
+fn unseen(chars: &[char], i: usize, place: Place) -> bool {
+    match chars[i] {
         '\n' | '\t' => place == Place::Line,
         '\r' => place == Place::Line || chars.get(i + 1) != Some(&'\n'),
-        '\u{200d}' | '\u{200c}' => {
-            let (Some(emoji), Some(right)) = (emoji_before(i), chars.get(i + 1)) else {
-                return true;
-            };
-            let joined = *c == '\u{200d}' && joins_emoji(*emoji, *right);
-            let shaped = place == Place::Body && shapes_letters(chars[i - 1], *c, *right);
-            !joined && !shaped
-        }
         '\u{fe0f}' => {
             let keycap = chars.get(i + 1) == Some(&'\u{20e3}');
             let shaped =
                 |c: char| takes_emoji_selector(c) || (keycap && matches!(c, '0'..='9' | '#' | '*'));
             i == 0 || !shaped(chars[i - 1])
         }
-        '\u{e0100}'..='\u{e01ef}' => i == 0 || !ideograph(&chars[i - 1]),
         '\u{ad}'
         | '\u{34f}'
         | '\u{61c}'
@@ -249,9 +291,7 @@ fn hides(s: &str, place: Place) -> bool {
         | '\u{17b4}'
         | '\u{17b5}'
         | '\u{180b}'..='\u{180f}'
-        | '\u{200b}'
-        | '\u{200e}'
-        | '\u{200f}'
+        | '\u{200b}'..='\u{200f}'
         | '\u{2028}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}'
         | '\u{2800}'
@@ -264,7 +304,7 @@ fn hides(s: &str, place: Place) -> bool {
         | '\u{1d173}'..='\u{1d17a}'
         | '\u{e0000}'..='\u{e0fff}' => true,
         c => c.is_control(),
-    })
+    }
 }
 
 /// Whether a draft shows its reader something else than what an approval would record.
@@ -856,15 +896,17 @@ mod tests {
         for shown in [
             "一行目\n二行目\r\n\t三行目",
             "👩\u{200d}👩\u{200d}👧 と ❤\u{fe0f}\u{200d}🔥",
-            "1\u{fe0f}\u{20e3} 葛\u{e0100}",
-            "می\u{200c}خواهم",
-            "क्\u{200d}ष",
+            "1\u{fe0f}\u{20e3} 葛 می خواهم क्ष",
             "👩🏽\u{200d}⚕\u{fe0f} 🏳\u{fe0f}\u{200d}🌈 🤷🏻\u{200d}♂\u{fe0f} 👨\u{200d}💻",
             "👩\u{200d}❤\u{fe0f}\u{200d}💋\u{200d}👨 👁\u{fe0f}\u{200d}🗨\u{fe0f}",
+            "👨\u{200d}👩\u{200d}👧\u{200d}👦👨\u{200d}👩\u{200d}👧",
         ] {
             assert!(!hides(shown, Place::Body), "{shown:?}");
         }
-        for hidden in [
+        for shown in ["👩\u{200d}👧", "👩🏽\u{200d}💻 ❤\u{fe0f}"] {
+            assert!(!hides(shown, Place::Line), "{shown:?}");
+        }
+        let unseen = [
             "a\u{202e}b",
             "a\u{200b}b",
             "a\u{200d}b",
@@ -890,17 +932,64 @@ mod tests {
             "😀\u{fe0f}",
             "❤\u{fe0e}",
             "😀\u{200d}😀",
-            // Joiners where nothing joins: digits, a letter that never joins on, no virama.
+            // Joined emoji that are reversed, not finished, or go on behind their end.
+            "👦\u{200d}👨",
+            "👩\u{200d}❤\u{fe0f}",
+            "👩\u{200d}❤\u{fe0f} 👨",
+            "👩\u{200d}",
+            "\u{200d}👩",
+            "👩\u{200d}👩\u{200d}💻",
+            "👩\u{200d}💻\u{200d}👩",
+            "👩\u{200d}👩\u{200d}👧\u{200d}",
+            "👩\u{200d}\u{200d}💻",
+            "👩\u{200c}💻",
+            "👩🏽🏽\u{200d}💻",
+            "👩\u{200d}⚕",
+            // A joiner between letters, whether it changes them or not.
             "١\u{200c}٢",
             "د\u{200c}ه",
             "م\u{200d}ن",
             "क\u{200c}ष",
-        ] {
-            assert!(hides(hidden, Place::Body), "{hidden:?}");
-            assert!(hides(hidden, Place::Line), "{hidden:?}");
+            "می\u{200c}خواهم",
+            "क्\u{200d}ष",
+            "क्\u{200c}A",
+            // The selector of an ideograph's variant, registered or not.
+            "葛\u{e0100}",
+            "葛\u{e01ef}",
+            "\u{2ffff}\u{e0100}",
+        ];
+        for place in [Place::Body, Place::Line] {
+            let passed: Vec<_> = unseen.iter().filter(|s| !hides(s, place)).collect();
+            assert!(passed.is_empty(), "taken as seen: {passed:?}");
         }
         assert!(hides("a\nb", Place::Line));
-        assert!(!hides("👩\u{200d}👧", Place::Line));
+        // The subject and the recipients are held to it as the body is.
+        let unseen = "葛\u{e0100}";
+        assert!(!draft_hides(Some("葛"), "葛", "葛"));
+        assert!(draft_hides(Some(unseen), "葛", "葛"));
+        assert!(draft_hides(Some("葛"), unseen, "葛"));
+        assert!(draft_hides(Some("葛"), "葛", unseen));
+    }
+
+    #[test]
+    fn each_joined_emoji_of_the_lists_is_found_whole() {
+        let whole = |s: &str| {
+            let chars: Vec<char> = s.chars().collect();
+            assert_eq!(joined_emoji(&chars), Some(chars.len()), "{s:?}");
+            assert!(!hides(s, Place::Line), "{s:?}");
+        };
+        for entry in JOINED {
+            whole(&entry.replace('+', "\u{200d}"));
+        }
+        for tone in ["", "🏻", "🏿"] {
+            for (persons, seconds) in [(GROWN, THINGS), (ACTING, SIGNS)] {
+                for person in persons {
+                    for second in seconds {
+                        whole(&format!("{person}{tone}\u{200d}{second}"));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
