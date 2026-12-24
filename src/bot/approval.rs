@@ -1438,15 +1438,18 @@ fn list_page(db: &Path, tokens: &Tokens, lead: &str, kept: Option<Kept>) -> Resu
             (None, Some(approved)) => (APPROVED_TEXT, approved),
             (None, None) => ("", cur.body.clone()),
         };
-        // A `textarea` holds no mark, and the draft's body below is not this text.
-        let of_its_own = !what.is_empty() && shown != cur.body;
+        // A `textarea` holds no mark, and the draft's body below is not this text: also not the
+        // draft's own without its U+0000, which can bare a joiner that has no mark below.
         let shown = without_nul(shown);
-        if of_its_own && !layout::hidden_in(&shown, Place::Body).is_empty() {
+        if shown != cur.body && !layout::hidden_in(&shown, Place::Body).is_empty() {
             if !any_hidden {
                 out.push_str(&format!("<p>{MARKS}</p>"));
             }
+            if !what.is_empty() {
+                out.push_str(&format!("<p>{what}</p>"));
+            }
             out.push_str(&format!(
-                "<p>{what}</p><p style=\"white-space:pre-wrap\">{}</p>",
+                "<p style=\"white-space:pre-wrap\">{}</p>",
                 marks(&shown, Place::Body)
             ));
         } else if holds && what == EDITED_TEXT {

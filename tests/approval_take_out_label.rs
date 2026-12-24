@@ -32,9 +32,9 @@ fn post(path: &Path, tokens: &Tokens, page: &str, body: &str, more: &str) -> Str
     ask(path, tokens, &request)
 }
 
-#[test]
-fn a_text_left_beside_an_approval_that_holds_is_called_not_approved() {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("take-out-label");
+/// A record with one mail, its open matter and the draft `body`, and the page of it.
+fn record(name: &str, body: &str) -> (PathBuf, Tokens, String) {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("take-out-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("kureha.db");
@@ -59,8 +59,8 @@ fn a_text_left_beside_an_approval_that_holds_is_called_not_approved() {
     .unwrap();
     c.execute(
         "INSERT INTO draft (account, matter_id, body, recipients, source_version, written_at)
-         VALUES (1, 1, '伺います。', '[\"ann@example.com\"]', 'v1', ?1)",
-        [&at],
+         VALUES (1, 1, ?1, '[\"ann@example.com\"]', 'v1', ?2)",
+        [body, &at],
     )
     .unwrap();
 
@@ -70,6 +70,29 @@ fn a_text_left_beside_an_approval_that_holds_is_called_not_approved() {
         tokens.issue()
     );
     let page = ask(&path, &tokens, &get);
+    (path, tokens, page)
+}
+
+#[test]
+fn a_joiner_that_a_nul_kept_whole_is_marked_before_it_is_approved() {
+    // With the U+0000 gone, the skin tone behind it makes another emoji, which is on no list.
+    for (i, body) in ["👩\u{200d}💻\0🏻", "葛\u{e0100}城\0"].iter().enumerate() {
+        let (path, tokens, page) = record(&format!("bared-{i}"), body);
+        let (above, field) = page.split_once("<textarea").expect("a field");
+        let left = body.replace('\0', "");
+        assert!(field.contains(&format!(">\n{left}</textarea>")), "{field}");
+        let code = ["U+200D", "U+E0100"][i];
+        assert!(above.contains(&format!("{code}</mark>")), "{above}");
+        // Its number is explained once.
+        assert_eq!(page.matches("色の付いた「U+…」は").count(), 1, "{page}");
+        let done = post(&path, &tokens, &page, &left, "");
+        assert!(done.contains("承認しました。"), "{done}");
+    }
+}
+
+#[test]
+fn a_text_left_beside_an_approval_that_holds_is_called_not_approved() {
+    let (path, tokens, page) = record("label", "伺います。");
     let approved = post(&path, &tokens, &page, "水曜に伺います。", "");
     assert!(approved.contains("承認済みです"), "{approved}");
     assert!(!approved.contains("まだ承認していません"), "{approved}");
