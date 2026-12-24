@@ -24,7 +24,9 @@
 //! `message_id`, and (kureha#134) `subject` (encoded words decoded, at most 200 characters; left
 //! out when the message gives none or its charset is not UTF-8, US-ASCII or ISO-8859-1). A key the
 //! message does not give is left out. A row stored before this, with `detail` `{}` or without
-//! `subject`, is filled when its message is read again; nothing else of the row changes.
+//! `subject`, is filled when its message is read again; nothing else of the row changes. A subject
+//! that hides a character (`layout::hidden_in`) is not filled in (kureha#290): the version stays
+//! the same, so an approval given while the row had none would hold beside it, unseen.
 //!
 //! A message whose `date` is older than the window (kureha#232, [`DEFAULT_WINDOW_DAYS`] unless
 //! set otherwise) is not stored when it is first read; one without a readable date is stored. A
@@ -32,6 +34,7 @@
 
 use crate::Error;
 use crate::bot::connector;
+use crate::bot::layout::{Place, hidden_in};
 use crate::store;
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, params};
@@ -286,6 +289,22 @@ fn detail_subject(detail: &str) -> Option<String> {
         .get("subject")?
         .as_str()
         .map(str::to_string)
+}
+
+/// `detail` without its `subject` when that hides a character, for a row the record holds already
+/// (kureha#290): a reply to it may be approved, and no approval is bound to the subject.
+fn without_hiding_subject(detail: String) -> String {
+    let hides = |s: String| !hidden_in(&s, Place::Line).is_empty();
+    if !detail_subject(&detail).is_some_and(hides) {
+        return detail;
+    }
+    match serde_json::from_str::<serde_json::Value>(&detail) {
+        Ok(serde_json::Value::Object(mut keys)) => {
+            keys.remove("subject");
+            serde_json::Value::Object(keys).to_string()
+        }
+        _ => detail,
+    }
 }
 
 /// The value of [`SETTING`] as written (see [`folders`]); `None` when the person set none.
@@ -771,6 +790,7 @@ fn read_folder(
             report.skipped += 1;
             // A row stored before `detail` was written gets it now, from the file's headers (so
             // also when its body has expired); nothing else of the row changes.
+            let detail = without_hiding_subject(detail);
             if !forgotten && detail != "{}" {
                 report.filled += tx.execute(
                     "UPDATE source_observation SET detail = ?5
