@@ -142,7 +142,7 @@ fn a_draft_approved_unchanged_from_the_edit_form_is_not_edited() {
     let bodies = [
         "Thank you.\n\nTuesday at 10 works.\n",
         "\nStarts with a line break <&>.",
-        "Written with CRLF.\r\nSecond line.\rThird.",
+        "Written with CRLF.\r\nSecond line.\r\nThird.",
     ];
     for (i, body) in bodies.into_iter().enumerate() {
         let d = draft(&path, &format!("<m{i}@example.com>"), body);

@@ -13,6 +13,11 @@
 //! one-time link to the approval page, where the person approves the draft as drawn, or edits
 //! the body and approves the edited text ([`respond`]).
 //!
+//! The page draws every character the DM counts as hidden (`layout::hidden_in`) as a mark with its
+//! code. [`approve`] holds what that allows, whichever way it is asked (kureha#281): with such a
+//! character, only a form that showed the marks approves, and only when each is a joiner or a
+//! variant selector (`layout::may_stay`).
+//!
 //! The approval rows are written here and nowhere else, from those two acts only: a Discord
 //! button of the person's own DM (`filter` has passed before [`press`] sees it) and a POST of
 //! the page from the loopback carrying the one-time nonce of a form the page drew. No model
@@ -29,7 +34,7 @@
 //!
 //! The texts shown to the person are this module's own, in the person's language (Japanese).
 
-use super::layout::{self, About, Dm, Sentence, Sheet, SheetState};
+use super::layout::{self, About, Dm, Place, Sentence, Sheet, SheetHole, SheetState};
 use super::page::Response;
 use super::text::fixed;
 use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, Outgoing};
@@ -89,6 +94,10 @@ const CHANGED: &str = fixed("approval_changed");
 const NEWER_SOURCE: &str = fixed("approval_newer_source");
 const GONE: &str = fixed("approval_gone");
 const NOT_WRITTEN: &str = fixed("approval_not_written");
+const UNMARKED: &str = fixed("approval_unmarked");
+const HIDDEN_LEFT: &str = fixed("approval_hidden_left");
+const LOOK_AGAIN: &str = fixed("approval_look_again");
+const HIDDEN_FIXED: &str = fixed("approval_hidden_fixed");
 const LINK: &str = fixed("approval_link");
 const NO_PAGE: &str = fixed("approval_no_page");
 const LINK_FORWARDED: &str = fixed("approval_link_forwarded");
@@ -99,6 +108,11 @@ const INTRO: &str = "kureha が書いた返信の下書きです。本文を直�
 const NONE: &str = "承認待ちの下書きはありません。";
 const IS_APPROVED: &str = "承認済みです。直して承認し直すと、前の承認は取り消されます。";
 const APPROVE_EDITED: &str = "この内容で承認";
+const MARKS: &str = "色の付いた「U+…」は、そこにある見えない文字か、並びを変える文字の番号です。";
+const MARKS_STAY: &str = "承認すると、この文字も入ったまま承認されます。";
+const MARKS_GO: &str = "本文にこの文字（{codes}）があるため、このままでは承認できません。取り除いてから「この内容で承認」を押してください。";
+const APPROVED_TEXT: &str = "承認済みの本文:";
+const EDITED_TEXT: &str = "直した本文（まだ承認していません）:";
 const REFUSED: &str = "このページは開けません。DMのボタンから、新しいリンクを受け取ってください。";
 const BAD_REQUEST: &str = "この操作は受け付けられません。";
 const EMPTY: &str = fixed("approval_empty");
@@ -253,9 +267,12 @@ pub(super) fn revoke_matter(
 
 /// Who approved.
 #[derive(Clone, Copy)]
-enum By {
+enum By<'a> {
     Button(i64),
+    /// A form of the page that does not say it showed the marks, as those before kureha#281.
     Screen,
+    /// A form of the page that showed each hidden character of what it drew as a mark.
+    MarkedScreen(&'a Drawn),
 }
 
 /// What an act approves: the body and what the person saw it bound to.
@@ -271,29 +288,96 @@ struct Seen {
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Approved,
-    Already,
+    /// The press was taken before; whether the draft still has an approval that holds.
+    Already {
+        holds: bool,
+    },
     Changed,
     NewerSource,
     Gone,
     Empty,
+    /// It has a hidden character, and what was answered did not show where.
+    Unmarked,
+    /// The body still has these characters, which are approved nowhere.
+    HiddenLeft(Vec<char>),
+    /// The edited body has these characters, which may stay once the person saw where they are.
+    LookAgain(Vec<char>),
+    /// The subject or the recipients have these characters, which are approved nowhere.
+    HiddenFixed(Vec<char>),
 }
 
 impl Outcome {
-    fn text(&self) -> &'static str {
-        match self {
+    fn sentence(&self) -> Sentence {
+        Sentence::word(match self {
             Outcome::Approved => APPROVED,
-            Outcome::Already => ALREADY,
+            Outcome::Already { .. } => ALREADY,
             Outcome::Changed => CHANGED,
             Outcome::NewerSource => NEWER_SOURCE,
             Outcome::Gone => GONE,
             Outcome::Empty => EMPTY,
-        }
+            Outcome::Unmarked => UNMARKED,
+            Outcome::HiddenLeft(found) => return naming(HIDDEN_LEFT, found),
+            Outcome::LookAgain(found) => return naming(LOOK_AGAIN, found),
+            Outcome::HiddenFixed(found) => return naming(HIDDEN_FIXED, found),
+        })
     }
 
     fn state(&self) -> SheetState {
         match self {
-            Outcome::Approved | Outcome::Already => SheetState::Approved,
+            Outcome::Approved | Outcome::Already { holds: true } => SheetState::Approved,
             _ => SheetState::NotApproved,
+        }
+    }
+}
+
+/// Whether `s` is only white space beside its hidden characters `found`.
+fn blank_without(s: &str, found: &[(usize, char)]) -> bool {
+    let mut from = 0;
+    for (at, c) in found {
+        if !s[from..*at].trim().is_empty() {
+            return false;
+        }
+        from = at + c.len_utf8();
+    }
+    s[from..].trim().is_empty()
+}
+
+/// `ja` with the codes of `found` in its hole.
+fn naming(ja: &'static str, found: &[char]) -> Sentence {
+    Sentence::of(ja, vec![("codes", SheetHole::Codes(found.to_vec()))])
+}
+
+/// The hidden characters of a subject and recipients, and of a body.
+struct Hidden {
+    fixed: Vec<char>,
+    body: Vec<char>,
+}
+
+impl Hidden {
+    fn of(cur: &Current, body: &str) -> Hidden {
+        let found = |s: &str, place| layout::hidden_in(s, place).into_iter().map(|(_, c)| c);
+        let subject = cur.subject.as_deref().unwrap_or_default();
+        Hidden {
+            fixed: found(subject, Place::Line)
+                .chain(found(&recipients_line(&cur.recipients), Place::Line))
+                .collect(),
+            body: found(body, Place::Body).collect(),
+        }
+    }
+
+    fn none(&self) -> bool {
+        self.fixed.is_empty() && self.body.is_empty()
+    }
+
+    /// Those that are approved nowhere.
+    fn barred(self) -> Hidden {
+        let barred = |found: Vec<char>| {
+            let all = found.into_iter();
+            all.filter(|c| !layout::may_stay(*c)).collect()
+        };
+        Hidden {
+            fixed: barred(self.fixed),
+            body: barred(self.body),
         }
     }
 }
@@ -303,9 +387,23 @@ pub(super) fn line_breaks(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+/// The answer to a press of `draft_id`'s button that approved it before; `None` for a new one.
+fn already(conn: &Connection, draft_id: i64, interaction: i64) -> Result<Option<Outcome>, Error> {
+    let done: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM approval WHERE interaction = ?1)",
+        [interaction],
+        |r| r.get(0),
+    )?;
+    if !done {
+        return Ok(None);
+    }
+    let holds = live_approval(conn, draft_id)?.is_some();
+    Ok(Some(Outcome::Already { holds }))
+}
+
 /// The one place an approval row is written: in one transaction, stale approvals are voided,
-/// the draft is checked against what the person saw, the earlier approvals of the draft are
-/// revoked and the new one is written.
+/// the draft is checked against what the person saw and for hidden characters, the earlier
+/// approvals of the draft are revoked and the new one is written.
 fn approve(
     tx: &Transaction,
     seen: &Seen,
@@ -313,15 +411,10 @@ fn approve(
     by: By,
     now: Timestamp,
 ) -> Result<Outcome, Error> {
-    if let By::Button(interaction) = by {
-        let done: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM approval WHERE interaction = ?1)",
-            [interaction],
-            |r| r.get(0),
-        )?;
-        if done {
-            return Ok(Outcome::Already);
-        }
+    if let By::Button(interaction) = by
+        && let Some(already) = already(tx, seen.draft_id, interaction)?
+    {
+        return Ok(already);
     }
     void_stale(tx, now)?;
     let Some(cur) = current(tx, seen.draft_id)? else {
@@ -340,18 +433,49 @@ fn approve(
         (Some(shown), None) if *shown == cur.body => shown.clone(),
         (Some(_), None) => return Ok(Outcome::Changed),
         // A browser rewrites line breaks: a text that differs from the draft in them alone is
-        // the draft's, and is approved as the draft has it.
-        (None, Some(text)) if !text.trim().is_empty() => {
+        // the draft's, and is approved as the draft has it. Not one with a lone CR: that counts as
+        // hidden, and the text that was posted has none.
+        (None, Some(text)) => {
             let text = line_breaks(text);
-            if text == line_breaks(&cur.body) {
+            // Hidden characters make no text; one that is approved nowhere is named below.
+            let hidden = layout::hidden_in(&text, Place::Body);
+            if hidden.iter().all(|(_, c)| layout::may_stay(*c)) && blank_without(&text, &hidden) {
+                return Ok(Outcome::Empty);
+            }
+            let hidden = layout::hidden_in(&cur.body, Place::Body);
+            let lone_cr = hidden.iter().any(|(_, c)| *c == '\r');
+            if !lone_cr && text == line_breaks(&cur.body) {
                 cur.body.clone()
             } else {
                 text
             }
         }
-        (None, Some(_)) => return Ok(Outcome::Empty),
         _ => return Ok(Outcome::Changed),
     };
+    let hidden = Hidden::of(&cur, &body);
+    // A reread of the mail may fill a missing subject under the same version: a mark in it that
+    // the form did not show.
+    let marked = matches!(by, By::MarkedScreen(drawn) if drawn.subject == cur.subject);
+    let hides_none = hidden.none() && Hidden::of(&cur, &cur.body).none();
+    if !marked && !hides_none {
+        return Ok(Outcome::Unmarked);
+    }
+    let in_body = hidden.body.clone();
+    let barred = hidden.barred();
+    if !barred.fixed.is_empty() {
+        return Ok(Outcome::HiddenFixed(barred.fixed));
+    }
+    if !barred.body.is_empty() {
+        return Ok(Outcome::HiddenLeft(barred.body));
+    }
+    // An edit can bare a joiner that no form marked, as half of a joined emoji does. The answer
+    // draws the text with its marks, in a form that approves it if it is left as it is.
+    if let By::MarkedScreen(drawn) = by
+        && !in_body.is_empty()
+        && line_breaks(&body) != line_breaks(&drawn.text)
+    {
+        return Ok(Outcome::LookAgain(in_body));
+    }
     let at = now.to_string();
     tx.execute(
         "UPDATE approval SET revoked_at = ?3
@@ -360,7 +484,7 @@ fn approve(
     )?;
     let (by_name, interaction) = match by {
         By::Button(i) => ("discord_button", Some(i)),
-        By::Screen => ("screen", None),
+        By::Screen | By::MarkedScreen(_) => ("screen", None),
     };
     tx.execute(
         "INSERT INTO approval
@@ -770,13 +894,8 @@ fn press_approve(
     now: Timestamp,
 ) -> Result<Outcome, Error> {
     let tx = conn.unchecked_transaction()?;
-    let already: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM approval WHERE interaction = ?1)",
-        [interaction],
-        |r| r.get(0),
-    )?;
-    if already {
-        return Ok(Outcome::Already);
+    if let Some(already) = already(&tx, draft_id, interaction)? {
+        return Ok(already);
     }
     let outcome = match offered(&tx, draft_id, event)? {
         Offered::Shown(seen) => approve(&tx, &seen, None, By::Button(interaction), now)?,
@@ -796,10 +915,8 @@ async fn run_press<D: Discord, M: Model>(
     if let Err(e) = inner.discord.defer(&interaction).await {
         inner.log.line(&format!("defer failed: {e}"));
     }
-    let said = |state, text: &'static str| {
-        let sheet = Sheet::said(state, Sentence::word(text));
-        (text.to_string(), sheet)
-    };
+    let answer = |state, words: Sentence| (words.plain(), Sheet::said(state, words));
+    let said = |state, text: &'static str| answer(state, Sentence::word(text));
     let (text, sheet) = match pressed {
         Pressed::Approve { draft_id, event } => match &inner.events {
             Some(events) => {
@@ -807,7 +924,7 @@ async fn run_press<D: Discord, M: Model>(
                 let id = i64::try_from(interaction.id).unwrap_or(-1);
                 let now = inner.now();
                 match events.with_conn(|c| press_approve(c, draft_id, event, id, now)) {
-                    Ok(o) => said(o.state(), o.text()),
+                    Ok(o) => answer(o.state(), o.sentence()),
                     Err(e) => {
                         inner.log.line(&format!("an approval was not written: {e}"));
                         said(SheetState::NotApproved, NOT_WRITTEN)
@@ -850,7 +967,15 @@ async fn run_press<D: Discord, M: Model>(
 #[derive(Default)]
 pub struct Tokens {
     pages: Mutex<HashSet<String>>,
-    nonces: Mutex<HashMap<String, Seen>>,
+    nonces: Mutex<HashMap<String, Drawn>>,
+}
+
+/// What a form showed: what it approves, and beside it the subject, which no approval is bound
+/// to, and the body it drew, in its text field or as it is.
+struct Drawn {
+    seen: Seen,
+    subject: Option<String>,
+    text: String,
 }
 
 pub(super) fn random_hex() -> String {
@@ -877,16 +1002,28 @@ impl Tokens {
         self.pages.lock().unwrap().remove(token)
     }
 
-    fn nonce_for(&self, seen: Seen) -> String {
+    /// A nonce for a form of draft `id`, drawn from `cur` with the body `text`: one that approves
+    /// it `as_is`, or the edit form.
+    fn nonce_for(&self, id: i64, cur: &Current, text: &str, as_is: bool) -> String {
+        let drawn = Drawn {
+            seen: Seen {
+                draft_id: id,
+                body: as_is.then(|| text.to_string()),
+                recipients: cur.recipients.clone(),
+                source_version: cur.source_version.clone(),
+            },
+            subject: cur.subject.clone(),
+            text: text.to_string(),
+        };
         let n = random_hex();
-        self.nonces.lock().unwrap().insert(n.clone(), seen);
+        self.nonces.lock().unwrap().insert(n.clone(), drawn);
         n
     }
 
     /// Spends a nonce drawn for draft `id`; a nonce of another draft spends nothing.
-    fn spend(&self, nonce: &str, id: i64) -> Option<Seen> {
+    fn spend(&self, nonce: &str, id: i64) -> Option<Drawn> {
         let mut map = self.nonces.lock().unwrap();
-        if map.get(nonce).is_some_and(|s| s.draft_id == id) {
+        if map.get(nonce).is_some_and(|d| d.seen.draft_id == id) {
             map.remove(nonce)
         } else {
             None
@@ -901,6 +1038,22 @@ pub(super) fn escape(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
+}
+
+/// The form field that says the page showed each hidden character as a mark.
+const MARKED: &str = "marked";
+
+/// `s` escaped, each of its hidden characters drawn as a mark with its code in place of itself.
+/// Words from the record make no such mark: their markup is escaped.
+fn marks(s: &str, place: Place) -> String {
+    let mut out = String::new();
+    let mut from = 0;
+    for (at, c) in layout::hidden_in(s, place) {
+        out.push_str(&escape(&s[from..at]));
+        out.push_str(&format!("<mark dir=\"ltr\">{}</mark>", layout::code(c)));
+        from = at + c.len_utf8();
+    }
+    out + &escape(&s[from..])
 }
 
 /// The page has forms, so its referrer policy, here and in [`to_bytes`], is `same-origin`: under
@@ -1005,7 +1158,7 @@ pub fn respond(
                 Some(t) if tokens.redeem(t) => {}
                 _ => return text(403, REFUSED),
             }
-            match list_page(db, tokens, "") {
+            match list_page(db, tokens, "", None) {
                 Ok(body) => Response { status: 200, body },
                 Err(_) => text(500, NO_RECORD),
             }
@@ -1047,33 +1200,55 @@ fn post(db: &Path, tokens: &Tokens, request: &str, now: Timestamp) -> Response {
         return text(400, BAD_REQUEST);
     };
     let posted = form_value(body, "body");
-    let Some(seen) = tokens.spend(&nonce, id) else {
+    let Some(drawn) = tokens.spend(&nonce, id) else {
         return text(403, REFUSED);
+    };
+    let by = match form_value(body, MARKED) {
+        Some(_) => By::MarkedScreen(&drawn),
+        None => By::Screen,
     };
     let done = Connection::open(db).map_err(Error::from).and_then(|conn| {
         conn.busy_timeout(Duration::from_secs(5))?;
         let tx = conn.unchecked_transaction()?;
-        let o = approve(&tx, &seen, posted.as_deref(), By::Screen, now)?;
+        let o = approve(&tx, &drawn.seen, posted.as_deref(), by, now)?;
         tx.commit()?;
         Ok(o)
     });
+    // What the person wrote stays in the field where a hidden character held it back.
+    let mut kept = None;
     let (status, lead) = match done {
-        Ok(Outcome::Approved) => (200, APPROVED),
-        Ok(Outcome::Empty) => (400, EMPTY),
-        Ok(o) => (409, o.text()),
+        Ok(o) => {
+            if let Outcome::Unmarked | Outcome::HiddenLeft(_) | Outcome::LookAgain(_) = o {
+                kept = posted.as_deref().map(|text| (id, line_breaks(text)));
+            }
+            let status = match o {
+                Outcome::Approved => 200,
+                Outcome::Empty => 400,
+                _ => 409,
+            };
+            (status, o.sentence().plain())
+        }
         Err(_) => return text(500, NOT_WRITTEN),
     };
     // The answer carries the list again with fresh nonces, so the next draft can be dealt with
     // without a second link.
-    match list_page(db, tokens, &format!("<p>{}</p>", escape(lead))) {
+    match list_page(db, tokens, &format!("<p>{}</p>", escape(&lead)), kept) {
         Ok(body) => Response { status, body },
-        Err(_) => text(status, lead),
+        Err(_) => text(status, &lead),
     }
 }
 
 /// The drafts of open matters (the newest of each), each with an edit form and an as-is form
-/// carrying their own one-time nonces. Read through a read-only handle: a draw writes nothing.
-fn list_page(db: &Path, tokens: &Tokens, lead: &str) -> Result<String, Error> {
+/// carrying their own one-time nonces; the as-is form only where the body has no character that is
+/// approved nowhere, and neither where the subject or the recipients have one. The edit form of
+/// the draft that `kept` names holds the text there. Read through a read-only handle: a draw
+/// writes nothing.
+fn list_page(
+    db: &Path,
+    tokens: &Tokens,
+    lead: &str,
+    kept: Option<(i64, String)>,
+) -> Result<String, Error> {
     let conn = Connection::open_with_flags(
         db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1098,13 +1273,34 @@ fn list_page(db: &Path, tokens: &Tokens, lead: &str) -> Result<String, Error> {
         let subject = cur.subject.as_deref().unwrap_or(NO_SUBJECT);
         out.push_str(&format!(
             "<section><h2>{SUBJECT}{}</h2><p>{TO}{}</p>",
-            escape(subject),
-            escape(&recipients_line(&cur.recipients))
+            marks(subject, Place::Line),
+            marks(&recipients_line(&cur.recipients), Place::Line)
         ));
-        if !cur.current_version() {
+        let drawn = marks(&cur.body, Place::Body);
+        let hidden = Hidden::of(&cur, &cur.body);
+        let any_hidden = !hidden.none();
+        let barred = hidden.barred();
+        if any_hidden {
+            out.push_str(&format!("<p>{MARKS}</p>"));
+        }
+        let refused = if !cur.current_version() {
+            Some(NEWER_SOURCE.to_string())
+        } else if !barred.fixed.is_empty() {
+            Some(naming(HIDDEN_FIXED, &barred.fixed).plain())
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            // No form is drawn: what the person wrote is shown, to be copied.
+            if let Some((_, text)) = kept.as_ref().filter(|(of, _)| *of == id) {
+                out.push_str(&format!(
+                    "<p>{EDITED_TEXT}</p><p style=\"white-space:pre-wrap\">{}</p>",
+                    marks(text, Place::Body)
+                ));
+            }
             out.push_str(&format!(
-                "<p style=\"white-space:pre-wrap\">{}</p><p>{NEWER_SOURCE}</p></section>",
-                escape(&cur.body)
+                "<p style=\"white-space:pre-wrap\">{drawn}</p><p>{}</p></section>",
+                escape(&why)
             ));
             continue;
         }
@@ -1112,34 +1308,49 @@ fn list_page(db: &Path, tokens: &Tokens, lead: &str) -> Result<String, Error> {
         if approved.is_some() {
             out.push_str(&format!("<p>{IS_APPROVED}</p>"));
         }
-        let shown = approved.unwrap_or_else(|| cur.body.clone());
+        let (what, shown) = match (&kept, approved) {
+            (Some((of, text)), _) if *of == id => (EDITED_TEXT, text.clone()),
+            (_, Some(approved)) => (APPROVED_TEXT, approved),
+            _ => ("", cur.body.clone()),
+        };
+        // A `textarea` holds no mark, and the draft's body below is not this text.
+        if shown != cur.body && !layout::hidden_in(&shown, Place::Body).is_empty() {
+            if !any_hidden {
+                out.push_str(&format!("<p>{MARKS}</p>"));
+            }
+            out.push_str(&format!(
+                "<p>{what}</p><p style=\"white-space:pre-wrap\">{}</p>",
+                marks(&shown, Place::Body)
+            ));
+        }
         // The HTML parser drops one line break right after `<textarea>`: the form writes one
         // there, so that a body's own first line break is kept.
-        let edit = tokens.nonce_for(Seen {
-            draft_id: id,
-            body: None,
-            recipients: cur.recipients.clone(),
-            source_version: cur.source_version.clone(),
-        });
-        let as_is = tokens.nonce_for(Seen {
-            draft_id: id,
-            body: Some(cur.body.clone()),
-            recipients: cur.recipients.clone(),
-            source_version: cur.source_version.clone(),
-        });
+        let edit = tokens.nonce_for(id, &cur, &shown, false);
         out.push_str(&format!(
             "<form method=\"post\" action=\"/approve\" data-kind=\"edit\" data-draft=\"{id}\">\
              <input type=\"hidden\" name=\"id\" value=\"{id}\">\
              <input type=\"hidden\" name=\"n\" value=\"{edit}\">\
+             <input type=\"hidden\" name=\"{MARKED}\" value=\"1\">\
              <textarea name=\"body\" rows=\"12\" cols=\"80\">\n{}</textarea>\
-             <p><button type=\"submit\">{APPROVE_EDITED}</button></p></form>\
-             <form method=\"post\" action=\"/approve\" data-kind=\"as-is\" data-draft=\"{id}\">\
-             <p style=\"white-space:pre-wrap\">{}</p>\
+             <p><button type=\"submit\">{APPROVE_EDITED}</button></p></form>",
+            escape(&shown),
+        ));
+        if !barred.body.is_empty() {
+            out.push_str(&format!(
+                "<p style=\"white-space:pre-wrap\">{drawn}</p><p>{}</p></section>",
+                escape(&naming(MARKS_GO, &barred.body).plain())
+            ));
+            continue;
+        }
+        let as_is = tokens.nonce_for(id, &cur, &cur.body, true);
+        let stay = if any_hidden { MARKS_STAY } else { "" };
+        out.push_str(&format!(
+            "<form method=\"post\" action=\"/approve\" data-kind=\"as-is\" data-draft=\"{id}\">\
+             <p style=\"white-space:pre-wrap\">{drawn}</p>\
              <input type=\"hidden\" name=\"id\" value=\"{id}\">\
              <input type=\"hidden\" name=\"n\" value=\"{as_is}\">\
-             <p><button type=\"submit\">{APPROVE_LABEL}</button></p></form></section>",
-            escape(&shown),
-            escape(&cur.body)
+             <input type=\"hidden\" name=\"{MARKED}\" value=\"1\">\
+             <p>{stay}<button type=\"submit\">{APPROVE_LABEL}</button></p></form></section>"
         ));
     }
     if !any {

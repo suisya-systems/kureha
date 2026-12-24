@@ -47,6 +47,13 @@ pub(in crate::bot) enum Hole {
     Numbers(Vec<i64>),
     At(Time),
     Word(&'static str),
+    /// The codes of characters, each once.
+    Codes(Vec<char>),
+}
+
+/// The code of `c`, as a person can look it up.
+pub(in crate::bot) fn code(c: char) -> String {
+    format!("U+{:04X}", u32::from(c))
 }
 
 /// Fixed text with values of kureha's own, the same in a plain text and in a frame.
@@ -67,6 +74,15 @@ impl Sentence {
                         .join("、"),
                     Hole::At(t) => t.strftime("%H:%M").to_string(),
                     Hole::Word(w) => w.to_string(),
+                    Hole::Codes(all) => {
+                        let mut codes: Vec<String> = Vec::new();
+                        for code in all.into_iter().map(code) {
+                            if !codes.contains(&code) {
+                                codes.push(code);
+                            }
+                        }
+                        codes.join("、")
+                    }
                 };
                 (name, value)
             })
@@ -101,7 +117,7 @@ impl Sentence {
 
 /// Where a text stands.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Place {
+pub(in crate::bot) enum Place {
     /// On one line: a subject, recipients.
     Line,
     /// In the code block of a draft's body.
@@ -258,28 +274,45 @@ fn listed_emoji(text: &[char]) -> Option<usize> {
         .map(|length| joiner + 1 + length)
 }
 
-/// Whether `s` has a character that shows nothing, or that turns the order of others, so that
-/// what is read is not what is recorded. Line breaks and tabs are none in a body. A joiner is
-/// none only inside a whole [`joined_emoji`], U+FE0F also behind a sign that
+/// The characters of `s` that show nothing, or that turn the order of others, so that what is
+/// read is not what is recorded, each with the byte it starts at. Line breaks and tabs are none in
+/// a body. A joiner is none only inside a whole [`joined_emoji`], U+FE0F also behind a sign that
 /// [`takes_emoji_selector`] and in a keycap. Every other joiner or selector counts as hidden, also
 /// where it may change what is drawn (between letters, the variant of an ideograph): whether the
 /// person would see that is not known here.
-fn hides(s: &str, place: Place) -> bool {
-    let chars: Vec<char> = s.chars().collect();
+pub(in crate::bot) fn hidden_in(s: &str, place: Place) -> Vec<(usize, char)> {
+    let (starts, chars): (Vec<usize>, Vec<char>) = s.char_indices().unzip();
+    let mut found = Vec::new();
     let mut i = 0;
     while i < chars.len() {
         if let Some(length) = joined_emoji(&chars[i..]) {
             i += length;
-        } else if unseen(&chars, i, place) {
-            return true;
-        } else {
-            i += 1;
+            continue;
         }
+        if unseen(&chars, i, place) {
+            found.push((starts[i], chars[i]));
+        }
+        i += 1;
     }
-    false
+    found
 }
 
-/// Whether the character at `i`, in no joined emoji, is one that [`hides`] looks for.
+/// Whether `s` has a character that [`hidden_in`] finds.
+fn hides(s: &str, place: Place) -> bool {
+    !hidden_in(s, place).is_empty()
+}
+
+/// Whether `c`, a character that [`hidden_in`] found, is a joiner or a variant selector: some
+/// languages and names use these rightly, so the page may approve a draft with one it marked
+/// (kureha#281). A draft with any other is approved nowhere. The one list of the two kinds.
+pub(in crate::bot) fn may_stay(c: char) -> bool {
+    matches!(c, '\u{200c}' | '\u{200d}'
+        // Unicode's `Variation_Selector`.
+        | '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{fe00}'..='\u{fe0f}'
+        | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// Whether the character at `i`, in no joined emoji, is one that [`hidden_in`] looks for.
 fn unseen(chars: &[char], i: usize, place: Place) -> bool {
     match chars[i] {
         '\n' | '\t' => place == Place::Line,
