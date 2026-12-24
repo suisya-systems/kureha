@@ -992,11 +992,19 @@ async fn answer<D: Discord, M: Model>(
     let Some(stops) = stops.filter(|_| inner.children.is_open()) else {
         return Some("answer_gate_closed");
     };
-    if !end_left(inner).await || !settle_pin(inner).await {
+    if !end_left(inner).await {
         return Some("answer_failed");
     }
-    let now = inner.now();
-    let begun = on_conn(&events, move |c| begin(c, &name, interaction, yes, now)).await;
+    let begun = {
+        // Held until the press is written down: a PIN tried beside it has ended, with its lock or
+        // with the mark that the lock is missing.
+        let _one = inner.pin_try.lock().await;
+        if !settle_pin(inner).await {
+            return Some("answer_failed");
+        }
+        let now = inner.now();
+        on_conn(&events, move |c| begin(c, &name, interaction, yes, now)).await
+    };
     let action = match begun {
         Ok(Begun::Pressed(action)) => action,
         Ok(Begun::Refused(refused)) => {
@@ -1066,7 +1074,8 @@ async fn end_left<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>) -> bool {
 }
 
 /// Makes a fifth wrong PIN the lock whose lock could not be written, at the start or in this run.
-/// Until it is done no press is taken. Returns whether nothing is left to do.
+/// Until it is done no press is taken. The caller holds `Inner::pin_try`. Returns whether nothing
+/// is left to do.
 async fn settle_pin<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>) -> bool {
     if !inner.pin_left.load(Ordering::SeqCst) {
         return true;
@@ -1074,7 +1083,6 @@ async fn settle_pin<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>) -> bool {
     let Some(events) = &inner.events else {
         return true;
     };
-    let _one = inner.pin_try.lock().await;
     let now = inner.now();
     match on_conn(events, move |c| pin::settle_left(c, now)).await {
         Ok(_) => {

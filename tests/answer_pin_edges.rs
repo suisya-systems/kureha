@@ -279,7 +279,18 @@ async fn no_press_is_taken_before_a_left_fifth_try_is_the_lock() {
 /// The same in a run whose own fifth wrong try could not be made the lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_press_is_taken_after_a_fifth_wrong_try_failed_to_lock() {
-    let path = with_pin("unwritten");
+    a_fifth_wrong_try_that_cannot_lock("unwritten", false).await;
+}
+
+/// And when the press comes while that try is still compared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_press_is_taken_beside_a_fifth_wrong_try_that_fails_to_lock() {
+    a_fifth_wrong_try_that_cannot_lock("unwritten-beside", true).await;
+}
+
+/// `beside`: a press is made while the try is compared, too.
+async fn a_fifth_wrong_try_that_cannot_lock(name: &str, beside: bool) {
+    let path = with_pin(name);
     let discord = Arc::new(Keeps::default());
     let mut screen: Value = serde_json::from_str(&screen_with(|_| {})).unwrap();
     let entries = screen["model"]["answers"]["entries"]
@@ -296,6 +307,11 @@ async fn no_press_is_taken_after_a_fifth_wrong_try_failed_to_lock() {
     let ids = announced(&path, &discord, &makiba).await;
     let of = |kind: &str| ids.iter().find(|id| id.starts_with(kind)).unwrap().clone();
     let conn = store::open(&path).unwrap();
+    if beside {
+        // So many rounds that the press comes well before the try ends.
+        let typed = Typed::new("482913");
+        assert!(pin::set_with(&conn, &typed, 300_000, Timestamp::now()).unwrap());
+    }
     conn.execute("UPDATE answer_pin SET wrong = 4", []).unwrap();
     conn.execute_batch(NO_LOCK).unwrap();
 
@@ -310,8 +326,15 @@ async fn no_press_is_taken_after_a_fifth_wrong_try_failed_to_lock() {
         custom_id: discord.form.lock().unwrap().clone(),
         typed: Typed::new("111111"),
     };
-    bot.handle(form).await.unwrap();
-    assert_eq!(count(&conn, "SELECT wrong FROM answer_pin"), 5);
+    let trying = bot.handle(form);
+    let wrong = "SELECT wrong FROM answer_pin";
+    until("the try is counted", || count(&conn, wrong) == 5).await;
+    if beside {
+        let early = press(802, &of("kureha:answer:yes:"));
+        bot.handle(early).await.unwrap();
+        assert_eq!(count(&conn, "SELECT count(*) FROM person_action"), 0);
+    }
+    trying.await.unwrap();
     refused_until_the_lock(&bot, &conn, &of("kureha:answer:yes:")).await;
     assert_eq!(makiba.calls.load(Ordering::SeqCst), 0);
     let last = discord.replies.lock().unwrap().last().unwrap().clone();

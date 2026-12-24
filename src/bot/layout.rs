@@ -185,10 +185,13 @@ pub(super) fn drawn_as_written(p: &Pending) -> bool {
             && hidden_in(line, Place::Line).is_empty()
             && !line.chars().any(may_stay)
     };
+    // These two are drawn on one line.
+    let one_line = [&p.project, &p.recommended_answer];
     texts
         .into_iter()
         .flatten()
         .all(|text| text.split('\n').all(as_is))
+        && one_line.into_iter().flatten().all(|t| !t.contains('\n'))
 }
 
 /// Words from outside with every character escaped that Discord could read as formatting, a
@@ -1859,6 +1862,12 @@ mod tests {
                 *text(&mut p) = Some(bad.into());
                 assert!(!drawn_as_written(&p), "text {n}: {bad:?}");
             }
+        }
+        // These two are drawn on one line.
+        for text in &texts[1..3] {
+            let mut p = plain.clone();
+            *text(&mut p) = Some("a\nb".into());
+            assert!(!drawn_as_written(&p));
         }
     }
 
