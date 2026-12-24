@@ -11,7 +11,8 @@ use super::approval::{self, Offer};
 use super::connector::{self, Silence, Stale};
 use super::health::{Health, HealthDm};
 use super::history::Delivery;
-use super::layout::{self, Dm, LaidError, Laying};
+use super::layout::{self, Dm, LaidError, Laying, said};
+use super::replies::Replies;
 use super::text::Text;
 use super::{Children, Clock, Discord, Log, Outgoing};
 use crate::store::{EventLog, Took, kind};
@@ -81,22 +82,91 @@ enum NoteState {
     Pending,
     /// The work ended before the send finished; the text the note is edited to.
     Ended(Text),
-    /// Sent, with its channel and message id, and still carrying the button.
-    Sent(u64, u64),
+    /// Sent, and still carrying the button.
+    Sent(SentNote),
+}
+
+/// How long the edit that ends a note may take, with the waits Discord's rate limits ask for.
+const EDIT_WAIT: Duration = Duration::from_secs(60);
+
+/// A note as Discord took it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SentNote {
+    channel: u64,
+    id: u64,
+    /// Taken laid out: it can never be edited to plain text.
+    laid: bool,
+}
+
+impl SentNote {
+    /// Edits the note to `text`, without any button, in the form Discord took it. Whatever is
+    /// wrong with the layout of the edit, the button goes. An edit not answered for in
+    /// [`EDIT_WAIT`] is given up.
+    pub(super) async fn end<D: Discord>(self, discord: &D, text: Text) -> Result<(), String> {
+        tokio::time::timeout(EDIT_WAIT, self.edit(discord, text))
+            .await
+            .unwrap_or_else(|_| Err("no answer in time".to_string()))
+    }
+
+    async fn edit<D: Discord>(self, discord: &D, text: Text) -> Result<(), String> {
+        let SentNote { channel, id, laid } = self;
+        let Dm { plain, laying } = said::fixed(text);
+        if laid && let Laying::Said(said) = &laying {
+            let edited = match laying.laid(plain.clone()) {
+                Some(msg) => discord.edit_laid(channel, id, msg).await,
+                None => Ok(()),
+            };
+            return match edited {
+                Err(LaidError::Refused(_)) => {
+                    discord.edit_laid(channel, id, said.bare(plain)).await
+                }
+                edited => edited,
+            }
+            .map_err(|e| e.to_string());
+        }
+        discord.edit(channel, id, plain).await
+    }
 }
 
 /// Builds the message of an item that waits for the DM channel, once the channel opens: a link
 /// is issued then, so that the one the person gets works. `None` when it is no longer due.
 pub(super) type Build = Arc<dyn Fn() -> Option<Outgoing> + Send + Sync>;
 
-/// An item that waits for the person's DM channel (see [`Outbox::enqueue_unopened`]).
+/// How the message of a waiting item is made: plain, or with a layout.
+#[derive(Clone)]
+pub(super) struct Made {
+    build: Build,
+    /// Used in place of `build` when there is one.
+    dm: Option<Arc<dyn Fn() -> Option<Dm> + Send + Sync>>,
+}
+
+impl Made {
+    pub(super) fn dm(dm: impl Fn() -> Option<Dm> + Send + Sync + 'static) -> Made {
+        let dm = Arc::new(dm);
+        let plain = dm.clone();
+        Made {
+            build: Arc::new(move || plain().map(|dm| dm.plain)),
+            dm: Some(dm),
+        }
+    }
+}
+
+impl From<Build> for Made {
+    fn from(build: Build) -> Made {
+        Made { build, dm: None }
+    }
+}
+
+/// An item that waits for the person's DM channel (see [`Outbox::enqueue_made`]).
 #[derive(Clone)]
 struct Late {
     /// For a link, its turn: once a newer link of its page is queued or handed out, this item
     /// is obsolete, so that one link goes per start and none ends a newer one's token.
     turn: Option<Turn>,
     person: u64,
+    /// As in [`Made`].
     build: Build,
+    dm: Option<Arc<dyn Fn() -> Option<Dm> + Send + Sync>>,
 }
 
 /// The page a link is for, and which of its links it is (see [`Outbox::supersede`]).
@@ -108,6 +178,8 @@ pub(super) type DmChannel = Arc<Mutex<Option<u64>>>;
 struct Item {
     /// Set while the item waits for the DM channel to open; `msg` is then not yet built.
     late: Option<Late>,
+    /// The turn of a link once `msg` is built (see [`Late`]): its stand-in is asked again too.
+    turn: Option<Turn>,
     channel: u64,
     msg: Outgoing,
     /// How `msg` is laid out, if it is.
@@ -228,6 +300,8 @@ pub struct Outbox {
     flying: Mutex<std::collections::HashSet<i64>>,
     /// The turn of the newest link of each key. Taken after the queue's lock, never before.
     turns: Mutex<HashMap<&'static str, u64>>,
+    /// The order of the replies sent past the queue; a queued link stands in it while it is sent.
+    pub(super) replies: Replies,
 }
 
 /// Takes a notice's row out of [`Outbox::in_flight`] when its send is over.
@@ -254,6 +328,7 @@ impl Outbox {
             generation: AtomicU64::new(0),
             flying: Mutex::new(std::collections::HashSet::new()),
             turns: Mutex::new(HashMap::new()),
+            replies: Replies::default(),
         }
     }
 
@@ -340,11 +415,17 @@ impl Outbox {
             return;
         }
         if self.gate.is_open() {
-            let Some(msg) = (late.build)() else {
+            let made = match &late.dm {
+                Some(dm) => dm(),
+                None => (late.build)().map(Dm::from),
+            };
+            let Some(Dm { plain, laying }) = made else {
                 return;
             };
+            item.turn = late.turn;
             item.channel = channel;
-            item.msg = msg;
+            item.msg = plain;
+            item.laying = laying;
         } else {
             item.late = Some(late);
         }
@@ -367,7 +448,8 @@ impl Outbox {
     /// waiting for the same source and kind is not queued twice (one that waits for a retry is
     /// made due now, as the read that queues it again says it still is). Queueing marks nothing: the
     /// sender asks [`Health`] at hand-over and marks it once Discord took it.
-    pub(super) fn enqueue_health(&self, channel: u64, msg: Outgoing, dm: HealthDm) -> bool {
+    pub(super) fn enqueue_health(&self, channel: u64, msg: impl Into<Dm>, dm: HealthDm) -> bool {
+        let Dm { plain: msg, laying } = msg.into();
         let mut queue = self.queue.lock().unwrap();
         // Checked under the queue's lock, which stop's cancel takes too.
         if !self.gate.is_open() {
@@ -378,15 +460,17 @@ impl Outbox {
             // fresh text (the count or the error may have changed since).
             waiting.due = None;
             waiting.msg = msg;
+            waiting.laying = laying;
             drop(queue);
             self.ready.notify_one();
             return true;
         }
         queue.push_back(Item {
             late: None,
+            turn: None,
             channel,
             msg,
-            laying: Laying::Plain,
+            laying,
             note: None,
             notice: None,
             health: Some(dm),
@@ -405,8 +489,8 @@ impl Outbox {
     /// already waiting for the same stale spell is not queued twice (one that waits for its retry
     /// is made due now). Queueing marks nothing: the sender calls [`connector::told`] once
     /// Discord took it.
-    pub(super) fn enqueue_stale(&self, channel: u64, msg: Outgoing, stale: Stale) -> bool {
-        self.enqueue_watch(channel, msg, Watch::Unread(stale))
+    pub(super) fn enqueue_stale(&self, channel: u64, msg: impl Into<Dm>, stale: Stale) -> bool {
+        self.enqueue_watch(channel, msg.into(), Watch::Unread(stale))
     }
 
     /// Queues a DM about arriving mail, as [`Outbox::enqueue_stale`] does; the sender calls
@@ -414,15 +498,16 @@ impl Outbox {
     pub(super) fn enqueue_silence(
         &self,
         channel: u64,
-        msg: Outgoing,
+        msg: impl Into<Dm>,
         dm: Silence,
         limit: Duration,
         clock: Arc<dyn Clock>,
     ) -> bool {
-        self.enqueue_watch(channel, msg, Watch::Mail(dm, limit, clock))
+        self.enqueue_watch(channel, msg.into(), Watch::Mail(dm, limit, clock))
     }
 
-    fn enqueue_watch(&self, channel: u64, msg: Outgoing, watch: Watch) -> bool {
+    fn enqueue_watch(&self, channel: u64, msg: Dm, watch: Watch) -> bool {
+        let Dm { plain: msg, laying } = msg;
         let mut queue = self.queue.lock().unwrap();
         if !self.gate.is_open() {
             return false;
@@ -435,9 +520,10 @@ impl Outbox {
         }
         queue.push_back(Item {
             late: None,
+            turn: None,
             channel,
             msg,
-            laying: Laying::Plain,
+            laying,
             note: None,
             notice: None,
             health: None,
@@ -463,6 +549,7 @@ impl Outbox {
         }
         queue.push_back(Item {
             late: None,
+            turn: None,
             channel: channel.unwrap_or(UNOPENED),
             msg,
             laying: Laying::Plain,
@@ -483,20 +570,21 @@ impl Outbox {
     /// Queues a message that is built when the sender takes it, with the DM channel open. With
     /// `waits`, the DM could not be opened just now: the sender tries again with the outbox's
     /// doubling waits (the first one already counted). A link carries the `turn` its caller
-    /// took; one of a page whose link already waits keeps that item's place with this `build`,
+    /// took; one of a page whose link already waits keeps that item's place, as `made` now makes it,
     /// so that one goes: with its waits, or at once when the DM has opened since. A stop cancels
     /// it like any waiting send. Returns false, dropping it, when the gate is closed, a newer
     /// link of its page was queued or handed out since its turn, or a stop came since the caller
     /// read `since` from [`Outbox::cancels`], also when a resume followed it.
-    pub(super) fn enqueue_unopened(
+    pub(super) fn enqueue_made(
         &self,
         since: u64,
         waits: bool,
         turn: Option<Turn>,
         person: u64,
         notice: Option<Notice>,
-        build: Build,
+        made: Made,
     ) -> bool {
+        let Made { build, dm } = made;
         let mut queue = self.queue.lock().unwrap();
         // All checked under the queue's lock, which stop's cancel and `supersede` take too.
         if !self.gate.is_open()
@@ -509,6 +597,7 @@ impl Outbox {
             turn,
             person,
             build,
+            dm,
         };
         if let Some((key, _)) = turn
             && let Some(waiting) = queue.iter_mut().find(|i| {
@@ -527,6 +616,7 @@ impl Outbox {
         }
         queue.push_back(Item {
             late: Some(late),
+            turn: None,
             channel: UNOPENED,
             msg: Outgoing::composed(String::new()),
             laying: Laying::Plain,
@@ -544,9 +634,29 @@ impl Outbox {
         true
     }
 
+    /// [`Outbox::enqueue_made`] with a plain message, as the tests below queue it.
+    #[cfg(test)]
+    fn enqueue_unopened(
+        &self,
+        since: u64,
+        waits: bool,
+        turn: Option<Turn>,
+        person: u64,
+        notice: Option<Notice>,
+        build: Build,
+    ) -> bool {
+        self.enqueue_made(since, waits, turn, person, notice, build.into())
+    }
+
     /// Queues a message for a channel; returns false, dropping it, when the gate is closed.
     /// The work path sends through this; so may a test.
     pub fn enqueue(&self, channel: u64, msg: Outgoing) -> bool {
+        self.enqueue_dm(channel, msg.into())
+    }
+
+    /// As [`Outbox::enqueue`], for a message that may be laid out.
+    pub(super) fn enqueue_dm(&self, channel: u64, msg: Dm) -> bool {
+        let Dm { plain: msg, laying } = msg;
         let mut queue = self.queue.lock().unwrap();
         // Checked under the queue's lock, which stop's cancel takes too: a send is either queued
         // before the cancel, which drops it, or refused. None is left behind for a resume to send.
@@ -555,9 +665,10 @@ impl Outbox {
         }
         queue.push_back(Item {
             late: None,
+            turn: None,
             channel,
             msg,
-            laying: Laying::Plain,
+            laying,
             note: None,
             notice: None,
             health: None,
@@ -587,6 +698,7 @@ impl Outbox {
         }
         queue.push_back(Item {
             late: None,
+            turn: None,
             channel,
             msg,
             laying: Laying::Plain,
@@ -623,6 +735,7 @@ impl Outbox {
         }
         queue.push_back(Item {
             late: None,
+            turn: None,
             channel,
             msg,
             laying,
@@ -642,7 +755,8 @@ impl Outbox {
 
     /// Queues a note whose buttons are to be removed when its work ends; `None`, dropping it,
     /// when the gate is closed.
-    pub(super) fn enqueue_note(&self, channel: u64, msg: Outgoing) -> Option<NoteToken> {
+    pub(super) fn enqueue_note(&self, channel: u64, msg: impl Into<Dm>) -> Option<NoteToken> {
+        let Dm { plain: msg, laying } = msg.into();
         // The queue's lock first, then the notes', as stop's cancel takes them; the gate is
         // checked under both.
         let mut queue = self.queue.lock().unwrap();
@@ -658,9 +772,10 @@ impl Outbox {
         };
         queue.push_back(Item {
             late: None,
+            turn: None,
             channel,
             msg,
-            laying: Laying::Plain,
+            laying,
             note: Some(token),
             notice: None,
             health: None,
@@ -675,17 +790,17 @@ impl Outbox {
         Some(token)
     }
 
-    /// Ends a note's work with `text`. Returns the note's (channel, message id) when it is sent
-    /// and the caller is to edit it; otherwise the sender edits it, or drops it, by itself.
-    pub(super) fn end_note(&self, token: NoteToken, text: Text) -> Option<(u64, u64)> {
+    /// Ends a note's work with `text`. Returns the note when it is sent and the caller is to edit
+    /// it; otherwise the sender edits it, or drops it, by itself.
+    pub(super) fn end_note(&self, token: NoteToken, text: Text) -> Option<SentNote> {
         let mut notes = self.notes.lock().unwrap();
         match notes.states.get(&token)? {
             NoteState::Pending => {
                 notes.states.insert(token, NoteState::Ended(text));
                 None
             }
-            NoteState::Sent(channel, id) => {
-                let sent = (*channel, *id);
+            NoteState::Sent(sent) => {
+                let sent = *sent;
                 notes.states.remove(&token);
                 Some(sent)
             }
@@ -694,7 +809,7 @@ impl Outbox {
     }
 
     /// Ends every note not yet ended, as [`Outbox::end_note`] does each; returns the sent ones.
-    pub(super) fn end_all_notes(&self, text: Text) -> Vec<(u64, u64)> {
+    pub(super) fn end_all_notes(&self, text: Text) -> Vec<SentNote> {
         let tokens: Vec<NoteToken> = self.notes.lock().unwrap().states.keys().copied().collect();
         tokens
             .into_iter()
@@ -796,15 +911,16 @@ impl Outbox {
         }
     }
 
-    /// Records a note's send; returns what to edit it to when its work ended meanwhile.
-    fn note_sent(&self, token: NoteToken, channel: u64, id: Option<u64>) -> Option<(u64, Text)> {
+    /// Records a note's send (`None`: Discord took none); returns the note and what to edit it to
+    /// when its work ended meanwhile.
+    fn note_sent(&self, token: NoteToken, sent: Option<SentNote>) -> Option<(SentNote, Text)> {
         let mut notes = self.notes.lock().unwrap();
-        match (notes.states.remove(&token), id) {
-            (Some(NoteState::Pending), Some(id)) => {
-                notes.states.insert(token, NoteState::Sent(channel, id));
+        match (notes.states.remove(&token), sent) {
+            (Some(NoteState::Pending), Some(sent)) => {
+                notes.states.insert(token, NoteState::Sent(sent));
                 None
             }
-            (Some(NoteState::Ended(text)), Some(id)) => Some((id, text)),
+            (Some(NoteState::Ended(text)), Some(sent)) => Some((sent, text)),
             _ => None,
         }
     }
@@ -848,6 +964,7 @@ pub(super) fn spawn_sender<D: Discord>(
             };
             let Item {
                 late,
+                turn,
                 channel,
                 msg,
                 mut laying,
@@ -870,6 +987,7 @@ pub(super) fn spawn_sender<D: Discord>(
                 };
                 let mut again = Item {
                     late: None,
+                    turn,
                     channel,
                     msg,
                     laying,
@@ -893,6 +1011,13 @@ pub(super) fn spawn_sender<D: Discord>(
                         outbox.retry(again, generation);
                     }
                 }
+                continue;
+            }
+            // A link, or the stand-in of one Discord refused, goes only while no newer one of its
+            // page was handed out: that one ended its token. Its place is taken first and kept until
+            // Discord answered, so that a newer link asked for meanwhile comes after it.
+            let _place = turn.map(|_| outbox.replies.turn());
+            if outbox.superseded(turn) {
                 continue;
             }
             // A DM about a connector goes only while it is still due: the told mark is asked
@@ -920,6 +1045,7 @@ pub(super) fn spawn_sender<D: Discord>(
             let Some(token) = note else {
                 let mut again = Item {
                     late: None,
+                    turn,
                     channel,
                     msg: msg.clone(),
                     laying: laying.clone(),
@@ -993,9 +1119,8 @@ pub(super) fn spawn_sender<D: Discord>(
                     && events.is_some();
                 // What Discord takes with this send, for a DM that has a layout.
                 let mut took = None;
-                let sent = match &laying {
-                    Laying::Laid(layout) => {
-                        let laid = layout.laid(msg);
+                let sent = match laying.laid(msg.clone()) {
+                    Some(laid) => {
                         took = Some(Took {
                             laid: true,
                             shown: layout::readable(&laid.components),
@@ -1006,7 +1131,7 @@ pub(super) fn spawn_sender<D: Discord>(
                             discord.send_laid(channel, laid).await.map(|()| None)
                         }
                     }
-                    _ => {
+                    None => {
                         if matches!(laying, Laying::StandIn) {
                             took = Some(Took {
                                 laid: false,
@@ -1024,10 +1149,12 @@ pub(super) fn spawn_sender<D: Discord>(
                 // Discord took nothing of a layout it refused, and never will: its plain
                 // stand-in goes instead. It is queued like any send, so that a stop, the gate
                 // and the row are asked again before the second request.
-                if let (Err(LaidError::Refused(e)), Laying::Laid(layout)) = (&sent, &laying) {
+                if let Err(LaidError::Refused(e)) = &sent
+                    && let Some(stand_in) = laying.stand_in(again.msg.buttons.clone())
+                {
                     log.line(&format!("a layout was refused, sent as plain text: {e}"));
                     event(kind::LAYOUT_REFUSED, &reference, "");
-                    again.msg = layout.stand_in(again.msg.buttons);
+                    again.msg = stand_in;
                     again.laying = Laying::StandIn;
                     // A stop that cancelled meanwhile left the row to this send, which is over.
                     if !outbox.requeue(again, generation)
@@ -1107,16 +1234,60 @@ pub(super) fn spawn_sender<D: Discord>(
             if !outbox.note_is_pending(token) {
                 continue;
             }
-            match discord.send_note(channel, msg).await {
+            let laid = laying.laid(msg.clone());
+            let is_laid = laid.is_some();
+            let sent = match laid {
+                Some(laid) => discord.send_laid_note(channel, laid).await,
+                None => discord
+                    .send_note(channel, msg.clone())
+                    .await
+                    .map_err(LaidError::Failed),
+            };
+            match sent {
                 Ok(id) => {
-                    if let Some((id, text)) = outbox.note_sent(token, channel, id)
-                        && let Err(e) = discord.edit(channel, id, Outgoing::fixed(text)).await
-                    {
-                        log.line(&format!("edit failed: {e}"));
+                    let sent = id.map(|id| SentNote {
+                        channel,
+                        id,
+                        laid: is_laid,
+                    });
+                    if let Some((sent, text)) = outbox.note_sent(token, sent) {
+                        // In a task of its own: an edit Discord does not answer holds up no send.
+                        let (discord, log) = (discord.clone(), log.clone());
+                        tokio::spawn(async move {
+                            if let Err(e) = sent.end(discord.as_ref(), text).await {
+                                log.line(&format!("edit failed: {e}"));
+                            }
+                        });
+                    }
+                }
+                // As above: its plain stand-in is queued, so that the note's work, a stop and the
+                // gate are asked again before it goes.
+                Err(LaidError::Refused(e)) if is_laid => {
+                    log.line(&format!("a layout was refused, sent as plain text: {e}"));
+                    event(kind::LAYOUT_REFUSED, &reference, "");
+                    let msg = laying.stand_in(msg.buttons.clone()).unwrap_or(msg);
+                    let again = Item {
+                        late: None,
+                        turn: None,
+                        channel,
+                        msg,
+                        laying: Laying::StandIn,
+                        note: Some(token),
+                        notice: None,
+                        health: None,
+                        stale: None,
+                        answer: None,
+                        offer: None,
+                        attempts,
+                        due,
+                    };
+                    if !outbox.requeue(again, generation) {
+                        outbox.note_sent(token, None);
                     }
                 }
                 Err(e) => {
-                    outbox.note_sent(token, channel, None);
+                    let e = e.to_string();
+                    outbox.note_sent(token, None);
                     log.line(&format!("send failed: {e}"));
                     event(kind::SEND_FAILED, &reference, &e);
                 }
@@ -1367,6 +1538,85 @@ mod tests {
             discord.release.notify_one();
             tokio::time::sleep(Duration::from_secs(1)).await;
             assert_eq!(built.load(Ordering::SeqCst), 0, "refuse={refuse}");
+        }
+    }
+
+    /// Refuses a layout once `release` is notified, and keeps the plain texts it takes.
+    #[derive(Default)]
+    struct RefusesLate {
+        asked: Notify,
+        release: Notify,
+        taken: Mutex<Vec<String>>,
+    }
+
+    impl Discord for RefusesLate {
+        async fn send(&self, _: u64, msg: Outgoing) -> Result<(), String> {
+            self.taken.lock().unwrap().push(msg.text);
+            Ok(())
+        }
+        async fn send_note(&self, channel: u64, msg: Outgoing) -> Result<Option<u64>, String> {
+            self.send(channel, msg).await.map(|()| None)
+        }
+        async fn send_laid(&self, _: u64, _: layout::Laid) -> Result<(), LaidError> {
+            self.asked.notify_one();
+            self.release.notified().await;
+            Err(LaidError::Refused("Invalid Form Body".to_string()))
+        }
+        async fn open_dm(&self, user: u64) -> Result<u64, String> {
+            Ok(user)
+        }
+        async fn respond(&self, _: &crate::bot::InteractionRef, _: Outgoing) -> Result<(), String> {
+            Ok(())
+        }
+        async fn defer(&self, _: &crate::bot::InteractionRef) -> Result<(), String> {
+            Ok(())
+        }
+        async fn followup(
+            &self,
+            _: &crate::bot::InteractionRef,
+            _: Outgoing,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// The stand-in of a refused link does not go once a newer link was handed out: that one
+    /// ended its token.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_links_stand_in_gives_way_to_a_newer_link() {
+        for newer in [false, true] {
+            let outbox = Arc::new(Outbox::new(Arc::new(Children::new())));
+            let discord = Arc::new(RefusesLate::default());
+            spawn_sender(
+                outbox.clone(),
+                discord.clone(),
+                Arc::new(Quiet),
+                None,
+                Arc::new(Mutex::new(Health::new())),
+                DmChannel::default(),
+            );
+            let turn = Some(outbox.supersede("k"));
+            let link = Made::dm(|| Some(said::fixed(Text::PageUnavailable)));
+            assert!(outbox.enqueue_made(0, false, turn, 1, None, link));
+            discord.asked.notified().await;
+            // What a page word does: its own reply waits for the link that is on its way.
+            let mut word = newer.then(|| {
+                outbox.supersede("k");
+                outbox.replies.turn()
+            });
+            if let Some(word) = &mut word {
+                let second = Duration::from_secs(1);
+                assert!(tokio::time::timeout(second, word.come()).await.is_err());
+            }
+            discord.release.notify_one();
+            if let Some(word) = &mut word {
+                let start = Instant::now();
+                word.come().await;
+                assert_eq!(start.elapsed().as_secs(), 0);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let taken = discord.taken.lock().unwrap().len();
+            assert_eq!(taken, usize::from(!newer), "newer={newer}");
         }
     }
 

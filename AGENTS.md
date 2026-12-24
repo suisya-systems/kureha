@@ -104,6 +104,24 @@
   (`own.Returned`); with no such words the frame says why and shows the record alone.
 - A `Discord` without layouts (the tests' stand-ins) gets the plain text of `notify::message`,
   `notify::morning_message` or `returned_text`.
+- What kureha says itself (`src/bot/layout/said.rs`, kureha#275) is one frame: the notices, the
+  replies to stop and resume, the "working" note and the page links. Its first line says the state
+  in words with a mark of the frame's colour (`say_*` in the text table). An error text and a
+  refused host stand in a code block they cannot leave. The older plain text of each stays in the
+  record and is what a `Discord` without layouts gets.
+- A frame means kureha's own word. So an answer of the model has none, a link in it that hides its
+  address is written out (`links_written_out`; the record keeps the answer as it was), and plain
+  messages go with Discord's link previews off, since a preview is a frame made of a stranger's
+  words.
+- A reply past the queue (`answer_past_stop` in `src/bot/mod.rs`: stop, resume, a closed gate, the
+  page word) gives a layout 3 seconds; refused, failed or not answered for, the same words go at
+  once as plain text. Discord may have taken the first, so such a reply can come twice. The edits
+  of the "working" notes run beside a stop's reply and never hold it back.
+- These replies go in the order in which what they say was decided (`src/bot/replies.rs`), so a
+  late "stopped" never follows "resumed", nor a dead link the one that opens. A reply waits at most
+  5 seconds for those before it.
+- The "working" note keeps the form Discord took it in, so that the edit that takes its stop button
+  off is one Discord accepts; a refused edit is made once more in its smallest form.
 
 ## The answer buttons (kureha#9)
 

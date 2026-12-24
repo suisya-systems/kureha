@@ -22,6 +22,7 @@
 //! `KUREHA_MODEL_PRICES` (a JSON object: model name to `{"currency": "USD", "per_call": "0.02"}`).
 //! With a command as the model there is no usage figure, so a price is per call.
 
+use super::layout::said;
 use super::{Children, Model, ModelError};
 use crate::{Error, store};
 use jiff::{Timestamp, tz::TimeZone};
@@ -347,7 +348,7 @@ impl<D: super::Discord, M: Model> super::Bot<D, M> {
                                 if !self
                                     .enqueue_or_drop(
                                         channel,
-                                        super::Outgoing::composed(q.body),
+                                        said::money_cap(super::Outgoing::composed(q.body)),
                                         notice,
                                     )
                                     .await

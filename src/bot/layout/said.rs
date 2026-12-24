@@ -1,0 +1,682 @@
+//! The layout of what kureha says itself (kureha#275): notices, the replies to stop and resume,
+//! the "working" note and the page links. Each is one frame whose first line says its state in
+//! words, with a mark of the frame's colour. An answer of the model gets no frame, so that a frame
+//! always means kureha's own word; [`links_written_out`] is what is done to it.
+//!
+//! As in the parent module, words from outside come in only escaped or through [`code`], and
+//! every other word is an entry of the text table (`say_*`). Nothing here is stored: a notice
+//! with a row is laid out again from the row's text.
+
+use super::{
+    Dm, Hole, Laid, Laying, Md, OVER, PLAIN_LIMIT, Part, WAITING, button_rows, clip, fitted, frame,
+    inline, quoted, text_display, units,
+};
+use crate::bot::connector::{Silence, Stale};
+use crate::bot::event::{Button, Outgoing};
+use crate::bot::text::{self, Text};
+use jiff::tz::TimeZone;
+use serde_json::Value;
+
+/// The most units an error text, a host's name, and a stored notice's text take.
+const ERROR: usize = 1200;
+const NAME: usize = 200;
+const BODY: usize = 1200;
+/// The most units of a list of names (the allowed hosts, the pids).
+const NAMES: usize = 400;
+
+/// A name, the same in every language.
+const MAKIBA: &str = "makiba";
+
+/// What a frame's colour stands for; its state line says it in words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Trouble,
+    Caution,
+    Good,
+    Now,
+    Over,
+}
+
+impl Tone {
+    fn colour(self) -> u32 {
+        match self {
+            Tone::Trouble => 0xDA_373C,
+            Tone::Caution => 0xF0_B232,
+            Tone::Good => 0x23_A55A,
+            Tone::Now => WAITING,
+            Tone::Over => OVER,
+        }
+    }
+}
+
+/// One DM of kureha's own words, in a frame.
+#[derive(Debug, Clone)]
+pub(in crate::bot) struct Said {
+    tone: Tone,
+    lines: Vec<Md>,
+}
+
+impl Said {
+    fn new(tone: Tone, state: Md) -> Said {
+        Said {
+            tone,
+            lines: vec![state.after("-# ")],
+        }
+    }
+
+    fn title(self, title: Md) -> Said {
+        self.line(title.after("## "))
+    }
+
+    fn line(mut self, line: Md) -> Said {
+        self.lines.push(line);
+        self
+    }
+
+    fn word(self, name: &str) -> Said {
+        self.line(Md::word(name))
+    }
+
+    fn small(self, line: Md) -> Said {
+        self.line(line.after("-# "))
+    }
+
+    fn item(self, line: Md) -> Said {
+        self.line(line.after("- "))
+    }
+
+    /// The message as laid out; `plain` carries its buttons.
+    pub(super) fn laid(&self, plain: Outgoing) -> Laid {
+        let text = text_display(Md::lines(self.lines.clone()));
+        let mut parts = vec![frame(self.tone.colour(), vec![text])];
+        parts.extend(button_rows(&plain.buttons));
+        Laid {
+            components: Value::Array(parts),
+            plain,
+        }
+    }
+
+    /// The same without the frame and the buttons: what a laid-out note is edited to when Discord
+    /// refuses the edit, since it takes no plain text on it.
+    pub(in crate::bot) fn bare(&self, plain: Outgoing) -> Laid {
+        let text = text_display(Md::lines(self.lines.clone()));
+        Laid {
+            components: Value::Array(vec![text]),
+            plain,
+        }
+    }
+
+    /// The same lines without the frame, for a Discord that did not take it.
+    pub(super) fn stand_in(&self, buttons: Vec<Button>) -> Outgoing {
+        let text = Md::lines(self.lines.clone()).0;
+        debug_assert!(units(&text) <= PLAIN_LIMIT, "{text}");
+        Outgoing { text, buttons }
+    }
+
+    fn dm(self, plain: Outgoing) -> Dm {
+        Dm {
+            plain,
+            laying: Laying::Said(Box::new(self)),
+        }
+    }
+}
+
+/// `raw` in a code block it cannot leave: nothing is read as formatting there but the three
+/// backticks that end it, so no three stand together in it.
+fn code(raw: &str, max: usize) -> Md {
+    let part = Part::of(Some(raw), max);
+    if part.is_empty() {
+        return Md::word("say_nothing").after("-# ");
+    }
+    let mut text = part.text.replace("```", "'''");
+    if part.total > part.text.chars().count() {
+        text.push('…');
+    }
+    Md(format!("```\n{}\n```", clip(&text, max)))
+}
+
+/// `raw` as one run of escaped words.
+fn name(raw: &str, max: usize) -> Hole {
+    inline(&Part::of(Some(&super::clean_heading(raw)), max), max)
+}
+
+fn md(name: &str) -> Hole {
+    Hole::Md(Md::word(name))
+}
+
+fn n(n: impl ToString) -> Hole {
+    Hole::Md(Md(n.to_string()))
+}
+
+/// The state line about `what`.
+fn about(state: &str, what: Hole) -> Md {
+    Md::fixed(state, vec![("what", what)])
+}
+
+fn resume_words() -> Hole {
+    Hole::Md(Md(text::resume_words_quoted()))
+}
+
+/// A fixed text with its layout; one that has none here goes as it is.
+pub(in crate::bot) fn fixed(text: Text) -> Dm {
+    let plain = match text {
+        Text::Working => Outgoing::fixed_with_stop(text.clone()),
+        _ => Outgoing::fixed(text.clone()),
+    };
+    match of(&text) {
+        Some(said) => said.dm(plain),
+        None => plain.into(),
+    }
+}
+
+fn unread(minutes: u64, error: &str, what: Hole, title: &str, means: &str) -> Said {
+    Said::new(Tone::Trouble, about("say_unread", what))
+        .title(Md::fixed(title, vec![("minutes", n(minutes))]))
+        .word(means)
+        .word("say_error")
+        .line(code(error, ERROR))
+        .small(Md::word("say_unread_next"))
+}
+
+fn port(page: &str, port: u16, until: Option<&str>) -> Said {
+    let said = Said::new(Tone::Trouble, about("say_closed_page", name(page, NAME)))
+        .title(Md::fixed("say_port", vec![("page", name(page, NAME))]))
+        .line(Md::fixed("say_port_taken", vec![("port", n(port))]))
+        .word("say_port_fix")
+        .small(Md::word("say_port_forward"));
+    match until {
+        Some(until) => said.word(until),
+        None => said,
+    }
+}
+
+/// The counts of a stop, as a list.
+fn stopped(cancelled: usize, asked: usize, left: usize) -> Said {
+    let said = Said::new(Tone::Trouble, Md::word("say_stopped"))
+        .title(Md::word("note_stopped"))
+        .item(Md::fixed(
+            "say_stop_cancelled",
+            vec![("n", Hole::N(cancelled))],
+        ))
+        .item(Md::fixed("say_stop_asked", vec![("n", Hole::N(asked))]));
+    let said = if left > 0 {
+        said.item(Md::fixed("say_stop_left", vec![("n", Hole::N(left))]))
+    } else {
+        said
+    };
+    said.line(Md::fixed(
+        "say_reopen",
+        vec![("resume_words", resume_words())],
+    ))
+}
+
+/// What a stop could not write down.
+fn unsaved(text: &Text) -> Said {
+    Said::new(Tone::Caution, Md::word("say_unsaved")).line(Md(text.render()))
+}
+
+fn of(text: &Text) -> Option<Said> {
+    let cap = |cap: &u32| vec![("cap", n(cap))];
+    Some(match text {
+        Text::Working => Said::new(Tone::Now, Md::word("say_working"))
+            .word("say_working_on")
+            .small(Md::fixed(
+                "say_working_stop",
+                vec![("stop_words", Hole::Md(Md(text::stop_words_quoted())))],
+            )),
+        Text::NoteDone => Said::new(Tone::Over, Md::word("say_over")).word("note_done"),
+        Text::NoteFailed => Said::new(Tone::Trouble, Md::word("say_failed")).word("note_failed"),
+        Text::NoteStopped => Said::new(Tone::Over, Md::word("say_over")).word("note_stopped"),
+        Text::Closed => Said::new(Tone::Trouble, Md::word("say_stopped"))
+            .title(Md::word("say_closed"))
+            .line(Md::fixed(
+                "say_reopen",
+                vec![("resume_words", resume_words())],
+            )),
+        Text::Stopped { cancelled, asked } => stopped(*cancelled, *asked, 0),
+        Text::StoppedLeft {
+            cancelled,
+            asked,
+            left,
+        } => stopped(*cancelled, *asked, *left),
+        Text::AlreadyStopped => Said::new(Tone::Trouble, Md::word("say_stopped"))
+            .title(Md::word("already_stopped"))
+            .line(Md::fixed(
+                "say_reopen",
+                vec![("resume_words", resume_words())],
+            )),
+        Text::AlreadyStoppedLeft { left, pids } => {
+            let pids: Vec<String> = pids.iter().map(i32::to_string).collect();
+            Said::new(Tone::Trouble, Md::word("say_stopped"))
+                .title(Md::word("already_stopped"))
+                .item(Md::fixed("say_stop_left", vec![("n", Hole::N(*left))]))
+                .item(Md::fixed(
+                    "say_pids",
+                    vec![("pids", name(&pids.join(", "), NAMES))],
+                ))
+                .line(Md::fixed(
+                    "say_reopen",
+                    vec![("resume_words", resume_words())],
+                ))
+        }
+        Text::StopDropUnsaved { .. } | Text::StopGateUnsaved | Text::StopCountUnsaved => {
+            unsaved(text)
+        }
+        Text::AlreadyOpen => {
+            Said::new(Tone::Good, Md::word("say_open")).title(Md::word("already_open"))
+        }
+        Text::Resumed {
+            sends,
+            notices,
+            calls,
+        } => Said::new(Tone::Good, Md::word("say_open"))
+            .title(Md::word("say_resumed"))
+            .word("say_resumed_head")
+            .item(Md::fixed(
+                "say_resumed_sends",
+                vec![("sends", n(sends)), ("notices", n(notices))],
+            ))
+            .item(Md::fixed("say_stop_asked", vec![("n", n(calls))]))
+            .small(Md::word("say_resumed_never")),
+        Text::ResumeFailed => Said::new(Tone::Trouble, Md::word("say_stopped"))
+            .title(Md::word("say_resume_failed"))
+            .word("resume_failed"),
+        Text::ModelFailed => Said::new(Tone::Trouble, about("say_failed_what", md("say_model")))
+            .title(Md::word("say_no_answer"))
+            .word("model_failed"),
+        Text::CapReached { cap: c } => {
+            Said::new(Tone::Caution, about("say_cap", md("say_model_calls")))
+                .title(Md::word("say_cap_title"))
+                .line(Md::fixed("say_cap_calls", cap(c)))
+                .small(Md::word("say_cap_reset"))
+        }
+        Text::SourceUnreadable { minutes, error } => unread(
+            *minutes,
+            error,
+            n(MAKIBA),
+            "say_unread_makiba",
+            "say_unread_makiba_means",
+        ),
+        Text::MailUnreadable { minutes, error } => unread(
+            *minutes,
+            error,
+            md("say_mail"),
+            "say_unread_mail",
+            "say_unread_mail_means",
+        ),
+        Text::SourceRecovered { pending } => Said::new(Tone::Good, about("say_back", n(MAKIBA)))
+            .title(Md::word("say_back_makiba"))
+            .line(Md::fixed(
+                "say_back_pending",
+                vec![("n", Hole::N(*pending))],
+            )),
+        Text::MailRecovered => Said::new(Tone::Good, about("say_back", md("say_mail")))
+            .title(Md::word("mail_recovered")),
+        Text::MailFolderRecovered { folder } => {
+            Said::new(Tone::Good, about("say_back", md("say_mail")))
+                .title(Md::word("mail_recovered"))
+                .line(quoted(
+                    &Part::of(Some(&super::clean_heading(folder)), NAMES),
+                    NAMES,
+                ))
+        }
+        Text::PageUnavailable => {
+            Said::new(Tone::Trouble, about("say_closed_page", md("say_screen")))
+                .title(Md::word("page_unavailable"))
+        }
+        Text::PagePortTaken { page, port: p } => port(page, *p, None),
+        Text::PagePortTakenApproval { page, port: p } => {
+            port(page, *p, Some("say_port_until_drafts"))
+        }
+        Text::PagePortTakenProposals { page, port: p } => {
+            port(page, *p, Some("say_port_until_proposals"))
+        }
+        Text::PagePortWrong => Said::new(Tone::Trouble, about("say_closed_page", md("say_screen")))
+            .title(Md::word("say_port_wrong"))
+            .word("say_port_wrong_fix")
+            .word("say_port_until_drafts")
+            .word("say_port_until_proposals"),
+        _ => return None,
+    })
+}
+
+/// A connector not read for too long.
+pub(in crate::bot) fn stale(stale: &Stale, zone: &TimeZone, plain: Outgoing) -> Dm {
+    let connector = || name(&stale.connector, NAME);
+    let at = crate::bot::later::local(stale.last_read_at, zone);
+    Said::new(Tone::Trouble, about("say_unread", connector()))
+        .title(Md::fixed("say_stale", vec![("connector", connector())]))
+        .line(Md::fixed("say_stale_at", vec![("at", n(at))]))
+        .dm(plain)
+}
+
+/// No new mail arrives, or it arrives again.
+pub(in crate::bot) fn silence(silence: &Silence, zone: &TimeZone, plain: Outgoing) -> Dm {
+    match silence {
+        Silence::Silent { since } => {
+            let at = crate::bot::later::local(*since, zone);
+            Said::new(Tone::Caution, about("say_check", md("say_mail")))
+                .title(Md::word("say_silent"))
+                .line(Md::fixed("say_silent_since", vec![("at", n(at))]))
+                .word("say_silent_check")
+        }
+        Silence::Back { .. } => Said::new(Tone::Good, about("say_back", md("say_mail")))
+            .title(Md::word("say_silent_back")),
+    }
+    .dm(plain)
+}
+
+/// A host the model child's relay refused; `None` for a target that did not read as a name.
+pub(in crate::bot) fn refused_host(target: Option<&str>, hosts: &[String], plain: Outgoing) -> Dm {
+    let said = Said::new(Tone::Caution, Md::word("say_refused_host"))
+        .title(Md::word("say_host_title"))
+        .word("say_host_tried");
+    let said = match target {
+        Some(target) => said.line(code(target, NAMES)),
+        None => said.small(Md::word("say_host_unnamed")),
+    };
+    said.word("say_host_add")
+        .small(Md::fixed(
+            "say_hosts",
+            vec![("hosts", name(&hosts.join(", "), NAMES))],
+        ))
+        .dm(plain)
+}
+
+/// The text of a notice's row, under kureha's own state and title.
+fn told(said: Said, plain: Outgoing) -> Dm {
+    let body = fitted(&Part::of(Some(&plain.text), BODY), "", BODY).text;
+    said.line(Md(body.0)).dm(plain)
+}
+
+/// A money cap; the row's text names the period and the cap.
+pub(in crate::bot) fn money_cap(plain: Outgoing) -> Dm {
+    let said = Said::new(Tone::Caution, about("say_cap", md("say_money")))
+        .title(Md::word("say_money_title"));
+    told(said, plain)
+}
+
+/// A check that is not in use, or is again (`in_use`); the row's text names it and says why.
+pub(in crate::bot) fn check(in_use: bool, plain: Outgoing) -> Dm {
+    let said = if in_use {
+        Said::new(Tone::Good, about("say_back", md("say_checks")))
+            .title(Md::word("say_check_in_use"))
+    } else {
+        Said::new(Tone::Caution, about("say_unused", md("say_checks")))
+            .title(Md::word("say_check_unused"))
+    };
+    told(said, plain)
+}
+
+/// What waits behind a page's link; a count that could not be read is not named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::bot) enum Waits {
+    Pending(Option<usize>),
+    /// The rows of "about you" that wait for a yes; with none, the confirmed ones can be put
+    /// right.
+    AboutYou(Option<usize>),
+    Methods(usize),
+}
+
+/// A page's one-time link. `forwarded`: the ports are fixed, so it opens on a machine with an SSH
+/// forwarding too. `plain` ends in `url`.
+pub(in crate::bot) fn link(waits: Waits, forwarded: bool, url: &str, plain: String) -> Dm {
+    let count = |name, k: usize| Md::fixed(name, vec![("n", Hole::N(k))]);
+    let (page, title, what) = match waits {
+        Waits::Pending(Some(0)) => ("say_screen", "say_link", Md::word("say_waits_none")),
+        Waits::Pending(Some(k)) => ("say_screen", "say_link", count("say_waits_pending", k)),
+        Waits::Pending(None) => ("say_screen", "say_link", Md::word("say_waits_list")),
+        Waits::AboutYou(Some(k)) if k > 0 => (
+            "say_about_you",
+            "say_link_about_you",
+            count("say_waits_rows", k),
+        ),
+        Waits::AboutYou(None) => (
+            "say_about_you",
+            "say_link_about_you",
+            Md::word("say_waits_about_you"),
+        ),
+        Waits::AboutYou(Some(_)) => (
+            "say_about_you",
+            "say_link_about_you",
+            Md::word("say_waits_confirmed"),
+        ),
+        Waits::Methods(k) => (
+            "say_methods",
+            "say_link_methods",
+            count("say_waits_methods", k),
+        ),
+    };
+    let place = if forwarded {
+        "say_link_forwarded"
+    } else {
+        "say_link_here"
+    };
+    Said::new(Tone::Now, about("say_can_open", md(page)))
+        .title(Md::word(title))
+        .line(Md::fixed("say_waits", vec![("what", Hole::Md(what))]))
+        .word(place)
+        .word("say_link_once")
+        // kureha's own address: its host is a number, its token hexadecimal digits.
+        .line(Md(url.to_string()))
+        .small(Md::fixed(
+            "say_link_new",
+            vec![("page_words", Hole::Md(Md(text::page_words_quoted())))],
+        ))
+        .dm(Outgoing::composed(plain))
+}
+
+/// Whether an address with a scheme (`https:`) begins `target`, the only kind Discord opens. `<`
+/// can stand before one, and `\` before any of its characters but a letter or a digit; what does
+/// not show is passed over. Read no further than the scheme, so an answer full of `](` costs no
+/// more than its length.
+fn has_scheme(target: &str) -> bool {
+    let unseen = |c: char| !c.is_ascii_graphic() && !c.is_whitespace();
+    let mut chars = target.chars().filter(|c| !unseen(*c)).peekable();
+    while chars.next_if(|c| c.is_whitespace()).is_some() {}
+    let mut length = 0;
+    while let Some(c) = chars.next() {
+        match c {
+            ':' if length > 0 => {
+                return chars.next().is_some_and(|c| !c.is_whitespace() && c != ')');
+            }
+            'a'..='z' | 'A'..='Z' => length += 1,
+            '0'..='9' | '+' | '.' | '-' if length > 0 => length += 1,
+            '<' if length == 0 => {}
+            '\\' if chars.peek().is_some_and(char::is_ascii_punctuation) => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// `answer` with every link that hides its address made one that shows it: `[text](address)`
+/// becomes `[text] (address)`, which Discord does not read as a link's text. The space goes
+/// wherever an address follows, in code too, so that nothing hangs on reading the answer's
+/// formatting exactly as Discord does. Everything else stays as it is.
+pub(in crate::bot) fn links_written_out(answer: &str) -> String {
+    let (mut out, mut rest) = (String::with_capacity(answer.len()), answer);
+    while let Some(i) = rest.find("](") {
+        let (head, tail) = rest.split_at(i + 1);
+        out.push_str(head);
+        if has_scheme(&tail[1..]) {
+            out.push(' ');
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Outside;
+    use super::*;
+
+    fn text_of(dm: &Dm) -> String {
+        let laid = dm.laying.laid(dm.plain.clone()).expect("laid out");
+        laid.components[0]["components"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// Every text laid out here, with the longest words from outside it can carry.
+    fn longest() -> Vec<Dm> {
+        let long = || "`*あ𠮷\n".repeat(4000);
+        let plain = || Outgoing::composed(long());
+        let page = "あなたについて";
+        let port = u16::MAX;
+        let minutes = u64::MAX;
+        let (cancelled, asked, left) = (usize::MAX, usize::MAX, usize::MAX);
+        let at = jiff::Timestamp::now();
+        let zone = TimeZone::UTC;
+        let mut out: Vec<Dm> = [
+            Text::Working,
+            Text::Closed,
+            Text::AlreadyStopped,
+            Text::AlreadyStoppedLeft {
+                left,
+                pids: vec![i32::MAX; 4000],
+            },
+            Text::Stopped { cancelled, asked },
+            Text::StoppedLeft {
+                cancelled,
+                asked,
+                left,
+            },
+            Text::StopDropUnsaved { n: left },
+            Text::StopGateUnsaved,
+            Text::StopCountUnsaved,
+            Text::AlreadyOpen,
+            Text::Resumed {
+                sends: minutes,
+                notices: minutes,
+                calls: minutes,
+            },
+            Text::ResumeFailed,
+            Text::NoteDone,
+            Text::NoteFailed,
+            Text::NoteStopped,
+            Text::ModelFailed,
+            Text::CapReached { cap: u32::MAX },
+            Text::SourceUnreadable {
+                minutes,
+                error: long(),
+            },
+            Text::SourceRecovered { pending: left },
+            Text::MailUnreadable {
+                minutes,
+                error: long(),
+            },
+            Text::MailRecovered,
+            Text::MailFolderRecovered { folder: long() },
+            Text::PageUnavailable,
+            Text::PagePortTaken { page, port },
+            Text::PagePortTakenApproval { page, port },
+            Text::PagePortTakenProposals { page, port },
+            Text::PagePortWrong,
+        ]
+        .into_iter()
+        .map(fixed)
+        .collect();
+        let connector = long();
+        let late = Stale {
+            connector,
+            last_read_at: at,
+        };
+        out.push(stale(&late, &zone, plain()));
+        out.push(silence(&Silence::Silent { since: at }, &zone, plain()));
+        out.push(silence(&Silence::Back { since: at }, &zone, plain()));
+        out.push(refused_host(Some(&long()), &[long()], plain()));
+        out.push(refused_host(None, &[long()], plain()));
+        out.push(money_cap(plain()));
+        out.push(check(true, plain()));
+        out.push(check(false, plain()));
+        for waits in [
+            Waits::Pending(Some(left)),
+            Waits::Pending(None),
+            Waits::Pending(Some(0)),
+            Waits::AboutYou(Some(left)),
+            Waits::AboutYou(Some(0)),
+            Waits::AboutYou(None),
+            Waits::Methods(left),
+        ] {
+            out.push(link(waits, true, "http://127.0.0.1:1/?t=0", long()));
+        }
+        out
+    }
+
+    #[test]
+    fn every_layout_and_its_stand_in_keep_discords_limits() {
+        for dm in longest() {
+            let text = text_of(&dm);
+            assert!(units(&text) <= PLAIN_LIMIT, "{text}");
+            let stand_in = dm.laying.stand_in(Vec::new()).unwrap().text;
+            assert_eq!(stand_in, text);
+            assert!(text.starts_with("-# "), "a state first: {text}");
+            assert!(!text.contains('{'), "an unfilled hole: {text}");
+            assert!(!text.contains("保留"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_code_block_is_not_left() {
+        for raw in ["a```b", "````", "`````x", "```\n# a\n```", "``", "x``\n`"] {
+            let block = code(raw, 100).0;
+            let inner = block
+                .strip_prefix("```\n")
+                .and_then(|b| b.strip_suffix("\n```"))
+                .unwrap();
+            assert!(!inner.contains("```"), "{block}");
+        }
+        assert!(!code(" \n", 100).0.contains("```"));
+        assert!(code(&"x".repeat(200), 100).0.contains('…'));
+    }
+
+    #[test]
+    fn a_hidden_address_is_written_out_and_nothing_else_changes() {
+        for (answer, shown) in [
+            ("[a](https://x.example)", "[a] (https://x.example)"),
+            ("[a](<https://x.example>)", "[a] (<https://x.example>)"),
+            ("[a](\n https://x.example)", "[a] (\n https://x.example)"),
+            ("[a](https\\://x.example)", "[a] (https\\://x.example)"),
+            ("[a [b]](https://x \"t\")", "[a [b]] (https://x \"t\")"),
+            ("[a](x)[b](http://y)", "[a](x)[b] (http://y)"),
+            (
+                "**b** `f[i](x, y)` https://z",
+                "**b** `f[i](x, y)` https://z",
+            ),
+            ("](", "]("),
+            ("[a](\\<HTTPS\\:\\/\\/x)", "[a] (\\<HTTPS\\:\\/\\/x)"),
+            ("[a](\u{200b}https://x)", "[a] (\u{200b}https://x)"),
+            // Not addresses.
+            ("`[a-z](\\d+)`", "`[a-z](\\d+)`"),
+            ("`[a-z](\\w+:\\d+)`", "`[a-z](\\w+:\\d+)`"),
+            ("`[a-z](?:x|y)`", "`[a-z](?:x|y)`"),
+            ("`f[i](a / b, x: 1)`", "`f[i](a / b, x: 1)`"),
+            ("`f[i](&x, <T>, 5%)`", "`f[i](&x, <T>, 5%)`"),
+        ] {
+            assert_eq!(links_written_out(answer), shown);
+            assert_eq!(links_written_out(shown), shown);
+        }
+    }
+
+    /// Read again from each `](` to the end, this would take minutes and more memory than there is.
+    #[test]
+    fn a_long_answer_of_open_links_is_read_once() {
+        for piece in ["[a](", "[a](x\\", "[a](https", "[a](<<"] {
+            let answer = piece.repeat(500_000);
+            assert_eq!(links_written_out(&answer), answer);
+        }
+    }
+
+    /// The outside words of [`Outside`] stay escaped in a row's text.
+    #[test]
+    fn a_rows_text_makes_no_heading_and_no_link() {
+        let text = text_of(&money_cap(Outgoing::composed("# a\n[b](http://c)".into())));
+        assert!(text.contains("\\# a\n\\[b\\]\\(http\\:"), "{text}");
+        let Outside(escaped) = fitted(&Part::of(Some("# a"), 10), "", 10).text;
+        assert_eq!(escaped, "\\# a");
+    }
+}

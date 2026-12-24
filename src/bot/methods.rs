@@ -29,8 +29,11 @@ use super::approval::{
     read_request, to_bytes,
 };
 use super::kind::{Audience, Connector, Kind, Operation, SendContent, kind_of};
+use super::layout::Dm;
+use super::layout::said::{self, Waits};
+use super::outbox::Made;
 use super::page::Response;
-use super::{Bot, Discord, Inner, Model, Outgoing};
+use super::{Bot, Discord, Inner, Model};
 use crate::Error;
 use crate::store;
 use jiff::Timestamp;
@@ -513,21 +516,23 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let forwarded = super::page::forwarded(&self.inner);
         let msg = link_dm(tokens, addr, n, forwarded);
         let turn = self.inner.outbox.supersede("methods");
-        self.send_once(Some(turn), Arc::new(move || Some(msg.clone())))
+        self.send_once(Some(turn), Made::dm(move || Some(msg.clone())))
             .await;
     }
 }
 
 /// The DM with a fresh one-time link to the page, where `n` candidates wait; `forwarded` when
 /// the ports are fixed.
-fn link_dm(tokens: &Tokens, addr: impl Display, n: i64, forwarded: bool) -> Outgoing {
+fn link_dm(tokens: &Tokens, addr: impl Display, n: i64, forwarded: bool) -> Dm {
     let url = format!("http://{addr}/?t={}", tokens.issue());
     let words = if forwarded {
         WAITING_DM_FORWARDED
     } else {
         WAITING_DM
     };
-    Outgoing::composed(format!("{}{url}", words.replace("{n}", &n.to_string())))
+    let plain = format!("{}{url}", words.replace("{n}", &n.to_string()));
+    let waits = Waits::Methods(usize::try_from(n).unwrap_or_default());
+    said::link(waits, forwarded, &url, plain)
 }
 
 /// The page's answer to a request with no token.
@@ -564,7 +569,13 @@ pub(super) async fn send_link<D: Discord, M: Model>(inner: &Inner<D, M>, channel
         Ok(0) => {}
         Ok(n) => {
             let forwarded = super::page::forwarded(inner);
-            super::send_direct(inner, channel, link_dm(&tokens, addr, n, forwarded)).await
+            // This link's token ends an earlier one: a queued link that is not out yet is dropped,
+            // and issued with the reply's place taken, the newest link comes last.
+            inner.outbox.supersede("methods");
+            let link = || Some(link_dm(&tokens, addr, n, forwarded));
+            if let Some((turn, dm)) = inner.outbox.replies.turn_for(link) {
+                super::send_direct(inner, turn, channel, dm).await;
+            }
         }
         Err(e) => inner
             .log

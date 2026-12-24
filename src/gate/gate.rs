@@ -35,6 +35,7 @@ use super::checked::{self, Flag};
 use super::checks::Checks;
 use super::kind::{Audience, Connector, Kind, Operation, SendContent, kind_of};
 use super::ladder::{self, Stage};
+use super::layout::{Dm, said};
 use super::sender::{DryRunSender, Outgoing as SendOut, Sender};
 use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, Outgoing};
 use crate::Error;
@@ -1047,7 +1048,7 @@ fn enqueue_notice<D: Discord, M: Model>(
     events: &EventLog,
     channel: u64,
     notice: i64,
-    msg: Outgoing,
+    msg: impl Into<Dm>,
     now: Timestamp,
 ) {
     let reference = store::notice_ref(now);
@@ -1227,8 +1228,9 @@ async fn tell_checks<D: Discord, M: Model>(bot: &Bot<D, M>) {
     let now = inner.now();
     match events.with_conn(|c| checked::tell_unused(c, &checks, now)) {
         Ok(told) => {
-            for (notice, text) in told {
-                enqueue_notice(bot, &events, channel, notice, Outgoing::composed(text), now);
+            for (notice, text, in_use) in told {
+                let msg = said::check(in_use, Outgoing::composed(text));
+                enqueue_notice(bot, &events, channel, notice, msg, now);
             }
         }
         Err(e) => inner

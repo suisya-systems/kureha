@@ -8,7 +8,7 @@
 //! with an event log, which can keep that promise, shows them.
 
 use super::health::HealthDm;
-use super::layout::{self, Dm, LaidError, Laying, Layout};
+use super::layout::{self, Dm, LaidError, Laying, Layout, said};
 use super::outbox::{Notice, NoticeKind};
 use super::text::{Text, pending_line, with_why};
 use super::{Bot, Discord, Model, ModelError, Outgoing, later, why};
@@ -565,7 +565,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         // Queued only: the sender marks the source once Discord takes it (`health.rs`).
         self.inner
             .outbox
-            .enqueue_health(channel, Outgoing::composed(text.render()), dm);
+            .enqueue_health(channel, said::fixed(text), dm);
     }
 
     /// `source` was read: when the person was told it is unreadable, one DM says how many entries
@@ -598,7 +598,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         self.inner
             .outbox
-            .enqueue_health(channel, Outgoing::composed(text.render()), dm);
+            .enqueue_health(channel, said::fixed(text), dm);
     }
 
     /// The person's DM channel, opened once; `None`, logged, when it cannot be opened.
@@ -620,20 +620,21 @@ impl<D: Discord, M: Model> Bot<D, M> {
     }
 
     /// Queues a DM kureha sends once, such as a page's link: now, or, when the DM cannot be
-    /// opened, when it can (`Outbox::enqueue_unopened`, which `build` is for). False when the gate
+    /// opened, when it can (`Outbox::enqueue_made`, which `made` is for). False when the gate
     /// is closed, or a stop came since the call began. A link passes the `turn` it took before
     /// (`Outbox::supersede`), and is dropped when a newer one of its page came since.
     pub(super) async fn send_once(
         &self,
         turn: Option<super::outbox::Turn>,
-        build: super::outbox::Build,
+        made: impl Into<super::outbox::Made>,
     ) -> bool {
+        let made = made.into();
         let cancels = self.inner.outbox.cancels();
         let channel = self.dm_channel().await;
         let person = self.inner.config.person;
         self.inner
             .outbox
-            .enqueue_unopened(cancels, channel.is_none(), turn, person, None, build)
+            .enqueue_made(cancels, channel.is_none(), turn, person, None, made)
     }
 
     /// Hands a queued notice to the outbox. One the closed gate refuses was cancelled by a stop
