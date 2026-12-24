@@ -930,6 +930,8 @@ async fn try_form<D: Discord, M: Model>(
             }
             Ok(Tried::Changed) => return word("answer_pin_gone"),
             Err(e) => {
+                // It may have been the fifth wrong one.
+                inner.pin_left.store(true, Ordering::SeqCst);
                 inner
                     .log
                     .line(&format!("a PIN could not be tried, nothing was sent: {e}"));
@@ -990,7 +992,7 @@ async fn answer<D: Discord, M: Model>(
     let Some(stops) = stops.filter(|_| inner.children.is_open()) else {
         return Some("answer_gate_closed");
     };
-    if !end_left(inner).await {
+    if !end_left(inner).await || !settle_pin(inner).await {
         return Some("answer_failed");
     }
     let now = inner.now();
@@ -1052,21 +1054,39 @@ async fn end_left<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>) -> bool {
     let mut ended = inner.answers_ended.lock().await;
     if let (false, Some(events)) = (*ended, &inner.events) {
         let now = inner.now();
-        // Who holds this lock never waits for `answers_ended`.
-        let _one = inner.pin_try.lock().await;
-        let left = on_conn(events, move |c| {
-            on_start(c, now)?;
-            pin::settle_left(c, now)
-        });
-        match left.await {
-            Ok(_) => *ended = true,
+        match on_conn(events, move |c| on_start(c, now)).await {
+            Ok(()) => *ended = true,
             Err(e) => {
-                let line = format!("could not end what an earlier run left of the answers: {e}");
+                let line = format!("could not end the answer presses of an earlier run: {e}");
                 inner.log.line(&line);
             }
         }
     }
     *ended
+}
+
+/// Makes a fifth wrong PIN the lock whose lock could not be written, at the start or in this run.
+/// Until it is done no press is taken. Returns whether nothing is left to do.
+async fn settle_pin<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>) -> bool {
+    if !inner.pin_left.load(Ordering::SeqCst) {
+        return true;
+    }
+    let Some(events) = &inner.events else {
+        return true;
+    };
+    let _one = inner.pin_try.lock().await;
+    let now = inner.now();
+    match on_conn(events, move |c| pin::settle_left(c, now)).await {
+        Ok(_) => {
+            inner.pin_left.store(false, Ordering::SeqCst);
+            true
+        }
+        Err(e) => {
+            let line = format!("could not look for an unfinished PIN try: {e}");
+            inner.log.line(&line);
+            false
+        }
+    }
 }
 
 /// How long a read of makiba waits for the DMs that are behind to be drawn.

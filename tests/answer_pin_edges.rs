@@ -6,7 +6,7 @@ use kureha::Error;
 use kureha::bot::answer::{Call, Makiba, Running};
 use kureha::bot::pin::{self, Typed, Unlock};
 use kureha::bot::{Bot, Children, Config, Discord, Incoming, InteractionRef, Laid, LaidError};
-use kureha::bot::{Log, Model, ModelError, Outgoing, Source};
+use kureha::bot::{Form, Log, Model, ModelError, Outgoing, Source};
 use kureha::screen;
 use kureha::store::{self, EventLog};
 use rusqlite::Connection;
@@ -124,6 +124,8 @@ impl Discord for FirstFails {
 /// Discord, which keeps the last laid-out message and the replies.
 #[derive(Default)]
 struct Keeps {
+    /// The custom id of the last form.
+    form: Mutex<String>,
     dm: Mutex<Value>,
     replies: Mutex<Vec<String>>,
 }
@@ -140,6 +142,10 @@ impl Discord for Keeps {
         Ok(Some(500))
     }
     async fn edit_laid(&self, _: u64, _: u64, _: Laid) -> Result<(), LaidError> {
+        Ok(())
+    }
+    async fn ask_pin(&self, _: &InteractionRef, form: Form) -> Result<(), String> {
+        *self.form.lock().unwrap() = form.custom_id;
         Ok(())
     }
     async fn respond(&self, _: &InteractionRef, _: Outgoing) -> Result<(), String> {
@@ -199,7 +205,7 @@ fn buttons(parts: &Value) -> Vec<String> {
 async fn announced(path: &Path, discord: &Arc<Keeps>, makiba: &Arc<OneScreen>) -> Vec<String> {
     let bot = answering(path, discord, makiba);
     let mut conn = store::open(path).unwrap();
-    assert_eq!(bot.announce_pending(makiba, &mut conn).await.unwrap(), 1);
+    assert!(bot.announce_pending(makiba, &mut conn).await.unwrap() > 0);
     let sent = "SELECT count(*) FROM notice_message";
     until("the DM is sent", || count(&conn, sent) == 1).await;
     let dm = discord.dm.lock().unwrap().clone();
@@ -263,37 +269,87 @@ async fn no_press_is_taken_before_a_left_fifth_try_is_the_lock() {
     let yes = announced(&path, &discord, &makiba).await[0].clone();
     assert!(yes.starts_with("kureha:answer:yes:"));
     let conn = store::open(&path).unwrap();
-    conn.execute_batch(
-        "UPDATE answer_pin SET wrong = 5;
-         CREATE TRIGGER fails BEFORE UPDATE OF locked_at ON answer_pin
-         BEGIN SELECT RAISE(ABORT, 'the record cannot be written'); END;",
-    )
-    .unwrap();
+    conn.execute("UPDATE answer_pin SET wrong = 5", []).unwrap();
+    conn.execute_batch(NO_LOCK).unwrap();
+    let bot = answering(&path, &discord, &makiba);
+    refused_until_the_lock(&bot, &conn, &yes).await;
+    assert_eq!(makiba.calls.load(Ordering::SeqCst), 0);
+}
+
+/// The same in a run whose own fifth wrong try could not be made the lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_press_is_taken_after_a_fifth_wrong_try_failed_to_lock() {
+    let path = with_pin("unwritten");
+    let discord = Arc::new(Keeps::default());
+    let mut screen: Value = serde_json::from_str(&screen_with(|_| {})).unwrap();
+    let entries = screen["model"]["answers"]["entries"]
+        .as_array_mut()
+        .unwrap();
+    let mut other = entries[0].clone();
+    other["id"] = json!(other["id"].as_i64().unwrap() + 1);
+    other["stop_line"] = Value::Null;
+    entries.push(other);
+    let makiba = Arc::new(OneScreen {
+        screen: screen.to_string(),
+        calls: AtomicU64::new(0),
+    });
+    let ids = announced(&path, &discord, &makiba).await;
+    let of = |kind: &str| ids.iter().find(|id| id.starts_with(kind)).unwrap().clone();
+    let conn = store::open(&path).unwrap();
+    conn.execute("UPDATE answer_pin SET wrong = 4", []).unwrap();
+    conn.execute_batch(NO_LOCK).unwrap();
 
     let bot = answering(&path, &discord, &makiba);
-    let press = |id| Incoming::Button {
+    let ask = press(800, &of("kureha:answer-pin:yes:"));
+    bot.handle(ask).await.unwrap();
+    let form = Incoming::Form {
         author: PERSON,
         guild: None,
         channel: DM,
-        interaction: InteractionRef {
-            id,
-            token: "interaction-token".into(),
-        },
-        custom_id: yes.clone(),
+        interaction: interaction(801),
+        custom_id: discord.form.lock().unwrap().clone(),
+        typed: Typed::new("111111"),
     };
-    bot.handle(press(900)).await.unwrap();
-    let presses = "SELECT count(*) FROM person_action";
-    assert_eq!(count(&conn, presses), 0);
-    assert!(!pin::locked(&conn).unwrap());
-
-    conn.execute_batch("DROP TRIGGER fails").unwrap();
-    bot.handle(press(901)).await.unwrap();
-    assert!(pin::locked(&conn).unwrap());
-    assert_eq!(count(&conn, presses), 0);
+    bot.handle(form).await.unwrap();
+    assert_eq!(count(&conn, "SELECT wrong FROM answer_pin"), 5);
+    refused_until_the_lock(&bot, &conn, &of("kureha:answer:yes:")).await;
     assert_eq!(makiba.calls.load(Ordering::SeqCst), 0);
-    let replies = discord.replies.lock().unwrap().clone();
-    assert_eq!(replies.len(), 2, "{replies:?}");
-    assert!(replies[1].contains("kureha pin unlock"), "{replies:?}");
+    let last = discord.replies.lock().unwrap().last().unwrap().clone();
+    assert!(last.contains("kureha pin unlock"), "{last}");
+}
+
+/// Has the record refuse the lock.
+const NO_LOCK: &str = "CREATE TRIGGER fails BEFORE UPDATE OF locked_at ON answer_pin
+     BEGIN SELECT RAISE(ABORT, 'the record cannot be written'); END;";
+
+/// Presses `yes` while the record refuses the lock, and once it no longer does: neither is taken,
+/// and the second makes the lock.
+async fn refused_until_the_lock(bot: &Bot<Keeps, NoModel>, conn: &Connection, yes: &str) {
+    let presses = "SELECT count(*) FROM person_action";
+    bot.handle(press(900, yes)).await.unwrap();
+    assert_eq!(count(conn, presses), 0);
+    assert!(!pin::locked(conn).unwrap());
+    conn.execute_batch("DROP TRIGGER fails").unwrap();
+    bot.handle(press(901, yes)).await.unwrap();
+    assert_eq!(count(conn, presses), 0);
+    assert!(pin::locked(conn).unwrap());
+}
+
+fn interaction(id: u64) -> InteractionRef {
+    InteractionRef {
+        id,
+        token: "interaction-token".into(),
+    }
+}
+
+fn press(id: u64, button: &str) -> Incoming {
+    Incoming::Button {
+        author: PERSON,
+        guild: None,
+        channel: DM,
+        interaction: interaction(id),
+        custom_id: button.into(),
+    }
 }
 
 struct NoModel;

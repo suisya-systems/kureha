@@ -188,10 +188,12 @@
 
 ## The PIN for an answer (kureha#277)
 
-- `screen::PIN_STOPS` names the stops whose entries ask for the PIN; any other `stop_line` that is
-  not null and not `decision` has no buttons. Such an entry must also hold no unknown field, say in
-  `plain` what it says itself, and be drawn whole and just as written (`layout::drawn_as_written`).
-  A line goes on the list only after its entry was seen, and never one of a merge.
+- `screen::PIN_STOPS` names the stops whose entries ask for the PIN. A null `stop_line` and those of
+  `screen::BUTTON_STOPS` take one press; any other one has no buttons. An entry that asks for the PIN
+  must also hold no unknown field, say in `plain` what it says itself, and be drawn whole and just
+  as written (`Card::shows_all`, `layout::drawn_as_written`). `transfer` and `read_path` are on the
+  list from their words alone, with no capture yet. Add another line only with a capture of its
+  entry, and never one of a merge.
 - `answer::carry` decides from the screen read at the press whether the PIN is needed, never from
   the button: only `pin.rs` can make the `pin::Right` it asks for.
 - `src/bot/pin.rs` alone writes `answer_pin`. A try is counted on disk before the PIN is compared,

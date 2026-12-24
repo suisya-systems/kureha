@@ -326,13 +326,15 @@ struct Inner<D, M> {
     drawing: tokio::sync::Mutex<()>,
     /// Set while every such DM that is behind is drawn; `true` when it is to be done once more.
     redrawing: Mutex<Option<bool>>,
-    /// Whether the presses an earlier run left on their way were ended, and a fifth wrong PIN it
-    /// left is the lock; no press is taken before.
+    /// Whether the presses an earlier run left on their way were ended; none is taken before.
     answers_ended: tokio::sync::Mutex<bool>,
     /// The forms for the PIN that are open, oldest first (kureha#277).
     pin_forms: Mutex<std::collections::VecDeque<answer::Opened>>,
     /// Held while one PIN is tried, so that each try is counted and answered before the next.
     pin_try: tokio::sync::Mutex<()>,
+    /// A fifth wrong PIN may be on disk without its lock, which could not be written; no press is
+    /// taken before it is looked at again.
+    pin_left: std::sync::atomic::AtomicBool,
     /// Wakes the loop that follows the lock: a wrong PIN turned the answer buttons off.
     pin_wake: tokio::sync::Notify,
     stops: stop::Stops,
@@ -541,7 +543,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             daily.seed_mail(cap::mail_calls_today(events));
         }
         let children = Arc::new(Children::new());
-        let mut answers_ended = true;
+        let (mut answers_ended, mut pin_left) = (true, false);
         // The gate a stop closed stays closed across a restart, until the person's resume word.
         // A gate row that cannot be read is taken as closed.
         if let Some(events) = &events {
@@ -568,7 +570,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             // Before any press, too: a fifth wrong try it left is the lock.
             if let Err(e) = events.with_conn(|c| pin::settle_left(c, jiff::Timestamp::now())) {
                 log.line(&format!("could not look for an unfinished PIN try: {e}"));
-                answers_ended = false;
+                pin_left = true;
             }
         }
         // Every send of the bot, its outbox's too, goes through the one bound on length.
@@ -621,6 +623,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 answers_ended: tokio::sync::Mutex::new(answers_ended),
                 pin_forms: Mutex::default(),
                 pin_try: tokio::sync::Mutex::new(()),
+                pin_left: pin_left.into(),
                 pin_wake: tokio::sync::Notify::new(),
                 stops: stop::Stops::default(),
             }),
