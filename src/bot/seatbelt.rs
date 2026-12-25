@@ -3,8 +3,8 @@
 //! This module is built on every system, so that a Linux CI tests the text.
 //!
 //! The profile denies by default. It allows reading, except the protected files (the DB and the
-//! files named after it, the token, and makiba's keys by name, kureha#272); writing the
-//! child's own folder and `/dev/null`; and no network, but for the one rule of the network's bound
+//! files named after it, the token, makiba's keys by name, kureha#272, and the outside program's
+//! folders with all beneath them, kureha#317); writing the child's own folder and `/dev/null`; and no network, but for the one rule of the network's bound
 //! (kureha#221) in its marked place, when the child has one: TCP over IPv4 to one port of
 //! `localhost`, the relay's door (`netns_macos.rs`).
 //!
@@ -25,7 +25,10 @@ use std::path::{Path, PathBuf};
 pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
 /// Where macOS shows the files of `/Users`, `/private` and the like a second time.
-const DATA_VOLUME: &str = "/System/Volumes/Data";
+pub(super) const DATA_VOLUME: &str = "/System/Volumes/Data";
+
+/// The characters of a path no pattern can hold as themselves (`any_case`).
+pub(super) const ANY_CHARACTER: [char; 5] = ['"', '\\', '[', ']', '^'];
 
 const PATH_NOT_TAKEN: &str = "パス {path} はサンドボックスの規則に渡せません";
 const SECOND_LINK: &str = "{path} にはハードリンクが {n} 個あり、別の名前から読めてしまいます。余分なリンクを消してください";
@@ -95,6 +98,9 @@ pub struct Protected {
     files: Vec<PathBuf>,
     /// makiba's keys (kureha#272), there or not: every file whose path begins with one.
     keys: Vec<PathBuf>,
+    /// The outside program's folders (kureha#317), there or not: each and all beneath it, but not
+    /// a neighbour whose name begins the same.
+    folders: Vec<PathBuf>,
 }
 
 impl Protected {
@@ -130,6 +136,7 @@ impl Protected {
             dbs,
             files,
             keys: Vec::new(),
+            folders: Vec::new(),
         })
     }
 
@@ -142,6 +149,19 @@ impl Protected {
         for key in keys {
             text(key)?;
             self.keys.push(key.clone());
+        }
+        Ok(self)
+    }
+
+    /// The same, with the outside program's folders (`desk_folder.rs`), by paths with no link in
+    /// them. They need not exist.
+    pub fn with_folders<'a>(
+        mut self,
+        folders: impl IntoIterator<Item = &'a PathBuf>,
+    ) -> io::Result<Protected> {
+        for folder in folders {
+            text(folder)?;
+            self.folders.push(folder.clone());
         }
         Ok(self)
     }
@@ -207,7 +227,7 @@ impl Protected {
     }
 
     /// The profile, with no network. It names the paths by parameter only, but for the patterns of
-    /// the keys: a pattern takes no parameter.
+    /// the keys and the folders: a pattern takes no parameter.
     pub fn profile(&self) -> String {
         self.profile_with(NETWORK)
     }
@@ -242,6 +262,20 @@ impl Protected {
                 ));
             }
         }
+        for (i, folder) in self.folders.iter().enumerate() {
+            // Taken by `with_folders`, so it is text.
+            let folder = folder.to_string_lossy();
+            for (name, path) in [
+                (format!("FOLDER{i}"), folder.to_string()),
+                (format!("FOLDER{i}_DATA"), other_place(&folder)),
+            ] {
+                // The pattern holds the folder made, or made again, in another letter case.
+                out.push_str(&format!(
+                    "\n  (subpath (param \"{name}\")) (regex #\"{}(/|$)\")",
+                    any_case(&path)
+                ));
+            }
+        }
         out.push_str(")\n");
         out
     }
@@ -253,6 +287,7 @@ impl Protected {
             ("DB", &self.dbs),
             ("FILE", &self.files),
             ("KEY", &self.keys),
+            ("FOLDER", &self.folders),
         ] {
             for (i, p) in paths.iter().enumerate() {
                 let p = text(p)?;
@@ -308,7 +343,7 @@ fn any_case(path: &str) -> String {
                     out.extend(['[', c.to_ascii_uppercase(), c.to_ascii_lowercase(), ']']);
                 }
                 '0'..='9' | '-' | '_' => out.push(c),
-                '"' | '\\' | '[' | ']' | '^' => out.push('.'),
+                c if ANY_CHARACTER.contains(&c) => out.push('.'),
                 c => out.extend(['[', c, ']']),
             }
         }
@@ -336,6 +371,33 @@ mod tests {
         // A part with a character outside ASCII is any part, and only that one.
         assert_eq!(any_case("/U/山 a/k.b"), "^/[Uu]/[^/]+/[Kk][.][Bb]");
         assert_eq!(any_case("/a/x\"鍵"), "^/[Aa]/[^/]+");
+    }
+
+    #[test]
+    fn folders_are_denied_whole_in_the_last_rule_and_change_nothing_else() {
+        let plain = Protected {
+            dbs: vec!["/s/db".into()],
+            files: vec!["/t/token".into()],
+            keys: vec!["/k/person.key".into()],
+            folders: Vec::new(),
+        };
+        let with = plain.clone().with_folders([&"/W/desk".into()]).unwrap();
+        let added = "\n  (subpath (param \"FOLDER0\")) (regex #\"^/[Ww]/[Dd][Ee][Ss][Kk](/|$)\")\
+             \n  (subpath (param \"FOLDER0_DATA\")) (regex #\"^/[Ss][Yy][Ss][Tt][Ee][Mm]/\
+             [Vv][Oo][Ll][Uu][Mm][Ee][Ss]/[Dd][Aa][Tt][Aa]/[Ww]/[Dd][Ee][Ss][Kk](/|$)\")";
+        for (without, with) in [
+            (plain.profile(), with.profile()),
+            (plain.bounded_profile(4000), with.bounded_profile(4000)),
+        ] {
+            let rule = without.strip_suffix(")\n").unwrap();
+            assert_eq!(with, format!("{rule}{added})\n"));
+        }
+        let own = Path::new("/own");
+        let mut params = plain.params(own).unwrap();
+        params.push(("FOLDER0".into(), "/W/desk".into()));
+        params.push(("FOLDER0_DATA".into(), "/System/Volumes/Data/W/desk".into()));
+        assert_eq!(with.params(own).unwrap(), params);
+        assert!(plain.with_folders([&"/a\nb".into()]).is_err());
     }
 
     #[test]

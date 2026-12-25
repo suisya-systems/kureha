@@ -17,6 +17,9 @@ pub(super) const WRITE_NOT_ENFORCED: &str =
 pub(super) const OWN_FOLDER_NOT_WRITABLE: &str =
     "隔離した試しの子プロセスが、自分の作業フォルダに書けませんでした";
 
+/// How the name of every work root begins, and of the folders the startup proof makes beside it.
+pub(super) const WORK_ROOT_PREFIX: &str = "kureha-isolated-";
+
 /// How long the startup proof's child may take.
 pub(super) const PROOF_DEADLINE: Duration = Duration::from_secs(5);
 /// How long building and proving the isolation at startup may take in all.
@@ -36,7 +39,7 @@ impl WorkRoot {
     pub(super) fn make() -> io::Result<WorkRoot> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "kureha-isolated-{}-{}",
+            "{WORK_ROOT_PREFIX}{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));

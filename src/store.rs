@@ -306,6 +306,15 @@ const MIGRATIONS: &[&str] = &[
         notice_id INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS explained_notice_action ON explained_notice (action_id);",
+    // kureha#317: every path the outside program's folder was ever given by or led to. The model
+    // children are refused each (`desk_folder.rs`), so no row is ever changed or removed. As above,
+    // `account` is in no key and a database put back to an older version may have the table.
+    "CREATE TABLE IF NOT EXISTS desk_folder (
+        id      INTEGER PRIMARY KEY AUTOINCREMENT,
+        account INTEGER NOT NULL,
+        path    TEXT NOT NULL UNIQUE,
+        at      TEXT NOT NULL
+    );",
 ];
 
 /// The version whose migration adds `answer_card.yes_no`.
@@ -1958,8 +1967,13 @@ pub struct Observation {
 /// Where the database is: `$KUREHA_DB` when set, else `$XDG_STATE_HOME/kureha/kureha.db`, else
 /// `$HOME/.local/state/kureha/kureha.db`.
 pub fn db_path() -> Result<std::path::PathBuf, Error> {
-    use std::path::PathBuf;
-    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+    db_path_by(&|k| std::env::var_os(k).filter(|v| !v.is_empty()))
+}
+
+/// The same, from the settings `var` gives; one set to nothing is not given.
+pub(crate) fn db_path_by(
+    var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, Error> {
     if let Some(p) = var("KUREHA_DB") {
         return Ok(PathBuf::from(p));
     }

@@ -101,15 +101,15 @@ impl MakibaKeys {
 }
 
 /// The most times the rules are built while the keys' folders change under them.
-const MAX_BUILDS: usize = 5;
+pub(super) const MAX_BUILDS: usize = 5;
 
 /// Builds the rules for the names `resolve` gives, and again while the names differ after the
 /// building: a folder made meanwhile may be listed under another letter case than the one looked
 /// for, and would be granted.
-pub(super) fn settled<T>(
-    mut resolve: impl FnMut() -> io::Result<KeyNames>,
-    mut build: impl FnMut(&KeyNames) -> io::Result<T>,
-) -> io::Result<(KeyNames, T)> {
+pub(super) fn settled<N: PartialEq, T>(
+    mut resolve: impl FnMut() -> io::Result<N>,
+    mut build: impl FnMut(&N) -> io::Result<T>,
+) -> io::Result<(N, T)> {
     let mut names = resolve()?;
     for _ in 0..MAX_BUILDS {
         let built = build(&names)?;
@@ -151,12 +151,12 @@ impl KeyNames {
     }
 }
 
-/// Where a key's path leads.
-struct End {
-    path: PathBuf,
+/// Where a key's path leads, or that of the folders of `desk_folder.rs`.
+pub(super) struct End {
+    pub(super) path: PathBuf,
     /// That path, with the key's name in each folder where it was a link. A folder at the key's
     /// name is refused with all that is in it: a key may take its place. Only `/` gives none.
-    names: BTreeSet<PathBuf>,
+    pub(super) names: BTreeSet<PathBuf>,
     held: bool,
 }
 
@@ -164,7 +164,7 @@ fn shown(path: &Path, e: io::Error) -> io::Error {
     io::Error::other(format!("{}: {e}", path.display()))
 }
 
-fn absent(e: &io::Error) -> bool {
+pub(super) fn absent(e: &io::Error) -> bool {
     matches!(
         e.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
@@ -195,7 +195,7 @@ fn parts(path: &Path) -> Vec<OsString> {
 
 /// Follows `path` one part at a time, through links to what does not exist yet too. A relative
 /// path starts at the working folder.
-fn walk(path: &Path) -> io::Result<End> {
+pub(super) fn walk(path: &Path) -> io::Result<End> {
     let mut at = if path.is_absolute() {
         PathBuf::from("/")
     } else {

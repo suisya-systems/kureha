@@ -4,6 +4,7 @@
 //! variable or an argument, which other processes of the user can read. It is held in [`Token`],
 //! which never prints it.
 
+use super::desk_folder::Fault;
 use crate::Error;
 use std::fmt;
 use std::os::unix::fs::PermissionsExt;
@@ -57,6 +58,13 @@ pub fn read_token(path: &Path) -> Result<Token, Error> {
 /// Where the token file is: `KUREHA_DISCORD_TOKEN_FILE`, else
 /// `$XDG_CONFIG_HOME/kureha/discord-token`, else `$HOME/.config/kureha/discord-token`.
 pub fn token_path() -> Result<PathBuf, Error> {
+    token_path_by(&var)
+}
+
+/// The same, from the settings `var` gives; one set to nothing is not given.
+pub(crate) fn token_path_by(
+    var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, Error> {
     if let Some(p) = var("KUREHA_DISCORD_TOKEN_FILE") {
         return Ok(PathBuf::from(p));
     }
@@ -84,6 +92,13 @@ pub fn person_id() -> Result<u64, Error> {
 
 /// The model command, from `KUREHA_MODEL` as a JSON array of strings.
 pub fn model_argv() -> Result<Vec<String>, Error> {
+    model_argv_by(&var)
+}
+
+/// The same, from the settings `var` gives; one set to nothing is not given.
+pub(crate) fn model_argv_by(
+    var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Vec<String>, Error> {
     let raw = var("KUREHA_MODEL").ok_or_else(|| Error::Config("KUREHA_MODEL is not set".into()))?;
     let argv: Vec<String> = serde_json::from_str(&raw.to_string_lossy())
         .map_err(|_| Error::Config("KUREHA_MODEL is not a JSON array of strings".into()))?;
@@ -419,6 +434,35 @@ pub fn answer_buttons() -> Result<bool, String> {
         Some(v) if v == "on" => Ok(true),
         Some(v) if v == "off" => Ok(false),
         Some(v) => Err(v.to_string_lossy().into_owned()),
+    }
+}
+
+/// The outside program that looks into questions, as the settings name it (kureha#317).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Desk {
+    /// Whether `KUREHA_DESK`, its command, is set. Nothing runs it yet.
+    pub(crate) set: bool,
+    /// Its folder, `KUREHA_DESK_DIR`: a full path that is text.
+    pub(crate) dir: Option<PathBuf>,
+}
+
+/// `KUREHA_DESK` and `KUREHA_DESK_DIR`, from the settings `var` gives; one set to nothing is not
+/// given. The first needs the second.
+pub(crate) fn desk(var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Result<Desk, Fault> {
+    let set = var("KUREHA_DESK").is_some();
+    let Some(dir) = var("KUREHA_DESK_DIR") else {
+        return if set {
+            Err(Fault::Unset)
+        } else {
+            Ok(Desk { set, dir: None })
+        };
+    };
+    match dir.to_str() {
+        Some(d) if d.starts_with('/') && !d.chars().any(char::is_control) => Ok(Desk {
+            set,
+            dir: Some(PathBuf::from(d)),
+        }),
+        _ => Err(Fault::NotAPath),
     }
 }
 
