@@ -400,6 +400,8 @@ All are optional.
 | --- | --- | --- |
 | `KUREHA_PAGE_PORT` | the system picks | First of the four ports on `127.0.0.1` the pages listen at (screen, about you, approval, ways of writing), 1024 to 49148 and none a browser refuses; see "Opening the pages from another machine" |
 | `KUREHA_ANSWER_BUTTONS` | off | `on` puts yes and no buttons on the DM of a makiba entry; see "Answering makiba from the DM" |
+| `KUREHA_DESK` | none | The command of the outside program that looks into questions. Leave it unset: nothing uses it yet |
+| `KUREHA_DESK_DIR` | none | That program's own folder and no other, a full path; the model's process cannot read it. Needed with `KUREHA_DESK`. A folder named here once stays closed to the model, also after the setting is gone. `kureha bot` does not start when it cannot keep the folder closed |
 | `KUREHA_LIST_TIMES` | `09:00` | Morning list times, `HH:MM` separated by commas |
 | `KUREHA_TIME_ZONE` | the system's | IANA name, such as `Asia/Tokyo` |
 | `KUREHA_NON_URGENT_CAP` | 3 | Morning lists and returns of put-off entries a day |

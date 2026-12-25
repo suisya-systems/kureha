@@ -1,7 +1,8 @@
 //! The model child runs under Landlock: the kernel refuses it the DB, the files named after the
-//! DB beside it (SQLite's `-wal`, `-shm` and `-journal`, the backups), the token file and makiba's
-//! keys (kureha#272, `makiba_keys.rs`, there or made later), by whatever path it tries. The
-//! program hands it the prompt on stdin and reads its answer on stdout, as before. Its network is bounded to the model API host by `netns.rs` (kureha#155).
+//! DB beside it (SQLite's `-wal`, `-shm` and `-journal`, the backups), the token file, makiba's
+//! keys (kureha#272, `makiba_keys.rs`, there or made later) and the outside program's folders with
+//! all in them (kureha#317, `desk_folder.rs`, which says what stays open), by whatever path it
+//! tries. The program hands it the prompt on stdin and reads its answer on stdout, as before. Its network is bounded to the model API host by `netns.rs` (kureha#155).
 //!
 //! Landlock only grants, so the reading side is the complement of the protected files: every
 //! entry of every folder above a protected file is granted reading, except the folders on the
@@ -30,6 +31,7 @@
 //! made later in a folder above a protected file is refused to the child; a file open for
 //! writing before the child started would stay writable, but none is handed to it.
 
+use super::desk_folder::{self, DeskFolders};
 use super::makiba_keys::{MakibaKeys, settled};
 pub(super) use super::workroot::wait_within;
 use super::workroot::{
@@ -242,6 +244,8 @@ struct Policy {
     files: BTreeSet<PathBuf>,
     /// (folder, name prefix): every entry of the folder whose name starts with the prefix.
     prefixes: BTreeSet<(PathBuf, OsString)>,
+    /// The outside program's folders (each place a mount shows them): protected with all beneath.
+    folders: BTreeSet<PathBuf>,
 }
 
 impl Isolation {
@@ -263,6 +267,17 @@ impl Isolation {
         others: &[PathBuf],
         keys: &MakibaKeys,
     ) -> Result<Isolation, Error> {
+        Isolation::built(db, others, keys, DeskFolders::default()).map(|(isolation, _)| isolation)
+    }
+
+    /// The same, with the outside program's folders protected too, each with all beneath it. Also
+    /// gives the paths of the record the rules hold.
+    fn built(
+        db: &Path,
+        others: &[PathBuf],
+        keys: &MakibaKeys,
+        desk: DeskFolders,
+    ) -> Result<(Isolation, BTreeSet<PathBuf>), Error> {
         let abi =
             abi().map_err(|e| cannot_isolate(UNAVAILABLE.replace("{error}", &e.to_string())))?;
         if abi < MIN_ABI {
@@ -273,27 +288,34 @@ impl Isolation {
             ));
         }
         let (db, others, keys) = (db.to_path_buf(), others.to_vec(), keys.clone());
-        let (ruleset, root, person_key) = within(PREPARE_DEADLINE, move || {
+        let (ruleset, root, person_key, known) = within(PREPARE_DEADLINE, move || {
             let root = WorkRoot::make()?;
             let mounts = Mounts::read()?;
-            let (keys, (ruleset, proof)) = settled(
-                || keys.resolve(),
-                |keys| {
+            let ((keys, folders), (ruleset, proof)) = settled(
+                || Ok((keys.resolve()?, desk.resolve()?)),
+                |(keys, folders)| {
+                    desk.there()?;
                     let (mut policy, proof) = Policy::new(abi, &db, &others, &mounts)?;
                     policy.add_names(&keys.names, &mounts);
+                    policy.add_folders(&folders.folders, &mounts);
+                    desk.may_be_refused(&policy.folders)?;
                     Ok((policy.ruleset(&root.path)?, proof))
                 },
             )?;
-            prove_in(abi, &ruleset, &root.path, &proof, &keys.openable()?)?;
-            Ok((ruleset, root, keys.person))
+            folders.refuse_names_outside(|path| mounts.0.iter().any(|m| m.point == path))?;
+            let mut unread = keys.openable()?;
+            unread.extend(folders.openable()?);
+            prove_in(abi, &ruleset, &root.path, &proof, &unread)?;
+            Ok((ruleset, root, keys.person, folders.known))
         })
         .map_err(cannot_isolate)?;
-        Ok(Isolation {
+        let isolation = Isolation {
             abi,
             ruleset: Arc::new(ruleset),
             root: Arc::new(root),
             person_key,
-        })
+        };
+        Ok((isolation, known))
     }
 
     /// makiba's person key as this start protected it; `None` when it is not protected for this
@@ -308,14 +330,20 @@ impl Isolation {
         &self.root.path
     }
 
-    /// The bot's own: the DB (`store::db_path`), the token file (`config::token_path`) and
-    /// makiba's keys.
+    /// The bot's own: the DB (`store::db_path`), the token file (`config::token_path`), makiba's
+    /// keys, and the outside program's folders, the one set and all the DB knows. It writes the
+    /// new ones into the DB.
     pub fn for_bot() -> Result<Isolation, Error> {
-        Isolation::for_paths_and_keys(
-            &store::db_path()?,
-            &[super::config::token_path()?],
-            &MakibaKeys::from_env(),
-        )
+        let (db, token) = (store::db_path()?, super::config::token_path()?);
+        let cannot = |reason: &str| cannot_isolate(reason);
+        desk_folder::for_bot(&db, cannot, |desk| {
+            Isolation::built(
+                &db,
+                std::slice::from_ref(&token),
+                &MakibaKeys::from_env(),
+                desk,
+            )
+        })
     }
 
     /// Makes the child's fresh folder in the work root and the layer that lets it write there
@@ -572,6 +600,7 @@ impl Policy {
             abi,
             files,
             prefixes,
+            folders: BTreeSet::new(),
         })
     }
 
@@ -591,8 +620,21 @@ impl Policy {
         }
     }
 
+    /// Protects the outside program's folders too, there or not, each with all beneath it, wherever
+    /// a mount shows it, a part of it, or what is mounted in it.
+    fn add_folders(&mut self, folders: &BTreeSet<PathBuf>, mounts: &Mounts) {
+        for folder in folders {
+            self.folders.extend(mounts.shown(folder));
+        }
+    }
+
+    fn in_a_folder(&self, path: &Path) -> bool {
+        self.folders.iter().any(|f| path.starts_with(f))
+    }
+
     fn protected(&self, path: &Path) -> bool {
         self.files.contains(path)
+            || self.in_a_folder(path)
             || path
                 .parent()
                 .zip(path.file_name())
@@ -616,12 +658,14 @@ impl Policy {
         let targets = self
             .files
             .iter()
+            .chain(&self.folders)
             .map(|f| f.parent().map(Path::to_path_buf))
             .chain(self.prefixes.iter().map(|(d, _)| Some(d.clone())));
         for dir in targets.flatten() {
             above.extend(dir.ancestors().map(Path::to_path_buf));
         }
-        for dir in &above {
+        // What lies in a protected folder is not granted, also where a key lies deeper in it.
+        for dir in above.iter().filter(|dir| !self.in_a_folder(dir)) {
             // A folder that cannot be listed grants nothing beneath it.
             let Ok(entries) = std::fs::read_dir(dir) else {
                 continue;
@@ -789,6 +833,22 @@ impl Mounts {
         out
     }
 
+    /// `folder` and every other place a mount shows it, a part of it, or what is mounted in it.
+    fn shown(&self, folder: &Path) -> BTreeSet<PathBuf> {
+        let mut out = BTreeSet::new();
+        let inside = self.0.iter().map(|m| m.point.as_path());
+        let inside = inside.filter(|p| p.starts_with(folder));
+        for place in std::iter::once(folder).chain(inside) {
+            out.extend(self.aliases(place));
+            if let Some((home, in_fs)) = self.home_of(place) {
+                let same = self.0.iter().filter(|m| m.device == home.device);
+                let parts = same.filter(|m| m.root.starts_with(&in_fs));
+                out.extend(parts.map(|m| m.point.clone()));
+            }
+        }
+        out
+    }
+
     /// `path` and every other place a mount of the same file system shows it.
     fn aliases(&self, path: &Path) -> BTreeSet<PathBuf> {
         let mut out = BTreeSet::from([path.to_path_buf()]);
@@ -909,6 +969,7 @@ mod tests {
                 OsStr::new("kureha.db"),
             ),
             prefixes: BTreeSet::new(),
+            folders: BTreeSet::new(),
         };
         assert!(policy.protected(Path::new("/srv/x.db")));
         assert!(policy.protected(Path::new("/srv/b")));
@@ -1012,6 +1073,47 @@ mod tests {
         for p in ["/home/u/keys/notes", "/home/u/none", "/srv/other"] {
             assert!(!policy.protected(Path::new(p)), "{p} is protected");
         }
+    }
+
+    #[test]
+    fn a_policy_protects_a_folder_whole_wherever_a_mount_shows_it_and_no_neighbour() {
+        // /home is seen at /mnt/h too, a part of the folder on its own, and the folder holds a
+        // mount of something that lies outside it.
+        let mounts = Mounts::parse(
+            b"1 0 8:1 / / rw - ext4 /dev/sda rw\n\
+              2 1 8:1 /home /mnt/h rw - ext4 /dev/sda rw\n\
+              3 1 8:1 /home/u/desk/jobs /srv/j rw - ext4 /dev/sda rw\n\
+              4 1 8:1 /opt/more /home/u/desk/more rw - ext4 /dev/sda rw\n",
+        )
+        .unwrap();
+        let mut policy = Policy::resolved(
+            MIN_ABI,
+            (Path::new("/var/k"), OsStr::new("k.db")),
+            Path::new("/var/k/k.db"),
+            &[],
+            &mounts,
+        )
+        .unwrap();
+        // A key of makiba's lies in the folder.
+        policy.add_names(&BTreeSet::from(["/home/u/desk/keys/k".into()]), &mounts);
+        policy.add_folders(&BTreeSet::from(["/home/u/desk".into()]), &mounts);
+        for p in [
+            "/home/u/desk",
+            "/home/u/desk/key",
+            "/home/u/desk/keys",
+            "/home/u/desk/keys/beside",
+            "/home/u/desk/more/x",
+            "/mnt/h/u/desk/key",
+            "/srv/j/x",
+            "/opt/more/x",
+        ] {
+            assert!(policy.protected(Path::new(p)), "{p} is not protected");
+        }
+        for p in ["/home/u/desk-notes", "/home/u", "/srv", "/opt/other"] {
+            assert!(!policy.protected(Path::new(p)), "{p} is protected");
+        }
+        assert!(policy.in_a_folder(Path::new("/home/u/desk/keys")));
+        assert!(!policy.in_a_folder(Path::new("/home/u")));
     }
 
     #[test]

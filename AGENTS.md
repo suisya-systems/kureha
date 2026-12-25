@@ -463,8 +463,8 @@ own when the work is test-first.
 ## What the model child may write (kureha#160)
 
 - A model child writes, makes, removes or renames only beneath its own fresh working folder,
-  and writes `/dev/null`; it reads everything but the protected files, as before
-  (`src/bot/isolate.rs`). Two Landlock layers, which the kernel intersects: the base layer, built
+  and writes `/dev/null`; it reads everything but the protected files and the outside program's
+  folders (below), as before (`src/bot/isolate.rs`). Two Landlock layers, which the kernel intersects: the base layer, built
   once at start (reading on the complement of the protected files, every right beneath the
   isolation's work root `<temp>/kureha-isolated-<pid>-<k>`, writing `/dev/null`), and a layer
   built at each spawn (the writing rights beneath the child's own folder `<root>/<n>` and on
@@ -518,6 +518,22 @@ own when the work is test-first.
   start and is moved to a key's name or a key folder's place keeps its reading until the next start.
   The other limits are at the head of `src/bot/makiba_keys.rs`.
 
+## The outside program's folder (kureha#317)
+
+- `KUREHA_DESK_DIR` names the folder of the outside program that looks into questions ("the desk" of
+  `docs/outside-job.md`): its key, its record, its texts. No model child can read it, nor anything
+  in it or made in it later. `src/bot/desk_folder.rs` holds the rules, both isolations the refusal.
+- `Isolation::for_bot` alone makes the bot's isolation. It writes each path given, and where each
+  path of the record leads now, into the table `desk_folder` before the rules are built, and refuses
+  every path of that table. No row is ever changed or removed, so taking the setting away opens
+  nothing. No event, DM, page or prompt holds a path of it.
+- A folder is refused whole and exactly, with no neighbour whose name begins the same. So its own
+  name must be ASCII without `"`, `\`, `[`, `]` or `^`, and it may not hold the home, the temp
+  folder, the DB, the token or the model's command. Such a folder stops the start and is not written.
+- The bot does not start either with `KUREHA_DESK` and no folder there, with a file in the folder that
+  has a hard link outside, with a folder that cannot be listed, or when the throwaway child opens it.
+- What stays open is at the head of `src/bot/desk_folder.rs`.
+
 ## The model child on macOS (kureha#111, kureha#221)
 
 - `src/bot/mod.rs` picks the modules by system: `isolate.rs` and `netns.rs` on Linux,
@@ -525,8 +541,8 @@ own when the work is test-first.
   in `workroot.rs`. A test that needs one system says so with `cfg(target_os)`.
 - On macOS the child's command line starts with `/usr/bin/sandbox-exec` and a profile
   (`src/bot/seatbelt.rs`, built on every system so that Linux CI holds its text). It reads
-  everything but the DB, the files whose names begin with the DB's, the token and makiba's keys; it
-  writes its own folder and `/dev/null`; of the network it has one port (below).
+  everything but the DB, the files whose names begin with the DB's, the token, makiba's keys and the
+  outside program's folders; it writes its own folder and `/dev/null`; of the network it has one port (below).
 - The deny of the protected files names the same operations as the allows (`file-read*`,
   `file-write*`) and stands last. `(deny file* ...)` beside `(allow file-read*)` refused nothing
   (macOS 26.7.5, Intel, 2026-12-22). `job-creation` is not granted: with it, launchd copied the DB for
