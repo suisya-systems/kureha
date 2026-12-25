@@ -344,11 +344,11 @@ was moved is still reached. Where it cannot, or `show`, `cancel` or `forget` by 
 any kind (it does not start, fails, hangs, answers as another desk or in a form that does not read),
 kureha runs the command in the job's row, and only for these three, which carry no text. Where both
 commands are the same the second call is left out. So "stop" reaches a job outside also when the setting
-names a wrong program. The row first holds the command of its card. The one write before a hand-over
-puts in the command it starts, and an answer with the row's D the command that brought it, so the row
-holds the last one known to reach its desk. kureha runs it for as long as
-a job is under way, a page or a final cost is still due, or a cancel or a forget has no answer. D is
-compared as ever.
+names a wrong program. The row first holds the command of its card. The one write before an `ask` puts
+in the command it starts. After that only what a desk says with the row's D about the job puts in the
+command that brought it; the write before a `desk answer` does not. So the row holds the last command
+known to reach its desk. kureha runs it for as long as a job is under way, a page or a final cost is
+still due, or a cancel or a forget has no answer. D is compared as ever.
 
 **How the person is told.** One DM names every cause at once: the setting, what is wrong with it and
 how it is written, in words that hold no figure of their own. For a pair that does not fit it shows the
@@ -484,8 +484,8 @@ kureha's local one.
 - `withheld_at` is written once, in `done` with no `told_at`. A page is due when the row is `done` and
   has none of `told_at`, `withheld_at`, `forgotten_at`.
 - The row holds the limits its card showed (minutes, cost, currency, wait hours), the two backstops,
-  and the D and F of its card, written once. The command is written with it, again by the write before a
-  hand-over, and by an answer with its D that another command brought (section 7). The row also holds
+  and the D and F of its card, written once. The command is written with it, again by the write before the
+  `ask`, and then only when another command brought word of the job with its D (section 7). The row also holds
   `cost` with `cost_final`, written as the desk reports them until `cost_final`, and never after. The
   month's sum is counted from these rows each time, as section 7 says; it is stored nowhere. "One at a
   time" counts `calling`, `unknown`, `open`, so a job being cancelled counts until the desk has said
@@ -615,7 +615,7 @@ Issues. 01 is this document with the concept's entries. **02 to 04 belong to `su
 | 10 kureha | `中止`, `withheld_at` | `tests/job_cancel.rs`: in `calling`, `unknown`, `open` and `done`; between two parts, at a retry, while Discord answers, and over a restart; with a wrong limit, an unreadable `KUREHA_DESK` and none; a late success opens nothing | 08 |
 | 11 kureha | Both backstops, as the job's row holds them, and "lost", by the cancel of 10 | `tests/job_backstop.rs`: just before and after each, at two values of each setting; a job keeps the backstops of its row when the settings change, are wrong or are gone, and is not cut within its own limits; a desk that reports no time meets the second one; a lost job frees the place, counts with its limit, or its last reported cost when that was higher, and then with its final cost, 0 when it was never taken, and its cancel is still asked for | 10 |
 | 12 kureha | Stop and resume | `tests/job_stop.rs`: in `calling`, `unknown`, `open`, and with an untold page; a stop with a wrong limit, an unreadable `KUREHA_DESK` and none; a gate write that fails, then a resume, then a restart: no text goes out; a hanging desk does not delay the reply | 10 |
-| 13 kureha | The question's DM, the form on its own way, the answer and its repeats | `tests/job_question.rs`: the wait at two values; an answer goes out while a limit is wrong; none with `KUREHA_DESK` unreadable or unset, and the same button counts again after the repair; none to a desk that was moved while the question waited; spaces and full-width digits unchanged; a second form after a hanging call is not taken and the repeat has the same bytes; no repeat after a stop, a failed gate write or a restart without a press; the first acknowledgement lost, then the job ended; an old form; a masked link and too long a question; the PIN's tests as they are | 04, 11, 12 |
+| 13 kureha | The question's DM, the form on its own way, the answer and its repeats | `tests/job_question.rs`: the wait at two values; an answer goes out while a limit is wrong; none with `KUREHA_DESK` unreadable or unset, and the same button counts again after the repair; none to a desk that was moved while the question waited; a new command that answers `who` and fails at `answer` leaves the row's command, and a cancel still reaches the job by it; spaces and full-width digits unchanged; a second form after a hanging call is not taken and the repeat has the same bytes; no repeat after a stop, a failed gate write or a restart without a press; the first acknowledgement lost, then the job ended; an old form; a masked link and too long a question; the PIN's tests as they are | 04, 11, 12 |
 | 14 kureha | `forget --job`, the erasing function, `desk forget` until yes | `tests/job_forget.rs`: no text in any table; an erasure just before and just after the one write, from another process; an old button, an old form and a late page do nothing; forgotten while `unknown` still ends and counts, first with its limit and then with its final cost; a desk that is down is asked again after a restart; forgotten with a wrong limit, an unreadable `KUREHA_DESK` and none | 13 |
 | 15 kureha | What `forget --source` and `--before` say about jobs | `tests/job_forget_words.rs`: the jobs handed over just before and after the mail was read; `--before` says it does not reach jobs, and only when there are any | 14 |
 | 16 kureha | Expiry by the function of 14 | `tests/job_expire.rs`: just before and after the age, for a card never pressed and for each way a job ends, with an answer in it and with an untold page; an expiry against the one write; a job under way is left | 14 |
