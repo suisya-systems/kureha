@@ -433,9 +433,12 @@ a link on the path is turned.
 2. In the settings file, set `KUREHA_DESK_DIR` to the folder's full path and, if it is not there,
    `KUREHA_DB` to the full path of the record you use (the `database` line of `kureha doctor` shows
    your shell's). Change a line that is there; leave **exactly one line of each**. Of two, the service
-   takes the last, and the signs in step 5 would speak of that folder. Neither path may hold a backslash
-   or a quote mark, or begin or end with a space: the settings file reads these differently from how
-   they look, and the signs could then speak of another folder. Give such a folder another name first.
+   takes the last, and the signs in step 5 would speak of that folder. Neither path may hold a backslash,
+   a quote mark or a control character (a tab, for example), or begin or end with a space: the settings
+   file reads these differently from how they look, and the signs could then speak of another folder.
+   Give such a folder another name first. Write each line with no space after the `=` or at the end: the
+   `desk folder` line of `kureha doctor` says `WARN` and names the setting when a line is not read as
+   written or holds a control character.
 3. Run `kureha service install` again, and the lines it prints.
 4. **Restart the computer**, and log in. Nothing less is sure: a kureha that ran before the folder was
    written, also one started by hand, does not refuse it to the model, a model process can outlive the

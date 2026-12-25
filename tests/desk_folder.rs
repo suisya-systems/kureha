@@ -577,3 +577,105 @@ fn doctor_says_what_the_folders_setting_lacks() {
         "{said}"
     );
 }
+
+/// kureha#350: a start of the built `kureha bot` that writes `folder` into the record, and stops
+/// since no model is set.
+// The built program stops by itself.
+#[allow(clippy::disallowed_methods)]
+fn record_folder(case: &Case, folder: &Path) {
+    let out = Command::new(env!("CARGO_BIN_EXE_kureha"))
+        .arg("bot")
+        .current_dir(&case.root)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", case.at("home"))
+        .env("TMPDIR", std::env::temp_dir())
+        .env("KUREHA_DB", case.at("store/kureha.db"))
+        .env(DIR, folder)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "the bot started: {said}");
+    assert!(
+        case.rows().unwrap().contains(&folder.to_path_buf()),
+        "{said}"
+    );
+}
+
+/// The `desk folder` lines of `kureha doctor`, with `settings` in the file of the installed
+/// service and a shell that names no folder.
+fn desk_folder_lines(case: &Case, settings: &str) -> Vec<String> {
+    let env_file = case.at("home/.config/kureha/env");
+    let exe = Path::new(env!("CARGO_BIN_EXE_kureha"));
+    let (unit, definition) = if cfg!(target_os = "macos") {
+        (
+            "home/Library/LaunchAgents/io.github.suisya-systems.kureha.plist",
+            kureha::launchd::plist_text(exe, &env_file).unwrap(),
+        )
+    } else {
+        (
+            "home/.config/systemd/user/kureha.service",
+            kureha::service::unit_text(&exe.canonicalize().unwrap(), &env_file),
+        )
+    };
+    let unit = case.at(unit);
+    std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    std::fs::write(unit, definition).unwrap();
+    let lines = doctor(case, &[], Some(settings));
+    let desk = lines.into_iter().filter(|l| l.contains(" desk folder: "));
+    desk.collect()
+}
+
+#[test]
+fn doctor_warns_when_a_path_is_not_read_as_it_is_written() {
+    let case = Case::new("written");
+    let [desk, tabbed, plain, slashed] =
+        ["outer/desk", "outer/desk\t", "outer/ab", "outer/a\\b"].map(|p| case.at(p));
+    for folder in [&desk, &tabbed, &plain, &slashed] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    // What the service reads is known to the record; what was typed is not.
+    record_folder(&case, &desk);
+    record_folder(&case, &plain);
+    let db = text(&case.at("store/kureha.db"));
+    let (desk, tabbed, slashed) = (text(&desk), text(&tabbed), text(&slashed));
+    let mut wrong = Vec::new();
+    for (name, folder_line, db_line) in [
+        (DIR, tabbed.clone(), db.clone()),
+        (DIR, slashed, db.clone()),
+        // Read as written, and it holds a control character.
+        (DIR, format!("\"{tabbed}\""), db.clone()),
+        ("KUREHA_DB", desk, format!("{db}\t")),
+    ] {
+        let settings = format!("{DIR}={folder_line}\nKUREHA_DB={db_line}");
+        let lines = desk_folder_lines(&case, &settings);
+        let words = format!("サービスの設定ファイルの {name} の行は");
+        let right = matches!(&lines[..], [line] if line.starts_with("WARN")
+            && line.contains(&words)
+            && !line.contains(&text(&case.root))
+            && !line.contains("outer"));
+        if !right {
+            wrong.push((settings, lines));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn doctor_stays_ok_for_a_line_read_as_written() {
+    let case = Case::new("as-written");
+    let desk = case.desk();
+    record_folder(&case, &desk);
+    let (desk, db) = (text(&desk), text(&case.at("store/kureha.db")));
+    for settings in [
+        format!("{DIR}={desk}\nKUREHA_DB={db}"),
+        format!("{DIR}=\"{desk}\"\nKUREHA_DB='{db}'"),
+        format!("{DIR}={desk}\r\nKUREHA_DB={db}\r"),
+    ] {
+        let lines = desk_folder_lines(&case, &settings);
+        assert!(
+            matches!(&lines[..], [line] if line.starts_with("ok ")),
+            "{settings:?}: {lines:?}"
+        );
+    }
+}
