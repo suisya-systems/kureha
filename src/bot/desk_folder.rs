@@ -15,6 +15,12 @@
 //!   start stops it); a link inside the folder to a file outside it: that file is not in the folder;
 //! - the time before kureha was first given the folder. That includes a second kureha that already
 //!   runs on the same record when this one is given it;
+//! - a start that stops before it comes to the folders (another setting is wrong, the record does
+//!   not open, the mount table cannot be read) or hangs on an earlier path. It writes no folder, and
+//!   no model child runs in it. When the setting is taken away, or a link turned again, before the
+//!   next start that comes so far, a model child can read all of the folder nobody wrote down;
+//! - a model command given by its bare name that is not on `PATH` at the start: its folder is not
+//!   known, may be written down as the outside program's, and stops each start once it is back;
 //! - a folder refused as too wide or by its name: it is not written, so with the setting taken away
 //!   kureha does not know it;
 //! - another record (another `KUREHA_DB`, or an old copy put back), which does not know the folders
@@ -174,8 +180,9 @@ impl Kept {
             // As the service would find it, which `kureha doctor` judges from another folder.
             let executable =
                 |p: PathBuf| crate::doctor::find_executable(&p.to_string_lossy(), OsStr::new(""));
+            // One given by its path is kept there also while it is missing: it may come back.
             if argv[0].contains('/') {
-                return executable(root.join(&argv[0]));
+                return Some(root.join(&argv[0]));
             }
             let path = get("PATH").unwrap_or_default();
             std::env::split_paths(&path).find_map(|dir| executable(root.join(dir).join(&argv[0])))
@@ -733,7 +740,11 @@ mod tests {
         std::fs::write(desk.join("model"), "#!/bin/sh\n").unwrap();
         let mode = std::fs::Permissions::from_mode(0o755);
         std::fs::set_permissions(desk.join("model"), mode).unwrap();
-        for (command, path) in [("desk/model", "/nowhere"), ("model", "/nowhere:desk")] {
+        for (command, path) in [
+            ("desk/model", "/nowhere"),
+            ("model", "/nowhere:desk"),
+            ("desk/not-there-now", "/nowhere"),
+        ] {
             let get = |name: &str| match name {
                 "KUREHA_MODEL" => Some(format!("[\"{command}\"]").into()),
                 "PATH" => Some(path.into()),
