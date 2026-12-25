@@ -80,6 +80,7 @@ const CANCEL_LABEL: &str = fixed("send_cancel_label");
 const QUEUED: &str = fixed("send_queued");
 const ALREADY: &str = fixed("send_already");
 const CLOSED: &str = fixed("send_closed");
+const STOPPED_PRESS: &str = fixed("send_stopped_press");
 const NOT_LIVE: &str = fixed("send_not_live");
 const NEW_RECIPIENT: &str = fixed("send_new_recipient");
 const ATTACHMENT: &str = fixed("send_attachment");
@@ -1353,7 +1354,15 @@ pub(super) fn press<D: Discord, M: Model>(
     let interaction = interaction.clone();
     Some(match pressed {
         Pressed::Send(approval_id, warned) => {
-            tokio::spawn(run_send(bot, interaction, approval_id, warned))
+            // Read here, as the press arrives and before anything waits: a stop that comes after
+            // it ends the press, and so does one that is on the way or holds.
+            let held = held_now(inner).filter(|_| !inner.stops.on_the_way());
+            let press = SendPress {
+                approval_id,
+                warned,
+                held,
+            };
+            tokio::spawn(run_send(bot, interaction, *channel, press))
         }
         Pressed::Cancel(number) => tokio::spawn(run_cancel(bot, interaction, *channel, number)),
     })
@@ -1402,71 +1411,134 @@ async fn run_cancel<D: Discord, M: Model>(
     stop::answer_press(inner, &interaction, channel, ack, msg, sheet).await;
 }
 
-/// A press of "send" or "send anyway": nothing is numbered before it is acknowledged.
+/// A press of "send" or "send anyway", as it arrived.
+struct SendPress {
+    approval_id: i64,
+    warned: Option<i64>,
+    /// [`held_now`] at the press; `None` when the gate was closed or closing.
+    held: Option<(u64, u64)>,
+}
+
+/// While the gate is open: how many times it was closed, and how many stops were asked for. A stop
+/// that comes moves the second at once; one already on its way moves the first when it closes the
+/// gate. `None` while the gate is closed; no resume brings an earlier answer back (kureha#309).
+fn held_now<D: Discord, M: Model>(inner: &Inner<D, M>) -> Option<(u64, u64)> {
+    let closings = inner.children.open_since()?;
+    Some((closings, inner.stops.asked()))
+}
+
+/// The send whose cancel button the reply to a press carries.
+struct Carried {
+    number: i64,
+    send_after: Timestamp,
+    /// Numbered by this press, not before it.
+    new: bool,
+}
+
+/// A press of "send" or "send anyway": nothing is numbered before it is acknowledged, or the wait
+/// for that has run out, and nothing once a stop has come since the press (kureha#309).
 async fn run_send<D: Discord, M: Model>(
     bot: Bot<D, M>,
     interaction: InteractionRef,
-    approval_id: i64,
-    warned: Option<i64>,
+    channel: u64,
+    press: SendPress,
 ) {
     let inner = &bot.inner;
-    if let Err(e) = inner.discord.defer(&interaction).await {
-        inner.log.line(&format!("defer failed: {e}"));
-    }
+    let ack = stop::acknowledge(inner, &interaction).await;
     // The state after a press that changed nothing.
     let not_done = SheetState::NotSent;
     let refused = |why| said(not_done, Sentence::word(why));
-    let Some(events) = inner.events.clone() else {
-        let (msg, sheet) = refused(NOT_WRITTEN);
-        let _ = inner.answer(&interaction, msg, &sheet).await;
-        return;
-    };
     let now = inner.now();
     let checks = inner.checks.lock().unwrap().clone();
     let mut drawn = None;
-    let done = if inner.children.is_open() {
+    let done = inner.events.clone().map(|events| {
         let drawn = &mut drawn;
-        events.with_conn(|c| submit_drawn(c, &checks, approval_id, warned, now, drawn))
-    } else {
-        Ok(Submitted::Closed)
-    };
+        events.with_conn(|c| {
+            // Asked under the log's lock, which a stop's write of the closed gate takes too: a
+            // stop asked from here on cancels what is numbered below.
+            if press.held.is_none() || press.held != held_now(inner) {
+                return Ok(None);
+            }
+            submit_drawn(c, &checks, press.approval_id, press.warned, now, drawn).map(Some)
+        })
+    });
     // The message and its layout, and the send whose cancel button it carries.
     let ((msg, sheet), carries) = match done {
-        Ok(Submitted::Queued { number, send_after }) => (
+        None => (refused(NOT_WRITTEN), None),
+        Some(Ok(None)) => {
+            // "Press again" only where that can work.
+            let open = inner.children.is_open() && !inner.stops.on_the_way();
+            (refused(if open { STOPPED_PRESS } else { CLOSED }), None)
+        }
+        Some(Ok(Some(Submitted::Queued { number, send_after }))) => (
             queued_dm(inner, number, send_after),
-            Some((number, send_after)),
+            Some(Carried {
+                number,
+                send_after,
+                new: true,
+            }),
         ),
-        Ok(Submitted::Already { number, waiting }) => {
+        Some(Ok(Some(Submitted::Already { number, waiting }))) => {
             let state = SheetState::Unknown(number);
             let (mut msg, unread) = said(state, about_send(ALREADY, number));
             // It is drawn where the send's state was read.
             let sheet = drawn.unwrap_or(unread);
-            if waiting {
+            let carried = waiting.then(|| {
                 msg.buttons.push(cancel_button(number));
-                ((msg, sheet), Some((number, now + UNDO_WINDOW)))
-            } else {
-                ((msg, sheet), None)
-            }
+                Carried {
+                    number,
+                    send_after: now + UNDO_WINDOW,
+                    new: false,
+                }
+            });
+            ((msg, sheet), carried)
         }
-        Ok(Submitted::Closed) => (refused(CLOSED), None),
-        Ok(Submitted::NotLive) => (refused(NOT_LIVE), None),
-        Ok(Submitted::Warned(msg)) => {
+        Some(Ok(Some(Submitted::Closed))) => (refused(CLOSED), None),
+        Some(Ok(Some(Submitted::NotLive))) => (refused(NOT_LIVE), None),
+        Some(Ok(Some(Submitted::Warned(msg)))) => {
             // Each warning is drawn with its text.
             let sheet = drawn.unwrap_or_else(|| Sheet::said(not_done, Sentence::word(WARNING)));
             ((msg, sheet), None)
         }
-        Ok(Submitted::Refused(r)) => {
+        Some(Ok(Some(Submitted::Refused(r)))) => {
             let why = Sentence::word(OFFER_REFUSED).with(r.words());
             (said(not_done, why), None)
         }
-        Err(e) => {
+        Some(Err(e)) => {
             inner.log.line(&format!("a send was not numbered: {e}"));
             (refused(NOT_WRITTEN), None)
         }
     };
+    let events = inner.events.clone();
+    if ack != stop::Ack::Taken {
+        match (carries, events) {
+            // The new send's button goes as a DM of its own, and its undo window starts only
+            // when Discord takes that one. The late reply to the press has no button, so nothing
+            // cancels the send before that DM is there.
+            (
+                Some(Carried {
+                    number,
+                    send_after,
+                    new: true,
+                }),
+                Some(events),
+            ) => {
+                control_dm(&bot, &events, channel, number, send_after).await;
+                if ack == stop::Ack::TimedOut {
+                    let state = SheetState::Queued(number);
+                    let (msg, sheet) = said(state, about_send(ALREADY, number));
+                    stop::answer_late(inner, &interaction, Dm::drawn(msg, sheet)).await;
+                }
+            }
+            // Every other reply, one about a send numbered before included, says what it says in
+            // the press's place and starts no window.
+            _ => stop::reply_press(inner, &interaction, channel, ack, msg, sheet).await,
+        }
+        return;
+    }
     match inner.answer(&interaction, msg, &sheet).await {
         Ok(()) => {
-            if let Some((number, _)) = carries {
+            if let (Some(Carried { number, .. }), Some(events)) = (carries, events) {
                 let at = inner.now();
                 if let Err(e) = events.with_conn(|c| shown(c, number, at)) {
                     inner
@@ -1479,7 +1551,12 @@ async fn run_send<D: Discord, M: Model>(
             inner.log.line(&format!("followup failed: {e}"));
             // The cancel button must reach the person: it goes again as a DM of its own.
             // Without a channel, a pass sends it once the channel opens.
-            if let Some((number, send_after)) = carries
+            if let (
+                Some(Carried {
+                    number, send_after, ..
+                }),
+                Some(events),
+            ) = (carries, events)
                 && let Some(channel) = bot.dm_channel().await
             {
                 control_dm(&bot, &events, channel, number, send_after).await;

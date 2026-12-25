@@ -167,6 +167,8 @@ struct Entry {
 
 struct State {
     open: bool,
+    /// How many times the gate was closed, or asked to close.
+    closings: u64,
     next_id: u64,
     spawned: u64,
     entries: HashMap<u64, Entry>,
@@ -274,6 +276,7 @@ impl Children {
         Children {
             state: Mutex::new(State {
                 open: true,
+                closings: 0,
                 next_id: 0,
                 spawned: 0,
                 entries: HashMap::new(),
@@ -336,10 +339,21 @@ impl Children {
         self.state.lock().unwrap().open
     }
 
+    /// `None` while the gate is closed, else how many times it was closed before, both read at
+    /// once. The same answer later means that it has not been closed in between, also when a
+    /// resume followed a close (kureha#309).
+    pub(super) fn open_since(&self) -> Option<u64> {
+        let state = self.state.lock().unwrap();
+        state.open.then_some(state.closings)
+    }
+
     /// Sets the gate without touching any process: closed at a start whose stored gate is
     /// closed, open on the person's resume word. Returns whether it was open before.
     pub fn set_open(&self, open: bool) -> bool {
         let mut state = self.state.lock().unwrap();
+        if !open {
+            state.closings += 1;
+        }
         std::mem::replace(&mut state.open, open)
     }
 
@@ -553,6 +567,7 @@ impl Children {
             let mut state = self.state.lock().unwrap();
             let was_open = state.open;
             state.open = false;
+            state.closings += 1;
             let mut asked = 0;
             for entry in state.entries.values_mut() {
                 if let Some(kill) = entry.kill.take() {
@@ -794,5 +809,18 @@ mod tests {
         let list = children.refused();
         assert_eq!(list.len(), MAX_REFUSED);
         assert_eq!(list[0], Some("h0.test".to_string()));
+    }
+
+    /// What a send press is held by (kureha#309): a close and a resume between two looks do not
+    /// read as no change.
+    #[test]
+    fn a_resume_does_not_read_as_never_closed() {
+        let children = Children::new();
+        let before = children.open_since();
+        children.set_open(false);
+        assert_eq!(children.open_since(), None);
+        children.set_open(true);
+        assert!(children.open_since().is_some());
+        assert_ne!(children.open_since(), before);
     }
 }
