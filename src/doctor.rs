@@ -19,6 +19,7 @@ use bot::config::{self, PagePort};
 use bot::desk_folder::Fault;
 use bot::page::Page;
 use bot::{awaited, mail, money};
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -571,6 +572,7 @@ const DESK_NOT_KNOWN: &str = "{who}の設定のフォルダは、まだ記録に
 const DESK_CANNOT_TELL: &str = "{who}の設定のフォルダが記録にあるか、確かめられません：{why}。もう一度 kureha doctor を実行し、ok になるまでそこに鍵を置かないでください";
 const DESK_NO_DB: &str = "サービスの設定ファイルに、/ から始まるパスの KUREHA_DB がないため、サービスがどの記録を使うか分かりません。いま使っている記録のパスを KUREHA_DB に書いてください";
 const DESK_TWICE: &str = "サービスの設定ファイルに、KUREHA_DESK_DIR か KUREHA_DB の行が 2 行以上あります。サービスは最後の行だけを使うため、別のフォルダのことかもしれません。正しい 1 行だけを残し、kureha を再起動してください";
+const DESK_NOT_AS_WRITTEN: &str = "サービスの設定ファイルの {name} の行は、書いてあるとおりには読まれないか、制御文字（タブなど）が入っています。打ったのとは別のフォルダや記録のことかもしれません。鍵を置いてあれば、読まれたものとして先に取り出してください。そのうえで README の「The outside program's folder」の手順 2 のとおりに直し、手順 2〜6 をやり直して、新しい鍵を置いてください";
 const DESK_OTHER_SERVICE: &str = "入っているサービスの定義が、この kureha がこの設定ファイルのために書くものと違うか、ありません。`kureha service install` を実行し、出てくる行も実行してください";
 const DESK_DROP_IN: &str = "サービスの定義に変更（kureha.service.d や service.d のファイル、別の場所の kureha.service、kureha.service の別名、SYSTEMD_UNIT_PATH）が足されているか、それを確かめられないため、サービスの設定が分かりません。`systemctl --user cat kureha` で中身を見て、足された変更のファイルを外し、`systemctl --user daemon-reload` を実行して kureha を再起動してください";
 
@@ -580,11 +582,17 @@ const DESK_DROP_IN: &str = "サービスの定義に変更（kureha.service.d �
 fn desk_known(shell: &dyn Fn(&str) -> Option<OsString>) -> Vec<Check> {
     let here = std::env::current_dir().unwrap_or_default();
     let of_shell = bot::desk_folder::seen(shell, &here).map(|seen| (seen, Vec::new()));
-    let line = |who: &str, code: &Option<String>, why: &[&str]| {
+    let line = |who: &str, code: &Option<String>, why: &[Cow<'static, str>]| {
         let found = match code {
             Some(code) if why.is_empty() => DESK_KNOWN.replace("{code}", code),
             _ if why.is_empty() => DESK_NOT_KNOWN.to_string(),
-            _ => DESK_CANNOT_TELL.replace("{why}", &why.join("。")),
+            _ => DESK_CANNOT_TELL.replace(
+                "{why}",
+                &why.iter()
+                    .map(AsRef::as_ref)
+                    .collect::<Vec<&str>>()
+                    .join("。"),
+            ),
         };
         Check {
             what: "desk folder",
@@ -609,7 +617,7 @@ fn desk_known(shell: &dyn Fn(&str) -> Option<OsString>) -> Vec<Check> {
 /// one `kureha service install` would name, never the one the installed service names: that one
 /// would be compared with itself. When only the installed LaunchAgent's file names a folder, that
 /// one, which is never `ok`.
-fn desk_of_service() -> Option<(bot::desk_folder::Seen, Vec<&'static str>)> {
+fn desk_of_service() -> Option<(bot::desk_folder::Seen, Vec<Cow<'static, str>>)> {
     let mac = cfg!(target_os = "macos");
     let home = std::env::var_os("HOME");
     let env_file = systemd::env_file().ok()?;
@@ -626,23 +634,39 @@ fn desk_of_service() -> Option<(bot::desk_folder::Seen, Vec<&'static str>)> {
     });
     // As the service would see it; a relative path is refused below or is no folder's.
     let seen_in = |file: &Path| {
-        let vars = launchd::read_env_file(file).ok()?;
+        let vars = launchd::read_env_lines(file).ok()?;
+        // The service takes the last line of a name.
+        let last = |name: &str| vars.iter().rev().find(|l| l.name == name);
         let get = |name: &str| -> Option<OsString> {
-            match vars.iter().rev().find(|(n, _)| n == name) {
-                Some((_, v)) => Some(OsString::from(v)),
+            match last(name) {
+                Some(l) => Some(OsString::from(&l.value)),
                 None if name == "HOME" => home.clone(),
                 None => None,
             }
             .filter(|v| !v.is_empty())
         };
-        let mut why = Vec::new();
-        // The service takes the last line, and the person may have meant another.
-        let twice = |name: &str| vars.iter().filter(|(n, _)| n == name).count() > 1;
+        let mut why: Vec<Cow<'static, str>> = Vec::new();
+        // The person may have meant another line than the last.
+        let twice = |name: &str| vars.iter().filter(|l| l.name == name).count() > 1;
         if twice("KUREHA_DESK_DIR") || twice("KUREHA_DB") {
-            why.push(DESK_TWICE);
+            why.push(DESK_TWICE.into());
         }
         if !get("KUREHA_DB").is_some_and(|db| Path::new(&db).is_absolute()) {
-            why.push(DESK_NO_DB);
+            why.push(DESK_NO_DB.into());
+        }
+        // Or another folder or record than the one typed (kureha#350).
+        let odd: Vec<&str> = ["KUREHA_DESK_DIR", "KUREHA_DB"]
+            .into_iter()
+            .filter(|name| {
+                last(name).is_some_and(|l| !l.as_written || l.value.contains(char::is_control))
+            })
+            .collect();
+        if !odd.is_empty() {
+            why.push(
+                DESK_NOT_AS_WRITTEN
+                    .replace("{name}", &odd.join(" と "))
+                    .into(),
+            );
         }
         Some((bot::desk_folder::seen(&get, Path::new("/"))?, why))
     };
@@ -652,11 +676,11 @@ fn desk_of_service() -> Option<(bot::desk_folder::Seen, Vec<&'static str>)> {
     };
     let (seen, mut why) = seen_in(&env_file).or_else(other)?;
     if text.is_none() || text != written {
-        why.push(DESK_OTHER_SERVICE);
+        why.push(DESK_OTHER_SERVICE.into());
     }
     // What systemd adds to the unit or takes in its place, from any folder it reads units from.
     if !mac && systemd::changed(&installed, &|name| std::env::var_os(name)) {
-        why.push(DESK_DROP_IN);
+        why.push(DESK_DROP_IN.into());
     }
     Some((seen, why))
 }
