@@ -5,6 +5,9 @@
 - Read `docs/design-concept.md` before a design, or a review, of anything beyond the current phase.
   It is the target kureha is meant to reach, not a description of what is built. Check a proposal
   against it first: it may already hold what the proposal adds.
+- kureha is the go-between. Do not build a change that would put into it work that takes long or
+  needs outside tools, an outside tool, or a wider network: report it, and ask an outside system for
+  the work (`docs/design-concept.md`, "Decided", 2026-12-25).
 
 ## The trust list
 
