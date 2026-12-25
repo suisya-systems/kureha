@@ -679,22 +679,25 @@ async fn the_stop_button_ends_a_press_before_discord_takes_its_acknowledgement()
     let stop = rig.pressing(901, kureha::bot::STOP_ID);
     let after = rig.pressing(902, &yes);
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(rig.bot.children().is_open(), "the stop still waits");
+    assert!(!rig.bot.children().is_open(), "the stop does not wait");
     rig.discord.slow_acks.store(false, Ordering::SeqCst);
     before.await.unwrap();
     after.await.unwrap();
 
     assert_eq!(rig.calls(), []);
-    assert_eq!(rig.states(), ["not_sent"]);
+    assert_eq!(rig.states(), NONE);
     let replies = rig.discord.replies.lock().unwrap().clone();
-    assert_eq!(replies, [text_of("answer_gate_closed")]);
+    assert_eq!(
+        replies,
+        [text_of("answer_gate_closed"), text_of("answer_gate_closed")]
+    );
 
     rig.discord.slow_defers.store(false, Ordering::SeqCst);
     stop.await.unwrap();
     assert!(!rig.bot.children().is_open());
     rig.say("resume").await;
     rig.press(903, &yes).await;
-    assert_eq!(rig.states(), ["not_sent", "taken"]);
+    assert_eq!(rig.states(), ["taken"]);
 }
 
 /// Real time, on a thread of its own: the paused clock stands still meanwhile.
