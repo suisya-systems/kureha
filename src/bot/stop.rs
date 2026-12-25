@@ -2,11 +2,12 @@
 //! model process group, cancels every waiting send and aborts the work in flight, then replies
 //! directly, past the closed gate. The closed gate is written down, so that a restart keeps it
 //! closed until the person's resume word (`resume.rs`). Nothing of this waits for Discord: a
-//! button press is acknowledged beside it (kureha#288).
+//! button press is acknowledged beside it (kureha#288). The presses that cancel a send or dismiss a
+//! mail acknowledge and reply the same way (kureha#305): [`acknowledge`] and [`answer_press`].
 
-use super::layout::{Dm, said};
+use super::layout::{Dm, Sheet, said};
 use super::text::{Text, stop_reply_naming};
-use super::{Discord, Inner, InteractionRef, Model};
+use super::{Discord, Inner, InteractionRef, Model, Outgoing};
 use crate::store::{Dropped, kind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,7 +31,7 @@ const PRESS_REPLY: Duration = ACK_WAIT
 
 /// What became of a press's acknowledgement.
 #[derive(PartialEq, Eq)]
-enum Ack {
+pub(super) enum Ack {
     Taken,
     Refused,
     /// No answer within [`ACK_WAIT`]: Discord may have taken it or not.
@@ -41,12 +42,8 @@ enum Ack {
 const LATE_WAIT: Duration = super::LAID_WAIT;
 
 /// The one followup to such a press, laid out when it can be: nothing is tried after it.
-async fn answer_late<D: Discord, M: Model>(
-    inner: &Inner<D, M>,
-    press: &InteractionRef,
-    text: Text,
-) {
-    let Dm { plain, laying } = said::fixed(text);
+async fn answer_late<D: Discord, M: Model>(inner: &Inner<D, M>, press: &InteractionRef, msg: Dm) {
+    let Dm { plain, laying } = msg;
     let followup = async {
         match laying.laid(plain.clone()) {
             Some(laid) => {
@@ -61,14 +58,53 @@ async fn answer_late<D: Discord, M: Model>(
         Err(_) => Some("no answer in time".to_string()),
     };
     if let Some(e) = failed {
+        inner.log.line(&format!("reply to the press failed: {e}"));
+    }
+}
+
+/// How long the DM in place of an answer to a press may take: its layout and the plain send.
+const DM_WAIT: Duration = super::LAID_WAIT.saturating_mul(2);
+
+/// Replies to a press that was acted on while it was acknowledged: in the place of the
+/// acknowledgement when Discord took it, else in the DM. A press whose acknowledgement ran out of
+/// time may have been taken all the same, so it is answered too, after the DM.
+pub(super) async fn answer_press<D: Discord, M: Model>(
+    inner: &Inner<D, M>,
+    press: &InteractionRef,
+    channel: u64,
+    ack: JoinHandle<Ack>,
+    plain: Outgoing,
+    sheet: Sheet,
+) {
+    let ack = ack.await.unwrap_or(Ack::Refused);
+    if ack == Ack::Taken {
+        if let Err(e) = inner.answer(press, plain, &sheet).await {
+            inner.log.line(&format!("followup failed: {e}"));
+        }
+        return;
+    }
+    let to = Origin::Channel(channel);
+    let dm = super::answer_past_stop(inner, &to, Dm::drawn(plain.clone(), sheet.clone()));
+    // The plain send has no limit of its own.
+    let failed = match tokio::time::timeout(DM_WAIT, dm).await {
+        Ok(sent) => sent.err(),
+        Err(_) => Some("no answer in time".to_string()),
+    };
+    if let Some(e) = failed {
         inner
             .log
-            .line(&format!("stop reply to the press failed: {e}"));
+            .line(&format!("reply to the press in the DM failed: {e}"));
+    }
+    if ack == Ack::TimedOut {
+        answer_late(inner, press, Dm::drawn(plain, sheet)).await;
     }
 }
 
 /// Acknowledges a press; the reason goes to the log when it was not taken.
-async fn acknowledge<D: Discord, M: Model>(inner: &Inner<D, M>, press: &InteractionRef) -> Ack {
+pub(super) async fn acknowledge<D: Discord, M: Model>(
+    inner: &Inner<D, M>,
+    press: &InteractionRef,
+) -> Ack {
     let (ack, why) = match tokio::time::timeout(ACK_WAIT, inner.discord.defer(press)).await {
         Ok(Ok(())) => return Ack::Taken,
         Ok(Err(e)) => (Ack::Refused, e),
@@ -319,7 +355,7 @@ async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
         let _ = tokio::task::spawn_blocking(move || events.record(kind::STOP, "bot", how)).await;
     }
     if let Some((press, text)) = late {
-        answer_late(&inner, &press, text).await;
+        answer_late(&inner, &press, said::fixed(text)).await;
     }
     for edit in edits {
         let _ = edit.await;

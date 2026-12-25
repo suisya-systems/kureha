@@ -349,7 +349,8 @@ own when the work is test-first.
   event is written (ref `matter@<id>`, detail `draft=<id|none> revoked=<ids> cancelled=<numbers>`).
   A second press writes nothing. `done` means the person answered, `dropped` that they dismissed it;
   code that lists matters or drafts reads `open` ones only. A newer mail of the thread is judged as
-  any other, also one that came while the dismissed matter was open.
+  any other, also one that came while the dismissed matter was open. The press is written and
+  replied to as the cancel button's is (kureha#305, "The send gate").
 - Before its first draft try a matter has no DM, so no button. A morning list already queued at the
   press still names the mail.
 - Mail's share of the day's calls (kureha#228, `src/bot/cap.rs`): the `needs_reply` and `draft`
@@ -839,6 +840,10 @@ own when the work is test-first.
   `send_control` notice's `sent_at`); a send never shown waits. At each start every waiting send
   gets its button again. A stop cancels every waiting send in `EventLog::gate_closed`'s
   transaction and counts them in the stop and resume replies.
+- A press of "取り消す" or "返信不要にする" is written without waiting for Discord (kureha#305),
+  since the window runs on meanwhile. Its acknowledgement goes beside the write with the stop's
+  3 second limit (`stop::acknowledge`); when it is refused or not answered for, the reply goes to
+  the DM, and a press that ran out of time is then answered too (`stop::answer_press`).
 - Before the sender sees a send, its row is written `unknown`, with every check made again; only
   the sender's success makes it `sent`. An `unknown` row is never handed over again, and the
   person is told by a notice that names the send's number only (`send_told`).
