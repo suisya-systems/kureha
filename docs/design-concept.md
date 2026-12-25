@@ -31,10 +31,11 @@ of methods, the reconnect button, undo and "forget" on the screen.
 
 The program holds the record and the keys; the AI only hands out drafts through a narrow port.
 
-It is the same build as makiba, extended to work outside development. Watchers, clock, gate and
-record are ordinary program; the AI never touches the database or the keys. What is sent, its
-kind, and whether an approval is still valid are decided by the gate from the content, never from
-fields the AI wrote.
+It is the same build as makiba, used for work outside development, where kureha is the go-between:
+work that takes long or needs outside tools is done outside it and comes back through it (see
+"Decided", 2026-12-25). Watchers, clock, gate and record are ordinary program; the AI never touches
+the database or the keys. What is sent, its kind, and whether an approval is still valid are decided
+by the gate from the content, never from fields the AI wrote.
 
 ## The five bands
 
@@ -224,6 +225,13 @@ Added after research:
 - 2026-12-23 (kureha#227): In the weekly numbers, "missed" is a thread the person answered themself
   that kureha had not named as needing a reply before that answer, and an "unused day" is a day on
   which the person neither pressed a button, nor wrote a DM, nor opened a page.
+- 2026-12-25 (kureha#314): kureha is the go-between. The line:
+  - Inside kureha: notice, remember, ask the person, take approvals, check before a send.
+  - Also inside: the draft of a short mail reply, because one exchange is all the material it needs
+    and it is one with the check before the send.
+  - Outside: work that takes long or needs outside tools. Development is asked of makiba. Making
+    documents is a system apart from kureha.
+  - The first job to go outside is not chosen yet (kureha#311).
 
 ## Open
 
