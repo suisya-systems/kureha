@@ -188,7 +188,9 @@ tests/notice_recovery.rs
 tests/page_link_stop_during_open.rs
 tests/page_link_unopened.rs
 tests/restart.rs
+tests/stop_ack.rs
 tests/stop_button_lifecycle.rs
+tests/stop_reply_order.rs
 tests/stop_restart.rs
 tests/stop_undo_window_107.rs
 tests/stop_words.rs
