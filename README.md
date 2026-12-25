@@ -433,7 +433,9 @@ a link on the path is turned.
 2. In the settings file, set `KUREHA_DESK_DIR` to the folder's full path and, if it is not there,
    `KUREHA_DB` to the full path of the record you use (the `database` line of `kureha doctor` shows
    your shell's). Change a line that is there; leave **exactly one line of each**. Of two, the service
-   takes the last, and the signs in step 5 would speak of that folder.
+   takes the last, and the signs in step 5 would speak of that folder. Neither path may hold a backslash
+   or a quote mark, or begin or end with a space: the settings file reads these differently from how
+   they look, and the signs could then speak of another folder. Give such a folder another name first.
 3. Run `kureha service install` again, and the lines it prints.
 4. **Restart the computer**, and log in. Nothing less is sure: a kureha that ran before the folder was
    written, also one started by hand, does not refuse it to the model, a model process can outlive the
@@ -466,7 +468,9 @@ first, and do steps 1 to 6 for the new place with a new key. Start no kureha tha
 folder.
 
 If you start `kureha bot` by hand, its first lines are the terminal's, and the line of doctor is the one
-that names your shell (`このシェル`), in a shell with the same settings.
+that names your shell (`このシェル`), in a shell with the same settings. Always start it from a newly opened
+terminal in which you have opened nothing of the folder: a file that the shell holds open can be open to
+the model too.
 
 If a sign is missing, or the numbers differ, put no key in. The start says why it could not write the
 folder (`調べもの係のフォルダを記録できませんでした`), and doctor what to do. If a key went in all the same, or

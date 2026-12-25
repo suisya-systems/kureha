@@ -536,7 +536,7 @@ own when the work is test-first.
   settings and for the shell's, with one check code (`desk_folder::code`). `ok` there is what the person
   waits for before a key goes in (`README.md`, "The outside program's folder"): whatever cannot be told
   is a `WARN`, and those lines hold no path.
-- Nothing is written without `HOME`: the folder could then be the home itself.
+- No folder is written without `HOME`: it could then be the home itself. The record may still be made.
 - A folder is refused whole and exactly, with no neighbour whose name begins the same. So its own
   name must be ASCII without `"`, `\`, `[`, `]` or `^`, and it may not hold the home, the temp
   folder, the DB, the token or the model's command, nor lie among the system's own folders or in a
