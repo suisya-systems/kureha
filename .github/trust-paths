@@ -157,6 +157,9 @@ tests/screen_shape.rs
 tests/bot.rs
 tests/bot_model_tools.rs
 tests/desk_folder.rs
+tests/desk_folder_early.rs
+tests/desk_folder_service_log.rs
+tests/desk_folder_signs.rs
 tests/clippy_unbounded_child.rs
 tests/doctor.rs
 tests/doctor_linux.rs
@@ -172,11 +175,13 @@ tests/isolate_macos.rs
 tests/launchd.rs
 tests/launchd_doctor.rs
 tests/service.rs
+tests/service_drop_in.rs
 tests/makiba_keys.rs
 tests/makiba_keys_made_later.rs
 tests/model_deadline.rs
 tests/model_deadline_output.rs
 tests/model_writes.rs
+tests/sandbox_gate_343.rs
 tests/namespace_probe.rs
 #
 # Tests: the stop
