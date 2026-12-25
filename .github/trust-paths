@@ -171,6 +171,7 @@ tests/doctor_shell_lacks.rs
 tests/doctor_week.rs
 tests/egress.rs
 tests/egress_ok_call_172.rs
+tests/handed_down.rs
 tests/isolate_macos.rs
 tests/launchd.rs
 tests/launchd_doctor.rs
