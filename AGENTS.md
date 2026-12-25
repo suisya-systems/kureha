@@ -141,8 +141,13 @@
   once as plain text. Discord may have taken the first, so such a reply can come twice. The edits
   of the "working" notes run beside a stop's reply and never hold it back.
 - These replies go in the order in which what they say was decided (`src/bot/replies.rs`), so a
-  late "stopped" never follows "resumed", nor a dead link the one that opens. A reply waits at most
-  5 seconds for those before it.
+  late "stopped" never follows "resumed", nor a dead link the one that opens. A reply waits 5
+  seconds for those before it; behind the reply to a stop button it waits until 11 seconds after
+  that stop, when that is later.
+- A stop button closes the gate and ends the model's processes without waiting for Discord
+  (`src/bot/stop.rs`). Its acknowledgement goes beside them, with a 3 second limit. When it is
+  refused or not answered for, the reply goes to the DM; only a press whose acknowledgement ran out
+  of time is also answered, after the DM, with one followup that no other reply waits for.
 - The "working" note keeps the form Discord took it in, so that the edit that takes its stop button
   off is one Discord accepts; a refused edit is made once more in its smallest form.
 

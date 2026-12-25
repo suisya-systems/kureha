@@ -4,7 +4,7 @@
 //! closed until the person's resume word (`resume.rs`). Nothing of this waits for Discord: a
 //! button press is acknowledged beside it (kureha#288).
 
-use super::layout::said;
+use super::layout::{Dm, said};
 use super::text::{Text, stop_reply_naming};
 use super::{Discord, Inner, InteractionRef, Model};
 use crate::store::{Dropped, kind};
@@ -22,22 +22,60 @@ pub(super) enum Origin {
 /// Discord takes an acknowledgement for 3 seconds after the press.
 const ACK_WAIT: Duration = Duration::from_secs(3);
 
-/// How long the reply to a press may take and still come before the ones after it: the
-/// acknowledgement, a layout to the press, a layout to the DM, and the plain sends.
+/// How long the reply to a press holds the line, so that it comes before the ones after it: the
+/// acknowledgement, a layout for each of two presses in a row, and the plain sends.
 const PRESS_REPLY: Duration = ACK_WAIT
     .saturating_add(super::LAID_WAIT.saturating_mul(2))
     .saturating_add(Duration::from_secs(2));
 
-/// Acknowledges a press; false, with the reason in the log, when Discord refused it or did not
-/// answer within [`ACK_WAIT`].
-async fn acknowledge<D: Discord, M: Model>(inner: &Inner<D, M>, press: &InteractionRef) -> bool {
-    let why = match tokio::time::timeout(ACK_WAIT, inner.discord.defer(press)).await {
-        Ok(Ok(())) => return true,
-        Ok(Err(e)) => e,
-        Err(_) => "no answer in time".to_string(),
+/// What became of a press's acknowledgement.
+#[derive(PartialEq, Eq)]
+enum Ack {
+    Taken,
+    Refused,
+    /// No answer within [`ACK_WAIT`]: Discord may have taken it or not.
+    TimedOut,
+}
+
+/// How long the followup to a press whose acknowledgement ran out of time may take.
+const LATE_WAIT: Duration = super::LAID_WAIT;
+
+/// The one followup to such a press, laid out when it can be: nothing is tried after it.
+async fn answer_late<D: Discord, M: Model>(
+    inner: &Inner<D, M>,
+    press: &InteractionRef,
+    text: Text,
+) {
+    let Dm { plain, laying } = said::fixed(text);
+    let followup = async {
+        match laying.laid(plain.clone()) {
+            Some(laid) => {
+                let sent = inner.discord.followup_laid(press, laid).await;
+                sent.map_err(|e| e.to_string())
+            }
+            None => inner.discord.followup(press, plain).await,
+        }
+    };
+    let failed = match tokio::time::timeout(LATE_WAIT, followup).await {
+        Ok(sent) => sent.err(),
+        Err(_) => Some("no answer in time".to_string()),
+    };
+    if let Some(e) = failed {
+        inner
+            .log
+            .line(&format!("stop reply to the press failed: {e}"));
+    }
+}
+
+/// Acknowledges a press; the reason goes to the log when it was not taken.
+async fn acknowledge<D: Discord, M: Model>(inner: &Inner<D, M>, press: &InteractionRef) -> Ack {
+    let (ack, why) = match tokio::time::timeout(ACK_WAIT, inner.discord.defer(press)).await {
+        Ok(Ok(())) => return Ack::Taken,
+        Ok(Err(e)) => (Ack::Refused, e),
+        Err(_) => (Ack::TimedOut, "no answer in time".to_string()),
     };
     inner.log.line(&format!("defer failed: {why}"));
-    false
+    ack
 }
 
 /// The stops asked for and those that have closed the gate. An answer to makiba cannot be taken
@@ -249,24 +287,26 @@ async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
     // So that the edits are asked for first.
     tokio::task::yield_now().await;
     turn.come().await;
-    let acknowledged = match ack {
-        Some(task) => task.await.unwrap_or(false),
-        None => true,
+    let ack = match ack {
+        Some(task) => task.await.unwrap_or(Ack::Refused),
+        None => Ack::Taken,
+    };
+    let how = match &origin {
+        Origin::Channel(_) => "stop word",
+        Origin::Interaction(..) => "stop button",
+    };
+    // A press whose acknowledgement was not taken gets no followup in the reply line: the reply
+    // goes to the DM, as a stop word's does. One that ran out of time may have been taken all the
+    // same, so its press is answered too, after the line is given up.
+    let (to, late) = match origin {
+        Origin::Interaction(press, channel) if ack != Ack::Taken => {
+            let late = (ack == Ack::TimedOut).then(|| (press, replies[0].clone()));
+            (Origin::Channel(channel), late)
+        }
+        origin => (origin, None),
     };
     for text in replies {
-        let mut sent = super::answer_past_stop(&inner, &origin, said::fixed(text.clone())).await;
-        // Discord refuses a followup to a press it holds as unacknowledged: the reply then goes
-        // to the DM.
-        if let Origin::Interaction(_, channel) = origin
-            && !acknowledged
-            && let Err(e) = &sent
-        {
-            inner
-                .log
-                .line(&format!("stop reply to the press failed: {e}"));
-            let dm = Origin::Channel(channel);
-            sent = super::answer_past_stop(&inner, &dm, said::fixed(text)).await;
-        }
+        let sent = super::answer_past_stop(&inner, &to, said::fixed(text)).await;
         if let Err(e) = sent {
             inner.log.line(&format!("stop reply failed: {e}"));
         }
@@ -276,11 +316,10 @@ async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
     // Written after the reply and off the async runtime, so a slow or contended log delays
     // neither the stop nor its reply.
     if let Some(events) = inner.events.clone() {
-        let how = match &origin {
-            Origin::Channel(_) => "stop word",
-            Origin::Interaction(..) => "stop button",
-        };
         let _ = tokio::task::spawn_blocking(move || events.record(kind::STOP, "bot", how)).await;
+    }
+    if let Some((press, text)) = late {
+        answer_late(&inner, &press, text).await;
     }
     for edit in edits {
         let _ = edit.await;
