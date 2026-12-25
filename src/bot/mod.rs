@@ -25,6 +25,7 @@ pub mod checks;
 pub mod claims;
 pub mod config;
 pub mod connector;
+pub(crate) mod desk_folder;
 pub mod discord;
 pub mod dismiss;
 pub mod draft;

@@ -14,6 +14,7 @@ use crate::model_tools::{self, Verdict};
 use crate::port_probe::{self, Held};
 use crate::{Error, bot, launchd, screen, service as systemd, store};
 use bot::config::{self, PagePort};
+use bot::desk_folder::Fault;
 use bot::page::Page;
 use bot::{awaited, mail, money};
 use std::ffi::{OsStr, OsString};
@@ -96,6 +97,10 @@ pub fn run() -> Vec<Check> {
     let shell = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
     checks.extend(week(&shell, Path::new(""), false));
     checks.extend(shell(config::PAGE_PORT).map(|raw| page_ports(&raw)));
+    checks.extend(desk_folder(
+        &shell,
+        &std::env::current_dir().unwrap_or_default(),
+    ));
     let service = if cfg!(target_os = "macos") {
         Some(installed_service())
     } else {
@@ -399,6 +404,21 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
             _ => lacks.push("1024 から 49148 までの数字の KUREHA_PAGE_PORT".to_string()),
         }
     }
+    // The outside program's folder (kureha#317), as the bot judges it at start. The words name it.
+    match desk_folder(&get, root) {
+        Some(Check {
+            found,
+            todo: Some(todo),
+            ..
+        }) => lacks.push(if systemd_unit {
+            "KUREHA_DESK_DIR（調べもの係のフォルダ。/ から始まるパスで、実際にあるフォルダ）"
+                .to_string()
+        } else {
+            format!("{found}（{todo}）")
+        }),
+        Some(check) if check.warn => warnings.push(check.found),
+        _ => {}
+    }
     // Only a database the file names: the `database` line opens the shell's (kureha#256).
     if let Some(db) = get("KUREHA_DB") {
         let db = root.join(db);
@@ -514,6 +534,31 @@ fn page_ports(raw: &OsStr) -> Check {
         WHAT,
         format!("画面は 127.0.0.1 の {range} 番で開きます。どの番号も空いています"),
     )
+}
+
+/// The `KUREHA_DESK_DIR` line, where `get` gives that setting or `KUREHA_DESK` (kureha#317). It
+/// looks at no file in the folder and starts no child: the bot tries at each start that a model
+/// child cannot read it.
+fn desk_folder(get: &dyn Fn(&str) -> Option<OsString>, root: &Path) -> Option<Check> {
+    const WHAT: &str = "KUREHA_DESK_DIR";
+    match bot::desk_folder::judged(get, root) {
+        Ok(None) => None,
+        Ok(Some(true)) => Some(pass(
+            WHAT,
+            "モデルの子プロセスに読ませないフォルダです。読めないことは kureha bot の起動のたびに試します",
+        )),
+        Ok(Some(false)) => Some(Check {
+            what: WHAT,
+            found: "KUREHA_DESK_DIR のフォルダはまだありません。できたときから、モデルの子プロセスには読ませません".to_string(),
+            todo: None,
+            warn: true,
+            shell_lacks: false,
+        }),
+        Err(fault) => {
+            let (found, todo) = fault.told();
+            Some(mark(fail(WHAT, found, todo), fault == Fault::Unset))
+        }
+    }
 }
 
 fn person() -> Check {
@@ -836,7 +881,7 @@ fn mail_settings(get: &dyn Fn(&str) -> Option<OsString>, root: &Path, bare: bool
 }
 
 /// The file `word` names as a program: a path with a slash as it is, a bare name on `path`.
-fn find_executable(word: &str, path: &OsStr) -> Option<PathBuf> {
+pub(crate) fn find_executable(word: &str, path: &OsStr) -> Option<PathBuf> {
     let is_exec = |p: &Path| {
         let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
             return false;

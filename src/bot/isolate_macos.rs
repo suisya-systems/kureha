@@ -1,7 +1,8 @@
 //! The model child on macOS runs under the system's sandbox (kureha#111): `sandbox-exec` applies
 //! the profile of `seatbelt.rs` and then becomes the model program. The system refuses the child
-//! the DB, the files named after it beside it, the token file and makiba's keys (kureha#272,
-//! `makiba_keys.rs`, there or made later), by whatever path it tries, and
+//! the DB, the files named after it beside it, the token file, makiba's keys (kureha#272,
+//! `makiba_keys.rs`, there or made later) and the outside program's folders with all in them
+//! (kureha#317, `desk_folder.rs`, which says what stays open), by whatever path it tries, and
 //! every write outside its own fresh working folder, which is also its `HOME` and `TMPDIR`. The
 //! program is handed the prompt on stdin and its answer is read from stdout, as on Linux.
 //!
@@ -21,6 +22,7 @@
 //! - a program that needs a system service or a `sysctl` the profile does not name, or that
 //!   starts a sandbox of its own: it may fail, and then it fails closed.
 
+use super::desk_folder::{self, DeskFolders};
 use super::makiba_keys::{MakibaKeys, settled};
 use super::netns::ChildSide;
 use super::seatbelt::{self, Protected, SANDBOX_EXEC};
@@ -30,6 +32,7 @@ use super::workroot::{
 };
 use crate::{Error, store};
 
+use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
@@ -157,25 +160,50 @@ impl Isolation {
         others: &[PathBuf],
         keys: &MakibaKeys,
     ) -> Result<Isolation, Error> {
+        Isolation::built(db, others, keys, DeskFolders::default()).map(|(isolation, _)| isolation)
+    }
+
+    /// The same, with the outside program's folders protected too, each with all beneath it. Also
+    /// gives the paths of the record the rules hold.
+    fn built(
+        db: &Path,
+        others: &[PathBuf],
+        keys: &MakibaKeys,
+        desk: DeskFolders,
+    ) -> Result<(Isolation, BTreeSet<PathBuf>), Error> {
         let (db, others, keys) = (db.to_path_buf(), others.to_vec(), keys.clone());
-        let (protected, root, person_key) = within(PREPARE_DEADLINE, move || {
-            let (keys, protected) = settled(
-                || keys.resolve(),
-                |keys| Protected::resolve(&db, &others)?.with_keys(&keys.names),
+        let (protected, root, person_key, known) = within(PREPARE_DEADLINE, move || {
+            let ((keys, folders), protected) = settled(
+                || {
+                    // What `other_place` adds is the same folder: no mount is looked for here.
+                    let folders = desk.resolve(|folder| BTreeSet::from([folder.to_path_buf()]))?;
+                    Ok((keys.resolve()?, folders))
+                },
+                |(keys, folders)| {
+                    desk.there()?;
+                    Protected::resolve(&db, &others)?
+                        .with_keys(&keys.names)?
+                        .with_folders(&folders.folders)
+                },
             )?;
             protected.refuse_second_links()?;
+            // Nothing is mounted on a single file here.
+            folders.refuse_names_outside(|_| false)?;
             let mut root = WorkRoot::make()?;
             // The profile goes by real paths, and the temp folder is behind a link.
             root.path = root.path.canonicalize()?;
-            prove_in(&protected, &keys.openable()?, &root.path)?;
-            Ok((protected, root, keys.person))
+            let mut unread = keys.openable()?;
+            unread.extend(folders.openable()?);
+            prove_in(&protected, &unread, &root.path)?;
+            Ok((protected, root, keys.person, folders.known))
         })
         .map_err(cannot_isolate)?;
-        Ok(Isolation {
+        let isolation = Isolation {
             protected: Arc::new(protected),
             root: Arc::new(root),
             person_key,
-        })
+        };
+        Ok((isolation, known))
     }
 
     /// makiba's person key as this start protected it; `None` when it is not protected for this
@@ -190,14 +218,20 @@ impl Isolation {
         &self.root.path
     }
 
-    /// The bot's own: the DB (`store::db_path`), the token file (`config::token_path`) and
-    /// makiba's keys.
+    /// The bot's own: the DB (`store::db_path`), the token file (`config::token_path`), makiba's
+    /// keys, and the outside program's folders, the one set and all the DB knows. It writes the
+    /// new ones into the DB.
     pub fn for_bot() -> Result<Isolation, Error> {
-        Isolation::for_paths_and_keys(
-            &store::db_path()?,
-            &[super::config::token_path()?],
-            &MakibaKeys::from_env(),
-        )
+        let (db, token) = (store::db_path()?, super::config::token_path()?);
+        let cannot = |reason: &str| cannot_isolate(reason);
+        desk_folder::for_bot(&db, cannot, |desk| {
+            Isolation::built(
+                &db,
+                std::slice::from_ref(&token),
+                &MakibaKeys::from_env(),
+                desk,
+            )
+        })
     }
 
     /// Makes the child's fresh folder in the work root.
