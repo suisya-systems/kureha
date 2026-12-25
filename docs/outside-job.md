@@ -157,8 +157,10 @@ off (section 7).
   old card.
 - **The desk's folder.** The desk keeps its key, its record and the files beside the record in one
   folder F, open to its owner alone. It makes no backups there or elsewhere. `KUREHA_DESK_DIR` names F
-  to kureha. At each start, before any model child runs, kureha writes into its record the path as it
-  was given and the folder it leads to with every link followed, if they are not there yet. Its model
+  to kureha. As the first act of each start, before any setting that may end it (kureha#341), kureha
+  writes into its record the path as it was given and the folder it leads to with every link followed, if
+  they are not there yet. Its log and `kureha doctor` then say, with one number, that the folder is known:
+  no key goes into F before both do (`README.md`, "The outside program's folder"). Its model
   children are refused **every path ever written there**, as given and as followed now (so a link
   turned to another folder opens neither the old nor the new one), with all that is in it or made
   later, on Linux and macOS. So taking the setting away, or moving the desk, opens nothing. The proof at the start tries each.
@@ -661,7 +663,7 @@ Issues. 01 is this document with the concept's entries. **02 to 04 belong to `su
 | 14 kureha | `forget --job`, the erasing function, `desk forget` until yes | `tests/job_forget.rs`: no text in any table; an erasure just before and just after the one write, from another process; an old button, an old form and a late page do nothing; forgotten while `unknown` still ends and counts, first with its limit and then with its final cost; a desk that is down is asked again after a restart; forgotten with a wrong limit, an unreadable `KUREHA_DESK` and none | 13 |
 | 15 kureha | What `forget --source` and `--before` say about jobs | `tests/job_forget_words.rs`: the jobs handed over just before and after the mail was read; `--before` says it does not reach jobs, and only when there are any | 14 |
 | 16 kureha | Expiry by the function of 14 | `tests/job_expire.rs`: just before and after the age, for a card never pressed and for each way a job ends, with an answer in it and with an untold page; an expiry against the one write; a job under way is left | 14 |
-| 17 | One real job goes out and comes back; one is stopped, one forgotten; the desk's figure is compared with the provider's bill; a limit is changed by its setting alone | The runs | 15, 16 |
+| 17 | The real key is made inside the desk's folder, not moved in, and only after both signs of `README.md`, "The outside program's folder", with one number (kureha#341); one real job goes out and comes back; one is stopped, one forgotten; the desk's figure is compared with the provider's bill; a limit is changed by its setting alone | The runs | 15, 16 |
 
 - kureha's stand-in for the desk answers with captures of the real output (as `tests/screen_shape.rs`
   does for makiba), so 02 comes before 06, and 04 before 13.

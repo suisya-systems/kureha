@@ -523,10 +523,20 @@ own when the work is test-first.
 - `KUREHA_DESK_DIR` names the folder of the outside program that looks into questions ("the desk" of
   `docs/outside-job.md`): its key, its record, its texts. No model child can read it, nor anything
   in it or made in it later. `src/bot/desk_folder.rs` holds the rules, both isolations the refusal.
-- `Isolation::for_bot` alone makes the bot's isolation. It writes each path given, and where each
-  path of the record leads now, into the table `desk_folder` before the rules are built, and refuses
-  every path of that table. No row is ever changed or removed, so taking the setting away opens
-  nothing. No event, DM, page or prompt holds a path of it.
+- The first act of a start writes the path given, and where each path of the record leads now, into the
+  table `desk_folder` (`Isolation::note_desk_folders`, kureha#341). `main` calls it before the model
+  command is judged, and in the macOS service before the log opens, so that a start that stops on any
+  other setting leaves no folder unknown. It never ends the start, starts nothing that lasts, reads no
+  token, and with no folder set and none in the record makes and says nothing. A new way for a start to
+  end goes after that call.
+- `Isolation::for_bot` alone makes the bot's isolation. It writes the same paths again before the rules
+  are built (a link may have turned), and refuses every path of that table. No row is ever changed or
+  removed, so taking the setting away opens nothing. No event, DM, page or prompt holds a path of it.
+- The start says that the folder set is known, and doctor's `desk folder` lines say it for the service's
+  settings and for the shell's, with one check code (`desk_folder::code`). `ok` there is what the person
+  waits for before a key goes in (`README.md`, "The outside program's folder"): whatever cannot be told
+  is a `WARN`, and those lines hold no path.
+- No folder is written without `HOME`: it could then be the home itself. The record may still be made.
 - A folder is refused whole and exactly, with no neighbour whose name begins the same. So its own
   name must be ASCII without `"`, `\`, `[`, `]` or `^`, and it may not hold the home, the temp
   folder, the DB, the token or the model's command, nor lie among the system's own folders or in a

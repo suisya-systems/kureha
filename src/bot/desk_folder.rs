@@ -15,12 +15,22 @@
 //!   start stops it); a link inside the folder to a file outside it: that file is not in the folder;
 //! - the time before kureha was first given the folder. That includes a second kureha that already
 //!   runs on the same record when this one is given it;
-//! - a start that stops before it comes to the folders (another setting is wrong, the record does
-//!   not open, the mount table cannot be read) or hangs on an earlier path. It writes no folder, and
-//!   no model child runs in it. When the setting is taken away, or a link turned again, before the
-//!   next start that comes so far, a model child can read all of the folder nobody wrote down;
-//! - a model command given by its bare name that is not on `PATH` at the start: its folder is not
-//!   known, may be written down as the outside program's, and stops each start once it is back;
+//! - a start that cannot write the folder down. The write is a start's first act (`note`,
+//!   kureha#341), before any setting that may end it, so what is left is: the record cannot be found,
+//!   opened or written; on Linux the mount table cannot be read; the folder's own path hangs or cannot
+//!   be followed; `HOME` is not set, or a place no folder may hold hangs; as many paths of the record
+//!   hang as threads could be started (8 at most), for those after them; no thread can be started; the
+//!   settings never reach kureha; the process is killed first. No model child runs in such a start.
+//!   When the setting is taken away, or a link turned again, before the next start that writes, a
+//!   model child can read all of the folder nobody wrote down. The start says when the folder is known
+//!   and, but for one that hangs on the record or is killed, when it could not be written;
+//!   `kureha doctor` says on its `desk folder` line whether it is known. No key belongs in the folder
+//!   before both say so with one check code (`README.md`, "The outside program's folder");
+//! - a link turned twice with no start in between: nobody saw the folder in the middle;
+//! - a model command that is not known at the start (`KUREHA_MODEL` missing or unreadable, or a bare
+//!   name that is not on `PATH`): its folder may be written down as the outside program's, and stops
+//!   each start once the command is known, until the command is moved out of it. The same goes for the
+//!   token, the temp folder, the DB and the home when their settings are wrong at a start;
 //! - a folder refused as too wide or by its name: it is not written, so with the setting taken away
 //!   kureha does not know it;
 //! - another record (another `KUREHA_DB`, or an old copy put back), which does not know the folders
@@ -35,16 +45,20 @@
 use super::config::{self, Desk};
 use super::makiba_keys::{End, MAX_BUILDS, absent, walk};
 use super::seatbelt::{ANY_CHARACTER, DATA_VOLUME};
-use super::workroot::WORK_ROOT_PREFIX;
+use super::workroot::{PREPARE_DEADLINE, WORK_ROOT_PREFIX, within};
 use crate::{Error, store};
 
 use jiff::Timestamp;
-use rusqlite::{Connection, TransactionBehavior, params};
-use std::collections::{BTreeMap, BTreeSet};
+use jiff::tz::TimeZone;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Instant;
 
 /// The one account there is (see `docs/design-concept.md`: every row carries its account).
 const ACCOUNT: i64 = 1;
@@ -148,6 +162,16 @@ impl From<Fault> for io::Error {
 }
 
 const CHANGED: &str = "調べもの係のフォルダの記録が、確かめている間に何度も変わりました。ほかに動いている kureha bot を止めてください";
+
+// What the first act of a start says (`note`), in the person's language. None holds the folder's path
+// but a fault, which names it as the start's own line does.
+const KNOWN: &str = "調べもの係のフォルダは、この kureha の記録にあります（照合番号 {code}）。この行は {at} に起動したプロセス {process} のものです。";
+const NOT_NOTED: &str = "調べもの係のフォルダを記録できませんでした：{reason}。kureha doctor の desk folder の行が ok になるまで、そこに鍵を置かないでください。";
+const NO_HOME: &str = "HOME が設定されていないため、調べもの係のフォルダがホームフォルダを含まないか確かめられません。HOME を設定してください";
+const KEPT_NOT_FOUND: &str = "調べもの係のフォルダに含めてはいけない場所（ホームフォルダなど）を、時間内に確かめられませんでした";
+const NO_THREAD: &str = "調べもの係のフォルダを確かめるスレッドを作れませんでした（{error}）";
+const NOT_FOLLOWED: &str =
+    "時間内に確かめられなかったフォルダが {n} 個あります（応答しないディスクなど）";
 
 const SYSTEM: &str = "システムのフォルダ";
 /// Where the programs, libraries and devices lie that the proof at the start and any model need, on
@@ -316,6 +340,30 @@ fn follow(path: &Path, kept: &Kept) -> io::Result<Result<End, Fault>> {
     Ok(Ok(end))
 }
 
+/// The same, when no place `shown` gives for the folder is one that may not be refused.
+fn placed(
+    path: &Path,
+    kept: &Kept,
+    shown: &impl Fn(&Path) -> BTreeSet<PathBuf>,
+) -> io::Result<End> {
+    let end = follow(path, kept)??;
+    for folder in end.names.iter().chain([&end.path]) {
+        for place in shown(folder) {
+            kept.not_in(&place)?;
+        }
+    }
+    Ok(end)
+}
+
+/// What no folder of this process may hold. Without `HOME` the home is not known, and a folder
+/// written down could be the home itself, for good.
+fn kept_now() -> io::Result<Kept> {
+    if var("HOME").is_none() {
+        return Err(io::Error::other(NO_HOME));
+    }
+    Ok(Kept::found(&var, &std::env::current_dir()?))
+}
+
 /// What `kureha doctor` can say of the folder set, without a look inside: the fault, or whether the
 /// folder is there. `Ok(None)` when there is neither setting.
 pub(crate) fn judged(
@@ -371,7 +419,7 @@ impl DeskFolders {
         if self.given.is_empty() {
             return Ok(Names::default());
         }
-        self.resolve_beside(&Kept::found(&var, &std::env::current_dir()?), shown)
+        self.resolve_beside(&kept_now()?, shown)
     }
 
     /// The same, beside what `kept` holds. A path with a fault is not written, but keeps no other
@@ -382,20 +430,11 @@ impl DeskFolders {
         kept: &Kept,
         shown: impl Fn(&Path) -> BTreeSet<PathBuf>,
     ) -> io::Result<Names> {
-        let one = |path: &Path| -> io::Result<End> {
-            let end = follow(path, kept)??;
-            for folder in end.names.iter().chain([&end.path]) {
-                for place in shown(folder) {
-                    kept.not_in(&place)?;
-                }
-            }
-            Ok(end)
-        };
         let said = |e: Error| io::Error::other(e.to_string());
         let mut conn = store::open(&self.db).map_err(said)?;
         let (mut out, mut wrong) = (Names::default(), None);
         for path in &self.given {
-            match one(path) {
+            match placed(path, kept, &shown) {
                 Ok(end) => {
                     let known = BTreeSet::from([path.clone(), end.path.clone()]);
                     record(&mut conn, &known, Timestamp::now()).map_err(said)?;
@@ -452,6 +491,228 @@ pub(super) fn for_bot<T>(
         }
     }
     Err(cannot(CHANGED))
+}
+
+/// The first act of a start (kureha#341), before any setting that may end it is read: writes down
+/// the folder now set and where each path of the record leads, so that a start that then stops
+/// leaves none of them unknown. Gives what to say, and never ends the start: `for_bot` does that.
+/// With no folder set and none in the record it makes, changes and says nothing.
+///
+/// `shown` makes the function `resolve` takes. The file system is looked at on other threads, which
+/// hand back what they found; this one alone writes, and not after the deadline: a row written
+/// later could be missing from the rules of the bot that runs by then.
+pub(super) fn note<S>(shown: impl FnOnce() -> io::Result<S> + Send + 'static) -> Vec<String>
+where
+    S: Fn(&Path) -> BTreeSet<PathBuf> + Send + Sync + 'static,
+{
+    // A fault of the settings gives no folder. `for_bot` says it.
+    let dir = config::desk(&var).ok().and_then(|desk| desk.dir);
+    let db = store::db_path();
+    if dir.is_none() {
+        let rows = db.as_ref().ok().and_then(|db| look(db).ok().flatten());
+        if rows.is_none_or(|look| look.rows.is_empty()) {
+            return Vec::new();
+        }
+    }
+    let (known, wrong) = match db.and_then(|db| note_in(&db, dir, shown)) {
+        Ok(noted) => noted,
+        Err(e) => (None, vec![e.to_string()]),
+    };
+    // Which start the line is of: the log keeps those of starts that are over.
+    let known = known.map(|code| {
+        let at = TimeZone::system().to_datetime(Timestamp::now());
+        let at = at.strftime("%Y-%m-%d %H:%M:%S").to_string();
+        let known = KNOWN.replace("{code}", &code).replace("{at}", &at);
+        known.replace("{process}", &std::process::id().to_string())
+    });
+    let wrong = (!wrong.is_empty()).then(|| NOT_NOTED.replace("{reason}", &wrong.join("、")));
+    known.into_iter().chain(wrong).collect()
+}
+
+/// The check code of the folder `dir`, when it opens and the record knows it, and what went wrong.
+fn note_in<S>(
+    db: &Path,
+    dir: Option<PathBuf>,
+    shown: impl FnOnce() -> io::Result<S> + Send + 'static,
+) -> Result<(Option<String>, Vec<String>), Error>
+where
+    S: Fn(&Path) -> BTreeSet<PathBuf> + Send + Sync + 'static,
+{
+    if let Some(folder) = db.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let mut conn = store::open(db)?;
+    let mut paths: Vec<PathBuf> = dir.iter().cloned().collect();
+    let others = recorded(&conn)?.into_iter();
+    paths.extend(others.filter(|p| Some(p) != dir.as_ref()));
+    let until = Instant::now() + PREPARE_DEADLINE;
+    let first = || Ok(kept_now().and_then(|kept| Ok((kept, shown()?))));
+    let (kept, shown) = within(PREPARE_DEADLINE / 2, first)
+        .unwrap_or_else(|_| Err(io::Error::other(KEPT_NOT_FOUND)))?;
+    let set = dir.clone();
+    let of = db.to_path_buf();
+    let one = move |path: &Path| {
+        let end = placed(path, &kept, &shown)?;
+        let opens = set.as_deref() == Some(path) && opened(path).is_ok();
+        let code = opens.then(|| code(path, &end.path, &of));
+        Ok((end, code))
+    };
+    let (mut known, mut wrong) = (None, Vec::new());
+    let mut say = |why: String| {
+        if !wrong.contains(&why) {
+            wrong.push(why);
+        }
+    };
+    let left = each_beside(paths, until, &mut spawn, one, |path, found| {
+        let (end, code) = match found {
+            Ok(found) => found,
+            Err(e) => return say(e.to_string()),
+        };
+        let both = BTreeSet::from([path.to_path_buf(), end.path]);
+        if let Err(e) = record(&mut conn, &both, Timestamp::now()) {
+            return say(e.to_string());
+        }
+        match code {
+            Some(Ok(code)) => known = Some(code),
+            Some(Err(e)) => say(e.to_string()),
+            None => {}
+        }
+    })?;
+    if left > 0 {
+        say(NOT_FOLLOWED.replace("{n}", &left.to_string()));
+    }
+    Ok((known, wrong))
+}
+
+/// The most threads that follow paths at once.
+const LOOKERS: usize = 8;
+
+type Job = Box<dyn FnOnce() + Send>;
+
+fn spawn(job: Job) -> io::Result<()> {
+    let named = std::thread::Builder::new().name("kureha-desk".into());
+    named.spawn(job).map(drop)
+}
+
+/// Runs `one` for each path, in this order, on at most `LOOKERS` threads that `spawn` starts, and
+/// hands each result to `found` on this thread as it comes. Gives how many had not ended at
+/// `until`: they are left to themselves, and what they find is dropped. One that hangs keeps no
+/// other from its turn while fewer hang than threads were started. An error when none was.
+fn each_beside<T: Send + 'static>(
+    paths: Vec<PathBuf>,
+    until: Instant,
+    spawn: &mut dyn FnMut(Job) -> io::Result<()>,
+    one: impl Fn(&Path) -> io::Result<T> + Send + Sync + 'static,
+    mut found: impl FnMut(&Path, io::Result<T>),
+) -> io::Result<usize> {
+    let mut left = paths.len();
+    let (tx, rx) = mpsc::channel();
+    let shared = Arc::new((Mutex::new(VecDeque::from(paths)), one));
+    for started in 0..left.min(LOOKERS) {
+        let (shared, tx) = (shared.clone(), tx.clone());
+        let job = move || {
+            let next = || {
+                let path = shared.0.lock().ok()?.pop_front();
+                path.filter(|_| Instant::now() < until)
+            };
+            while let Some(path) = next() {
+                let result = (shared.1)(&path);
+                // Nobody listens any more: the rest is not looked at.
+                if tx.send((path, result)).is_err() {
+                    return;
+                }
+            }
+        };
+        match spawn(Box::new(job)) {
+            Ok(()) => {}
+            Err(e) if started == 0 => {
+                let why = NO_THREAD.replace("{error}", &e.to_string());
+                return Err(io::Error::other(why));
+            }
+            Err(_) => break,
+        }
+    }
+    drop(tx);
+    while left > 0 {
+        let wait = until.saturating_duration_since(Instant::now());
+        let Ok((path, result)) = rx.recv_timeout(wait) else {
+            break;
+        };
+        // With no time left, `recv_timeout` still gives what waits in the queue.
+        if Instant::now() >= until {
+            break;
+        }
+        left -= 1;
+        found(&path, result);
+    }
+    Ok(left)
+}
+
+/// Eight digits that are the same for the same folder in the same record, within one build of
+/// kureha: the start's line and doctor's show them, so that the person sees that both speak of one
+/// folder. By the paths and by what is there: another folder or record put at the same path gives
+/// another number. A guard against a mix-up, not a secret.
+fn code(dir: &Path, end: &Path, db: &Path) -> io::Result<String> {
+    let there = |path: &Path| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
+    let mut hasher = DefaultHasher::new();
+    (dir, end, db.canonicalize()?).hash(&mut hasher);
+    (there(end)?, there(db)?).hash(&mut hasher);
+    Ok(format!("{:08x}", hasher.finish() as u32))
+}
+
+/// The record as it is, for a look that makes, migrates and changes nothing.
+struct Look {
+    version: i64,
+    rows: BTreeSet<PathBuf>,
+}
+
+/// `None` when there is no record at `db`, or one that never had the table.
+fn look(db: &Path) -> Result<Option<Look>, Error> {
+    if !db.is_file() {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let there = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'desk_folder'";
+    if conn.query_row(there, [], |r| r.get::<_, i64>(0))? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(Look {
+        version: conn.pragma_query_value(None, "user_version", |r| r.get(0))?,
+        rows: recorded(&conn)?,
+    }))
+}
+
+/// The folder some settings name, as `kureha doctor` finds it in the record they name.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Seen {
+    /// The setting as given, and the record's path: together they say which row is meant.
+    dir: OsString,
+    db: Option<PathBuf>,
+    /// The check code when a later start on this record knows the folder: it opens now, and the
+    /// path as set and the folder it leads to are both rows of a record this kureha can use.
+    pub(crate) code: Option<String>,
+}
+
+/// `None` when `get` gives no `KUREHA_DESK_DIR`. A relative path is read from `root`.
+pub(crate) fn seen(get: &dyn Fn(&str) -> Option<OsString>, root: &Path) -> Option<Seen> {
+    let given = get("KUREHA_DESK_DIR")?;
+    let db = store::db_path_by(get).ok().map(|db| root.join(db));
+    let known = |db: &Path| -> Option<String> {
+        let dir = config::desk(get).ok()?.dir?;
+        opened(&dir).ok()?;
+        let look = look(db).ok()??;
+        let end = walk(&dir).ok()?.path;
+        let usable = look.version <= store::SCHEMA_VERSION;
+        let rows = look.rows.contains(&dir) && look.rows.contains(&end);
+        (usable && rows).then(|| code(&dir, &end, db).ok())?
+    };
+    let code = db.as_deref().and_then(known);
+    let db = db.map(|db| db.canonicalize().unwrap_or(db));
+    Some(Seen {
+        dir: given,
+        db,
+        code,
+    })
 }
 
 /// A setting of the environment; one set to nothing is not given.
@@ -793,6 +1054,129 @@ mod tests {
             names(&[&desk, &dir.0.join("none")]).openable().unwrap(),
             [desk.clone(), desk.join("sub/x")]
         );
+    }
+
+    /// `each_beside` over `paths`, of which each that begins with `/hang` waits until the sender is
+    /// dropped, with at most `threads` threads: what was found, how many were left, and what then
+    /// comes of the threads left behind.
+    fn looked_at(paths: &[&str], threads: usize) -> io::Result<(Vec<PathBuf>, usize)> {
+        let (held, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let one = move |path: &Path| {
+            if path.to_string_lossy().starts_with("/hang") {
+                let _ = wait.lock().unwrap().recv();
+            }
+            Ok(())
+        };
+        let (mut found, mut running) = (Vec::new(), Vec::new());
+        let mut some = |job: Job| {
+            if running.len() == threads {
+                return Err(io::Error::other("no more"));
+            }
+            running.push(std::thread::spawn(job));
+            Ok(())
+        };
+        // Long enough for what does not hang; what does is there to the end of it.
+        let until = Instant::now() + std::time::Duration::from_secs(2);
+        let paths = paths.iter().map(PathBuf::from).collect();
+        let left = each_beside(paths, until, &mut some, one, |path, _| {
+            found.push(path.to_path_buf());
+        })?;
+        // Let go after the deadline, they end, and nothing takes what they find.
+        drop(held);
+        for thread in running {
+            thread.join().unwrap();
+        }
+        Ok((found, left))
+    }
+
+    #[test]
+    fn what_waits_in_the_queue_at_the_deadline_is_not_taken() {
+        let until = Instant::now() + std::time::Duration::from_secs(1);
+        let (mut found, mut running) = (Vec::new(), Vec::new());
+        let mut some = |job: Job| {
+            running.push(std::thread::spawn(job));
+            Ok(())
+        };
+        let paths = vec!["/a".into(), "/b".into()];
+        // The first is slow to be written: the other has been found by then, and waits.
+        let left = each_beside(
+            paths,
+            until,
+            &mut some,
+            |_| Ok(()),
+            |path, _| {
+                found.push(path.to_path_buf());
+                while Instant::now() < until {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            },
+        );
+        assert_eq!((found.len(), left.unwrap()), (1, 1));
+        for thread in running {
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn another_folder_or_record_at_the_same_path_gives_another_code() {
+        let dir = Scratch::new("code");
+        let (desk, db) = (dir.0.join("desk"), dir.0.join("db"));
+        std::fs::create_dir_all(&desk).unwrap();
+        std::fs::write(&db, "").unwrap();
+        let now = || code(&desk, &desk, &db).unwrap();
+        let first = now();
+        assert_eq!(first, now());
+
+        // The old one stays beside it, so that its inode is not given again.
+        std::fs::rename(&desk, dir.0.join("old desk")).unwrap();
+        std::fs::create_dir_all(&desk).unwrap();
+        let second = now();
+        assert_ne!(first, second);
+        std::fs::rename(&db, dir.0.join("old db")).unwrap();
+        std::fs::write(&db, "").unwrap();
+        assert_ne!(second, now());
+    }
+
+    #[test]
+    fn a_path_that_hangs_keeps_no_other_from_its_turn_while_a_thread_is_free() {
+        let (mut found, left) = looked_at(&["/hang", "/a", "/b"], LOOKERS).unwrap();
+        found.sort();
+        assert_eq!((found, left), (vec!["/a".into(), "/b".into()], 1));
+
+        let hang: Vec<String> = (0..LOOKERS).map(|n| format!("/hang{n}")).collect();
+        let mut paths = vec!["/set"];
+        paths.extend(hang.iter().map(String::as_str));
+        paths.push("/after");
+        let (found, left) = looked_at(&paths, LOOKERS).unwrap();
+        assert_eq!((found, left), (vec!["/set".into()], LOOKERS + 1));
+
+        // One thread was all the system gave.
+        let (found, left) = looked_at(&["/set", "/hang", "/after"], 1).unwrap();
+        assert_eq!((found, left), (vec!["/set".into()], 2));
+        let why = looked_at(&["/set"], 0).unwrap_err().to_string();
+        assert!(why.contains("スレッド"), "{why}");
+    }
+
+    #[test]
+    fn nothing_is_written_while_what_no_folder_may_hold_is_not_known() {
+        let dir = Scratch::new("kept-hangs");
+        let (db, desk) = (dir.0.join("db"), dir.0.join("desk"));
+        std::fs::create_dir(&desk).unwrap();
+        let (held, wait) = mpsc::channel::<()>();
+        let alone = |p: &Path| BTreeSet::from([p.to_path_buf()]);
+        let hangs = move || {
+            let _ = wait.recv();
+            Ok(alone)
+        };
+        let why = note_in(&db, Some(desk.clone()), hangs).unwrap_err();
+        assert!(why.to_string().contains("ホームフォルダなど"), "{why}");
+        let rows = || recorded(&store::open(&db).unwrap()).unwrap();
+        assert_eq!(rows(), BTreeSet::new());
+        drop(held);
+        let (code, wrong) = note_in(&db, Some(desk.clone()), move || Ok(alone)).unwrap();
+        assert!(code.is_some() && wrong.is_empty(), "{wrong:?}");
+        assert_eq!(rows(), BTreeSet::from([desk]));
     }
 
     #[test]

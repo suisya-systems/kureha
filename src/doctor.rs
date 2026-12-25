@@ -8,7 +8,9 @@
 //! are listed. One more line, `service`, checks what the service would have, which is not what
 //! the shell has: on macOS the LaunchAgent (kureha#222), elsewhere the systemd user unit
 //! (kureha#248). Where that line judged the settings, a line above it that lacks only what the
-//! shell was not given warns and does not fail (kureha#251).
+//! shell was not given warns and does not fail (kureha#251). After it, where `KUREHA_DESK_DIR` is
+//! set, `desk folder` says whether the record knows that folder (kureha#341): `ok` is what the
+//! person waits for before a key goes in, so it is a warning wherever that cannot be told.
 
 use crate::model_tools::{self, Verdict};
 use crate::port_probe::{self, Held};
@@ -112,6 +114,7 @@ pub fn run() -> Vec<Check> {
         }
         checks.push(service.check);
     }
+    checks.extend(desk_known(&shell));
     checks
 }
 
@@ -559,6 +562,103 @@ fn desk_folder(get: &dyn Fn(&str) -> Option<OsString>, root: &Path) -> Option<Ch
             Some(mark(fail(WHAT, found, todo), fault == Fault::Unset))
         }
     }
+}
+
+// The `desk folder` lines (kureha#341), in the person's language. They hold no path and no other
+// value of a setting (kureha#248).
+const DESK_KNOWN: &str = "{who}の設定のフォルダは記録済みです（照合番号 {code}）。次の起動からは、設定を消しても、モデルの子プロセスに読ませません。記録より前から動いている kureha bot やモデルの子プロセスには効かないため、このあとまだコンピュータを再起動していなければ、鍵を置く前に再起動してください";
+const DESK_NOT_KNOWN: &str = "{who}の設定のフォルダは、まだ記録にありません（または確かめられません）。kureha bot を一度起動してから、もう一度 kureha doctor を実行し、ok になるまでそこに鍵を置かないでください";
+const DESK_CANNOT_TELL: &str = "{who}の設定のフォルダが記録にあるか、確かめられません：{why}。もう一度 kureha doctor を実行し、ok になるまでそこに鍵を置かないでください";
+const DESK_NO_DB: &str = "サービスの設定ファイルに、/ から始まるパスの KUREHA_DB がないため、サービスがどの記録を使うか分かりません。いま使っている記録のパスを KUREHA_DB に書いてください";
+const DESK_TWICE: &str = "サービスの設定ファイルに、KUREHA_DESK_DIR か KUREHA_DB の行が 2 行以上あります。サービスは最後の行だけを使うため、別のフォルダのことかもしれません。正しい 1 行だけを残し、kureha を再起動してください";
+const DESK_OTHER_SERVICE: &str = "入っているサービスの定義が、この kureha がこの設定ファイルのために書くものと違うか、ありません。`kureha service install` を実行し、出てくる行も実行してください";
+const DESK_DROP_IN: &str = "サービスの定義に変更（kureha.service.d や service.d のファイル、別の場所の kureha.service、kureha.service の別名、SYSTEMD_UNIT_PATH）が足されているか、それを確かめられないため、サービスの設定が分かりません。`systemctl --user cat kureha` で中身を見て、足された変更のファイルを外し、`systemctl --user daemon-reload` を実行して kureha を再起動してください";
+
+/// The `desk folder` lines: whether the next start knows the folder of `KUREHA_DESK_DIR` by the
+/// record, for the service's settings and for the shell's, each where it names one. One line when
+/// both name the same folder and record and come out the same. This look makes and changes nothing.
+fn desk_known(shell: &dyn Fn(&str) -> Option<OsString>) -> Vec<Check> {
+    let here = std::env::current_dir().unwrap_or_default();
+    let of_shell = bot::desk_folder::seen(shell, &here).map(|seen| (seen, Vec::new()));
+    let line = |who: &str, code: &Option<String>, why: &[&str]| {
+        let found = match code {
+            Some(code) if why.is_empty() => DESK_KNOWN.replace("{code}", code),
+            _ if why.is_empty() => DESK_NOT_KNOWN.to_string(),
+            _ => DESK_CANNOT_TELL.replace("{why}", &why.join("。")),
+        };
+        Check {
+            what: "desk folder",
+            found: found.replace("{who}", who),
+            todo: None,
+            warn: code.is_none() || !why.is_empty(),
+            shell_lacks: false,
+        }
+    };
+    match (desk_of_service(), of_shell) {
+        (Some(service), Some(shell)) if service == shell => {
+            vec![line("サービスとこのシェル", &service.0.code, &service.1)]
+        }
+        (service, shell) => [("サービス", service), ("このシェル", shell)]
+            .into_iter()
+            .filter_map(|(who, seen)| seen.map(|(seen, why)| line(who, &seen.code, &why)))
+            .collect(),
+    }
+}
+
+/// The folder of the service's settings file, with why its record cannot be told. The file is the
+/// one `kureha service install` would name, never the one the installed service names: that one
+/// would be compared with itself. When only the installed LaunchAgent's file names a folder, that
+/// one, which is never `ok`.
+fn desk_of_service() -> Option<(bot::desk_folder::Seen, Vec<&'static str>)> {
+    let mac = cfg!(target_os = "macos");
+    let home = std::env::var_os("HOME");
+    let env_file = systemd::env_file().ok()?;
+    let installed = if mac {
+        launchd::plist_file_in(home.clone())
+    } else {
+        systemd::unit_file()
+    }
+    .ok()?;
+    let text = std::fs::read_to_string(&installed).ok();
+    let written = std::env::current_exe().ok().and_then(|exe| match mac {
+        true => launchd::plist_text(&exe, &env_file).ok(),
+        false => Some(systemd::unit_text(&exe, &env_file)),
+    });
+    // As the service would see it; a relative path is refused below or is no folder's.
+    let seen_in = |file: &Path| {
+        let vars = launchd::read_env_file(file).ok()?;
+        let get = |name: &str| -> Option<OsString> {
+            match vars.iter().rev().find(|(n, _)| n == name) {
+                Some((_, v)) => Some(OsString::from(v)),
+                None if name == "HOME" => home.clone(),
+                None => None,
+            }
+            .filter(|v| !v.is_empty())
+        };
+        let mut why = Vec::new();
+        // The service takes the last line, and the person may have meant another.
+        let twice = |name: &str| vars.iter().filter(|(n, _)| n == name).count() > 1;
+        if twice("KUREHA_DESK_DIR") || twice("KUREHA_DB") {
+            why.push(DESK_TWICE);
+        }
+        if !get("KUREHA_DB").is_some_and(|db| Path::new(&db).is_absolute()) {
+            why.push(DESK_NO_DB);
+        }
+        Some((bot::desk_folder::seen(&get, Path::new("/"))?, why))
+    };
+    let other = || {
+        let named = text.as_deref().filter(|_| mac)?;
+        seen_in(&launchd::env_file_of_plist(named)?)
+    };
+    let (seen, mut why) = seen_in(&env_file).or_else(other)?;
+    if text.is_none() || text != written {
+        why.push(DESK_OTHER_SERVICE);
+    }
+    // What systemd adds to the unit or takes in its place, from any folder it reads units from.
+    if !mac && systemd::changed(&installed, &|name| std::env::var_os(name)) {
+        why.push(DESK_DROP_IN);
+    }
+    Some((seen, why))
 }
 
 fn person() -> Check {

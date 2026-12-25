@@ -163,6 +163,8 @@ what to do.
   settings, `KUREHA_MODEL_ENV`, mail) judges your shell's environment. Where the `service` line
   could judge the file, a setting that only your shell lacks is a `WARN` there and the `service`
   line decides.
+- Where `KUREHA_DESK_DIR` is set, a `desk folder` line says for the service, for your shell or for both
+  whether kureha's record knows that folder; see "The outside program's folder".
 
 It also names what would leave the bot running and doing nothing: money settings, a variable of
 `KUREHA_MODEL_ENV` that is not set, and the mail folders and address. It never prints the token,
@@ -400,8 +402,8 @@ All are optional.
 | --- | --- | --- |
 | `KUREHA_PAGE_PORT` | the system picks | First of the four ports on `127.0.0.1` the pages listen at (screen, about you, approval, ways of writing), 1024 to 49148 and none a browser refuses; see "Opening the pages from another machine" |
 | `KUREHA_ANSWER_BUTTONS` | off | `on` puts yes and no buttons on the DM of a makiba entry; see "Answering makiba from the DM" |
-| `KUREHA_DESK` | none | The command of the outside program that looks into questions. Leave it unset: nothing uses it yet |
-| `KUREHA_DESK_DIR` | none | That program's own folder and no other, a full path; the model's process cannot read it. Needed with `KUREHA_DESK`. A folder named here once stays closed to the model, also after the setting is gone. `kureha bot` does not start when it cannot keep the folder closed |
+| `KUREHA_DESK` | none | The command of the outside program that looks into questions. Leave it unset: nothing uses it yet; see "The outside program's folder" |
+| `KUREHA_DESK_DIR` | none | That program's own folder and no other, a full path; the model's process cannot read it. Needed with `KUREHA_DESK`. A folder named here once stays closed to the model, also after the setting is gone. `kureha bot` does not start when it cannot keep the folder closed. Put no key in it before the steps of "The outside program's folder" |
 | `KUREHA_LIST_TIMES` | `09:00` | Morning list times, `HH:MM` separated by commas |
 | `KUREHA_TIME_ZONE` | the system's | IANA name, such as `Asia/Tokyo` |
 | `KUREHA_NON_URGENT_CAP` | 3 | Morning lists and returns of put-off entries a day |
@@ -419,3 +421,67 @@ All are optional.
 | `KUREHA_READY_LOST` | 0 | `kureha ready`: entries lost at most |
 | `KUREHA_READY_RESTARTS` | 3 | `kureha ready`: restarts survived at least |
 | `KUREHA_READY_MEDIAN_SECONDS` | 120 | `kureha ready`: median time to tell, under |
+
+### The outside program's folder
+
+`KUREHA_DESK_DIR` names a folder that will hold a key. kureha keeps the model out of every folder its
+record knows, and a start writes the folder there first of all. **Put no key in before you have seen
+that the record knows the folder:** otherwise a model may read the key once the setting is taken away or
+a link on the path is turned.
+
+1. Make the folder, and leave it empty.
+2. In the settings file, set `KUREHA_DESK_DIR` to the folder's full path and, if it is not there,
+   `KUREHA_DB` to the full path of the record you use (the `database` line of `kureha doctor` shows
+   your shell's). Change a line that is there; leave **exactly one line of each**. Of two, the service
+   takes the last, and the signs in step 5 would speak of that folder. Neither path may hold a backslash
+   or a quote mark, or begin or end with a space: the settings file reads these differently from how
+   they look, and the signs could then speak of another folder. Give such a folder another name first.
+3. Run `kureha service install` again, and the lines it prints.
+4. **Restart the computer**, and log in. Nothing less is sure: a kureha that ran before the folder was
+   written, also one started by hand, does not refuse it to the model, a model process can outlive the
+   kureha that started it, and neither of the signs in step 5 shows that one is left.
+5. Look for these two signs. Both must be there, **with the same number** (`照合番号`):
+   - The log of this start says `調べもの係のフォルダは、この kureha の記録にあります`. Read the last such line,
+     from after the restart: `journalctl --user -u kureha.service`, or on macOS
+     `~/Library/Logs/kureha/kureha.log`. Its end names the start it is of: the time (`起動した`) must be
+     after the restart, and the process (`プロセス`) the one number that `pgrep -f 'kureha bot'` prints,
+     which is the kureha that runs now. With another number, or more than one, the line does not count.
+   - `kureha doctor` has a line `ok   desk folder:` that names the service (`サービス`), and no
+     `desk folder` line says `WARN`.
+
+   If you changed any setting after the restart of step 4, or kureha was started again since, by you or
+   by itself, the line in the log no longer counts, also when the numbers match: do steps 2 to 5 again.
+6. Make the key's file **new, inside the folder that the line of step 2 names**, with an editor or by the
+   outside program itself. Make any folder for it there too, new. The model can read what lies outside, so:
+   - Never move a file or a folder in, also not an empty folder, and hard-link no file there. On Linux what
+     was there when kureha started can still be read by the model after it is moved in, with all that is
+     made in it later. If something was moved in, take it out and make it new.
+   - Put no link there in place of the key's file or of a folder for it: what it leads to is outside.
+   - Leave no copy anywhere else: not in a backup or swap file of the editor, not in a command you type
+     (the shell keeps it in its history), not in a synced folder, a backup or a snapshot of the disk that
+     is mounted. Mount or share the folder at no second place.
+
+**While a key is in the folder**, do not move or rename the folder or one above it, and turn no link on
+its path: until the next start the model could read the key at its new place. Take the key's file away
+first, and do steps 1 to 6 for the new place with a new key. Start no kureha that uses another record
+(`KUREHA_DB`, or an old copy put back) or that is older than this part of the README: it does not know the
+folder.
+
+If you start `kureha bot` by hand, its first lines are the terminal's, and the line of doctor is the one
+that names your shell (`このシェル`), in a shell with the same settings. Always start it from a newly opened
+terminal in which you have opened nothing of the folder: a file that the shell holds open can be open to
+the model too.
+
+If a sign is missing, or the numbers differ, put no key in. The start says why it could not write the
+folder (`調べもの係のフォルダを記録できませんでした`), and doctor what to do. If a key went in all the same, or
+one of the things above was done with it, take the key as one that was read: take it away, do the steps
+again, and put in a new one.
+
+Do steps 2 to 5 again before a key goes in whenever you move the folder or make it anew, turn a link on
+its path, change `KUREHA_DB`, put back an old copy of the record, or update kureha (the number may change
+with it). On Linux doctor reads the service's files on the disk and does not ask systemd, so the line in
+the log is the one that speaks for the service that runs.
+
+A folder that holds your model's command, the token, the temp folder, the record or your home is refused
+and not written. If one of those settings was wrong at a start, kureha could not know that and may have
+written the folder: then it does not start, and names the folder, until you move that thing out of it.

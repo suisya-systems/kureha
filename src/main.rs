@@ -14,7 +14,9 @@
 //! `kureha forget --before <time>`: delete the recorded DM conversation said before that time
 //! and write one event with the count.
 //!
-//! `kureha bot`: run the Discord bot (the person's DM only, with stop).
+//! `kureha bot`: run the Discord bot (the person's DM only, with stop). Its first act, before any
+//! setting that may end the start, is to write the outside program's folder (`KUREHA_DESK_DIR`)
+//! into the record, so that no model child ever reads it (kureha#341).
 //!
 //! `kureha doctor`: check, in one run, everything the bot needs to start; one line per check.
 //!
@@ -87,7 +89,10 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         [] => run(false),
         [a] if a == "order" => run(true),
-        [a] if a == "bot" => run_bot(),
+        [a] if a == "bot" => {
+            say(&bot::isolate::Isolation::note_desk_folders());
+            run_bot()
+        }
         [a] if a == "doctor" => return run_doctor(),
         [a] if a == "events" => run_events(None),
         [a, flag, t] if a == "events" && flag == "--since" => run_events(Some(t)),
@@ -260,16 +265,26 @@ fn print_proposal_schema() -> Result<(), Error> {
     Ok(())
 }
 
+fn say(lines: &[String]) {
+    for line in lines {
+        eprintln!("kureha: {line}");
+    }
+}
+
 /// The bot as launchd starts it: the settings file's values first (on the only thread), then the
-/// log, and only then anything that is said.
+/// outside program's folder into the record (kureha#341), since a log that does not open ends the
+/// start, then the log, and only then anything that is said.
 fn run_service_bot(env_file: &Path) -> ExitCode {
     let log = launchd::log_file_in(std::env::var_os("HOME"));
     let settings = launchd::read_env_file(env_file);
+    let mut noted = Vec::new();
     if let Ok(vars) = &settings {
         for (name, value) in vars {
             // SAFETY: called from `main` before any thread is started.
             unsafe { std::env::set_var(name, value) };
         }
+        // It may leave a thread behind: no variable is set after it.
+        noted = bot::isolate::Isolation::note_desk_folders();
     }
     let _guard = match log.and_then(|path| {
         let log = launchd::BoundedLog::open(&path, launchd::LOG_LIMIT)?;
@@ -277,10 +292,12 @@ fn run_service_bot(env_file: &Path) -> ExitCode {
     }) {
         Ok(guard) => guard,
         Err(e) => {
+            say(&noted);
             eprintln!("kureha: {e}");
             return ExitCode::FAILURE;
         }
     };
+    say(&noted);
     match settings.and_then(|_| run_bot()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -335,8 +352,10 @@ fn service_uninstall() -> Result<(), Error> {
 }
 
 fn run_bot() -> Result<(), Error> {
-    // First of all: a model command not read as tools-off is refused before anything else is
-    // read or started (kureha#161).
+    // First of all: a model command not read as tools-off is refused before any other setting is
+    // read or anything is started (kureha#161). One thing came before, in `main`: a look at the
+    // record and, when the outside program's folder was ever given, the write of its path
+    // (kureha#341). It starts nothing that lasts and reads no token.
     let argv = bot::config::model_argv()?;
     if let Some(line) = kureha::model_tools::refusal(&argv, &bot::config::model_no_tools()) {
         return Err(Error::Config(line));
