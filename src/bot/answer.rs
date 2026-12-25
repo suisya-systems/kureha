@@ -930,7 +930,7 @@ impl<D, M> Inner<D, M> {
 
 /// How many times the gate was closed, how many stops were asked for and how many cancels were
 /// made: a stop moves them, the second as it arrives and also when the process shuts down.
-type StopCount = (u64, u64, u64);
+pub(super) type StopCount = (u64, u64, u64);
 
 /// `None` while the gate is closed. Open and the closings are read at once, so no resume brings
 /// back an earlier answer (kureha#330).
@@ -940,9 +940,11 @@ fn stops_now<D, M>(inner: &Inner<D, M>) -> Option<StopCount> {
 }
 
 /// Takes a press on an answer button, or the form one opened; `None` for any other event.
+/// `stops` is [`stops_at_press`] as the event arrived.
 pub(super) fn press<D: Discord, M: Model>(
     inner: &Arc<Inner<D, M>>,
     ev: &Incoming,
+    stops: Option<StopCount>,
 ) -> Option<JoinHandle<()>> {
     if let Incoming::Form {
         interaction,
@@ -966,7 +968,6 @@ pub(super) fn press<D: Discord, M: Model>(
     };
     let (inner, interaction) = (inner.clone(), interaction.clone());
     if let Some((yes, name)) = parse_pin(custom_id) {
-        let stops = stops_at_press(&inner);
         let task = ask(inner, interaction, yes, name.to_string(), stops);
         return Some(tokio::spawn(task));
     }
@@ -974,14 +975,24 @@ pub(super) fn press<D: Discord, M: Model>(
         Some(name) => (Wish::Explain, name),
         None => parse(custom_id).map(|(yes, name)| (Wish::Answer(yes), name))?,
     };
-    let stops = stops_at_press(&inner);
     let task = run(inner, interaction, wish, name.to_string(), stops);
     Some(tokio::spawn(task))
 }
 
-/// The counts at a press, read before anything waits: a stop that comes after the press ends it,
-/// and a resume does not let through one that came while the gate was closed or closing (`None`).
-fn stops_at_press<D, M>(inner: &Inner<D, M>) -> Option<StopCount> {
+/// The counts at the answer press `ev`, read before anything waits: a stop that comes after the
+/// press ends it, and a resume does not let through one that came while the gate was closed or
+/// closing (`None`). `None`, with nothing read, for any other event, so that no other button waits
+/// here.
+pub(super) fn stops_at_press<D, M>(inner: &Inner<D, M>, ev: &Incoming) -> Option<StopCount> {
+    let Incoming::Button { custom_id, .. } = ev else {
+        return None;
+    };
+    let answers = parse_pin(custom_id).is_some()
+        || parse_explain(custom_id).is_some()
+        || parse(custom_id).is_some();
+    if !answers {
+        return None;
+    }
     stops_now(inner).filter(|_| !inner.stops.on_the_way())
 }
 
