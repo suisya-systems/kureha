@@ -6,7 +6,7 @@
 //! signals a group itself; it asks each runner to.
 
 use super::egress::Door;
-use super::isolate::Isolation;
+use super::isolate::{Isolation, NoInherited};
 use super::netns::Bound;
 use std::collections::HashMap;
 use std::future::Future;
@@ -385,10 +385,10 @@ impl Children {
     }
 
     /// `run`, with the child put under `isolation` between fork and exec when one is given, and
-    /// in the network `bound` when one is given. When the ruleset or the bound cannot be
-    /// applied, no model program runs; when a bounded child hands over no relay socket, it is
-    /// killed and reaped and the call fails. `extra_env` names variables passed from the bot's
-    /// environment besides `env_allow`.
+    /// in the network `bound` when one is given. With either, the child gets no descriptor but its
+    /// stdin, stdout and stderr. When one of these cannot be applied, no model program runs; when a
+    /// bounded child hands over no relay socket, it is killed and reaped and the call fails.
+    /// `extra_env` names variables passed from the bot's environment besides `env_allow`.
     fn spawn(
         self: &Arc<Self>,
         argv: &[String],
@@ -427,6 +427,11 @@ impl Children {
             WorkDir::Isolated(child) => child.restrict(),
             WorkDir::Plain(_) => None,
         };
+        // Neither the isolation nor the bound judges what is open already (kureha#349).
+        let handed = (isolation.is_some() || bound.is_some())
+            .then(NoInherited::prepare)
+            .transpose()
+            .map_err(|e| ModelError::Failed(format!("no isolation for {program}: {e}")))?;
         let mut state = self.state.lock().unwrap();
         if !state.open {
             return Err(ModelError::GateClosed);
@@ -436,7 +441,7 @@ impl Children {
             Some((ours, child_side)) => (Some(ours), Some(Arc::new(child_side))),
             None => (None, None),
         };
-        if restrict.is_some() || child_side.is_some() {
+        if let Some(mut handed) = handed {
             let child_side = child_side.clone();
             // SAFETY: the hook makes plain system calls on memory made before the fork and
             // allocates nothing; both layers are held open by `dir`, and the child's end of the
@@ -449,6 +454,7 @@ impl Children {
                     if let Some(restrict) = restrict {
                         restrict.apply()?;
                     }
+                    handed.apply()?;
                     if let Some(side) = &child_side {
                         side.seal()?;
                     }
