@@ -1354,14 +1354,13 @@ pub(super) fn press<D: Discord, M: Model>(
     let interaction = interaction.clone();
     Some(match pressed {
         Pressed::Send(approval_id, warned) => {
-            // Read here, as the press arrives and before anything waits, the counts first: a stop
-            // that comes after it ends the press, and so does one that is on the way or holds.
-            let stops = stops_now(inner);
-            let open = inner.children.is_open() && !inner.stops.on_the_way();
+            // Read here, as the press arrives and before anything waits: a stop that comes after
+            // it ends the press, and so does one that is on the way or holds.
+            let held = held_now(inner).filter(|_| !inner.stops.on_the_way());
             let press = SendPress {
                 approval_id,
                 warned,
-                stops: open.then_some(stops),
+                held,
             };
             tokio::spawn(run_send(bot, interaction, *channel, press))
         }
@@ -1416,15 +1415,16 @@ async fn run_cancel<D: Discord, M: Model>(
 struct SendPress {
     approval_id: i64,
     warned: Option<i64>,
-    /// The counts of stops, when the gate was open; `None` when it was closed or closing.
-    stops: Option<(u64, u64)>,
+    /// [`held_now`] at the press; `None` when the gate was closed or closing.
+    held: Option<(u64, u64)>,
 }
 
-/// The count of stops asked for and of the cancels they made. A stop moves the first when it comes,
-/// and the second only after it closed the gate: so a stop already on its way at a press moves the
-/// second, also when it closes the gate between the two looks at it (kureha#309).
-fn stops_now<D: Discord, M: Model>(inner: &Inner<D, M>) -> (u64, u64) {
-    (inner.stops.asked(), inner.outbox.cancels())
+/// While the gate is open: how many times it was closed, and how many stops were asked for. A stop
+/// that comes moves the second at once; one already on its way moves the first when it closes the
+/// gate. `None` while the gate is closed; no resume brings an earlier answer back (kureha#309).
+fn held_now<D: Discord, M: Model>(inner: &Inner<D, M>) -> Option<(u64, u64)> {
+    let closings = inner.children.open_since()?;
+    Some((closings, inner.stops.asked()))
 }
 
 /// The send whose cancel button the reply to a press carries.
@@ -1456,7 +1456,7 @@ async fn run_send<D: Discord, M: Model>(
         events.with_conn(|c| {
             // Asked under the log's lock, which a stop's write of the closed gate takes too: a
             // stop asked from here on cancels what is numbered below.
-            if press.stops != Some(stops_now(inner)) || !inner.children.is_open() {
+            if press.held.is_none() || press.held != held_now(inner) {
                 return Ok(None);
             }
             submit_drawn(c, &checks, press.approval_id, press.warned, now, drawn).map(Some)
