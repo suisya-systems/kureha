@@ -209,9 +209,30 @@ fn value(raw: &str) -> Option<String> {
     }
 }
 
+/// Whether the text after `=` is the value itself, or the value inside one pair of quotes.
+fn as_written(raw: &str, value: &str) -> bool {
+    let unquoted = ['"', '\'']
+        .into_iter()
+        .find_map(|quote| raw.strip_prefix(quote)?.strip_suffix(quote));
+    raw == value || unquoted == Some(value)
+}
+
+/// One variable of the settings file.
+pub(crate) struct Line {
+    pub(crate) name: String,
+    pub(crate) value: String,
+    /// Whether the line shows the value as it is read (kureha#350).
+    pub(crate) as_written: bool,
+}
+
 /// Reads the settings file as systemd's `EnvironmentFile` reads its single-line forms. Anything
 /// it would read differently refuses the whole file, naming the line and never what it holds.
 pub fn parse_env(text: &str) -> Result<Vec<(String, String)>, Error> {
+    let lines = parse_lines(text)?;
+    Ok(lines.into_iter().map(|l| (l.name, l.value)).collect())
+}
+
+fn parse_lines(text: &str) -> Result<Vec<Line>, Error> {
     let mut vars = Vec::new();
     for (i, line) in text.split('\n').enumerate() {
         let bad = || config(BAD_LINE.replace("{line}", &(i + 1).to_string()));
@@ -237,13 +258,24 @@ pub fn parse_env(text: &str) -> Result<Vec<(String, String)>, Error> {
         if !reads {
             return Err(bad());
         }
-        vars.push((name.to_string(), value(raw).ok_or_else(bad)?));
+        let value = value(raw).ok_or_else(bad)?;
+        vars.push(Line {
+            name: name.to_string(),
+            as_written: as_written(raw, &value),
+            value,
+        });
     }
     Ok(vars)
 }
 
 /// The variables of the settings file at `path`; a file that is not there is an error.
 pub fn read_env_file(path: &Path) -> Result<Vec<(String, String)>, Error> {
+    let lines = read_env_lines(path)?;
+    Ok(lines.into_iter().map(|l| (l.name, l.value)).collect())
+}
+
+/// As `read_env_file`, with what each line shows.
+pub(crate) fn read_env_lines(path: &Path) -> Result<Vec<Line>, Error> {
     let bytes = std::fs::read(path).map_err(|e| {
         config(
             NO_FILE
@@ -251,7 +283,7 @@ pub fn read_env_file(path: &Path) -> Result<Vec<(String, String)>, Error> {
                 .replace("{error}", &e.to_string()),
         )
     })?;
-    parse_env(std::str::from_utf8(&bytes).map_err(|_| config(NOT_TEXT.into()))?)
+    parse_lines(std::str::from_utf8(&bytes).map_err(|_| config(NOT_TEXT.into()))?)
 }
 
 /// The log: `path`, and `path` with `.1` for what came before; neither passes the limit.
