@@ -278,21 +278,22 @@ impl Isolation {
         keys: &MakibaKeys,
         desk: DeskFolders,
     ) -> Result<(Isolation, BTreeSet<PathBuf>), Error> {
-        let abi =
-            abi().map_err(|e| cannot_isolate(UNAVAILABLE.replace("{error}", &e.to_string())))?;
-        if abi < MIN_ABI {
-            return Err(cannot_isolate(
-                TOO_OLD
-                    .replace("{abi}", &abi.to_string())
-                    .replace("{min}", &MIN_ABI.to_string()),
-            ));
-        }
         let (db, others, keys) = (db.to_path_buf(), others.to_vec(), keys.clone());
-        let (ruleset, root, person_key, known) = within(PREPARE_DEADLINE, move || {
+        let (abi, ruleset, root, person_key, known) = within(PREPARE_DEADLINE, move || {
             let mounts = Mounts::read()?;
             let folders = || desk.resolve(|folder| mounts.shown(folder));
-            // Before the root is made, which first removes what is at its place.
+            // First of all: a start that fails below has written the folders down, and the root's
+            // making removes what is at its place.
             folders()?;
+            let abi = abi()
+                .map_err(|e| io::Error::other(UNAVAILABLE.replace("{error}", &e.to_string())))?;
+            if abi < MIN_ABI {
+                return Err(io::Error::other(
+                    TOO_OLD
+                        .replace("{abi}", &abi.to_string())
+                        .replace("{min}", &MIN_ABI.to_string()),
+                ));
+            }
             let root = WorkRoot::make()?;
             let ((keys, folders), (ruleset, proof)) = settled(
                 || Ok((keys.resolve()?, folders()?)),
@@ -308,7 +309,7 @@ impl Isolation {
             let mut unread = keys.openable()?;
             unread.extend(folders.openable()?);
             prove_in(abi, &ruleset, &root.path, &proof, &unread)?;
-            Ok((ruleset, root, keys.person, folders.known))
+            Ok((abi, ruleset, root, keys.person, folders.known))
         })
         .map_err(cannot_isolate)?;
         let isolation = Isolation {

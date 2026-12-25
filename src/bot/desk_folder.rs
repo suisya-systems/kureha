@@ -180,10 +180,16 @@ impl Kept {
             let path = get("PATH").unwrap_or_default();
             std::env::split_paths(&path).find_map(|dir| executable(root.join(dir).join(&argv[0])))
         });
+        // Without the setting launchd gives a service the folder a shell has too, systemd none.
+        let temp = get("TMPDIR").map(PathBuf::from);
+        let temp = temp.unwrap_or_else(|| match cfg!(target_os = "macos") {
+            true => std::env::temp_dir(),
+            false => "/tmp".into(),
+        });
         let named = [
             ("ルート（/）", Some(PathBuf::from("/"))),
             ("ホームフォルダ", get("HOME").map(PathBuf::from)),
-            ("一時フォルダ", Some(std::env::temp_dir())),
+            ("一時フォルダ", Some(temp)),
             ("kureha のデータベース", store::db_path_by(get).ok()),
             (
                 "Discord のトークンファイル",
@@ -362,7 +368,8 @@ impl DeskFolders {
     }
 
     /// The same, beside what `kept` holds. A path with a fault is not written, but keeps no other
-    /// from being written: where that one leads now may be forgotten by the next start.
+    /// from being written: where that one leads now may be forgotten by the next start. Each is
+    /// written before the next is looked at, which may hang until the start gives up.
     fn resolve_beside(
         &self,
         kept: &Kept,
@@ -377,21 +384,20 @@ impl DeskFolders {
             }
             Ok(end)
         };
+        let said = |e: Error| io::Error::other(e.to_string());
+        let mut conn = store::open(&self.db).map_err(said)?;
         let (mut out, mut wrong) = (Names::default(), None);
         for path in &self.given {
             match one(path) {
                 Ok(end) => {
+                    let known = BTreeSet::from([path.clone(), end.path.clone()]);
+                    record(&mut conn, &known, Timestamp::now()).map_err(said)?;
+                    out.known.extend(known);
                     out.folders.extend(end.names);
-                    out.folders.insert(end.path.clone());
-                    out.known.extend([path.clone(), end.path]);
+                    out.folders.insert(end.path);
                 }
                 Err(e) => wrong = wrong.or(Some(e)),
             }
-        }
-        if !out.known.is_empty() {
-            let said = |e: Error| io::Error::other(e.to_string());
-            let mut conn = store::open(&self.db).map_err(said)?;
-            record(&mut conn, &out.known, Timestamp::now()).map_err(said)?;
         }
         wrong.map_or(Ok(out), Err)
     }
@@ -690,10 +696,32 @@ mod tests {
         std::os::unix::fs::symlink(&other, &link).unwrap();
         resolved(&[&given, &link]).unwrap_err();
         assert_eq!(rows(), BTreeSet::from([link.clone(), other.clone()]));
+        // Each is there before the next is looked at.
+        let (first, second) = (dir.0.join("one"), dir.0.join("two"));
+        let seen = |p: &Path| {
+            assert!(p != second || rows().contains(&first));
+            BTreeSet::from([p.to_path_buf()])
+        };
+        let known = desk(&[&first, &second])
+            .resolve_beside(&kept, seen)
+            .unwrap();
+        assert_eq!(known.known, BTreeSet::from([first.clone(), second.clone()]));
+        let rows = || &rows() - &known.known;
         // With the mount gone it is written too.
         let alone = |p: &Path| BTreeSet::from([p.to_path_buf()]);
         desk(&[&given]).resolve_beside(&kept, alone).unwrap();
         assert_eq!(rows(), BTreeSet::from([link, other, given.clone()]));
+    }
+
+    #[test]
+    fn the_temp_folder_is_the_one_the_settings_give() {
+        let get = |name: &str| (name == "TMPDIR").then(|| "/nowhere/desk/tmp".into());
+        let kept = Kept::found(&get, Path::new("/"));
+        let desk = Path::new("/nowhere/desk");
+        let fault = Fault::TooWide(desk.into(), "一時フォルダ");
+        assert_eq!(kept.not_in(desk), Err(fault));
+        let kept = Kept::found(&|_| None, Path::new("/"));
+        assert_eq!(kept.not_in(desk), Ok(()));
     }
 
     #[test]
