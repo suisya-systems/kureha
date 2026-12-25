@@ -535,9 +535,9 @@ own when the work is test-first.
   other setting leaves no folder unknown. It never ends the start, starts nothing that lasts, reads no
   token, and with no folder set and none in the record makes and says nothing. A new way for a start to
   end goes after that call.
-- `Isolation::for_bot_or_no_model` alone makes the bot's isolation. It writes the same paths again before the rules
-  are built (a link may have turned), and refuses every path of that table. No row is ever changed or
-  removed, so taking the setting away opens nothing. No event, DM, page or prompt holds a path of it.
+- `Isolation::for_bot_or_no_model` alone makes the bot's isolation. It writes the same paths again before
+  the rules are built (a link may have turned), and refuses every path of that table. No row is ever
+  changed or removed, so taking the setting away opens nothing. No event, DM, page or prompt holds a path of it.
 - The start says that the folder set is known, and doctor's `desk folder` lines say it for the service's
   settings and for the shell's, with one check code (`desk_folder::code`). `ok` there is what the person
   waits for before a key goes in (`README.md`, "The outside program's folder"): whatever cannot be told
@@ -556,8 +556,11 @@ own when the work is test-first.
 - "No model in this run" is a mark of its own on `Children`, set once by `bot::start` and never lifted: a
   resume word opens the gate, not this. **A new place that asks the model, or hands a text out, asks
   `Children::no_model` first**, before it counts a call, looks at the caps, writes a `handover` row or
-  uses up a slot. `src/bot/no_model.rs` has the reasons, their words, the events and the DM. No event, DM,
-  answer or doctor line holds the path; the start's log line alone does.
+  uses up a slot. `src/bot/no_model.rs` has the reasons, their words, the events and the DM. The event, the
+  DM, the answer and doctor's `last start` line hold no path; the start's log line does, and doctor's
+  `KUREHA_DESK_DIR` line, which judges the shell's setting, as before.
+- Such a start does not try the network bound (kureha#155, kureha#221), since nothing would run under it. A
+  fault there shows at the next start with a model, which it stops as always.
 - kureha never empties a folder to make one of its own there (`workroot::first_free`): the outside
   program's may stand at that name.
 - What stays open is at the head of `src/bot/desk_folder.rs`.

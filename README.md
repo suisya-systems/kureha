@@ -494,7 +494,7 @@ written the folder: then it runs without a model until you move that thing out o
 When kureha cannot keep the model out of the outside program's folder, or out of one its record knows, it
 starts all the same and runs no model until the next start. A DM says why and what to do, once for each
 reason until a start has a model again; a message to kureha is answered with the same; and `kureha doctor`
-has the line `FAIL last start`. The folder's path is in kureha's log alone.
+has the line `FAIL last start`. None of these names the folder's path; kureha's log does.
 
 - What stops: answers to your messages, judging whether new mail needs a reply, and drafts.
 - What goes on: reading mail, pending entries, the morning list, what you put off, approved sends, the
@@ -507,4 +507,6 @@ folder that is in kureha's record a change of `KUREHA_DESK_DIR` repairs nothing,
 model out of every folder it was ever given: move what is in the way out of that folder, or put back or
 take away the link or mount on its path. Then do the steps above again before a new key goes in.
 
-When something else is wrong with the isolation too, `kureha bot` does not start, as without such a folder.
+When another file cannot be kept from the model either, such as the token, `kureha bot` does not start, as
+without such a folder. Whether the model's network can be bounded is not tried in a run without a model: if
+that is wrong too, the next start, with the folder repaired, stops and says so.
