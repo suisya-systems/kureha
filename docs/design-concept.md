@@ -92,9 +92,9 @@ the stops named in the code, and only with a PIN that the person set at the mach
 
 The second (kureha#311, 2026-12-25; not built yet): a press in the DM, and a form sent there, hand a
 text to the outside system that looks into a question, for good and with no undo window. Its bounds:
-the text is typed by the person and seen whole, it goes to this one system and to no other person, and
-the job stays within the limits its card showed, which are estimates. The approval is bound to the
-bytes and to those limits.
+the text is typed by the person and seen whole, and it goes to this one system and to no other person.
+The approval is bound to the bytes and to the limits of time and money its card showed. Those of money
+are estimates: what a job really costs can pass its limit.
 
 Approvals and the track record are written only from the person's operation (a Discord button or
 the screen). The AI can write neither. An "about you" row becomes real only when the person has
@@ -252,7 +252,7 @@ Added after research:
   - "Stop" ends outside jobs too; what was spent is lost.
   - Every limit and rough figure of a job (its time and money, the money of a month, kureha's own stop
     times) is a setting from outside, never written into the code. A change takes effect with a
-    restart, and the card shows the values that are set.
+    restart. The card shows the job's own time, cost and wait as they are set.
   - A finished job counts in the month with what it really cost, not with its limit.
   - The first values: 20 minutes and 1.00 USD a job, 30 USD a month. They are estimates, which a job
     can pass by part of one request.

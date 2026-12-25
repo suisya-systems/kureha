@@ -7,7 +7,8 @@ tools is done outside and comes back through kureha.
 
 The person's yes came with three conditions, which are worked in below:
 
-- Every limit and rough figure is a setting from outside, never written into the code (section 7).
+- Every limit and rough figure of a job's time and money is a setting from outside, never written into
+  the code (section 7, which also names what stays fixed).
 - A finished job counts in the month with what it really cost (section 7).
 - The month starts at 30 USD.
 
@@ -87,7 +88,9 @@ kills the whole process group of each command it runs once that command ends (`s
   - where they apply `question` (`id`, `text`), `page` and `reason` (`time`, `cost`,
     `provider_limit`, `interrupted`, `no_answer`, `error`).
 
-  A `cost` that is negative or not an amount makes the whole answer a failed read.
+  A `cost` that is negative or not an amount makes the whole answer a failed read. For a key it closed
+  by a cancel or a forget and never took a job for, the desk says `taken` false, `cost` 0 and
+  `cost_final`.
 - A refusal is `{"interface": 1, "desk": D, "folder": F, "refused": R}`, R one of `limit` (over a
   ceiling of the desk, or another currency), `busy`, `key` (known with other bytes, or cancelled or
   forgotten), `question` (not the one that waits), `desk` (D is not this desk). It says for certain
@@ -102,9 +105,11 @@ kills the whole process group of each command it runs once that command ends (`s
   and `LANG` alone.
 - **Which desk.** D is a random name the desk made with its record. A card keeps the command, D and F
   as they were when it was drawn. Every command but `who` carries D, and a desk with another D refuses
-  it before it reads stdin or changes anything. kureha compares D and F in every answer. An answer
-  with another D, or the refusal `desk`, is a failed read: it says nothing about the job, so a cancel
-  or a forget stays open until the desk that has the job confirms it. At the press kureha asks
+  it before it reads stdin or changes anything. kureha compares D and F in every answer. The
+  refusal `desk` to an `ask` ends the row as `refused`, since that call took nothing; any other answer
+  to an `ask` with another D is ambiguous ("unknown"). To every other command, an answer with another
+  D, or the refusal `desk`, is a failed read: it says nothing about the job, so a cancel or a forget
+  stays open until the desk that has the job confirms it. At the press kureha asks
   `desk who` first: with another D or F, or an F not refused to its model, nothing is handed over and
   the card says why. A desk that was moved keeps D and has another F: its running jobs can be
   followed, cancelled and forgotten, but it gets no text on an old card.
@@ -153,10 +158,12 @@ kills the whole process group of each command it runs once that command ends (`s
 7. The person's own text may hold a pasted mail. kureha cannot know that. The card shows it whole and
    says so.
 
-**The gate.** Until this, things leave only through the gate, as numbered sends with an undo window,
-and an act that cannot be undone is approved on the local screen, not in Discord; the one exception
-was the answer to makiba (kureha#9). `src/gate/gate.rs` passes replies to mail alone (`refusal`). A
-hand-over cannot be undone, so the person made a second exception for it (`docs/design-concept.md`).
+**The gate.** By the concept (`docs/design-concept.md`) things leave only through the gate, as numbered
+sends with an undo window, and an act that cannot be undone is approved on the local screen, not in
+Discord; the one exception was the answer to makiba (kureha#9). As built today, `src/gate/gate.rs`
+passes replies to mail alone (`refusal`) and its sender only records; the concept has other acts that
+cannot be undone in no phase yet. A hand-over cannot be undone, so the person made a second exception
+for it.
 It gets its own file in `src/gate/` with the gate's other rules: one place in `src/` that starts the
 desk's command (a test scans for it, as for `makiba answer`), a number, an approval bound to the
 bytes, one try.
@@ -184,9 +191,9 @@ end only until the final cost is known (section 7).
 
 **A question back.** The desk may ask one question in a job, of at most 1000 characters. A longer one,
 or one with a hidden character, is not shown: kureha cancels the job and says so. It comes as a new
-DM: a frame in kureha's words (from outside; until when the desk waits; do not write a PIN or a key
-here), the question without a frame and with link addresses written out and no previews, as the page,
-and a button `答える`; until Discord took it, it is due again. The button opens a form that says its
+DM: a frame in kureha's words (from outside; how many hours the desk waits from when it asked; do not
+write a PIN or a key here), the question without a frame and with link addresses written out and no
+previews, as the page, and a button `答える`; until Discord took it, it is due again. The button opens a form that says its
 text is handed out as it is; sending the form is the approval of that text. Today's form is one line,
 and what comes back is trimmed and its full-width digits changed, for the PIN (`submitted` in
 `src/bot/discord.rs`; `Typed::new` in `src/bot/pin.rs`). The desk's form goes its own way before that,
@@ -330,7 +337,8 @@ cannot pass the month unnoticed. A job belongs to the local month of its hand-ov
 
 **Where the figure comes from.** `cost` is what the desk works out from the usage the provider reports
 for each request and from `prices`. A request that was cut off with no usage counts with what was
-reserved for it, so this part is "at most", not "really". kureha cannot check the figure: it comes from
+reserved for it. That part is an estimate, also once the desk says `cost_final`, and the true cost may
+be lower or higher. kureha cannot check the figure: it comes from
 the desk alone. A report that is too low, by a fault or an old price, lets more jobs out than the
 person meant. What bounds that is the limit at the provider, which does not go by the desk. Slice 17
 compares the desk's figure with the provider's bill.
@@ -343,9 +351,9 @@ say whether a request under way is finished, how late the limit cuts, or whether
 Slice 03 writes down what it sees of this. The provider's month may not begin at the same hour as
 kureha's local one.
 
-- kureha's caps for its own model are not touched: `src/bot/money.rs` adds every row of `spend` of a
-  currency, so a job there would use up the cap that mail needs. The job's row holds its numbers
-  instead.
+- kureha's caps for its own model are not touched: `src/bot/money.rs` adds up every row of `spend` of
+  the account, the currency and the period, whatever it was for, so a job there would use up the cap
+  that mail needs. The job's row holds its numbers instead.
 - **The money limits are estimates.** The desk reserves before each request the most it may cost, and
   sends it only if that fits in what is left. The provider's page names no size limit for what a
   search brings back, so a job can pass its limit by part of one request. Slice 03 measures some real
@@ -356,7 +364,9 @@ kureha's local one.
 
 | What happens | What kureha does | What the person sees |
 | --- | --- | --- |
-| The desk refuses `ask`, or is another desk | `refused`; does not count | The reason |
+| `desk who` at the press names another desk or folder | No `ask`; the row stays `offered` | The reason |
+| The desk refuses `ask`, also as `desk` | `refused`; does not count | The reason |
+| `ask` is answered by another desk without a refusal | `unknown`, as in the next row | `届いたか確かめています` |
 | The command does not start | Back to `offered` | `渡せませんでした`; the button is back |
 | `ask` fails after its start, or takes over 30 s | `unknown`. Never `ask` again. `show` is asked | `届いたか確かめています` |
 | ...`show` knows the job | It goes on as taken | The usual course |
@@ -369,8 +379,8 @@ kureha's local one.
 | The page twice, or another page later | The first one written down stays | Nothing |
 | A page after a cancel or a stop | Not stored, not shown | The card stays `中止しました` |
 | The same question again | Told once by its id | Nothing |
-| Another desk answers | A failed read; nothing about the job changes | As for a failed `show` |
-| The desk that has the job never answers again | At the second backstop (first value 26 h) the job ends as `failed`, "lost", so that it no longer keeps the one place. It counts with its limit until the desk names the final cost. Its cancel or forget, and its cost, are still asked for | One DM |
+| Another desk answers a later command | A failed read; nothing about the job changes | As for a failed `show` |
+| The desk that has the job never answers again | At the second backstop (first value 26 h) the job ends as `failed`, "lost", so that it no longer keeps the one place. It counts with its limit until the desk names the final cost, which is 0 if it never took the job. Its cancel or forget, and its cost, are still asked for | One DM |
 | kureha restarts | The rows are read; `calling` becomes `unknown`; an answer not known as taken is not sent again by itself (section 6) | The usual course |
 | The desk restarts | A job that was `waiting` starts as usual. One that was `working` ends as `failed`, `interrupted`: starting it again would spend again. One in `question` goes on waiting, with its first deadline and the time it had worked | One DM for the interrupted one |
 
@@ -379,15 +389,15 @@ kureha's local one.
 - States: `offered` → `calling` or `dismissed`. `calling` → `open`, `refused`, `unknown`, or back to
   `offered` only when the command did not start and no cancel was asked. `unknown` → `open` or
   `not_taken`. `open` → `done` or `failed`. `unknown` and a job being cancelled also → `failed`,
-  "lost", at the second backstop. From `calling`, `unknown` and `open` also → `cancelled`. All others
-  are never left.
+  "lost", at the second backstop. From `calling`, `unknown` and `open` also → `cancelled`, and from
+  `calling` with a cancel asked → `not_taken`. All others are never left.
 - A row is made by the person's message alone, never from another row. So a job's text stands in one
   row, and one forget reaches it. It is handed over only from `offered`.
 - `cancel_asked_at` is written once, in `calling`, `unknown` or `open`, and never taken back. Every
   write of an answer of the desk compares it in the same transaction: once set, no answer opens the
   job or stores a page or question; it can only end the row (`cancelled`, also when the desk says
-  `done` or `failed`; `not_taken`; `refused`). kureha repeats `desk cancel` until the desk has
-  answered, also after a restart.
+  `done` or `failed`; `not_taken`; `refused`, from `calling` alone). kureha repeats `desk cancel`
+  until the desk has answered, also after a restart.
 - `withheld_at` is written once, in `done` with no `told_at`. A page is due when the row is `done` and
   has none of `told_at`, `withheld_at`, `forgotten_at`.
 - The row holds the limits its card showed (minutes, cost, currency, wait hours), written once, and
@@ -498,17 +508,17 @@ Issues. 01 is this document with the concept's entries. **02 to 04 belong to the
 
 | Slice | Scope | Declared test | After |
 | --- | --- | --- | --- |
-| 01 kureha, documents | The answers to P1 to P10 and the three conditions in the concept, with the exception of P4; this document | None: documents | The person's yes |
-| 02 desk | CI on Linux and macOS first. The record, the six commands, the refusals, the service, the one folder, the settings file with the ceilings; a stand-in for the look-up | Each ceiling at two values, just within and just above, by the same built program; a changed file counts after the restart and not before; one unset, unreadable, zero or negative stops the service and is named; one key from two calls at once is one job; other bytes are refused; each command with another D is refused and changes nothing; `cancel` and `forget` of an unknown key refuse a later `ask`; a restart ends a `working` job and starts a `waiting` one; forget leaves no text in any file of the folder, and keeps `taken`, `cost` and `cost_final`. The real output of each command in each state is kept as files | 01 |
+| 01 kureha, documents | This document, with the answers to P1 to P10 and the three conditions; in the concept what they decide, and the second exception that P4 makes | None: documents | The person's yes |
+| 02 desk | CI on Linux and macOS first. The record, the six commands, the refusals, the service, the one folder, the settings file with the ceilings; a stand-in for the look-up | Each ceiling at two values, just within and just above, by the same built program; a changed file counts after the restart and not before; one unset, unreadable, zero or negative stops the service and is named; one key from two calls at once is one job; other bytes are refused; each command with another D is refused and changes nothing; `cancel` and `forget` of an unknown key refuse a later `ask`, with `taken` false and a final cost of 0; a restart ends a `working` job and starts a `waiting` one; forget leaves no text in any file of the folder, and keeps `taken`, `cost` and `cost_final`. The real output of each command in each state is kept as files | 01 |
 | 03 desk | The look-up over the provider's API; reservation, winding down, both limits, `cost` from usage and `prices`, `cost_final`; cancel ends the request under way. Measures a sample of overruns, and what the workspace's spend limit does | Against a stand-in provider: only the two provider tools are asked for; a slow and an expensive conversation end as section 7 says, each at two values of the job's time and cost and of `wind_down_percent`; other prices give another cost; each `request_...` and `..._tokens` setting at two values gives another reservation; a cut request counts with its reservation; the provider's limit error ends the job as `provider_limit`; a steering page changes only the text | 02 |
 | 04 desk | One question in a job; its wait | A second question is refused to the model; at most 1000 characters; the same answer twice is one, and `answered` still says so after the job has ended; the wait is not worked time and survives a restart with its deadline; the job's wait hours end it, at two values | 03 |
 | 05 kureha | The desk folders: setting, record, refusal to the model children, start proof; README, doctor | `tests/desk_folder.rs`, the same test on each system through that system's own isolation: a child cannot open a file in the folder, there before or made later, also at a start without the setting, and in neither folder after a link was turned from one to the other between two starts; the bot does not start with `KUREHA_DESK` and no folder | 01 |
-| 06 kureha | The caller with stdin and bounds; the `job` table and its states, which desk, the one write before a hand-over, `handover` rows, `unknown` to its end; the settings of job, wait, month and currency, with README and doctor; how a job counts in the month, and asking until `cost_final`. Nothing in the DM calls it yet | `tests/job_record.rs`: the desk gets the row's limits, at two values of each setting; one unset, unreadable, zero or negative stops the start and is named, by doctor too; each row of the counting table; a final cost below the limit makes room for a job that did not fit; a job under way keeps its whole limit reserved; the month at two values; exact bytes; one call for one row; a restart in each state; `none`, then a late `ask`, never two jobs; `taken` true and false are told apart; another desk's `none` or yes to a cancel changes nothing; an endless output and a child that reads no stdin end by the deadline; one file alone starts the command | 02, 05 |
+| 06 kureha | The caller with stdin and bounds; the `job` table and its states, which desk, the one write before a hand-over, `handover` rows, `unknown` to its end; the settings of job, wait, month and currency, with README and doctor; how a job counts in the month, and asking until `cost_final`. Nothing in the DM calls it yet | `tests/job_record.rs`: the desk gets the row's limits, at two values of each setting; one unset, unreadable, zero or negative stops the start and is named, by doctor too; each row of the counting table; a final cost below the limit makes room for a job that did not fit; a job under way keeps its whole limit reserved; the month at two values; exact bytes; one call for one row; a restart in each state; `none`, then a late `ask`, never two jobs; `taken` true and false are told apart; the refusal `desk` to an `ask` is `refused`, another desk's other answer to it `unknown`; another desk's `none` or yes to a cancel changes nothing; an endless output and a child that reads no stdin end by the deadline; one file alone starts the command | 02, 05 |
 | 07 kureha | The word, the card, the press; README "What leaves your machine" | `tests/job_card.rs`: the card shows the set values, at two values of each; a setting changed after the card: the press hands over the values shown; a month lowered since, another currency, or a limit above the desk's ceiling: nothing goes out and the reason is said; no call without a press, at a closed gate, with a stop on its way, after a stop and a resume, over the month, or for another desk; two presses, one call; a card Discord took without an answer has dead buttons; a text not shown whole makes no job | 06 |
 | 08 kureha | Polling, card states, the page with its cost and the month's sum, a lost or failed job | `tests/job_page.rs`: the cost and the month as set, a cost not known yet, a month passed; told once over a restart and a resume; the first page stays; the page is in no prompt and no `utterance`; `停止` and a hidden link in it do nothing | 03, 07 |
 | 09 kureha | Warnings: `show` fails, the service does not run, both are back | `tests/job_health.rs`: once each, at two values of `KUREHA_UNREADABLE_MINUTES`; two jobs far apart give no false warning | 08 |
 | 10 kureha | `中止`, `withheld_at` | `tests/job_cancel.rs`: in `calling`, `unknown`, `open` and `done`; between two parts, at a retry, while Discord answers, and over a restart; a late success opens nothing | 08 |
-| 11 kureha | Both backstops with their two settings, and "lost", by the cancel of 10; README and doctor | `tests/job_backstop.rs`: just before and after each, at two values of each setting; one unset, unreadable, zero, negative, or not above the job's own limits stops the start and is named; a job approved with more time than is set now is not cut within it; a desk that reports no time meets the second one; a lost job frees the place, counts with its limit and then with its final cost, and its cancel is still asked for | 10 |
+| 11 kureha | Both backstops with their two settings, and "lost", by the cancel of 10; README and doctor | `tests/job_backstop.rs`: just before and after each, at two values of each setting; one unset, unreadable, zero, negative, or not above the job's own limits stops the start and is named; a job approved with more time than is set now is not cut within it; a desk that reports no time meets the second one; a lost job frees the place, counts with its limit and then with its final cost, 0 when it was never taken, and its cancel is still asked for | 10 |
 | 12 kureha | Stop and resume | `tests/job_stop.rs`: in `calling`, `unknown`, `open`, and with an untold page; a gate write that fails, then a resume, then a restart: no text goes out; a hanging desk does not delay the reply | 10 |
 | 13 kureha | The question's DM, the form on its own way, the answer and its repeats | `tests/job_question.rs`: the wait at two values; spaces and full-width digits unchanged; a second form after a hanging call is not taken and the repeat has the same bytes; no repeat after a stop, a failed gate write or a restart without a press; the first acknowledgement lost, then the job ended; an old form; a masked link and too long a question; the PIN's tests as they are | 04, 11, 12 |
 | 14 kureha | `forget --job`, the erasing function, `desk forget` until yes | `tests/job_forget.rs`: no text in any table; an erasure just before and just after the one write, from another process; an old button, an old form and a late page do nothing; forgotten while `unknown` still ends and counts, first with its limit and then with its final cost; a desk that is down is asked again after a restart | 13 |
