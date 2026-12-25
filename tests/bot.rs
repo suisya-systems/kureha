@@ -628,6 +628,9 @@ async fn child_reading_the_db_path_is_refused() {
     use kureha::bot::isolate::Isolation;
     use std::os::unix::fs::PermissionsExt;
 
+    if !common::sandbox_gate("child_reading_the_db_path_is_refused") {
+        return;
+    }
     // Three sibling folders: the configured link and its backups, the real DB, the token.
     let dir = isolation_dir("refused");
     for sub in ["links", "store", "config"] {

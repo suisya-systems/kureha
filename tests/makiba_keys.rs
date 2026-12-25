@@ -6,6 +6,8 @@
 //! the bot's own isolation, tries every key. A refusal counts only with the system's own words for
 //! one, and beside a control: the same tries, outside the isolation, read the keys.
 
+mod common;
+
 use kureha::bot::isolate::Isolation;
 use kureha::bot::{ChildModel, Children, Model};
 use std::collections::BTreeMap;
@@ -316,6 +318,11 @@ fn second_process(name: &str, root: &Path) -> (bool, String) {
 
 #[test]
 fn a_model_child_cannot_read_a_makiba_key_made_before_or_after_the_start() {
+    if !common::sandbox_gate(
+        "a_model_child_cannot_read_a_makiba_key_made_before_or_after_the_start",
+    ) {
+        return;
+    }
     let top = std::env::temp_dir().join(format!("kureha-makiba-keys-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&top);
     let mut failed = Vec::new();

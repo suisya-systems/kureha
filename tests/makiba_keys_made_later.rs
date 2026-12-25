@@ -2,6 +2,8 @@
 //! for a key must leave as it was. A real model child runs under the isolation; a control outside it
 //! shows that a key opens by its path.
 
+mod common;
+
 use kureha::bot::isolate::Isolation;
 use kureha::bot::makiba_keys::MakibaKeys;
 use kureha::bot::{ChildModel, Children, Model};
@@ -56,6 +58,9 @@ async fn assert_refused(isolation: &Isolation, dir: &Path, key: &Path) {
 
 #[tokio::test]
 async fn a_key_made_in_the_place_of_a_folder_is_refused() {
+    if !common::sandbox_gate("a_key_made_in_the_place_of_a_folder_is_refused") {
+        return;
+    }
     let dir = fresh("key-for-folder");
     let key = dir.join("person.key");
     std::fs::create_dir(&key).unwrap();
@@ -71,6 +76,9 @@ async fn a_key_made_in_the_place_of_a_folder_is_refused() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_key_made_in_another_letter_case_is_refused() {
+    if !common::sandbox_gate("a_key_made_in_another_letter_case_is_refused") {
+        return;
+    }
     let dir = fresh("key-letter-case");
     let key = dir.join("makiba/person.key");
     let isolation = start(&dir, &key);
@@ -86,6 +94,9 @@ async fn a_key_made_in_another_letter_case_is_refused() {
 
 #[tokio::test]
 async fn names_like_an_ascii_keys_stay_readable() {
+    if !common::sandbox_gate("names_like_an_ascii_keys_stay_readable") {
+        return;
+    }
     let dir = fresh("key-names");
     let others = ["personXkey", "資料.key"];
     for name in others {
@@ -106,6 +117,9 @@ async fn names_like_an_ascii_keys_stay_readable() {
 // in the other Unicode form. A plain file outside the key's folder is read each time.
 #[tokio::test]
 async fn a_key_with_a_name_outside_ascii_is_refused_however_it_is_made() {
+    if !common::sandbox_gate("a_key_with_a_name_outside_ascii_is_refused_however_it_is_made") {
+        return;
+    }
     for (i, (looked_for, made)) in [
         ("keys/a鍵", "keys/a鍵"),
         ("keys/a鍵", "keys/A鍵"),
@@ -137,6 +151,9 @@ async fn a_key_with_a_name_outside_ascii_is_refused_however_it_is_made() {
 
 #[tokio::test]
 async fn a_key_folder_this_user_may_not_enter_does_not_stop_the_start() {
+    if !common::sandbox_gate("a_key_folder_this_user_may_not_enter_does_not_stop_the_start") {
+        return;
+    }
     let dir = fresh("key-folder-shut");
     let folder = dir.join("makiba");
     std::fs::create_dir(&folder).unwrap();

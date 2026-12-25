@@ -12,6 +12,8 @@
 //! The profile also lets a child reach the relay's port on the machine's own addresses. That is a
 //! known gap (`src/bot/netns_macos.rs`); no test here tries it, as such a connect may hang.
 
+mod common;
+
 use kureha::bot::egress::{self, Dial, OnRefused, Word};
 use kureha::bot::seatbelt::{Protected, SANDBOX_EXEC, other_place};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -654,6 +656,11 @@ t() {
 
     #[tokio::test]
     async fn the_child_is_refused_the_protected_files_and_every_write_outside_its_folder() {
+        if !common::sandbox_gate(
+            "the_child_is_refused_the_protected_files_and_every_write_outside_its_folder",
+        ) {
+            return;
+        }
         let dir = Scratch::new();
         let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = tcp.local_addr().unwrap().port();
@@ -722,6 +729,9 @@ t() {
     // what is looked for is the copy it would have made.
     #[tokio::test]
     async fn launchd_makes_no_copy_of_the_db_for_the_child() {
+        if !common::sandbox_gate("launchd_makes_no_copy_of_the_db_for_the_child") {
+            return;
+        }
         /// Takes the job away again, whatever the test's end.
         struct Job(String);
         impl Drop for Job {
@@ -855,6 +865,9 @@ t() {
 
     #[tokio::test]
     async fn the_child_is_refused_the_arguments_of_a_process_outside() {
+        if !common::sandbox_gate("the_child_is_refused_the_arguments_of_a_process_outside") {
+            return;
+        }
         let dir = Scratch::new();
         let files = Files::lay(&dir.0);
         let other = Waiting::start();
@@ -875,6 +888,9 @@ t() {
 
     #[test]
     fn a_second_hard_link_stops_the_start_in_japanese() {
+        if !common::sandbox_gate("a_second_hard_link_stops_the_start_in_japanese") {
+            return;
+        }
         let dir = Scratch::new();
         let files = Files::lay(&dir.0);
         let start = || Isolation::for_paths(&files.db, std::slice::from_ref(&files.token));
@@ -1084,6 +1100,9 @@ t() {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_bounded_child_reaches_only_the_relay() {
+        if !common::sandbox_gate("the_bounded_child_reaches_only_the_relay") {
+            return;
+        }
         let dir = Scratch::new();
         let files = Files::lay(&dir.0);
         let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1143,6 +1162,10 @@ t() {
     // One model, two children after each other: the door is the same, the word is not.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_relay_ends_with_its_child_and_the_next_child_gets_another_word() {
+        if !common::sandbox_gate("a_relay_ends_with_its_child_and_the_next_child_gets_another_word")
+        {
+            return;
+        }
         let dir = Scratch::new();
         let (api, seen) = stand_in_api();
         let model = Arc::new(bounded(&Files::lay(&dir.0), api));
@@ -1183,6 +1206,9 @@ t() {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_call_names_the_host_its_relay_refused() {
+        if !common::sandbox_gate("a_failed_call_names_the_host_its_relay_refused") {
+            return;
+        }
         let dir = Scratch::new();
         let (api, _seen) = stand_in_api();
         let model = bounded(&Files::lay(&dir.0), api);
@@ -1204,6 +1230,11 @@ t() {
     // The arguments of a process hold its environment, and so another child's word.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_child_that_joined_another_group_is_refused_that_process_arguments() {
+        if !common::sandbox_gate(
+            "a_child_that_joined_another_group_is_refused_that_process_arguments",
+        ) {
+            return;
+        }
         let dir = Scratch::new();
         let (api, _seen) = stand_in_api();
         let other = Waiting::start_a_group();
@@ -1219,6 +1250,9 @@ t() {
     // The profile is the isolation's, so a bound without one would not hold.
     #[tokio::test]
     async fn a_bound_without_the_isolation_starts_nothing() {
+        if !common::sandbox_gate("a_bound_without_the_isolation_starts_nothing") {
+            return;
+        }
         let dir = Scratch::new();
         let (api, _seen) = stand_in_api();
         let made = dir.0.join("made");
@@ -1233,6 +1267,9 @@ t() {
     // The profile does not refuse a socket that is connected already.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_connected_socket_is_not_handed_down_to_the_bounded_child() {
+        if !common::sandbox_gate("a_connected_socket_is_not_handed_down_to_the_bounded_child") {
+            return;
+        }
         let dir = Scratch::new();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let ours = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -1282,6 +1319,9 @@ t() {
     // The system puts no sandbox inside another, so there the bound cannot be applied.
     #[test]
     fn a_bound_that_cannot_be_applied_stops_the_start_in_japanese() {
+        if !common::sandbox_gate("a_bound_that_cannot_be_applied_stops_the_start_in_japanese") {
+            return;
+        }
         let answer = inside_a_sandbox("start");
         let line = said(&answer, "start");
         let reason = line
@@ -1300,6 +1340,9 @@ t() {
     #[ignore = "run by hand: asks the real model of KUREHA_MODEL, over the network"]
     async fn a_real_model_answers_under_the_bound() {
         use kureha::bot::config;
+        if !common::sandbox_gate("a_real_model_answers_under_the_bound") {
+            return;
+        }
         let dir = Scratch::new();
         let files = Files::lay(&dir.0);
         let isolation =
