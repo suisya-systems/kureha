@@ -928,12 +928,15 @@ impl<D, M> Inner<D, M> {
     }
 }
 
-/// The count of stops asked for and of the cancels they made: either moves when a stop comes, and
-/// the first when the process shuts down.
-type StopCount = (u64, u64);
+/// How many times the gate was closed, how many stops were asked for and how many cancels were
+/// made: a stop moves them, the second as it arrives and also when the process shuts down.
+type StopCount = (u64, u64, u64);
 
-fn stops_now<D, M>(inner: &Inner<D, M>) -> StopCount {
-    (inner.stops.asked(), inner.outbox.cancels())
+/// `None` while the gate is closed. Open and the closings are read at once, so no resume brings
+/// back an earlier answer (kureha#330).
+fn stops_now<D, M>(inner: &Inner<D, M>) -> Option<StopCount> {
+    let closings = inner.children.open_since()?;
+    Some((closings, inner.stops.asked(), inner.outbox.cancels()))
 }
 
 /// Takes a press on an answer button, or the form one opened; `None` for any other event.
@@ -976,13 +979,10 @@ pub(super) fn press<D: Discord, M: Model>(
     Some(tokio::spawn(task))
 }
 
-/// The counts at a press. Read before anything waits, the counts first: a stop that comes after
-/// the press ends it, and a resume does not let through one that came while the gate was closed or
-/// closing (`None`).
+/// The counts at a press, read before anything waits: a stop that comes after the press ends it,
+/// and a resume does not let through one that came while the gate was closed or closing (`None`).
 fn stops_at_press<D, M>(inner: &Inner<D, M>) -> Option<StopCount> {
-    let stops = stops_now(inner);
-    let open = inner.children.is_open() && !inner.stops.on_the_way();
-    open.then_some(stops)
+    stops_now(inner).filter(|_| !inner.stops.on_the_way())
 }
 
 // ---- the form for the PIN
@@ -1126,7 +1126,7 @@ async fn try_form<D: Discord, M: Model>(
         if let Err(why) = refused(inner, &name).await {
             return word(why);
         }
-        if stops_now(inner) != stops {
+        if stops_now(inner) != Some(stops) {
             return word("answer_form_old");
         }
         let events = inner.events.clone()?;
@@ -1466,13 +1466,13 @@ async fn carry<D: Discord, M: Model>(
     // ends the press, or after. The live gate and the count of stops also hold back a press whose
     // stop could not write the gate, when a resume followed it.
     let op = inner.gate_op.lock().await;
-    if !inner.children.is_open() || stops_now(inner) != stops {
+    if stops_now(inner) != Some(stops) {
         return (State::NotSent, None);
     }
     let (events, asked) = (events.clone(), inner.clone());
     let started = tokio::task::spawn_blocking(move || {
         start_unless_stopped(&events, makiba.as_ref(), &call, || {
-            stops_now(&asked) != stops
+            stops_now(&asked) != Some(stops)
         })
     })
     .await;
