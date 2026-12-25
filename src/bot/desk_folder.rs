@@ -29,6 +29,7 @@
 use super::config::{self, Desk};
 use super::makiba_keys::{End, MAX_BUILDS, absent, walk};
 use super::seatbelt::{ANY_CHARACTER, DATA_VOLUME};
+use super::workroot::WORK_ROOT_PREFIX;
 use crate::{Error, store};
 
 use jiff::Timestamp;
@@ -52,6 +53,8 @@ pub(crate) enum Fault {
     NotThere(PathBuf),
     /// The folder holds what may not be refused to the model.
     TooWide(PathBuf, &'static str),
+    /// The folder lies where the system's programs or the model children's own folders do.
+    Within(PathBuf, &'static str),
     Name(PathBuf),
     Unlisted(PathBuf, String),
     SecondName(PathBuf),
@@ -83,6 +86,14 @@ impl Fault {
                     path.display()
                 ),
                 "調べもの係だけのフォルダを KUREHA_DESK_DIR に書いてください".into(),
+            ),
+            Fault::Within(path, place) => (
+                format!(
+                    "調べもの係のフォルダ {} は {place} の中にあるので、使えません",
+                    path.display()
+                ),
+                "ほかの場所に作った、調べもの係だけのフォルダを KUREHA_DESK_DIR に書いてください"
+                    .into(),
             ),
             Fault::Name(path) => (
                 format!(
@@ -132,6 +143,26 @@ impl From<Fault> for io::Error {
 
 const CHANGED: &str = "調べもの係のフォルダの記録が、確かめている間に何度も変わりました。ほかに動いている kureha bot を止めてください";
 
+const SYSTEM: &str = "システムのフォルダ";
+/// Where the programs, libraries and devices lie that the proof at the start and any model need, on
+/// either system. A folder refused above or in one of them would stop every later start.
+const SYSTEM_FOLDERS: [&str; 14] = [
+    "/System",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/lib",
+    "/usr/lib64",
+    "/usr/libexec",
+    "/usr/share",
+    "/dev",
+    "/proc",
+    "/sys",
+];
+
 /// What no folder may hold, each by every path that leads to it.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Kept(Vec<(&'static str, String)>);
@@ -140,8 +171,14 @@ impl Kept {
     /// From the settings `get` gives; a relative path is read from `root`.
     pub(crate) fn found(get: &dyn Fn(&str) -> Option<OsString>, root: &Path) -> Kept {
         let model = config::model_argv_by(get).ok().and_then(|argv| {
+            // As the service would find it, which `kureha doctor` judges from another folder.
+            let executable =
+                |p: PathBuf| crate::doctor::find_executable(&p.to_string_lossy(), OsStr::new(""));
+            if argv[0].contains('/') {
+                return executable(root.join(&argv[0]));
+            }
             let path = get("PATH").unwrap_or_default();
-            crate::doctor::find_executable(&argv[0], &path)
+            std::env::split_paths(&path).find_map(|dir| executable(root.join(dir).join(&argv[0])))
         });
         let named = [
             ("ルート（/）", Some(PathBuf::from("/"))),
@@ -177,10 +214,27 @@ impl Kept {
     /// Refuses `folder` when the rules that refuse it would refuse one of these too.
     pub(super) fn not_in(&self, folder: &Path) -> Result<(), Fault> {
         let text = folder.to_string_lossy();
-        match self.0.iter().find(|(_, path)| covers(&text, path)) {
-            Some((what, _)) => Err(Fault::TooWide(folder.to_path_buf(), what)),
-            None => Ok(()),
+        let refused = |fault: fn(PathBuf, &'static str) -> Fault, what: &'static str| {
+            Err(fault(folder.to_path_buf(), what))
+        };
+        if let Some((what, _)) = self.0.iter().find(|(_, path)| covers(&text, path)) {
+            return refused(Fault::TooWide, what);
         }
+        if SYSTEM_FOLDERS.iter().any(|system| covers(&text, system)) {
+            return refused(Fault::TooWide, SYSTEM);
+        }
+        if SYSTEM_FOLDERS.iter().any(|system| covers(system, &text)) {
+            return refused(Fault::Within, SYSTEM);
+        }
+        // A child may read and write all of its work root, and a new root's place is emptied first.
+        let of_a_root = |part: &str| {
+            let start = part.get(..WORK_ROOT_PREFIX.len());
+            start.is_some_and(|s| s.eq_ignore_ascii_case(WORK_ROOT_PREFIX))
+        };
+        if text.split('/').any(of_a_root) {
+            return refused(Fault::Within, "モデルの子プロセスの作業フォルダ");
+        }
+        Ok(())
     }
 }
 
@@ -289,7 +343,9 @@ pub(super) struct Names {
 impl DeskFolders {
     /// Follows each path, and writes down each that the record does not have, before any rule is
     /// built: a folder in which the start then finds a fault stays refused with the setting gone.
-    pub(super) fn resolve(&self) -> io::Result<Names> {
+    /// `shown` gives every place a folder is seen at, itself among them. Each must be one that may
+    /// be refused, or nothing is written.
+    pub(super) fn resolve(&self, shown: impl Fn(&Path) -> BTreeSet<PathBuf>) -> io::Result<Names> {
         let mut out = Names {
             folders: BTreeSet::new(),
             known: self.given.clone(),
@@ -299,6 +355,9 @@ impl DeskFolders {
             out.folders.extend(end.names);
             out.folders.insert(end.path.clone());
             out.known.insert(end.path);
+        }
+        for place in out.folders.iter().flat_map(|folder| shown(folder)) {
+            self.kept.not_in(&place)?;
         }
         if !out.known.is_empty() {
             let said = |e: Error| io::Error::other(e.to_string());
@@ -311,15 +370,6 @@ impl DeskFolders {
     /// Refuses a start whose `KUREHA_DESK` has no folder.
     pub(super) fn there(&self) -> io::Result<()> {
         Ok(self.needed.as_deref().map_or(Ok(()), opened)?)
-    }
-
-    /// Refuses `folders`, the other places a mount shows the folders at, as it does the folders.
-    #[cfg(target_os = "linux")]
-    pub(super) fn may_be_refused(&self, folders: &BTreeSet<PathBuf>) -> io::Result<()> {
-        for folder in folders {
-            self.kept.not_in(folder)?;
-        }
-        Ok(())
     }
 }
 
@@ -445,8 +495,10 @@ impl Names {
         Ok(out)
     }
 
-    /// Gives `f` every entry of the folders, themselves among them, each folder once, until `f`
-    /// answers false. What went away meanwhile is passed over.
+    /// Gives `f` every entry of the folders, themselves among them, until `f` answers false. What
+    /// went away meanwhile is passed over. Each path is listed once, but a folder that mounts show
+    /// at two paths is listed at both: something else may be mounted in it at one of them. No link
+    /// is followed, so this ends.
     fn each(
         &self,
         mut f: impl FnMut(&Path, &std::fs::Metadata) -> io::Result<bool>,
@@ -463,7 +515,7 @@ impl Names {
             if !f(&path, &m)? {
                 return Ok(());
             }
-            if !m.is_dir() || !listed.insert((m.dev(), m.ino())) {
+            if !m.is_dir() || !listed.insert(path.clone()) {
                 continue;
             }
             let entries = match std::fs::read_dir(&path) {
@@ -530,6 +582,76 @@ mod tests {
             ("/a/調査/desk", "/a/tools/other/desk"),
         ] {
             assert!(!covers(folder, other), "{folder} {other}");
+        }
+    }
+
+    #[test]
+    fn a_folder_among_the_systems_or_the_childrens_own_is_refused() {
+        let kept = Kept::default();
+        for wide in ["/usr", "/bin", "/BIN", "/System", "/dev", "/usr/lib"] {
+            let fault = kept.not_in(Path::new(wide)).unwrap_err();
+            assert_eq!(fault, Fault::TooWide(wide.into(), SYSTEM));
+        }
+        for within in ["/usr/lib/desk", "/dev/shm/desk", "/System/Library/desk"] {
+            let fault = kept.not_in(Path::new(within)).unwrap_err();
+            assert_eq!(fault, Fault::Within(within.into(), SYSTEM));
+        }
+        for own in ["/t/kureha-isolated-1-0", "/t/Kureha-Isolated-1-0/a/desk"] {
+            let fault = kept.not_in(Path::new(own)).unwrap_err();
+            assert!(matches!(fault, Fault::Within(..)), "{own}: {fault}");
+        }
+        for good in [
+            "/home/u/desk",
+            "/usr/local/desk",
+            "/System/Volumes/Data/w/desk",
+            "/t/kureha-isolate/desk",
+        ] {
+            assert_eq!(kept.not_in(Path::new(good)), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_folder_shown_where_it_may_not_be_refused_is_not_written() {
+        let dir = Scratch::new("shown");
+        let (db, home, given) = (dir.0.join("db"), dir.0.join("home"), dir.0.join("desk"));
+        std::fs::create_dir_all(&given).unwrap();
+        let desk = DeskFolders {
+            db: db.clone(),
+            given: BTreeSet::from([given.clone()]),
+            needed: None,
+            kept: Kept(vec![(
+                "ホームフォルダ",
+                home.to_string_lossy().into_owned(),
+            )]),
+        };
+        let rows = || recorded(&store::open(&db).unwrap()).unwrap();
+        // A mount shows the home there too.
+        let shown = |p: &Path| BTreeSet::from([p.to_path_buf(), home.clone()]);
+        let said = desk.resolve(shown).unwrap_err().to_string();
+        assert!(said.contains("ホームフォルダ を含む"), "{said}");
+        assert_eq!(rows(), BTreeSet::new());
+        // With the mount gone it is.
+        desk.resolve(|p| BTreeSet::from([p.to_path_buf()])).unwrap();
+        assert_eq!(rows(), BTreeSet::from([given]));
+    }
+
+    #[test]
+    fn the_models_command_is_looked_for_from_the_folder_the_bot_runs_in() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new("command");
+        let desk = dir.0.join("desk");
+        std::fs::create_dir_all(&desk).unwrap();
+        std::fs::write(desk.join("model"), "#!/bin/sh\n").unwrap();
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(desk.join("model"), mode).unwrap();
+        for (command, path) in [("desk/model", "/nowhere"), ("model", "/nowhere:desk")] {
+            let get = |name: &str| match name {
+                "KUREHA_MODEL" => Some(format!("[\"{command}\"]").into()),
+                "PATH" => Some(path.into()),
+                _ => None,
+            };
+            let fault = Kept::found(&get, &dir.0).not_in(&desk).unwrap_err();
+            assert_eq!(fault, Fault::TooWide(desk.clone(), "モデルのコマンド"));
         }
     }
 

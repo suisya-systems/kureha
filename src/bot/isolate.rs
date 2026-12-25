@@ -289,16 +289,18 @@ impl Isolation {
         }
         let (db, others, keys) = (db.to_path_buf(), others.to_vec(), keys.clone());
         let (ruleset, root, person_key, known) = within(PREPARE_DEADLINE, move || {
-            let root = WorkRoot::make()?;
             let mounts = Mounts::read()?;
+            let folders = || desk.resolve(|folder| mounts.shown(folder));
+            // Before the root is made, which first removes what is at its place.
+            folders()?;
+            let root = WorkRoot::make()?;
             let ((keys, folders), (ruleset, proof)) = settled(
-                || Ok((keys.resolve()?, desk.resolve()?)),
+                || Ok((keys.resolve()?, folders()?)),
                 |(keys, folders)| {
                     desk.there()?;
                     let (mut policy, proof) = Policy::new(abi, &db, &others, &mounts)?;
                     policy.add_names(&keys.names, &mounts);
                     policy.add_folders(&folders.folders, &mounts);
-                    desk.may_be_refused(&policy.folders)?;
                     Ok((policy.ruleset(&root.path)?, proof))
                 },
             )?;

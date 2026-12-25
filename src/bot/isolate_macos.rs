@@ -174,7 +174,11 @@ impl Isolation {
         let (db, others, keys) = (db.to_path_buf(), others.to_vec(), keys.clone());
         let (protected, root, person_key, known) = within(PREPARE_DEADLINE, move || {
             let ((keys, folders), protected) = settled(
-                || Ok((keys.resolve()?, desk.resolve()?)),
+                || {
+                    // What `other_place` adds is the same folder: no mount is looked for here.
+                    let folders = desk.resolve(|folder| BTreeSet::from([folder.to_path_buf()]))?;
+                    Ok((keys.resolve()?, folders))
+                },
                 |(keys, folders)| {
                     desk.there()?;
                     Protected::resolve(&db, &others)?

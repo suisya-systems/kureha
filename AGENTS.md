@@ -529,7 +529,9 @@ own when the work is test-first.
   nothing. No event, DM, page or prompt holds a path of it.
 - A folder is refused whole and exactly, with no neighbour whose name begins the same. So its own
   name must be ASCII without `"`, `\`, `[`, `]` or `^`, and it may not hold the home, the temp
-  folder, the DB, the token or the model's command. Such a folder stops the start and is not written.
+  folder, the DB, the token or the model's command, nor lie among the system's own folders or in a
+  work root of the model children. On Linux this goes for every place a mount shows it at. Such a
+  folder stops the start and is not written.
 - The bot does not start either with `KUREHA_DESK` and no folder there, with a file in the folder that
   has a hard link outside, with a folder that cannot be listed, or when the throwaway child opens it.
 - What stays open is at the head of `src/bot/desk_folder.rs`.
