@@ -430,9 +430,10 @@ that the record knows the folder:** otherwise a model may read the key once the 
 a link on the path is turned.
 
 1. Make the folder, and leave it empty.
-2. In the settings file, add `KUREHA_DESK_DIR` with the folder's full path and, if it is not there,
-   `KUREHA_DB` with the full path of the record you use (the `database` line of `kureha doctor` shows
-   your shell's).
+2. In the settings file, set `KUREHA_DESK_DIR` to the folder's full path and, if it is not there,
+   `KUREHA_DB` to the full path of the record you use (the `database` line of `kureha doctor` shows
+   your shell's). Change a line that is there; leave **exactly one line of each**. Of two, the service
+   takes the last, and the signs in step 5 would speak of that folder.
 3. Run `kureha service install` again, and the lines it prints.
 4. **Restart the computer**, and log in. Nothing less is sure: a kureha that ran before the folder was
    written, also one started by hand, does not refuse it to the model, a model process can outlive the
@@ -440,15 +441,18 @@ a link on the path is turned.
 5. Look for these two signs. Both must be there, **with the same number** (`照合番号`):
    - The log of this start says `調べもの係のフォルダは、この kureha の記録にあります`. Read the last such line,
      from after the restart: `journalctl --user -u kureha.service`, or on macOS
-     `~/Library/Logs/kureha/kureha.log`.
+     `~/Library/Logs/kureha/kureha.log`. Its end names the start it is of: the time (`起動した`) must be
+     after the restart, and the process (`プロセス`) the one number that `pgrep -f 'kureha bot'` prints,
+     which is the kureha that runs now. With another number, or more than one, the line does not count.
    - `kureha doctor` has a line `ok   desk folder:` that names the service (`サービス`), and no
      `desk folder` line says `WARN`.
 
    If you changed any setting after the restart of step 4, or kureha was started again since, by you or
    by itself, the line in the log no longer counts, also when the numbers match: do steps 2 to 5 again.
-6. Make the key's file **inside the folder**, with an editor or by the outside program itself. Never move
-   a file into the folder or hard-link one there: on Linux a file that was there when kureha started can
-   still be read by the model after it is moved in. Leave no copy anywhere else.
+6. Make the key's file **inside the folder that the line of step 2 names**, with an editor or by the
+   outside program itself. Never move a file into the folder or hard-link one there: on Linux a file that
+   was there when kureha started can still be read by the model after it is moved in. Leave no copy
+   anywhere else.
 
 If you start `kureha bot` by hand, its first lines are the terminal's, and the line of doctor is the one
 that names your shell (`このシェル`), in a shell with the same settings.

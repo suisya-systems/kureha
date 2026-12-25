@@ -49,6 +49,7 @@ use super::workroot::{PREPARE_DEADLINE, WORK_ROOT_PREFIX, within};
 use crate::{Error, store};
 
 use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -164,7 +165,7 @@ const CHANGED: &str = "調べもの係のフォルダの記録が、確かめて
 
 // What the first act of a start says (`note`), in the person's language. None holds the folder's path
 // but a fault, which names it as the start's own line does.
-const KNOWN: &str = "調べもの係のフォルダは、この kureha の記録にあります（照合番号 {code}）。";
+const KNOWN: &str = "調べもの係のフォルダは、この kureha の記録にあります（照合番号 {code}）。この行は {at} に起動したプロセス {process} のものです。";
 const NOT_NOTED: &str = "調べもの係のフォルダを記録できませんでした：{reason}。kureha doctor の desk folder の行が ok になるまで、そこに鍵を置かないでください。";
 const NO_HOME: &str = "HOME が設定されていないため、調べもの係のフォルダがホームフォルダを含まないか確かめられません。HOME を設定してください";
 const KEPT_NOT_FOUND: &str = "調べもの係のフォルダに含めてはいけない場所（ホームフォルダなど）を、時間内に確かめられませんでした";
@@ -517,7 +518,13 @@ where
         Ok(noted) => noted,
         Err(e) => (None, vec![e.to_string()]),
     };
-    let known = known.map(|code| KNOWN.replace("{code}", &code));
+    // Which start the line is of: the log keeps those of starts that are over.
+    let known = known.map(|code| {
+        let at = TimeZone::system().to_datetime(Timestamp::now());
+        let at = at.strftime("%Y-%m-%d %H:%M:%S").to_string();
+        let known = KNOWN.replace("{code}", &code).replace("{at}", &at);
+        known.replace("{process}", &std::process::id().to_string())
+    });
     let wrong = (!wrong.is_empty()).then(|| NOT_NOTED.replace("{reason}", &wrong.join("、")));
     known.into_iter().chain(wrong).collect()
 }
