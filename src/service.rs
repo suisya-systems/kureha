@@ -6,6 +6,8 @@
 
 use crate::Error;
 use std::ffi::OsString;
+use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 const UNIT_NAME: &str = "kureha.service";
@@ -80,6 +82,89 @@ pub fn unit_file() -> Result<PathBuf, Error> {
     unit_file_in(
         std::env::var_os("XDG_CONFIG_HOME"),
         std::env::var_os("HOME"),
+    )
+}
+
+/// Where a user's systemd looks for units and what is added to them (`systemd.unit(5)`, "User Unit
+/// Search Path"), by the settings `get` gives. A setting that is no full path counts as none, and
+/// the places of the defaults are there beside those set: systemd may run without the shell's.
+pub fn unit_dirs(get: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    let set = |name: &str| -> Vec<PathBuf> {
+        let value = get(name).unwrap_or_default();
+        let paths = std::env::split_paths(&value);
+        paths.filter(|p| p.is_absolute()).collect()
+    };
+    let home = set("HOME").into_iter().next();
+    let in_home = |below: &str| home.iter().map(|h| h.join(below)).collect::<Vec<_>>();
+    let mut runtime = set("XDG_RUNTIME_DIR");
+    if runtime.is_empty() {
+        let owner = home.as_ref().and_then(|h| std::fs::metadata(h).ok());
+        runtime.extend(owner.map(|m| PathBuf::from(format!("/run/user/{}", m.uid()))));
+    }
+    let config = [set("XDG_CONFIG_HOME"), in_home(".config")].concat();
+    let data = [
+        set("XDG_CONFIG_DIRS"),
+        set("XDG_DATA_HOME"),
+        in_home(".local/share"),
+        set("XDG_DATA_DIRS"),
+        ["/etc/xdg", "/usr/local/share", "/usr/share"]
+            .map(PathBuf::from)
+            .to_vec(),
+    ]
+    .concat();
+    let system = ["/etc", "/run", "/usr/local/lib", "/usr/lib", "/lib"].map(PathBuf::from);
+    let below = |roots: &[PathBuf], names: &[&str]| -> Vec<PathBuf> {
+        let each = |root: &PathBuf| {
+            let root = root.join("systemd");
+            names.iter().map(|n| root.join(n)).collect::<Vec<_>>()
+        };
+        roots.iter().flat_map(each).collect()
+    };
+    let made = [
+        "user.control",
+        "transient",
+        "generator.early",
+        "user",
+        "generator",
+        "generator.late",
+    ];
+    [
+        below(&config, &["user.control", "user"]),
+        below(&runtime, &made),
+        below(&data, &["user"]),
+        below(&system, &["user"]),
+    ]
+    .concat()
+}
+
+/// Whether something in `dirs` changes the unit from beside it, or that cannot be told: a
+/// `kureha.service.d`, or a file for every service (`service.d`) that sets more than time limits,
+/// which is all that the one some systems come with does.
+pub fn changed_beside(dirs: &[PathBuf]) -> bool {
+    let there = |path: PathBuf| !std::fs::symlink_metadata(path).is_err_and(|e| missing(&e));
+    let more = |text: String| {
+        text.lines().map(str::trim).any(|line| {
+            !(line.is_empty() || line.starts_with(['#', ';', '[']) || line.starts_with("Timeout"))
+        })
+    };
+    let for_all = |dir: PathBuf| match std::fs::read_dir(dir) {
+        Ok(files) => files.into_iter().any(|file| {
+            file.map_or(true, |file| {
+                let path = file.path();
+                path.extension().is_some_and(|e| e == "conf")
+                    && std::fs::read_to_string(path).map_or(true, more)
+            })
+        }),
+        Err(e) => !missing(&e),
+    };
+    dirs.iter()
+        .any(|dir| there(dir.join(format!("{UNIT_NAME}.d"))) || for_all(dir.join("service.d")))
+}
+
+fn missing(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
     )
 }
 

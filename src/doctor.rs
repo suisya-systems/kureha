@@ -571,7 +571,7 @@ const DESK_NOT_KNOWN: &str = "{who}の設定のフォルダは、まだ記録に
 const DESK_CANNOT_TELL: &str = "{who}の設定のフォルダが記録にあるか、確かめられません：{why}。もう一度 kureha doctor を実行し、ok になるまでそこに鍵を置かないでください";
 const DESK_NO_DB: &str = "サービスの設定ファイルに、/ から始まるパスの KUREHA_DB がないため、サービスがどの記録を使うか分かりません。いま使っている記録のパスを KUREHA_DB に書いてください";
 const DESK_OTHER_SERVICE: &str = "入っているサービスの定義が、この kureha がこの設定ファイルのために書くものと違うか、ありません。`kureha service install` を実行し、出てくる行も実行してください";
-const DESK_DROP_IN: &str = "サービスの定義に変更（kureha.service.d）が足されているため、サービスの設定が分かりません。`systemctl --user cat kureha` で中身を見て、足された変更のファイルを外し、`systemctl --user daemon-reload` を実行して kureha を再起動してください";
+const DESK_DROP_IN: &str = "サービスの定義に変更（kureha.service.d か service.d のファイル）が足されているか、それを確かめられないため、サービスの設定が分かりません。`systemctl --user cat kureha` で中身を見て、足された変更のファイルを外し、`systemctl --user daemon-reload` を実行して kureha を再起動してください";
 
 /// The `desk folder` lines: whether the next start knows the folder of `KUREHA_DESK_DIR` by the
 /// record, for the service's settings and for the shell's, each where it names one. One line when
@@ -649,8 +649,8 @@ fn desk_of_service() -> Option<(bot::desk_folder::Seen, Vec<&'static str>)> {
     if text.is_none() || text != written {
         why.push(DESK_OTHER_SERVICE);
     }
-    // Changes systemd adds to the unit from beside it.
-    if !mac && std::fs::symlink_metadata(installed.with_extension("service.d")).is_ok() {
+    // Changes systemd adds to the unit, from any folder it reads units from.
+    if !mac && systemd::changed_beside(&systemd::unit_dirs(&|name| std::env::var_os(name))) {
         why.push(DESK_DROP_IN);
     }
     Some((seen, why))

@@ -543,9 +543,12 @@ where
     let (kept, shown) = within(PREPARE_DEADLINE / 2, first)
         .unwrap_or_else(|_| Err(io::Error::other(KEPT_NOT_FOUND)))?;
     let set = dir.clone();
+    let of = db.to_path_buf();
     let one = move |path: &Path| {
         let end = placed(path, &kept, &shown)?;
-        Ok((end, set.as_deref() == Some(path) && opened(path).is_ok()))
+        let opens = set.as_deref() == Some(path) && opened(path).is_ok();
+        let code = opens.then(|| code(path, &end.path, &of));
+        Ok((end, code))
     };
     let (mut known, mut wrong) = (None, Vec::new());
     let mut say = |why: String| {
@@ -554,15 +557,18 @@ where
         }
     };
     let left = each_beside(paths, until, &mut spawn, one, |path, found| {
-        let (end, opens) = match found {
+        let (end, code) = match found {
             Ok(found) => found,
             Err(e) => return say(e.to_string()),
         };
-        let both = BTreeSet::from([path.to_path_buf(), end.path.clone()]);
-        match record(&mut conn, &both, Timestamp::now()).and_then(|()| code(path, &end.path, db)) {
-            Ok(code) if opens => known = Some(code),
-            Ok(_) => {}
-            Err(e) => say(e.to_string()),
+        let both = BTreeSet::from([path.to_path_buf(), end.path]);
+        if let Err(e) = record(&mut conn, &both, Timestamp::now()) {
+            return say(e.to_string());
+        }
+        match code {
+            Some(Ok(code)) => known = Some(code),
+            Some(Err(e)) => say(e.to_string()),
+            None => {}
         }
     })?;
     if left > 0 {
@@ -598,7 +604,10 @@ fn each_beside<T: Send + 'static>(
     for started in 0..left.min(LOOKERS) {
         let (shared, tx) = (shared.clone(), tx.clone());
         let job = move || {
-            let next = || shared.0.lock().ok()?.pop_front();
+            let next = || {
+                let path = shared.0.lock().ok()?.pop_front();
+                path.filter(|_| Instant::now() < until)
+            };
             while let Some(path) = next() {
                 let result = (shared.1)(&path);
                 // Nobody listens any more: the rest is not looked at.
@@ -622,6 +631,10 @@ fn each_beside<T: Send + 'static>(
         let Ok((path, result)) = rx.recv_timeout(wait) else {
             break;
         };
+        // With no time left, `recv_timeout` still gives what waits in the queue.
+        if Instant::now() >= until {
+            break;
+        }
         left -= 1;
         found(&path, result);
     }
@@ -630,10 +643,13 @@ fn each_beside<T: Send + 'static>(
 
 /// Eight digits that are the same for the same folder in the same record, within one build of
 /// kureha: the start's line and doctor's show them, so that the person sees that both speak of one
-/// folder. A guard against a mix-up, not a secret.
-fn code(dir: &Path, end: &Path, db: &Path) -> Result<String, Error> {
+/// folder. By the paths and by what is there: another folder or record put at the same path gives
+/// another number. A guard against a mix-up, not a secret.
+fn code(dir: &Path, end: &Path, db: &Path) -> io::Result<String> {
+    let there = |path: &Path| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
     let mut hasher = DefaultHasher::new();
     (dir, end, db.canonicalize()?).hash(&mut hasher);
+    (there(end)?, there(db)?).hash(&mut hasher);
     Ok(format!("{:08x}", hasher.finish() as u32))
 }
 
@@ -1065,6 +1081,54 @@ mod tests {
             thread.join().unwrap();
         }
         Ok((found, left))
+    }
+
+    #[test]
+    fn what_waits_in_the_queue_at_the_deadline_is_not_taken() {
+        let until = Instant::now() + std::time::Duration::from_secs(1);
+        let (mut found, mut running) = (Vec::new(), Vec::new());
+        let mut some = |job: Job| {
+            running.push(std::thread::spawn(job));
+            Ok(())
+        };
+        let paths = vec!["/a".into(), "/b".into()];
+        // The first is slow to be written: the other has been found by then, and waits.
+        let left = each_beside(
+            paths,
+            until,
+            &mut some,
+            |_| Ok(()),
+            |path, _| {
+                found.push(path.to_path_buf());
+                while Instant::now() < until {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            },
+        );
+        assert_eq!((found.len(), left.unwrap()), (1, 1));
+        for thread in running {
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn another_folder_or_record_at_the_same_path_gives_another_code() {
+        let dir = Scratch::new("code");
+        let (desk, db) = (dir.0.join("desk"), dir.0.join("db"));
+        std::fs::create_dir_all(&desk).unwrap();
+        std::fs::write(&db, "").unwrap();
+        let now = || code(&desk, &desk, &db).unwrap();
+        let first = now();
+        assert_eq!(first, now());
+
+        // The old one stays beside it, so that its inode is not given again.
+        std::fs::rename(&desk, dir.0.join("old desk")).unwrap();
+        std::fs::create_dir_all(&desk).unwrap();
+        let second = now();
+        assert_ne!(first, second);
+        std::fs::rename(&db, dir.0.join("old db")).unwrap();
+        std::fs::write(&db, "").unwrap();
+        assert_ne!(second, now());
     }
 
     #[test]
