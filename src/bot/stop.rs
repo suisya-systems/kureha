@@ -3,7 +3,8 @@
 //! directly, past the closed gate. The closed gate is written down, so that a restart keeps it
 //! closed until the person's resume word (`resume.rs`). Nothing of this waits for Discord: a
 //! button press is acknowledged beside it (kureha#288). The presses that cancel a send or dismiss a
-//! mail acknowledge and reply the same way (kureha#305): [`acknowledge`] and [`answer_press`].
+//! mail acknowledge and reply the same way (kureha#305): [`acknowledge`] and [`answer_press`]. A
+//! press that sends waits for the acknowledgement no longer than that (kureha#309).
 
 use super::layout::{Dm, Sheet, said};
 use super::text::{Text, stop_reply_naming};
@@ -42,7 +43,11 @@ pub(super) enum Ack {
 const LATE_WAIT: Duration = super::LAID_WAIT;
 
 /// The one followup to such a press, laid out when it can be: nothing is tried after it.
-async fn answer_late<D: Discord, M: Model>(inner: &Inner<D, M>, press: &InteractionRef, msg: Dm) {
+pub(super) async fn answer_late<D: Discord, M: Model>(
+    inner: &Inner<D, M>,
+    press: &InteractionRef,
+    msg: Dm,
+) {
     let Dm { plain, laying } = msg;
     let followup = async {
         match laying.laid(plain.clone()) {
@@ -65,9 +70,7 @@ async fn answer_late<D: Discord, M: Model>(inner: &Inner<D, M>, press: &Interact
 /// How long the DM in place of an answer to a press may take: its layout and the plain send.
 const DM_WAIT: Duration = super::LAID_WAIT.saturating_mul(2);
 
-/// Replies to a press that was acted on while it was acknowledged: in the place of the
-/// acknowledgement when Discord took it, else in the DM. A press whose acknowledgement ran out of
-/// time may have been taken all the same, so it is answered too, after the DM.
+/// [`reply_press`], for a press that was acted on while it was acknowledged.
 pub(super) async fn answer_press<D: Discord, M: Model>(
     inner: &Inner<D, M>,
     press: &InteractionRef,
@@ -77,6 +80,20 @@ pub(super) async fn answer_press<D: Discord, M: Model>(
     sheet: Sheet,
 ) {
     let ack = ack.await.unwrap_or(Ack::Refused);
+    reply_press(inner, press, channel, ack, plain, sheet).await;
+}
+
+/// Replies to a press: in the place of the acknowledgement when Discord took it, else in the DM. A
+/// press whose acknowledgement ran out of time may have been taken all the same, so it is answered
+/// too, after the DM.
+pub(super) async fn reply_press<D: Discord, M: Model>(
+    inner: &Inner<D, M>,
+    press: &InteractionRef,
+    channel: u64,
+    ack: Ack,
+    plain: Outgoing,
+    sheet: Sheet,
+) {
     if ack == Ack::Taken {
         if let Err(e) = inner.answer(press, plain, &sheet).await {
             inner.log.line(&format!("followup failed: {e}"));

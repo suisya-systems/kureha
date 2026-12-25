@@ -928,7 +928,11 @@ async fn answer_past_stop<D: Discord, M: Model>(
         inner.log.line(&format!(
             "a layout was not taken, sent as plain text: {why}"
         ));
-        if let Some(stand_in) = laying.stand_in(std::mem::take(&mut plain.buttons)) {
+        // A sheet's stand-in is its plain message, buttons and all: a warning keeps its "send
+        // anyway" button (kureha#309).
+        if let layout::Laying::Sheet(sheet) = &laying {
+            plain = sheet.stand_in(plain);
+        } else if let Some(stand_in) = laying.stand_in(plain.buttons.clone()) {
             plain = stand_in;
         }
     }
