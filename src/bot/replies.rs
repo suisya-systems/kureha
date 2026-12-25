@@ -13,7 +13,12 @@ use tokio::time::Instant;
 const WAIT: Duration = Duration::from_secs(5);
 
 /// Tells that a reply is over; one given up while it still waited passes on what it waited for.
-struct Before(oneshot::Receiver<Option<Before>>);
+struct Before {
+    over: oneshot::Receiver<Option<Before>>,
+    /// Until when the line is held by a reply that may take longer than [`WAIT`]: every reply
+    /// behind it waits at least until then.
+    held: Option<Instant>,
+}
 
 /// The line the replies stand in.
 #[derive(Default)]
@@ -29,7 +34,14 @@ impl Replies {
     /// Takes the next place. To be called where what the reply says is decided, and not later.
     pub(super) fn turn(&self) -> Turn {
         let mut last = self.0.lock().unwrap();
-        next(&mut last)
+        next(&mut last, None)
+    }
+
+    /// [`Replies::turn`] for a reply that may take up to `longest`: the replies behind it, the
+    /// next one and those after it, wait that long for it.
+    pub(super) fn turn_held(&self, longest: Duration) -> Turn {
+        let mut last = self.0.lock().unwrap();
+        next(&mut last, Some(Instant::now() + longest))
     }
 
     /// Runs `decide` and takes the next place for what it answers, if anything: no other reply
@@ -37,14 +49,16 @@ impl Replies {
     pub(super) fn turn_for<T>(&self, decide: impl FnOnce() -> Option<T>) -> Option<(Turn, T)> {
         let mut last = self.0.lock().unwrap();
         let decided = decide()?;
-        Some((next(&mut last), decided))
+        Some((next(&mut last, None), decided))
     }
 }
 
-fn next(last: &mut Option<Before>) -> Turn {
-    let (done, after) = oneshot::channel();
+fn next(last: &mut Option<Before>, own: Option<Instant>) -> Turn {
+    let (done, over) = oneshot::channel();
+    // A hold passes down the line, so that no reply passes another on its way past it.
+    let held = own.max(last.as_ref().and_then(|b| b.held));
     Turn {
-        before: last.replace(Before(after)),
+        before: last.replace(Before { over, held }),
         done: Some(done),
     }
 }
@@ -52,9 +66,10 @@ fn next(last: &mut Option<Before>) -> Turn {
 impl Turn {
     /// Waits until the replies before this one are over, or have taken too long.
     pub(super) async fn come(&mut self) {
-        let until = Instant::now() + WAIT;
+        let mut until = Instant::now() + WAIT;
         while let Some(before) = &mut self.before {
-            let over = tokio::time::timeout_at(until, &mut before.0).await;
+            until = before.held.map_or(until, |held| until.max(held));
+            let over = tokio::time::timeout_at(until, &mut before.over).await;
             self.before = over.ok().and_then(Result::ok).flatten();
         }
     }

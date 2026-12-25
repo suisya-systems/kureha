@@ -723,8 +723,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
             Incoming::Button {
                 interaction,
                 custom_id,
+                channel,
                 ..
-            } if custom_id == STOP_ID => stop::start(inner, stop::Origin::Interaction(interaction)),
+            } if custom_id == STOP_ID => {
+                stop::start(inner, stop::Origin::Interaction(interaction, channel))
+            }
             Incoming::Button {
                 interaction,
                 custom_id,
@@ -914,7 +917,7 @@ async fn answer_past_stop<D: Discord, M: Model>(
         let send = async {
             match to {
                 stop::Origin::Channel(channel) => inner.discord.send_laid(*channel, laid).await,
-                stop::Origin::Interaction(i) => inner.discord.followup_laid(i, laid).await,
+                stop::Origin::Interaction(i, _) => inner.discord.followup_laid(i, laid).await,
             }
         };
         let why = match tokio::time::timeout(LAID_WAIT, send).await {
@@ -931,7 +934,7 @@ async fn answer_past_stop<D: Discord, M: Model>(
     }
     match to {
         stop::Origin::Channel(channel) => inner.discord.send(*channel, plain).await,
-        stop::Origin::Interaction(i) => inner.discord.followup(i, plain).await,
+        stop::Origin::Interaction(i, _) => inner.discord.followup(i, plain).await,
     }
 }
 
