@@ -443,6 +443,9 @@ a link on the path is turned.
      `~/Library/Logs/kureha/kureha.log`.
    - `kureha doctor` has a line `ok   desk folder:` that names the service (`サービス`), and no
      `desk folder` line says `WARN`.
+
+   If you changed any setting after the restart of step 4, or kureha was started again since, by you or
+   by itself, the line in the log no longer counts, also when the numbers match: do steps 2 to 5 again.
 6. Make the key's file **inside the folder**, with an editor or by the outside program itself. Never move
    a file into the folder or hard-link one there: on Linux a file that was there when kureha started can
    still be read by the model after it is moved in. Leave no copy anywhere else.

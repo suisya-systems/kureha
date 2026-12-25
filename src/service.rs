@@ -7,7 +7,6 @@
 use crate::Error;
 use std::ffi::OsString;
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 const UNIT_NAME: &str = "kureha.service";
@@ -97,8 +96,9 @@ pub fn unit_dirs(get: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     let home = set("HOME").into_iter().next();
     let in_home = |below: &str| home.iter().map(|h| h.join(below)).collect::<Vec<_>>();
     let mut runtime = set("XDG_RUNTIME_DIR");
-    let owner = home.as_ref().and_then(|h| std::fs::metadata(h).ok());
-    runtime.extend(owner.map(|m| PathBuf::from(format!("/run/user/{}", m.uid()))));
+    // SAFETY: getuid takes nothing, writes nothing and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    runtime.push(PathBuf::from(format!("/run/user/{uid}")));
     let config = [set("XDG_CONFIG_HOME"), in_home(".config")].concat();
     let data = [
         set("XDG_CONFIG_DIRS"),
@@ -153,8 +153,8 @@ const TIME_LIMITS: [&str; 6] = [
 ];
 
 /// Whether something in `dirs` changes `unit` or stands in its place, or that cannot be told:
-/// another `kureha.service`, a `kureha.service.d`, or a file for every service (`service.d`) that
-/// sets more than time limits.
+/// another `kureha.service`, another name for it (what is added to that one counts too), a
+/// `kureha.service.d`, or a file for every service (`service.d`) that sets more than time limits.
 pub fn changed_beside(unit: &Path, dirs: &[PathBuf]) -> bool {
     let there = |path: PathBuf| !std::fs::symlink_metadata(path).is_err_and(|e| missing(&e));
     let own = unit.canonicalize().ok();
@@ -181,8 +181,23 @@ pub fn changed_beside(unit: &Path, dirs: &[PathBuf]) -> bool {
         }),
         Err(e) => !missing(&e),
     };
+    let alias = |path: PathBuf| {
+        let to = std::fs::read_link(&path).ok();
+        path.file_name().is_none_or(|name| name != UNIT_NAME)
+            && to.is_some_and(|to| {
+                to.file_name().is_some_and(|name| name == UNIT_NAME)
+                    || (own.is_some() && path.canonicalize().ok() == own)
+            })
+    };
+    let aliased = |dir: &PathBuf| match std::fs::read_dir(dir) {
+        Ok(files) => files
+            .into_iter()
+            .any(|file| file.map_or(true, |file| alias(file.path()))),
+        Err(e) => !missing(&e),
+    };
     dirs.iter().any(|dir| {
-        other(dir.join(UNIT_NAME))
+        aliased(dir)
+            || other(dir.join(UNIT_NAME))
             || there(dir.join(format!("{UNIT_NAME}.d")))
             || for_all(dir.join("service.d"))
     })

@@ -42,8 +42,11 @@ fn case(name: &str) -> (PathBuf, PathBuf, Vec<PathBuf>, Vec<PathBuf>) {
 #[test]
 fn the_folders_are_those_a_users_systemd_reads() {
     let (root, _, ours, system) = case("unit-dirs");
+    // A file this process made is its user's.
     let uid = std::fs::metadata(root.join("home")).unwrap().uid();
     let _ = std::fs::remove_dir_all(&root);
+    let user = PathBuf::from(format!("/run/user/{uid}/systemd/user"));
+    assert!(unit_dirs(&|_| None).contains(&user), "with no HOME");
     let runtime = format!("/run/user/{uid}/systemd/user");
     for dir in [
         "/etc/systemd/user",
@@ -96,6 +99,22 @@ fn a_change_of_the_unit_is_seen_in_every_folder() {
             is(false, "the same unit", &other);
             std::fs::remove_file(&other).unwrap();
         }
+        // Another name for the unit, by its path, by the name alone, and through a further link.
+        let alias = dir.join("alternate.service");
+        for to in [unit.as_path(), Path::new("kureha.service")] {
+            symlink(to, &alias).unwrap();
+            is(true, "an alias", &alias);
+            std::fs::remove_file(&alias).unwrap();
+        }
+        symlink(&unit, root.join("further")).unwrap();
+        symlink(root.join("further"), &alias).unwrap();
+        is(true, "an alias by a further link", &alias);
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::remove_file(root.join("further")).unwrap();
+        write(&root.join("unlike.service"), "[Service]\n");
+        symlink(root.join("unlike.service"), &alias).unwrap();
+        is(false, "a link to another unit", &alias);
+        std::fs::remove_file(&alias).unwrap();
         let all = dir.join("service.d/10-x.conf");
         // What Fedora comes with: it changes no setting of kureha's.
         write(

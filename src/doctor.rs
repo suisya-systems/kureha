@@ -571,7 +571,7 @@ const DESK_NOT_KNOWN: &str = "{who}の設定のフォルダは、まだ記録に
 const DESK_CANNOT_TELL: &str = "{who}の設定のフォルダが記録にあるか、確かめられません：{why}。もう一度 kureha doctor を実行し、ok になるまでそこに鍵を置かないでください";
 const DESK_NO_DB: &str = "サービスの設定ファイルに、/ から始まるパスの KUREHA_DB がないため、サービスがどの記録を使うか分かりません。いま使っている記録のパスを KUREHA_DB に書いてください";
 const DESK_OTHER_SERVICE: &str = "入っているサービスの定義が、この kureha がこの設定ファイルのために書くものと違うか、ありません。`kureha service install` を実行し、出てくる行も実行してください";
-const DESK_DROP_IN: &str = "サービスの定義に変更（kureha.service.d や service.d のファイル、別の場所の kureha.service、SYSTEMD_UNIT_PATH）が足されているか、それを確かめられないため、サービスの設定が分かりません。`systemctl --user cat kureha` で中身を見て、足された変更のファイルを外し、`systemctl --user daemon-reload` を実行して kureha を再起動してください";
+const DESK_DROP_IN: &str = "サービスの定義に変更（kureha.service.d や service.d のファイル、別の場所の kureha.service、kureha.service の別名、SYSTEMD_UNIT_PATH）が足されているか、それを確かめられないため、サービスの設定が分かりません。`systemctl --user cat kureha` で中身を見て、足された変更のファイルを外し、`systemctl --user daemon-reload` を実行して kureha を再起動してください";
 
 /// The `desk folder` lines: whether the next start knows the folder of `KUREHA_DESK_DIR` by the
 /// record, for the service's settings and for the shell's, each where it names one. One line when
