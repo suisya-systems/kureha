@@ -6,6 +6,10 @@
 //! every write outside its own fresh working folder, which is also its `HOME` and `TMPDIR`. The
 //! program is handed the prompt on stdin and its answer is read from stdout, as on Linux.
 //!
+//! The profile judges the opening of a file, not a read through a descriptor that is open already
+//! (measured on CI's macOS, 2026-12-25). So the child gets none but its stdin, stdout and stderr:
+//! not one kureha was started with either (`NoInherited`, kureha#349).
+//!
 //! `note_desk_folders` writes the outside program's folder into the DB as the first act of a start
 //! (kureha#341). It applies nothing.
 //!
@@ -27,7 +31,6 @@
 
 use super::desk_folder::{self, DeskFolders};
 use super::makiba_keys::{MakibaKeys, settled};
-use super::netns::ChildSide;
 use super::seatbelt::{self, Protected, SANDBOX_EXEC};
 use super::workroot::{
     NOT_ENFORCED, NOT_IN_TIME, OWN_FOLDER_NOT_WRITABLE, PREPARE_DEADLINE, PROOF_DEADLINE,
@@ -101,6 +104,72 @@ pub(crate) enum Restrict {}
 impl Restrict {
     pub(crate) fn apply(self) -> io::Result<()> {
         match self {}
+    }
+}
+
+/// Lets no descriptor but stdin, stdout and stderr outlive a child's exec, whoever opened it
+/// (kureha#349). It marks them and closes none: until the exec the child may still need one.
+/// Holds the room for the child's list of its descriptors, made before the fork.
+pub(crate) struct NoInherited(Vec<libc::proc_fdinfo>);
+
+impl NoInherited {
+    const ENTRY: usize = size_of::<libc::proc_fdinfo>();
+
+    /// Makes twice the room this process needs now, and some more: other threads open files until
+    /// the fork.
+    pub(crate) fn prepare() -> io::Result<NoInherited> {
+        // SAFETY: with no buffer the call only says how much room the list may need.
+        let bytes = unsafe {
+            libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDLISTFDS,
+                0,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        let entries = match usize::try_from(bytes) {
+            Ok(bytes) if bytes > 0 => bytes / Self::ENTRY,
+            _ => return Err(io::Error::last_os_error()),
+        };
+        let empty = libc::proc_fdinfo {
+            proc_fd: 0,
+            proc_fdtype: 0,
+        };
+        Ok(NoInherited(vec![empty; entries * 2 + 256]))
+    }
+
+    /// Run in the child between fork and exec: plain system calls on memory made before the fork.
+    /// The list also holds a descriptor above the limit of open files, which may have been lowered
+    /// since. One that fills the room may be cut short, and is an error.
+    pub(crate) fn apply(&mut self) -> io::Result<()> {
+        let room = libc::c_int::try_from(self.0.len() * Self::ENTRY)
+            .map_err(|_| io::Error::from_raw_os_error(libc::ENOBUFS))?;
+        // SAFETY: writes at most `room` bytes, the buffer's own size.
+        let bytes = unsafe {
+            libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDLISTFDS,
+                0,
+                self.0.as_mut_ptr().cast(),
+                room,
+            )
+        };
+        if bytes <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if bytes >= room {
+            return Err(io::Error::from_raw_os_error(libc::ENOBUFS));
+        }
+        for open in &self.0[..bytes as usize / Self::ENTRY] {
+            // SAFETY: sets a flag of a descriptor of this process.
+            if open.proc_fd > libc::STDERR_FILENO
+                && unsafe { libc::fcntl(open.proc_fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -357,23 +426,18 @@ fn prove(protected: &Protected, own: &Path, tries: &[Try]) -> io::Result<()> {
         argv.push(t.path.to_str().ok_or_else(|| odd("UTF-8"))?.into());
     }
     let line = protected.command(own, &argv)?;
-    judge(&answer_of(&line, own, None)?, tries)
+    judge(&answer_of(&line, own)?, tries)
 }
 
-/// Runs a startup proof's child: `line` starts with `sandbox-exec`, `own` is its folder, `side`
-/// what it runs between fork and exec. It is handed a line on stdin, and must end well; what it
+/// Runs a startup proof's child: `line` starts with `sandbox-exec`, `own` is its folder. It gets
+/// no other descriptor, as a model child, is handed a line on stdin, and must end well; what it
 /// printed. One that has not ended by `PROOF_DEADLINE` is killed with its group.
-pub(super) fn answer_of(
-    line: &[String],
-    own: &Path,
-    side: Option<ChildSide>,
-) -> io::Result<String> {
+pub(super) fn answer_of(line: &[String], own: &Path) -> io::Result<String> {
     let not_started = |e: String| io::Error::other(NOT_STARTED.replace("{error}", e.trim()));
     let mut command = Command::new(SANDBOX_EXEC);
-    if let Some(side) = side {
-        // SAFETY: the hook makes plain system calls and allocates nothing.
-        unsafe { command.pre_exec(move || side.seal()) };
-    }
+    let mut handed = NoInherited::prepare().map_err(|e| not_started(e.to_string()))?;
+    // SAFETY: the hook makes plain system calls and allocates nothing.
+    unsafe { command.pre_exec(move || handed.apply()) };
     let mut child = command
         .args(&line[1..])
         .env_clear()
@@ -499,6 +563,62 @@ mod tests {
         ] {
             assert!(!line.starts_with("0 ") && line.contains(words), "{line}");
         }
+    }
+
+    // No sandbox here: the step alone, on a descriptor below the child's limit of open files and
+    // on one above it.
+    // Its commands end by themselves: they read a file of a few bytes.
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn no_descriptor_outlives_the_exec_also_above_a_lowered_limit() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: plain system calls on the local struct. The limit is only ever raised here.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+            if limit.rlim_cur < 1024 {
+                limit.rlim_cur = 1024;
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+            }
+        }
+        limit.rlim_cur = 512;
+        let dir = fresh_dir("handed");
+        std::fs::write(dir.join("f"), "secret").unwrap();
+        for least in [200, 700] {
+            // Opened anew for each: a copy shares its place in the file.
+            let read = |marked: bool| {
+                let file = std::fs::File::open(dir.join("f")).unwrap();
+                // SAFETY: the new descriptor, which a child inherits, belongs to no one else.
+                let held = unsafe {
+                    let fd = libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, least);
+                    assert!(fd >= least, "{}", io::Error::last_os_error());
+                    OwnedFd::from_raw_fd(fd)
+                };
+                let mut handed = NoInherited::prepare().unwrap();
+                let mut command = Command::new("/bin/sh");
+                command.args(["-c", &format!("/bin/cat <&{}", held.as_raw_fd())]);
+                // SAFETY: plain system calls on memory made before the fork.
+                unsafe {
+                    command.pre_exec(move || {
+                        if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        if marked { handed.apply() } else { Ok(()) }
+                    });
+                }
+                let out = command.output().unwrap();
+                let words = String::from_utf8_lossy(&out.stderr).into_owned();
+                (String::from_utf8(out.stdout).unwrap(), words)
+            };
+            assert_eq!(read(false).0, "secret", "the control did not work: {least}");
+            let (text, words) = read(true);
+            assert_eq!(text, "", "{least}");
+            assert!(words.contains("Bad file descriptor"), "{least}: {words}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // A key that opens stops the start, and one refused in other words than the sandbox's too.

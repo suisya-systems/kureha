@@ -471,9 +471,7 @@ first, and do steps 1 to 6 for the new place with a new key. Start no kureha tha
 folder.
 
 If you start `kureha bot` by hand, its first lines are the terminal's, and the line of doctor is the one
-that names your shell (`このシェル`), in a shell with the same settings. Always start it from a newly opened
-terminal in which you have opened nothing of the folder: a file that the shell holds open can be open to
-the model too.
+that names your shell (`このシェル`), in a shell with the same settings.
 
 If a sign is missing, or the numbers differ, put no key in. The start says why it could not write the
 folder (`調べもの係のフォルダを記録できませんでした`), and doctor what to do. If a key went in all the same, or

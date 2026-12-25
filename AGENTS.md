@@ -469,6 +469,12 @@ own when the work is test-first.
   isolation's work root `<temp>/kureha-isolated-<pid>-<k>`, writing `/dev/null`), and a layer
   built at each spawn (the writing rights beneath the child's own folder `<root>/<n>` and on
   `/dev/null` alone). A child cannot write another running child's folder.
+- A model child gets no descriptor but its stdin, stdout and stderr, on Linux and on macOS: neither
+  isolation judges a read through one that is open already, such as a file the shell that started
+  kureha held open (kureha#349). `NoInherited` in both `isolate` modules marks every other one
+  close-on-exec, whatever the limit of open files is; where that fails no model program runs.
+  `makiba`'s commands still inherit them. A child with neither isolation nor bound (the tests'
+  stand-ins) does too.
 - The working folder is also the child's `HOME` and `TMPDIR`, so a model CLI's own state
   (`~/.claude/`, `~/.claude.json`, caches, its temp root) lands there and is removed with the
   folder when the child ends. Nothing a child writes is read by a later process.
