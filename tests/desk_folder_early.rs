@@ -7,6 +7,8 @@
 //! the bot's own isolation, in a process of its own, beside a control outside the isolation, as in
 //! `desk_folder.rs`.
 
+mod common;
+
 use kureha::bot::isolate::Isolation;
 use kureha::bot::{ChildModel, Children, Model};
 use std::collections::BTreeMap;
@@ -405,6 +407,9 @@ fn a_start_that_stops_on_any_other_setting_leaves_the_folder_in_the_record() {
 
 #[test]
 fn a_child_cannot_read_the_folder_of_a_start_that_stopped_early() {
+    if !common::sandbox_gate("a_child_cannot_read_the_folder_of_a_start_that_stopped_early") {
+        return;
+    }
     for (name, early) in [("before", BEFORE), ("after", AFTER)] {
         let case = Case::new(name);
         let desk = case.desk("desk");
@@ -416,6 +421,10 @@ fn a_child_cannot_read_the_folder_of_a_start_that_stopped_early() {
 
 #[test]
 fn a_link_turned_before_and_after_a_start_that_stopped_opens_no_folder() {
+    if !common::sandbox_gate("a_link_turned_before_and_after_a_start_that_stopped_opens_no_folder")
+    {
+        return;
+    }
     let mut both = with(vec![], &[BEFORE]);
     both.push(("KUREHA_DESK", r#"["/bin/echo"]"#.into()));
     for (name, stopped) in [("turned", with(vec![], &[BEFORE])), ("turned-desk", both)] {
@@ -463,6 +472,9 @@ fn a_folder_that_could_never_be_let_go_of_is_said_and_not_written() {
 
 #[test]
 fn the_home_is_not_written_while_the_settings_do_not_say_which_it_is() {
+    if !common::sandbox_gate("the_home_is_not_written_while_the_settings_do_not_say_which_it_is") {
+        return;
+    }
     let case = Case::new("no-home");
     let home = case.at("home");
     let said = case.bot(&with(set(&home), &[("HOME", ""), BEFORE]));

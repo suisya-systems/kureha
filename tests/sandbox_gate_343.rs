@@ -11,12 +11,24 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 /// The tests that need `sandbox-exec` to start a program.
-const GATED: [(&str, &str); 29] = [
+const GATED: [(&str, &str); 32] = [
     (
         "src/bot/isolate_macos.rs",
         "the_person_key_is_held_with_its_folder_alone_and_not_without",
     ),
     ("tests/bot.rs", "child_reading_the_db_path_is_refused"),
+    (
+        "tests/desk_folder_early.rs",
+        "a_child_cannot_read_the_folder_of_a_start_that_stopped_early",
+    ),
+    (
+        "tests/desk_folder_early.rs",
+        "a_link_turned_before_and_after_a_start_that_stopped_opens_no_folder",
+    ),
+    (
+        "tests/desk_folder_early.rs",
+        "the_home_is_not_written_while_the_settings_do_not_say_which_it_is",
+    ),
     (
         "tests/desk_folder.rs",
         "a_child_cannot_read_the_folder_now_later_or_once_the_settings_are_gone",
