@@ -1,0 +1,212 @@
+# The files whose change the person always looks at. makiba reads this list; what it is for is in
+# AGENTS.md, "The trust list". One path or folder on each line, a folder ending with "/". A line
+# that is neither that nor a comment makes the whole list unreadable, so there is no empty line.
+#
+# This list and CI
+.github/
+#
+# Sending, and who it goes to
+src/gate/
+src/bot/sender.rs
+src/bot/outbox.rs
+src/bot/bound.rs
+src/bot/notify.rs
+src/bot/discord.rs
+src/bot/filter.rs
+src/bot/event.rs
+src/bot/mail.rs
+src/bot/mail_text.rs
+src/bot/awaited.rs
+#
+# What the model may hand in, with no field for an approval
+src/bot/draft.rs
+src/bot/needs_reply.rs
+src/proposal.rs
+src/bot/about_you_ask.rs
+src/bot/notice.rs
+src/bot/why.rs
+src/forget.rs
+#
+# The person's approvals, and the pages they are given on
+src/bot/approval.rs
+src/bot/dismiss.rs
+src/page.rs
+src/bot/layout/
+src/about_you.rs
+src/bot/methods.rs
+src/bot/track.rs
+src/bot/ladder.rs
+#
+# The answers to makiba and the PIN
+src/bot/answer.rs
+src/bot/pin.rs
+src/screen.rs
+src/bot/layout.rs
+src/bot/layout_morning.rs
+src/bot/later.rs
+#
+# Keys, settings and the start
+src/bot/config.rs
+src/bot/makiba_keys.rs
+src/launchd.rs
+src/service.rs
+src/doctor.rs
+src/main.rs
+#
+# What shuts in the model's child process, and its network limits
+src/bot/model.rs
+src/bot/isolate.rs
+src/bot/isolate_macos.rs
+src/bot/seatbelt.rs
+src/bot/workroot.rs
+src/bot/netns.rs
+src/bot/netns_macos.rs
+src/bot/egress.rs
+src/model_tools.rs
+clippy.toml
+#
+# The stop
+src/bot/stop.rs
+src/bot/resume.rs
+src/bot/mod.rs
+src/bot/text.rs
+src/bot/replies.rs
+src/bot/money.rs
+#
+# The tables of the record
+src/store.rs
+src/backup.rs
+#
+# The libraries all of these are built with
+Cargo.toml
+Cargo.lock
+#
+# Tests: sending, and who it goes to
+tests/announce.rs
+tests/checks.rs
+tests/checks_gate.rs
+tests/checks_gate_unused.rs
+tests/checks_kinds.rs
+tests/claims.rs
+tests/discord_reply.rs
+tests/dm_layout_answers.rs
+tests/dm_layout_drafts.rs
+tests/dm_length.rs
+tests/draft.rs
+tests/draft_pass.rs
+tests/forget_meanwhile.rs
+tests/forget_offer_205.rs
+tests/gate.rs
+tests/gate_retry.rs
+tests/kind.rs
+tests/mail.rs
+tests/mail_body.rs
+tests/mail_detail.rs
+tests/mail_folders_names.rs
+tests/mail_headers.rs
+tests/mail_subject_text.rs
+tests/needs_reply.rs
+tests/notice.rs
+tests/proposal.rs
+tests/sender.rs
+tests/sender_placeholder.rs
+tests/why_reread.rs
+#
+# Tests: approvals and pages
+tests/about_you.rs
+tests/about_you_ask.rs
+tests/approval.rs
+tests/approval_hidden.rs
+tests/approval_retry.rs
+tests/approval_retry_open.rs
+tests/approval_shown.rs
+tests/approval_take_out.rs
+tests/approval_take_out_label.rs
+tests/forget_shown.rs
+tests/ladder.rs
+tests/ladder_hold.rs
+tests/ladder_restart.rs
+tests/mail_subject_fill.rs
+tests/methods.rs
+tests/needs_reply_dismiss.rs
+tests/page.rs
+tests/page_address.rs
+tests/page_policy.rs
+tests/page_session.rs
+tests/page_session_link.rs
+tests/textarea_line_breaks.rs
+tests/track.rs
+#
+# Tests: the answers to makiba and the PIN
+tests/answer.rs
+tests/answer_discord.rs
+tests/answer_pin.rs
+tests/answer_pin_discord.rs
+tests/answer_pin_edges.rs
+tests/answer_returned.rs
+tests/dm_layout.rs
+tests/dm_layout_morning.rs
+tests/dm_layout_morning_delivery.rs
+tests/explain.rs
+tests/screen_interface3.rs
+tests/screen_shape.rs
+#
+# Tests: keys, settings and the model's child process
+tests/bot.rs
+tests/bot_model_tools.rs
+tests/clippy_unbounded_child.rs
+tests/doctor.rs
+tests/doctor_linux.rs
+tests/doctor_linux_values.rs
+tests/doctor_model_tools.rs
+tests/doctor_no_tools.rs
+tests/doctor_service_settings.rs
+tests/doctor_shell_lacks.rs
+tests/doctor_week.rs
+tests/egress.rs
+tests/egress_ok_call_172.rs
+tests/isolate_macos.rs
+tests/launchd.rs
+tests/launchd_doctor.rs
+tests/service.rs
+tests/makiba_keys.rs
+tests/makiba_keys_made_later.rs
+tests/model_deadline.rs
+tests/model_deadline_output.rs
+tests/model_writes.rs
+tests/namespace_probe.rs
+#
+# Tests: the stop
+tests/announce_failures.rs
+tests/conversation.rs
+tests/dm_layout_notices.rs
+tests/dm_note_edges.rs
+tests/health_stop_resume.rs
+tests/notice_kinds.rs
+tests/not_yet.rs
+tests/notice_recovery.rs
+tests/page_link_stop_during_open.rs
+tests/page_link_unopened.rs
+tests/restart.rs
+tests/stop_ack.rs
+tests/stop_button_lifecycle.rs
+tests/stop_reply_order.rs
+tests/stop_restart.rs
+tests/stop_undo_window_107.rs
+tests/stop_words.rs
+tests/texts.rs
+#
+# Tests: the tables of the record
+tests/backup.rs
+tests/draft_claim.rs
+tests/events.rs
+tests/forget_ids.rs
+tests/observation_unique.rs
+tests/observe.rs
+tests/schema.rs
+tests/source_observation.rs
+tests/source_observation_ids.rs
+#
+# What the tests share
+tests/common/
+tests/fixtures/
