@@ -16,7 +16,7 @@
 use super::layout::{Sentence, Sheet, SheetHole, SheetState};
 use super::text::{Text, fixed};
 use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, Outgoing};
-use super::{approval, gate, needs_reply};
+use super::{approval, gate, needs_reply, stop};
 use crate::Error;
 use crate::store;
 use jiff::Timestamp;
@@ -141,6 +141,7 @@ pub(super) fn press<D: Discord, M: Model>(
     let Incoming::Button {
         interaction,
         custom_id,
+        channel,
         ..
     } = ev
     else {
@@ -150,14 +151,23 @@ pub(super) fn press<D: Discord, M: Model>(
     let bot = Bot {
         inner: inner.clone(),
     };
-    Some(tokio::spawn(run_press(bot, interaction.clone(), matter)))
+    let task = run_press(bot, interaction.clone(), *channel, matter);
+    Some(tokio::spawn(task))
 }
 
-async fn run_press<D: Discord, M: Model>(bot: Bot<D, M>, interaction: InteractionRef, matter: i64) {
+async fn run_press<D: Discord, M: Model>(
+    bot: Bot<D, M>,
+    interaction: InteractionRef,
+    channel: u64,
+    matter: i64,
+) {
     let inner = &bot.inner;
-    if let Err(e) = inner.discord.defer(&interaction).await {
-        inner.log.line(&format!("defer failed: {e}"));
-    }
+    // Beside the write, which waits for nothing of Discord (kureha#305): the undo window of a
+    // waiting send runs on meanwhile.
+    let ack = {
+        let (inner, press) = (inner.clone(), interaction.clone());
+        tokio::spawn(async move { stop::acknowledge(&inner, &press).await })
+    };
     let now = inner.now();
     let failed = || {
         (
@@ -165,21 +175,27 @@ async fn run_press<D: Discord, M: Model>(bot: Bot<D, M>, interaction: Interactio
             Sentence::word(const { fixed("no_reply_failed") }),
         )
     };
-    let (state, said) = match &inner.events {
-        Some(events) => match events.with_conn(|c| dismiss(c, matter, now)) {
-            Ok(outcome) => outcome.said(),
-            Err(e) => {
-                inner
-                    .log
-                    .line(&format!("matter {matter} was not dismissed: {e}"));
-                failed()
+    let (state, said) = match inner.events.clone() {
+        Some(events) => {
+            // Off the runtime, so that a write that waits holds back no acknowledgement.
+            let written =
+                tokio::task::spawn_blocking(move || events.with_conn(|c| dismiss(c, matter, now)))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()));
+            match written {
+                Ok(outcome) => outcome.said(),
+                Err(e) => {
+                    inner
+                        .log
+                        .line(&format!("matter {matter} was not dismissed: {e}"));
+                    failed()
+                }
             }
-        },
+        }
         None => failed(),
     };
     let answer = Outgoing::composed(said.plain());
     let sheet = Sheet::said(state, said);
-    if let Err(e) = inner.answer(&interaction, answer, &sheet).await {
-        inner.log.line(&format!("followup failed: {e}"));
-    }
+    stop::answer_press(inner, &interaction, channel, ack, answer, sheet).await;
 }

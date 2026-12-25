@@ -38,7 +38,7 @@ use super::ladder::{self, Stage};
 use super::layout::{About, Dm, Finding, Sentence, Sheet, SheetHole, SheetState, said};
 use super::sender::{DryRunSender, Outgoing as SendOut, Sender};
 use super::text::fixed;
-use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, Outgoing};
+use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, Outgoing, stop};
 use crate::Error;
 use crate::store::{self, EventLog};
 use jiff::{SignedDuration, Timestamp};
@@ -1340,6 +1340,7 @@ pub(super) fn press<D: Discord, M: Model>(
     let Incoming::Button {
         interaction,
         custom_id,
+        channel,
         ..
     } = ev
     else {
@@ -1349,79 +1350,40 @@ pub(super) fn press<D: Discord, M: Model>(
     let bot = Bot {
         inner: inner.clone(),
     };
-    Some(tokio::spawn(run_press(bot, interaction.clone(), pressed)))
+    let interaction = interaction.clone();
+    Some(match pressed {
+        Pressed::Send(approval_id, warned) => {
+            tokio::spawn(run_send(bot, interaction, approval_id, warned))
+        }
+        Pressed::Cancel(number) => tokio::spawn(run_cancel(bot, interaction, *channel, number)),
+    })
 }
 
-async fn run_press<D: Discord, M: Model>(
+/// A press of the cancel button of send `number`. It is written beside the acknowledgement and
+/// waits for nothing of Discord (kureha#305): the send's undo window runs on meanwhile.
+async fn run_cancel<D: Discord, M: Model>(
     bot: Bot<D, M>,
     interaction: InteractionRef,
-    pressed: Pressed,
+    channel: u64,
+    number: i64,
 ) {
     let inner = &bot.inner;
-    if let Err(e) = inner.discord.defer(&interaction).await {
-        inner.log.line(&format!("defer failed: {e}"));
-    }
-    // The state after a press that changed nothing.
-    let not_done = match pressed {
-        Pressed::Send(..) => SheetState::NotSent,
-        Pressed::Cancel(_) => SheetState::NotCancelled,
+    let ack = {
+        let (inner, press) = (inner.clone(), interaction.clone());
+        tokio::spawn(async move { stop::acknowledge(&inner, &press).await })
     };
-    let refused = |why| said(not_done, Sentence::word(why));
-    let Some(events) = inner.events.clone() else {
-        let (msg, sheet) = refused(NOT_WRITTEN);
-        let _ = inner.answer(&interaction, msg, &sheet).await;
-        return;
-    };
+    let told = |state, text| said(state, about_send(text, number));
+    let refused = |why| said(SheetState::NotCancelled, Sentence::word(why));
     let now = inner.now();
-    // The message and its layout, and the send whose cancel button it carries.
-    let ((msg, sheet), carries) = match pressed {
-        Pressed::Send(approval_id, warned) => {
-            let checks = inner.checks.lock().unwrap().clone();
-            let mut drawn = None;
-            let done = if inner.children.is_open() {
-                let drawn = &mut drawn;
-                events.with_conn(|c| submit_drawn(c, &checks, approval_id, warned, now, drawn))
-            } else {
-                Ok(Submitted::Closed)
-            };
-            match done {
-                Ok(Submitted::Queued { number, send_after }) => (
-                    queued_dm(inner, number, send_after),
-                    Some((number, send_after)),
-                ),
-                Ok(Submitted::Already { number, waiting }) => {
-                    let state = SheetState::Unknown(number);
-                    let (mut msg, unread) = said(state, about_send(ALREADY, number));
-                    // It is drawn where the send's state was read.
-                    let sheet = drawn.unwrap_or(unread);
-                    if waiting {
-                        msg.buttons.push(cancel_button(number));
-                        ((msg, sheet), Some((number, now + UNDO_WINDOW)))
-                    } else {
-                        ((msg, sheet), None)
-                    }
-                }
-                Ok(Submitted::Closed) => (refused(CLOSED), None),
-                Ok(Submitted::NotLive) => (refused(NOT_LIVE), None),
-                Ok(Submitted::Warned(msg)) => {
-                    // Each warning is drawn with its text.
-                    let sheet =
-                        drawn.unwrap_or_else(|| Sheet::said(not_done, Sentence::word(WARNING)));
-                    ((msg, sheet), None)
-                }
-                Ok(Submitted::Refused(r)) => {
-                    let why = Sentence::word(OFFER_REFUSED).with(r.words());
-                    (said(not_done, why), None)
-                }
-                Err(e) => {
-                    inner.log.line(&format!("a send was not numbered: {e}"));
-                    (refused(NOT_WRITTEN), None)
-                }
-            }
-        }
-        Pressed::Cancel(number) => {
-            let told = |state, text| said(state, about_send(text, number));
-            let answer = match events.with_conn(|c| cancel(c, number, now)) {
+    let (msg, sheet) = match inner.events.clone() {
+        Some(events) => {
+            // Off the runtime, so that a write that waits holds back no acknowledgement.
+            let written =
+                tokio::task::spawn_blocking(move || events.with_conn(|c| cancel(c, number, now)))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()));
+            match written {
                 Ok(Cancelled::Done) => told(SheetState::Cancelled(number), CANCELLED),
                 Ok(Cancelled::AlreadySent) => told(SheetState::Sent(number), CANCEL_SENT),
                 Ok(Cancelled::Unknown) => told(SheetState::Unknown(number), CANCEL_UNKNOWN),
@@ -1433,8 +1395,73 @@ async fn run_press<D: Discord, M: Model>(
                     inner.log.line(&format!("a send was not cancelled: {e}"));
                     refused(NOT_WRITTEN)
                 }
-            };
-            (answer, None)
+            }
+        }
+        None => refused(NOT_WRITTEN),
+    };
+    stop::answer_press(inner, &interaction, channel, ack, msg, sheet).await;
+}
+
+/// A press of "send" or "send anyway": nothing is numbered before it is acknowledged.
+async fn run_send<D: Discord, M: Model>(
+    bot: Bot<D, M>,
+    interaction: InteractionRef,
+    approval_id: i64,
+    warned: Option<i64>,
+) {
+    let inner = &bot.inner;
+    if let Err(e) = inner.discord.defer(&interaction).await {
+        inner.log.line(&format!("defer failed: {e}"));
+    }
+    // The state after a press that changed nothing.
+    let not_done = SheetState::NotSent;
+    let refused = |why| said(not_done, Sentence::word(why));
+    let Some(events) = inner.events.clone() else {
+        let (msg, sheet) = refused(NOT_WRITTEN);
+        let _ = inner.answer(&interaction, msg, &sheet).await;
+        return;
+    };
+    let now = inner.now();
+    let checks = inner.checks.lock().unwrap().clone();
+    let mut drawn = None;
+    let done = if inner.children.is_open() {
+        let drawn = &mut drawn;
+        events.with_conn(|c| submit_drawn(c, &checks, approval_id, warned, now, drawn))
+    } else {
+        Ok(Submitted::Closed)
+    };
+    // The message and its layout, and the send whose cancel button it carries.
+    let ((msg, sheet), carries) = match done {
+        Ok(Submitted::Queued { number, send_after }) => (
+            queued_dm(inner, number, send_after),
+            Some((number, send_after)),
+        ),
+        Ok(Submitted::Already { number, waiting }) => {
+            let state = SheetState::Unknown(number);
+            let (mut msg, unread) = said(state, about_send(ALREADY, number));
+            // It is drawn where the send's state was read.
+            let sheet = drawn.unwrap_or(unread);
+            if waiting {
+                msg.buttons.push(cancel_button(number));
+                ((msg, sheet), Some((number, now + UNDO_WINDOW)))
+            } else {
+                ((msg, sheet), None)
+            }
+        }
+        Ok(Submitted::Closed) => (refused(CLOSED), None),
+        Ok(Submitted::NotLive) => (refused(NOT_LIVE), None),
+        Ok(Submitted::Warned(msg)) => {
+            // Each warning is drawn with its text.
+            let sheet = drawn.unwrap_or_else(|| Sheet::said(not_done, Sentence::word(WARNING)));
+            ((msg, sheet), None)
+        }
+        Ok(Submitted::Refused(r)) => {
+            let why = Sentence::word(OFFER_REFUSED).with(r.words());
+            (said(not_done, why), None)
+        }
+        Err(e) => {
+            inner.log.line(&format!("a send was not numbered: {e}"));
+            (refused(NOT_WRITTEN), None)
         }
     };
     match inner.answer(&interaction, msg, &sheet).await {
