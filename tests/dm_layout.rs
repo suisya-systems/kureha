@@ -1108,7 +1108,7 @@ async fn a_stored_layout_that_does_not_read_holds_up_no_other_dm() {
     for (body, id) in [(&sent[1], broken), (&sent[2], odd)] {
         assert!(!is_laid(body));
         let text = body["content"].as_str().unwrap();
-        in_order(text, &["新しい判断待ちが1件", "`kureha order`"]);
+        in_order(text, &["新しい判断待ちが1件", "makiba の画面"]);
         assert_eq!(buttons(body)[0].0, format!("kureha:later:1h:{id}"));
     }
     assert!(!sent.iter().any(|b| b.to_string().contains("OLD BODY")));

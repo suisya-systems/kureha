@@ -403,7 +403,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         let at = later::local(self.inner.now(), &self.inner.zone());
         let gone = d.layout.as_deref().and_then(Layout::read);
-        let gone = gone.map(|l| l.gone(at));
+        let gone = gone.map(|l| {
+            let mut l = l.gone(at);
+            l.aged(self.inner.now());
+            l
+        });
         if !laid {
             let msg = gone.map_or_else(layout::gone_words, |l| l.stand_in(Vec::new()));
             let shown = layout::readable_text(&msg.text);
