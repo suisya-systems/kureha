@@ -1,6 +1,8 @@
 //! kureha#160: the model child writes only its own fresh working folder (its `HOME` and
 //! `TMPDIR` too); everything else it may read but not write, make, remove or rename.
 
+mod common;
+
 use kureha::bot::isolate::Isolation;
 use kureha::bot::{ChildModel, Children, Model};
 use std::path::{Path, PathBuf};
@@ -89,6 +91,9 @@ fn wait_entries(root: &Path, n: usize) -> Vec<PathBuf> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn model_child_writes_only_its_own_folder() {
+    if !common::sandbox_gate("model_child_writes_only_its_own_folder") {
+        return;
+    }
     let dir = fresh_dir("only");
     for sub in ["store", "config", "outside"] {
         std::fs::create_dir(dir.join(sub)).unwrap();
@@ -166,6 +171,9 @@ async fn model_child_writes_only_its_own_folder() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_isolations_in_one_process_keep_their_own_roots() {
+    if !common::sandbox_gate("two_isolations_in_one_process_keep_their_own_roots") {
+        return;
+    }
     let dir = fresh_dir("roots");
     let db = dir.join("kureha.db");
     std::fs::write(&db, "db").unwrap();
@@ -199,6 +207,9 @@ async fn two_isolations_in_one_process_keep_their_own_roots() {
 
 #[tokio::test]
 async fn model_env_passes_the_named_variables() {
+    if !common::sandbox_gate("model_env_passes_the_named_variables") {
+        return;
+    }
     let named = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets it for tests");
     assert!(
         std::env::var_os("CARGO_PKG_NAME").is_some(),

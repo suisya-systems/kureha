@@ -7,6 +7,8 @@
 //! the bot's own isolation, tries every path. A refusal counts only with the system's own words for
 //! one, and beside a control: the same tries, outside the isolation, read the files.
 
+mod common;
+
 use kureha::bot::isolate::Isolation;
 use kureha::bot::{ChildModel, Children, Model};
 use std::collections::BTreeMap;
@@ -260,6 +262,11 @@ async fn in_a_process_of_its_own() {
 
 #[test]
 fn a_child_cannot_read_the_folder_now_later_or_once_the_settings_are_gone() {
+    if !common::sandbox_gate(
+        "a_child_cannot_read_the_folder_now_later_or_once_the_settings_are_gone",
+    ) {
+        return;
+    }
     let case = Case::new("whole");
     let desk = case.desk();
     let later = [desk.join("late"), desk.join("late-jobs/2")];
@@ -273,6 +280,11 @@ fn a_child_cannot_read_the_folder_now_later_or_once_the_settings_are_gone() {
 
 #[test]
 fn a_folder_reached_by_a_link_is_refused_where_it_led_and_where_it_leads() {
+    if !common::sandbox_gate(
+        "a_folder_reached_by_a_link_is_refused_where_it_led_and_where_it_leads",
+    ) {
+        return;
+    }
     let case = Case::new("link");
     let [a, b, link] = ["outer/a", "outer/b", "outer/link"].map(|p| case.at(p));
     for folder in [&a, &b] {
@@ -290,6 +302,9 @@ fn a_folder_reached_by_a_link_is_refused_where_it_led_and_where_it_leads() {
 
 #[test]
 fn a_folder_made_after_the_start_is_refused() {
+    if !common::sandbox_gate("a_folder_made_after_the_start_is_refused") {
+        return;
+    }
     let case = Case::new("made-later");
     let desk = case.at("outer/desk");
     let only_dir = [(DIR, desk.clone().into())];
@@ -310,6 +325,9 @@ fn a_folder_made_after_the_start_is_refused() {
 
 #[test]
 fn a_folder_is_written_once_and_two_names_in_it_do_not_stop_the_start() {
+    if !common::sandbox_gate("a_folder_is_written_once_and_two_names_in_it_do_not_stop_the_start") {
+        return;
+    }
     let case = Case::new("rows");
     let desk = case.desk();
     std::fs::hard_link(desk.join("key"), desk.join("jobs/second")).unwrap();
@@ -355,6 +373,10 @@ fn the_bot_does_not_start_without_a_folder_it_can_protect() {
 
 #[test]
 fn a_start_with_the_setting_put_right_works_after_one_that_was_refused() {
+    if !common::sandbox_gate("a_start_with_the_setting_put_right_works_after_one_that_was_refused")
+    {
+        return;
+    }
     let case = Case::new("put-right");
     let desk = case.desk();
     for refused in [case.at("home"), case.at("outer/none")] {
@@ -379,6 +401,11 @@ fn a_name_outside_the_folder_stops_the_start_also_with_the_settings_gone() {
 
 #[test]
 fn a_folder_whose_name_outside_is_gone_stays_refused_without_the_settings() {
+    if !common::sandbox_gate(
+        "a_folder_whose_name_outside_is_gone_stays_refused_without_the_settings",
+    ) {
+        return;
+    }
     let case = Case::new("hard-link-gone");
     let desk = case.desk();
     let outside = case.at("outer/outside");

@@ -445,6 +445,11 @@ fn judge(answer: &str, tries: &[Try]) -> io::Result<()> {
     Ok(())
 }
 
+/// kureha#343: the gate the integration tests use.
+#[cfg(test)]
+#[path = "../../tests/common/mod.rs"]
+mod common;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,6 +515,11 @@ mod tests {
 
     #[test]
     fn the_person_key_is_held_with_its_folder_alone_and_not_without() {
+        if !super::common::sandbox_gate(
+            "the_person_key_is_held_with_its_folder_alone_and_not_without",
+        ) {
+            return;
+        }
         let dir = fresh_dir("person-key");
         std::fs::write(dir.join("db"), "db").unwrap();
         let start = |key: PathBuf| {

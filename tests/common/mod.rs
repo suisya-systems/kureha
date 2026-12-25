@@ -118,8 +118,79 @@ pub fn namespace_gate(test: &str) -> bool {
         );
         return false;
     }
+    answer(test, probe_once())
+}
+
+// kureha#343: the same for `sandbox-exec`, which macOS refuses inside a sandbox. A test that
+// needs it to start a program asks `sandbox_gate` first.
+
+/// Set to `1` to make the probe of `sandbox-exec` report a refusal.
+pub const FORCE_SANDBOX_REFUSED: &str = "KUREHA_TEST_NO_SANDBOX";
+
+/// Sorts what came of starting a program under `sandbox-exec`: only a permission error, of the
+/// start or of applying the profile, is a refusal.
+pub fn classify_sandbox(run: Result<std::process::Output, std::io::Error>) -> Probe {
+    let refused =
+        |why: &str| Probe::Refused(format!("the host refused to start sandbox-exec: {why}"));
+    match run {
+        Ok(out) if out.status.success() => Probe::Made,
+        Ok(out) => {
+            let said = String::from_utf8_lossy(&out.stderr);
+            if said.contains("sandbox_apply: Operation not permitted") {
+                refused(said.trim())
+            } else {
+                Probe::Other(format!("{}: {}", out.status, said.trim()))
+            }
+        }
+        Err(e) => match e.raw_os_error() {
+            Some(code) if code == libc::EPERM || code == libc::EACCES => refused(&e.to_string()),
+            _ => Probe::Other(e.to_string()),
+        },
+    }
+}
+
+/// The probe: `sandbox-exec` with a profile that allows everything, running a program that does
+/// nothing. `forced` reports a refusal without trying.
+pub fn sandbox_probe_with(forced: bool) -> Probe {
+    if forced {
+        return Probe::Refused(format!("forced by {FORCE_SANDBOX_REFUSED}=1"));
+    }
+    sandbox_probe()
+}
+
+/// Only macOS has `sandbox-exec`; elsewhere `sandbox_gate` does not ask.
+#[cfg(not(target_os = "macos"))]
+fn sandbox_probe() -> Probe {
+    Probe::Other("this system has no sandbox-exec".to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn sandbox_probe() -> Probe {
+    // The program does nothing and ends by itself.
+    #[allow(clippy::disallowed_methods)]
+    let run = std::process::Command::new("/usr/bin/sandbox-exec")
+        .args(["-p", "(version 1)(allow default)", "--", "/usr/bin/true"])
+        .output();
+    classify_sandbox(run)
+}
+
+/// `true` when the test goes on. `false` after it wrote its `NOT RUN` line; a panic in CI. On a
+/// system other than macOS the test always goes on: it isolates in that system's own way.
+pub fn sandbox_gate(test: &str) -> bool {
+    static PROBE: OnceLock<Probe> = OnceLock::new();
+    if !cfg!(target_os = "macos") {
+        return true;
+    }
+    let probe = PROBE.get_or_init(|| {
+        sandbox_probe_with(std::env::var(FORCE_SANDBOX_REFUSED).is_ok_and(|v| v == "1"))
+    });
+    answer(test, probe)
+}
+
+/// What a gate does with its probe's answer.
+fn answer(test: &str, probe: &Probe) -> bool {
     let ci = ci_set(std::env::var_os("CI").as_deref());
-    match decide(probe_once(), ci) {
+    match decide(probe, ci) {
         Gate::Run => true,
         Gate::NotRun(why) => {
             // Written to the real stderr, not through `eprintln!`, which the harness captures.
