@@ -325,7 +325,7 @@ fn a_model_child_cannot_read_a_makiba_key_made_before_or_after_the_start() {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
         let root = root.canonicalize().unwrap();
-        std::fs::write(root.join("store/kureha.db"), "db").unwrap();
+        drop(kureha::store::open(&root.join("store/kureha.db")).unwrap());
         std::fs::write(root.join("token/discord"), "token").unwrap();
         let (well, said) = second_process(name, &root);
         if !well || !said.contains(JUDGED) {
