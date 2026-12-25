@@ -1354,14 +1354,14 @@ pub(super) fn press<D: Discord, M: Model>(
     let interaction = interaction.clone();
     Some(match pressed {
         Pressed::Send(approval_id, warned) => {
-            // Read here, as the press arrives and before anything waits, the count first: a stop
+            // Read here, as the press arrives and before anything waits, the counts first: a stop
             // that comes after it ends the press, and so does one that is on the way or holds.
-            let asked = inner.stops.asked();
+            let stops = stops_now(inner);
             let open = inner.children.is_open() && !inner.stops.on_the_way();
             let press = SendPress {
                 approval_id,
                 warned,
-                stops: open.then_some(asked),
+                stops: open.then_some(stops),
             };
             tokio::spawn(run_send(bot, interaction, *channel, press))
         }
@@ -1416,8 +1416,15 @@ async fn run_cancel<D: Discord, M: Model>(
 struct SendPress {
     approval_id: i64,
     warned: Option<i64>,
-    /// The count of stops asked for, when the gate was open; `None` when it was closed or closing.
-    stops: Option<u64>,
+    /// The counts of stops, when the gate was open; `None` when it was closed or closing.
+    stops: Option<(u64, u64)>,
+}
+
+/// The count of stops asked for and of the cancels they made. A stop moves the first when it comes,
+/// and the second only after it closed the gate: so a stop already on its way at a press moves the
+/// second, also when it closes the gate between the two looks at it (kureha#309).
+fn stops_now<D: Discord, M: Model>(inner: &Inner<D, M>) -> (u64, u64) {
+    (inner.stops.asked(), inner.outbox.cancels())
 }
 
 /// The send whose cancel button the reply to a press carries.
@@ -1449,8 +1456,7 @@ async fn run_send<D: Discord, M: Model>(
         events.with_conn(|c| {
             // Asked under the log's lock, which a stop's write of the closed gate takes too: a
             // stop asked from here on cancels what is numbered below.
-            let asked = inner.stops.asked();
-            if press.stops != Some(asked) || !inner.children.is_open() {
+            if press.stops != Some(stops_now(inner)) || !inner.children.is_open() {
                 return Ok(None);
             }
             submit_drawn(c, &checks, press.approval_id, press.warned, now, drawn).map(Some)

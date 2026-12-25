@@ -845,8 +845,8 @@ own when the work is test-first.
   3 second limit (`stop::acknowledge`); when it is refused or not answered for, the reply goes to
   the DM, and a press that ran out of time is then answered too (`stop::answer_press`).
 - A press of "送る" or "警告を承知で送る" numbers nothing once a stop has come since it arrived
-  (kureha#309): the stop count is read at arrival and asked again under the log's lock, so a
-  resume lets no earlier press through. It waits for its acknowledgement for the same 3 seconds;
+  (kureha#309): the counts of stops asked and of their cancels are read at arrival and asked
+  again under the log's lock, so a resume lets no earlier press through. It waits for its acknowledgement for the same 3 seconds;
   past that it goes on, and the reply goes to the DM. A send it numbered then gets its button and
   its window from the control DM alone, and the late reply to the press has no button.
 - Before the sender sees a send, its row is written `unknown`, with every check made again; only
