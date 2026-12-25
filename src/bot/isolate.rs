@@ -25,6 +25,9 @@
 //! its own folder, so layers the kernel will not enforce stop the bot before any model child
 //! runs.
 //!
+//! `note_desk_folders` writes the outside program's folder into the DB as the first act of a start
+//! (kureha#341). It applies nothing.
+//!
 //! What this does not cover: a host whose kernel has no Landlock (the bot then does not start);
 //! a hard link to a protected file someone made elsewhere before the child started; a place
 //! the mount table does not show as the same file system (a FUSE re-export, a copy). An entry
@@ -346,6 +349,15 @@ impl Isolation {
                 &MakibaKeys::from_env(),
                 desk,
             )
+        })
+    }
+
+    /// The first act of a start, before any setting that may end it is read: writes the outside
+    /// program's folder into the DB (`desk_folder::note`, kureha#341). Gives the lines to say.
+    pub fn note_desk_folders() -> Vec<String> {
+        desk_folder::note(|| {
+            let mounts = Mounts::read()?;
+            Ok(move |folder: &Path| mounts.shown(folder))
         })
     }
 
