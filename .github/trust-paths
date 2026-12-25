@@ -187,6 +187,7 @@ tests/not_yet.rs
 tests/notice_recovery.rs
 tests/page_link_stop_during_open.rs
 tests/page_link_unopened.rs
+tests/press_no_wait.rs
 tests/restart.rs
 tests/stop_ack.rs
 tests/stop_button_lifecycle.rs
@@ -206,6 +207,9 @@ tests/observe.rs
 tests/schema.rs
 tests/source_observation.rs
 tests/source_observation_ids.rs
+#
+# Tests: this list
+tests/trust_paths.rs
 #
 # What the tests share
 tests/common/
