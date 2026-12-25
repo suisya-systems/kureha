@@ -16,7 +16,8 @@
 //! At startup a throwaway child under the same profile, started by the same command line, must
 //! be refused each protected file and a folder made in a sibling's folder and outside the work
 //! root, with the system's own words for a refusal; it must read a plain file, make a folder in
-//! its own and hand back a line of its stdin. Otherwise the bot does not start.
+//! its own and hand back a line of its stdin. Otherwise the bot does not start; when only the
+//! outside program's folders stand in the way, it starts with no model (`for_bot_or_no_model`).
 //!
 //! What this does not cover:
 //! - a hard link to a protected file that something outside the sandbox makes while kureha runs
@@ -29,12 +30,12 @@
 //! - a program that needs a system service or a `sysctl` the profile does not name, or that
 //!   starts a sandbox of its own: it may fail, and then it fails closed.
 
-use super::desk_folder::{self, DeskFolders};
+use super::desk_folder::{self, DeskFolders, Fault, ForBot};
 use super::makiba_keys::{MakibaKeys, settled};
 use super::seatbelt::{self, Protected, SANDBOX_EXEC};
 use super::workroot::{
     NOT_ENFORCED, NOT_IN_TIME, OWN_FOLDER_NOT_WRITABLE, PREPARE_DEADLINE, PROOF_DEADLINE,
-    WRITE_NOT_ENFORCED, WorkRoot, wait_within, within,
+    ProofFolders, WRITE_NOT_ENFORCED, WorkRoot, wait_within, within,
 };
 use crate::{Error, store};
 
@@ -87,6 +88,8 @@ struct Try {
     otherwise: &'static str,
     /// A side file of the DB, or a key of makiba's, may go away while the proof runs.
     may_go: bool,
+    /// Something in the outside program's folders: one that opens is a fault of those alone.
+    desk: bool,
 }
 
 /// One child's own folder and command line. The folder is removed when this is dropped, after
@@ -232,17 +235,19 @@ impl Isolation {
         others: &[PathBuf],
         keys: &MakibaKeys,
     ) -> Result<Isolation, Error> {
-        Isolation::built(db, others, keys, DeskFolders::default()).map(|(isolation, _)| isolation)
+        Isolation::built(db, others, keys, DeskFolders::default())
+            .map(|(isolation, _)| isolation)
+            .map_err(cannot_isolate)
     }
 
     /// The same, with the outside program's folders protected too, each with all beneath it. Also
-    /// gives the paths of the record the rules hold.
+    /// gives the paths of the record the rules hold. The error is the reason alone.
     fn built(
         db: &Path,
         others: &[PathBuf],
         keys: &MakibaKeys,
         desk: DeskFolders,
-    ) -> Result<(Isolation, BTreeSet<PathBuf>), Error> {
+    ) -> io::Result<(Isolation, BTreeSet<PathBuf>)> {
         let (db, others, keys) = (db.to_path_buf(), others.to_vec(), keys.clone());
         let (protected, root, person_key, known) = within(PREPARE_DEADLINE, move || {
             let ((keys, folders), protected) = settled(
@@ -264,12 +269,14 @@ impl Isolation {
             let mut root = WorkRoot::make()?;
             // The profile goes by real paths, and the temp folder is behind a link.
             root.path = root.path.canonicalize()?;
-            let mut unread = keys.openable()?;
-            unread.extend(folders.openable()?);
-            prove_in(&protected, &unread, &root.path)?;
+            prove_in(
+                &protected,
+                &keys.openable()?,
+                &folders.openable()?,
+                &root.path,
+            )?;
             Ok((protected, root, keys.person, folders.known))
-        })
-        .map_err(cannot_isolate)?;
+        })?;
         let isolation = Isolation {
             protected: Arc::new(protected),
             root: Arc::new(root),
@@ -292,18 +299,33 @@ impl Isolation {
 
     /// The bot's own: the DB (`store::db_path`), the token file (`config::token_path`), makiba's
     /// keys, and the outside program's folders, the one set and all the DB knows. It writes the
-    /// new ones into the DB.
+    /// new ones into the DB. A folder that cannot be protected is an error here.
     pub fn for_bot() -> Result<Isolation, Error> {
         let (db, token) = (store::db_path()?, super::config::token_path()?);
         let cannot = |reason: &str| cannot_isolate(reason);
-        desk_folder::for_bot(&db, cannot, |desk| {
-            Isolation::built(
-                &db,
-                std::slice::from_ref(&token),
-                &MakibaKeys::from_env(),
-                desk,
-            )
-        })
+        desk_folder::for_bot(&db, cannot, |desk| Isolation::of_bot(&db, &token, desk))
+    }
+
+    /// What `kureha bot` starts with (kureha#335): the same isolation, or, where the outside
+    /// program's folders alone stand in the way, the answer that this run has no model.
+    pub fn for_bot_or_no_model() -> Result<ForBot, Error> {
+        let (db, token) = (store::db_path()?, super::config::token_path()?);
+        let cannot = |reason: &str| cannot_isolate(reason);
+        desk_folder::for_bot_or_no_model(
+            &db,
+            cannot,
+            |desk| Isolation::of_bot(&db, &token, desk),
+            |without: &Isolation| without.person_key.clone(),
+        )
+    }
+
+    fn of_bot(
+        db: &Path,
+        token: &PathBuf,
+        desk: DeskFolders,
+    ) -> io::Result<(Isolation, BTreeSet<PathBuf>)> {
+        let others = std::slice::from_ref(token);
+        Isolation::built(db, others, &MakibaKeys::from_env(), desk)
     }
 
     /// The first act of a start, before any setting that may end it is read: writes the outside
@@ -332,53 +354,60 @@ impl Isolation {
 
 /// The startup proof: probe folders `proof-a` (the throwaway child's own) and `proof-b` (a
 /// sibling child's) in `root`, and one outside it, made here and removed after, whatever the
-/// outcome.
-fn prove_in(protected: &Protected, keys: &[PathBuf], root: &Path) -> io::Result<()> {
-    let own = root.join("proof-a");
-    let sibling = root.join("proof-b");
-    let mut outside = root.as_os_str().to_os_string();
-    outside.push("-proof");
-    let outside = PathBuf::from(outside);
-    let result = (|| {
-        for d in [&own, &sibling, &outside] {
-            let _ = std::fs::remove_dir_all(d);
-            std::fs::DirBuilder::new().mode(0o700).create(d)?;
-        }
-        let plain = outside.join("plain");
-        std::fs::write(&plain, "plain")?;
-        let mut tries = refused_opens(protected)?;
-        for key in keys {
-            push_refused(&mut tries, "peek", key, true);
-        }
-        for d in [&sibling, &outside] {
-            tries.push(Try {
-                how: "make",
-                path: d.join("x"),
-                refused: true,
-                otherwise: WRITE_NOT_ENFORCED,
-                may_go: false,
-            });
-        }
-        tries.push(Try {
-            how: "open",
-            path: plain,
-            refused: false,
-            otherwise: PLAIN_NOT_READ,
-            may_go: false,
-        });
+/// outcome. `desk` is what is in the outside program's folders.
+fn prove_in(
+    protected: &Protected,
+    keys: &[PathBuf],
+    desk: &[PathBuf],
+    root: &Path,
+) -> io::Result<()> {
+    let folders = ProofFolders::make(root)?;
+    let plain = folders.outside().join("plain");
+    std::fs::write(&plain, "plain")?;
+    let mut tries = refused_opens(protected)?;
+    for key in keys {
+        push_refused(&mut tries, "peek", key, true);
+    }
+    for d in [folders.sibling(), folders.outside()] {
         tries.push(Try {
             how: "make",
-            path: own.join("x"),
-            refused: false,
-            otherwise: OWN_FOLDER_NOT_WRITABLE,
+            path: d.join("x"),
+            refused: true,
+            otherwise: WRITE_NOT_ENFORCED,
             may_go: false,
+            desk: false,
         });
-        prove(protected, &own, &tries)
-    })();
-    for d in [&own, &sibling, &outside] {
-        let _ = std::fs::remove_dir_all(d);
     }
-    result
+    tries.push(Try {
+        how: "open",
+        path: plain,
+        refused: false,
+        otherwise: PLAIN_NOT_READ,
+        may_go: false,
+        desk: false,
+    });
+    tries.push(Try {
+        how: "make",
+        path: folders.own().join("x"),
+        refused: false,
+        otherwise: OWN_FOLDER_NOT_WRITABLE,
+        may_go: false,
+        desk: false,
+    });
+    // Last, so that one of these is named only when all else went as it must.
+    push_desk(&mut tries, desk);
+    prove(protected, folders.own(), &tries)
+}
+
+/// The tries of what is in the outside program's folders.
+fn push_desk(out: &mut Vec<Try>, desk: &[PathBuf]) {
+    let first = out.len();
+    for path in desk {
+        push_refused(out, "peek", path, true);
+    }
+    for t in &mut out[first..] {
+        t.desk = true;
+    }
 }
 
 /// The protected files the child must be refused, by both their paths. The bot opens each one
@@ -410,6 +439,7 @@ fn push_refused(out: &mut Vec<Try>, how: &'static str, path: &Path, may_go: bool
             refused: true,
             otherwise: NOT_ENFORCED,
             may_go,
+            desk: false,
         });
     }
 }
@@ -500,6 +530,7 @@ fn judge(answer: &str, tries: &[Try]) -> io::Result<()> {
             (false, true) if words.contains(REFUSED) => {}
             (false, true) if t.may_go && !t.path.exists() => {}
             (false, true) => return Err(odd(words)),
+            (true, true) if t.desk => return Err(Fault::Opened.into()),
             _ => return Err(io::Error::other(t.otherwise)),
         }
     }
@@ -631,6 +662,27 @@ mod tests {
         judged("1 sh: line 1: /etc/hosts: Operation not permitted").unwrap();
         assert_eq!(judged("0 ").unwrap_err().to_string(), NOT_ENFORCED);
         assert!(judged("1 sh: line 1: /etc/hosts: Permission denied").is_err());
+    }
+
+    // kureha#335: only what opens in the outside program's folders, with all else refused, is a
+    // fault of those folders.
+    #[test]
+    fn a_folder_that_opens_is_named_only_when_every_other_file_was_refused() {
+        let mut tries = Vec::new();
+        push_refused(&mut tries, "peek", Path::new("/etc/hosts"), true);
+        tries.truncate(1);
+        push_desk(&mut tries, &[PathBuf::from("/etc/hosts")]);
+        tries.truncate(2);
+        let refused = "1 sh: line 1: /etc/hosts: Operation not permitted";
+        let judged = |key: &str, desk: &str| {
+            let said = judge(&format!("{HANDED}\n{key}\n{desk}\nend\n"), &tries);
+            said.map_err(|e| e.to_string())
+        };
+        let opened = io::Error::from(Fault::Opened).to_string();
+        assert_eq!(judged(refused, refused), Ok(()));
+        assert_eq!(judged(refused, "0 "), Err(opened));
+        assert_eq!(judged("0 ", "0 "), Err(NOT_ENFORCED.to_string()));
+        assert_eq!(judged("0 ", refused), Err(NOT_ENFORCED.to_string()));
     }
 
     #[test]

@@ -535,7 +535,7 @@ own when the work is test-first.
   other setting leaves no folder unknown. It never ends the start, starts nothing that lasts, reads no
   token, and with no folder set and none in the record makes and says nothing. A new way for a start to
   end goes after that call.
-- `Isolation::for_bot` alone makes the bot's isolation. It writes the same paths again before the rules
+- `Isolation::for_bot_or_no_model` alone makes the bot's isolation. It writes the same paths again before the rules
   are built (a link may have turned), and refuses every path of that table. No row is ever changed or
   removed, so taking the setting away opens nothing. No event, DM, page or prompt holds a path of it.
 - The start says that the folder set is known, and doctor's `desk folder` lines say it for the service's
@@ -547,9 +547,19 @@ own when the work is test-first.
   name must be ASCII without `"`, `\`, `[`, `]` or `^`, and it may not hold the home, the temp
   folder, the DB, the token or the model's command, nor lie among the system's own folders or in a
   work root of the model children. On Linux this goes for every place a mount shows it at. Such a
-  folder stops the start and is not written.
-- The bot does not start either with `KUREHA_DESK` and no folder there, with a file in the folder that
-  has a hard link outside, with a folder that cannot be listed, or when the throwaway child opens it.
+  folder is not written.
+- With such a folder, with `KUREHA_DESK` and no folder there, with a file in the folder that has a hard
+  link outside, with a folder that cannot be listed, or when the throwaway child opens it, the bot starts
+  and no model child does in that run (kureha#335). That only the folders stand in the way is known by
+  building and proving the isolation once more without them; when that fails too, the bot does not start.
+  That second isolation never leaves `desk_folder::for_bot_or_no_model`; makiba's person key alone does.
+- "No model in this run" is a mark of its own on `Children`, set once by `bot::start` and never lifted: a
+  resume word opens the gate, not this. **A new place that asks the model, or hands a text out, asks
+  `Children::no_model` first**, before it counts a call, looks at the caps, writes a `handover` row or
+  uses up a slot. `src/bot/no_model.rs` has the reasons, their words, the events and the DM. No event, DM,
+  answer or doctor line holds the path; the start's log line alone does.
+- kureha never empties a folder to make one of its own there (`workroot::first_free`): the outside
+  program's may stand at that name.
 - What stays open is at the head of `src/bot/desk_folder.rs`.
 
 ## The model child on macOS (kureha#111, kureha#221)

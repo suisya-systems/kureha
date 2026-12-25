@@ -473,7 +473,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let Some(events) = self.inner.events.clone() else {
             return Ok(Pass::NotAsked);
         };
-        if !self.inner.children.is_open() {
+        let children = &self.inner.children;
+        if !children.is_open() || children.no_model().is_some() {
             return Ok(Pass::NotAsked);
         }
         let now = self.inner.now();

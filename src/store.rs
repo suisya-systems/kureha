@@ -1827,7 +1827,7 @@ pub struct Took {
 
 /// A stored text, of whatever type its value turns out to be: one that is no text must not fail
 /// the read of the others.
-fn lossy(r: &rusqlite::Row, at: usize) -> Result<Option<String>, rusqlite::Error> {
+pub(crate) fn lossy(r: &rusqlite::Row, at: usize) -> Result<Option<String>, rusqlite::Error> {
     use rusqlite::types::ValueRef;
     Ok(match r.get_ref(at)? {
         ValueRef::Null => None,
@@ -1907,7 +1907,8 @@ pub struct QueuedNotice {
 /// promise loop alone sends those ([`EventLog::queued_returns`]); so are morning lists, which the
 /// morning loop alone sends ([`EventLog::queued_morning`]); so are the partner's notices, which
 /// the notice loop alone deals with (`bot/notice.rs`); so are the money-cap notices, which
-/// `Bot::money_loop` alone sends (`bot/money.rs`); so are the send gate's offers, cancel buttons
+/// `Bot::money_loop` alone sends (`bot/money.rs`); so is the DM that a run has no model, which
+/// `Bot::no_model_loop` alone deals with (`bot/no_model.rs`); so are the send gate's offers, cancel buttons
 /// and outcome notices, and its notices of checks not in use, which the gate alone makes again at
 /// a start (`gate/gate.rs`): sent from here they would lose their buttons or go twice, and a
 /// cancel button's `sent_at` starts a window; so is the DM that the answer buttons were turned off
@@ -1923,7 +1924,7 @@ pub fn queued_notices(conn: &Connection) -> Result<Vec<QueuedNotice>, Error> {
          AND id NOT IN (SELECT CAST(substr(\"ref\", instr(\"ref\", '#') + 1) AS INTEGER) FROM event
                         WHERE kind = 'notice_queued' AND \"ref\" LIKE 'partner-notice@%')
          AND id NOT IN (SELECT CAST(substr(\"ref\", instr(\"ref\", '#') + 1) AS INTEGER) FROM event
-                        WHERE kind = 'money_cap_told')
+                        WHERE kind IN ('money_cap_told', 'no_model_told'))
          AND id NOT IN (SELECT notice_id FROM answer_pin WHERE notice_id IS NOT NULL)
          ORDER BY id",
     )?;

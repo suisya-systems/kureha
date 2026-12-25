@@ -10,7 +10,8 @@
 //! (kureha#248). Where that line judged the settings, a line above it that lacks only what the
 //! shell was not given warns and does not fail (kureha#251). After it, where `KUREHA_DESK_DIR` is
 //! set, `desk folder` says whether the record knows that folder (kureha#341): `ok` is what the
-//! person waits for before a key goes in, so it is a warning wherever that cannot be told.
+//! person waits for before a key goes in, so it is a warning wherever that cannot be told. The last,
+//! `last start`, is there only while the bot's last start ran no model (kureha#335), and fails.
 
 use crate::model_tools::{self, Verdict};
 use crate::port_probe::{self, Held};
@@ -116,6 +117,7 @@ pub fn run() -> Vec<Check> {
         checks.push(service.check);
     }
     checks.extend(desk_known(&shell));
+    checks.extend(last_start(&shell));
     checks
 }
 
@@ -611,6 +613,76 @@ fn desk_known(shell: &dyn Fn(&str) -> Option<OsString>) -> Vec<Check> {
             .filter_map(|(who, seen)| seen.map(|(seen, why)| line(who, &seen.code, &why)))
             .collect(),
     }
+}
+
+// The `last start` line (kureha#335), with the reason's own words. No path either.
+const NO_MODEL: &str = "{who}の記録では、最後に起動できたとき、モデルを動かしていません。{found}";
+const NO_MODEL_TODO: &str = "{key}{todo}。直したら kureha を再起動してください。この行は、モデルを使える起動があるまで FAIL のままです";
+
+/// The `last start` lines: there only while the last start ran no model, by the record of the
+/// service's settings file and by the shell's, once when both are one record. The settings as they
+/// are now are the other lines' to judge. This look makes and changes nothing.
+fn last_start(shell: &dyn Fn(&str) -> Option<OsString>) -> Vec<Check> {
+    let real = |root: &Path, get: &dyn Fn(&str) -> Option<OsString>| {
+        let db = root.join(store::db_path_by(get).ok()?);
+        db.canonicalize().ok()
+    };
+    let here = std::env::current_dir().unwrap_or_default();
+    let of_shell = real(&here, shell);
+    let home = std::env::var_os("HOME");
+    let of_service = service_lines().and_then(|vars| {
+        let get = |name: &str| -> Option<OsString> {
+            match vars.iter().rev().find(|l| l.name == name) {
+                Some(l) => Some(OsString::from(&l.value)),
+                None if name == "HOME" => home.clone(),
+                None => None,
+            }
+            .filter(|v| !v.is_empty())
+        };
+        // Where the service runs, which a relative path is read from.
+        let root = home.as_deref().filter(|_| !cfg!(target_os = "macos"));
+        real(root.map_or(Path::new("/"), Path::new), &get)
+    });
+    let records = if of_service.is_some() && of_service == of_shell {
+        vec![("サービスとこのシェル", of_shell)]
+    } else {
+        vec![("サービス", of_service), ("このシェル", of_shell)]
+    };
+    let line = |(who, db): (&str, Option<PathBuf>)| {
+        let why = no_model_at_last(&db?)?;
+        let todo = NO_MODEL_TODO
+            .replace("{key}", why.key().unwrap_or_default())
+            .replace("{todo}", why.todo());
+        let found = NO_MODEL.replace("{who}", who);
+        Some(fail(
+            "last start",
+            found.replace("{found}", why.found()),
+            todo,
+        ))
+    };
+    records.into_iter().filter_map(line).collect()
+}
+
+/// The lines of the settings file `kureha service install` would name, else of the one the
+/// installed LaunchAgent names.
+fn service_lines() -> Option<Vec<launchd::Line>> {
+    if let Ok(lines) = launchd::read_env_lines(&systemd::env_file().ok()?) {
+        return Some(lines);
+    }
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let plist = launchd::plist_file_in(std::env::var_os("HOME")).ok()?;
+    let named = launchd::env_file_of_plist(&std::fs::read_to_string(plist).ok()?)?;
+    launchd::read_env_lines(&named).ok()
+}
+
+/// Why the last start on the record `db` ran no model. A record that does not read is the
+/// `database` line's to tell.
+fn no_model_at_last(db: &Path) -> Option<bot::no_model::Why> {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let conn = rusqlite::Connection::open_with_flags(db, flags).ok()?;
+    bot::no_model::last(&conn).ok()?
 }
 
 /// The folder of the service's settings file, with why its record cannot be told. The file is the

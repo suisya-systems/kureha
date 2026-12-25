@@ -180,8 +180,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 Vec::new()
             }
         };
-        // kureha#228: the mail not judged yet, when that is for want of a model call.
-        let unjudged = if settings.mail_dir.is_some() && !self.inner.mail_calls_left() {
+        // kureha#228: the mail not judged yet, when that is for want of a model call; not so in a run
+        // with no model, whatever an earlier run of the day used up (kureha#335).
+        let for_want_of_a_call = self.inner.children.no_model().is_none()
+            && settings.mail_dir.is_some()
+            && !self.inner.mail_calls_left();
+        let unjudged = if for_want_of_a_call {
             let addrs = self.inner.awaited.lock().unwrap().self_addrs.clone();
             let ev = events.clone();
             let n = tokio::task::spawn_blocking(move || {

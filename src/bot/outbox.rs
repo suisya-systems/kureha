@@ -225,6 +225,8 @@ pub enum NoticeKind {
     DraftRefusal,
     /// A host the model child's relay refused (`Bot::egress_loop`): it has no row.
     RefusedHost,
+    /// That this run has no model, and why (`no_model.rs`).
+    NoModel,
 }
 
 /// What a restart does with a notice of a kind that an earlier run left `queued`.
@@ -241,7 +243,7 @@ pub enum AtStart {
 
 impl NoticeKind {
     /// All kinds.
-    pub const ALL: [NoticeKind; 8] = [
+    pub const ALL: [NoticeKind; 9] = [
         NoticeKind::PendingList,
         NoticeKind::MorningList,
         NoticeKind::Return,
@@ -250,6 +252,7 @@ impl NoticeKind {
         NoticeKind::Gate,
         NoticeKind::DraftRefusal,
         NoticeKind::RefusedHost,
+        NoticeKind::NoModel,
     ];
 
     /// Whether a notice of this kind is written down as a `notice` row before it is queued.
@@ -268,7 +271,7 @@ impl NoticeKind {
     /// What a restart does with one an earlier run left `queued`.
     pub fn at_start(self) -> AtStart {
         match self {
-            NoticeKind::Partner | NoticeKind::Gate => AtStart::Dropped,
+            NoticeKind::Partner | NoticeKind::Gate | NoticeKind::NoModel => AtStart::Dropped,
             NoticeKind::RefusedHost => AtStart::NoRow,
             _ => AtStart::Sent,
         }
