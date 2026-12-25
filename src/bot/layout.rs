@@ -506,6 +506,10 @@ struct Card {
     id: i64,
     project: Part,
     age_s: Option<i64>,
+    /// When makiba asked (epoch seconds), of a returned entry: its age is taken anew each time
+    /// it is shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked: Option<i64>,
     title: Part,
     below: Below,
     rest: Part,
@@ -636,6 +640,9 @@ pub(super) enum Laying {
     StandIn,
     /// The same, of a [`Sheet`] whose words are kept nowhere (see [`Sheet::page`]).
     StandInUnkept,
+    /// The stand-in of a returned entry's refused layout: its words are made anew at each send,
+    /// for the age it tells.
+    Aging(Box<Layout>),
 }
 
 impl Laying {
@@ -645,7 +652,7 @@ impl Laying {
             Laying::Laid(layout) => Some(layout.laid(plain)),
             Laying::Sheet(sheet) => Some(sheet.laid(plain)),
             Laying::Said(said) => Some(said.laid(plain)),
-            Laying::Plain | Laying::StandIn | Laying::StandInUnkept => None,
+            Laying::Plain | Laying::StandIn | Laying::StandInUnkept | Laying::Aging(_) => None,
         }
     }
 
@@ -655,7 +662,11 @@ impl Laying {
         match self {
             Laying::Laid(layout) => Some(layout.stand_in(buttons)),
             Laying::Said(said) => Some(said.stand_in(buttons)),
-            Laying::Plain | Laying::Sheet(_) | Laying::StandIn | Laying::StandInUnkept => None,
+            Laying::Plain
+            | Laying::Sheet(_)
+            | Laying::StandIn
+            | Laying::StandInUnkept
+            | Laying::Aging(_) => None,
         }
     }
 
@@ -671,6 +682,10 @@ impl Laying {
                 };
                 Some((sheet.stand_in(plain), next))
             }
+            Laying::Laid(layout) if layout.is_returned() => Some((
+                layout.stand_in(plain.buttons),
+                Laying::Aging(layout.clone()),
+            )),
             _ => Some((self.stand_in(plain.buttons)?, Laying::StandIn)),
         }
     }
@@ -680,7 +695,11 @@ impl Laying {
         match self {
             Laying::Sheet(sheet) => sheet.page(),
             Laying::StandInUnkept => false,
-            Laying::Plain | Laying::Laid(_) | Laying::Said(_) | Laying::StandIn => true,
+            Laying::Plain
+            | Laying::Laid(_)
+            | Laying::Said(_)
+            | Laying::StandIn
+            | Laying::Aging(_) => true,
         }
     }
 }
@@ -764,6 +783,7 @@ impl Card {
                 LAID.name,
             ),
             age_s: p.age_s,
+            asked: None,
             title,
             below,
             rest,
