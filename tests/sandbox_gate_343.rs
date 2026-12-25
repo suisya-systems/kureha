@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 /// The tests that need `sandbox-exec` to start a program.
-const GATED: [(&str, &str); 32] = [
+const GATED: [(&str, &str); 38] = [
     (
         "src/bot/isolate_macos.rs",
         "the_person_key_is_held_with_its_folder_alone_and_not_without",
@@ -136,6 +136,30 @@ const GATED: [(&str, &str); 32] = [
     (
         "tests/model_writes.rs",
         "model_env_passes_the_named_variables",
+    ),
+    (
+        "tests/no_model_child.rs",
+        "each_reason_files_can_make_gives_a_bot_with_that_reason_and_the_person_key",
+    ),
+    (
+        "tests/no_model_child.rs",
+        "a_folder_of_the_record_that_leads_elsewhere_has_a_reason_of_its_own",
+    ),
+    (
+        "tests/no_model_child.rs",
+        "the_models_command_in_the_folder_is_one_reason_before_it_is_recorded_and_another_after",
+    ),
+    (
+        "tests/no_model_child.rs",
+        "a_folder_at_a_name_the_starts_own_folders_take_keeps_its_files",
+    ),
+    (
+        "tests/no_model_child.rs",
+        "a_start_that_fails_without_the_folder_too_gives_no_bot",
+    ),
+    (
+        "tests/no_model_start.rs",
+        "a_start_with_no_folder_goes_past_the_isolation_with_no_model",
     ),
 ];
 
