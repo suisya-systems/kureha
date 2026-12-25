@@ -449,17 +449,29 @@ a link on the path is turned.
 
    If you changed any setting after the restart of step 4, or kureha was started again since, by you or
    by itself, the line in the log no longer counts, also when the numbers match: do steps 2 to 5 again.
-6. Make the key's file **inside the folder that the line of step 2 names**, with an editor or by the
-   outside program itself. Never move a file into the folder or hard-link one there: on Linux a file that
-   was there when kureha started can still be read by the model after it is moved in. Leave no copy
-   anywhere else.
+6. Make the key's file **new, inside the folder that the line of step 2 names**, with an editor or by the
+   outside program itself. Make any folder for it there too, new. The model can read what lies outside, so:
+   - Never move a file or a folder in, also not an empty folder, and hard-link no file there. On Linux what
+     was there when kureha started can still be read by the model after it is moved in, with all that is
+     made in it later. If something was moved in, take it out and make it new.
+   - Put no link there in place of the key's file or of a folder for it: what it leads to is outside.
+   - Leave no copy anywhere else: not in a backup or swap file of the editor, not in a command you type
+     (the shell keeps it in its history), not in a synced folder, a backup or a snapshot of the disk that
+     is mounted. Mount or share the folder at no second place.
+
+**While a key is in the folder**, do not move or rename the folder or one above it, and turn no link on
+its path: until the next start the model could read the key at its new place. Take the key's file away
+first, and do steps 1 to 6 for the new place with a new key. Start no kureha that uses another record
+(`KUREHA_DB`, or an old copy put back) or that is older than this part of the README: it does not know the
+folder.
 
 If you start `kureha bot` by hand, its first lines are the terminal's, and the line of doctor is the one
 that names your shell (`このシェル`), in a shell with the same settings.
 
 If a sign is missing, or the numbers differ, put no key in. The start says why it could not write the
-folder (`調べもの係のフォルダを記録できませんでした`), and doctor what to do. If a key was moved in all the same,
-restart the computer and take the key as one that was read: replace it.
+folder (`調べもの係のフォルダを記録できませんでした`), and doctor what to do. If a key went in all the same, or
+one of the things above was done with it, take the key as one that was read: take it away, do the steps
+again, and put in a new one.
 
 Do steps 2 to 5 again before a key goes in whenever you move the folder or make it anew, turn a link on
 its path, change `KUREHA_DB`, put back an old copy of the record, or update kureha (the number may change
