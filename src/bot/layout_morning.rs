@@ -379,11 +379,19 @@ impl Layout {
 
     /// Takes the age of a returned entry as of `now`, the time it is about to be shown.
     pub(in crate::bot) fn aged(&mut self, now: Timestamp) {
+        let returned = self.is_returned();
         for card in &mut self.cards {
-            if let Some(at) = card.asked {
-                card.age_s = Some(now.as_second() - at);
+            match card.asked {
+                Some(at) => card.age_s = Some(now.as_second() - at),
+                // Stored before the time was kept: its age is that of an old read.
+                None if returned => card.age_s = None,
+                None => {}
             }
         }
+    }
+
+    pub(super) fn is_returned(&self) -> bool {
+        matches!(self.own, Some(Own::Returned(_)))
     }
 
     pub(super) fn as_list(&self) -> Option<&List> {

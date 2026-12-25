@@ -979,7 +979,7 @@ pub(super) fn spawn_sender<D: Discord>(
                 late,
                 turn,
                 channel,
-                msg,
+                mut msg,
                 mut laying,
                 note,
                 notice,
@@ -1138,9 +1138,12 @@ pub(super) fn spawn_sender<D: Discord>(
                     && events.is_some();
                 // What Discord takes with this send, for a DM that has a layout.
                 let mut took = None;
-                if let Laying::Laid(layout) = &mut laying {
+                if let Laying::Laid(layout) | Laying::Aging(layout) = &mut laying {
                     let now = outbox.clock.lock().unwrap().now();
                     layout.aged(now);
+                }
+                if let Laying::Aging(layout) = &laying {
+                    msg = layout.stand_in(msg.buttons);
                 }
                 // Whether its words may be kept for the page.
                 let kept = laying.kept();
@@ -1157,7 +1160,10 @@ pub(super) fn spawn_sender<D: Discord>(
                         }
                     }
                     None => {
-                        if matches!(laying, Laying::StandIn | Laying::StandInUnkept) {
+                        if matches!(
+                            laying,
+                            Laying::StandIn | Laying::StandInUnkept | Laying::Aging(_)
+                        ) {
                             took = Some(Took {
                                 laid: false,
                                 shown: kept.then(|| layout::readable_text(&msg.text)),

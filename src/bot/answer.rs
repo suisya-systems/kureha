@@ -1588,6 +1588,11 @@ pub(super) async fn draw<D: Discord, M: Model>(inner: &Arc<Inner<D, M>>, notice:
         Some(shown) => shown,
         // Whatever is wrong with its layout, no card goes on saying what is no longer so.
         None => {
+            // The refused edit took its time: the age is that of this one.
+            let layout = layout.map(|mut l| {
+                l.aged(inner.now());
+                l
+            });
             let msg = layout::least(layout.as_ref(), message.gone, plain);
             let shown = layout::readable(&msg.components);
             if let Err(e) = edit(inner, channel, id, msg).await {
