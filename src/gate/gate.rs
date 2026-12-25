@@ -1431,15 +1431,24 @@ pub(super) fn held_at_press<D: Discord, M: Model>(
     let Pressed::Send(..) = parse(custom_id)? else {
         return None;
     };
-    held_now(inner).filter(|_| !inner.stops.on_the_way())
+    // A stop on its way is asked about before the look that can wait, and after the count that
+    // the press is held to.
+    let asked = inner.stops.asked();
+    if inner.stops.on_the_way() {
+        return None;
+    }
+    held_now(inner).filter(|now| now.1 == asked)
 }
 
 /// While the gate is open: how many times it was closed, and how many stops were asked for. A stop
 /// that comes moves the second at once; one already on its way moves the first when it closes the
 /// gate. `None` while the gate is closed; no resume brings an earlier answer back (kureha#309).
 fn held_now<D: Discord, M: Model>(inner: &Inner<D, M>) -> Option<(u64, u64)> {
+    // The count first: the look at the gate can wait for its lock, and a stop and a resume that
+    // overtake that wait must read as a change.
+    let asked = inner.stops.asked();
     let closings = inner.children.open_since()?;
-    Some((closings, inner.stops.asked()))
+    Some((closings, asked))
 }
 
 /// The send whose cancel button the reply to a press carries.

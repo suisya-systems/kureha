@@ -935,8 +935,11 @@ pub(super) type StopCount = (u64, u64, u64);
 /// `None` while the gate is closed. Open and the closings are read at once, so no resume brings
 /// back an earlier answer (kureha#330).
 fn stops_now<D, M>(inner: &Inner<D, M>) -> Option<StopCount> {
+    // The counts first: the look at the gate can wait for its lock, and a stop and a resume that
+    // overtake that wait must read as a change.
+    let (asked, cancels) = (inner.stops.asked(), inner.outbox.cancels());
     let closings = inner.children.open_since()?;
-    Some((closings, inner.stops.asked(), inner.outbox.cancels()))
+    Some((closings, asked, cancels))
 }
 
 /// Takes a press on an answer button, or the form one opened; `None` for any other event.
@@ -993,7 +996,13 @@ pub(super) fn stops_at_press<D, M>(inner: &Inner<D, M>, ev: &Incoming) -> Option
     if !answers {
         return None;
     }
-    stops_now(inner).filter(|_| !inner.stops.on_the_way())
+    // A stop on its way is asked about before the look that can wait, and after the count that
+    // the later comparisons hold the press to.
+    let asked = inner.stops.asked();
+    if inner.stops.on_the_way() {
+        return None;
+    }
+    stops_now(inner).filter(|now| now.1 == asked)
 }
 
 // ---- the form for the PIN
