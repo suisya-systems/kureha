@@ -1334,9 +1334,11 @@ fn parse(custom_id: &str) -> Option<Pressed> {
 }
 
 /// A press of one of this module's buttons, in a task of its own; `None` for any other event.
+/// `held` is [`held_at_press`] as the event arrived.
 pub(super) fn press<D: Discord, M: Model>(
     inner: &Arc<Inner<D, M>>,
     ev: &Incoming,
+    held: Option<(u64, u64)>,
 ) -> Option<JoinHandle<()>> {
     let Incoming::Button {
         interaction,
@@ -1354,9 +1356,6 @@ pub(super) fn press<D: Discord, M: Model>(
     let interaction = interaction.clone();
     Some(match pressed {
         Pressed::Send(approval_id, warned) => {
-            // Read here, as the press arrives and before anything waits: a stop that comes after
-            // it ends the press, and so does one that is on the way or holds.
-            let held = held_now(inner).filter(|_| !inner.stops.on_the_way());
             let press = SendPress {
                 approval_id,
                 warned,
@@ -1415,16 +1414,42 @@ async fn run_cancel<D: Discord, M: Model>(
 struct SendPress {
     approval_id: i64,
     warned: Option<i64>,
-    /// [`held_now`] at the press; `None` when the gate was closed or closing.
+    /// [`held_at_press`] as it arrived; `None` when the gate was closed or closing.
     held: Option<(u64, u64)>,
+}
+
+/// What holds the send press `ev`. Read as it arrives and before anything waits: a stop that
+/// comes after it ends the press, and so does one that is on the way or holds. `None`, with nothing
+/// read, for any other event, so that no other button waits here.
+pub(super) fn held_at_press<D: Discord, M: Model>(
+    inner: &Inner<D, M>,
+    ev: &Incoming,
+) -> Option<(u64, u64)> {
+    let Incoming::Button { custom_id, .. } = ev else {
+        return None;
+    };
+    let Pressed::Send(..) = parse(custom_id)? else {
+        return None;
+    };
+    // A stop on its way is asked about before the look that can wait, and after the count that
+    // the press is held to.
+    let asked = inner.stops.asked();
+    if inner.stops.on_the_way() {
+        return None;
+    }
+    held_now(inner).filter(|now| now.1 == asked)
 }
 
 /// While the gate is open: how many times it was closed, and how many stops were asked for. A stop
 /// that comes moves the second at once; one already on its way moves the first when it closes the
 /// gate. `None` while the gate is closed; no resume brings an earlier answer back (kureha#309).
 fn held_now<D: Discord, M: Model>(inner: &Inner<D, M>) -> Option<(u64, u64)> {
+    // The look at the gate can wait for its lock. The count is read on both sides of it: before,
+    // so that a stop and a resume that overtake the wait read as a change to a later comparison;
+    // after, so that a stop that arrives during the wait of this look is seen.
+    let asked = inner.stops.asked();
     let closings = inner.children.open_since()?;
-    Some((closings, inner.stops.asked()))
+    (inner.stops.asked() == asked).then_some((closings, asked))
 }
 
 /// The send whose cancel button the reply to a press carries.
