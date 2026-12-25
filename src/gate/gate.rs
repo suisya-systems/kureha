@@ -1444,11 +1444,12 @@ pub(super) fn held_at_press<D: Discord, M: Model>(
 /// that comes moves the second at once; one already on its way moves the first when it closes the
 /// gate. `None` while the gate is closed; no resume brings an earlier answer back (kureha#309).
 fn held_now<D: Discord, M: Model>(inner: &Inner<D, M>) -> Option<(u64, u64)> {
-    // The count first: the look at the gate can wait for its lock, and a stop and a resume that
-    // overtake that wait must read as a change.
+    // The look at the gate can wait for its lock. The count is read on both sides of it: before,
+    // so that a stop and a resume that overtake the wait read as a change to a later comparison;
+    // after, so that a stop that arrives during the wait of this look is seen.
     let asked = inner.stops.asked();
     let closings = inner.children.open_since()?;
-    Some((closings, asked))
+    (inner.stops.asked() == asked).then_some((closings, asked))
 }
 
 /// The send whose cancel button the reply to a press carries.

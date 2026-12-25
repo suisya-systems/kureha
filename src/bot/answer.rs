@@ -932,14 +932,16 @@ impl<D, M> Inner<D, M> {
 /// made: a stop moves them, the second as it arrives and also when the process shuts down.
 pub(super) type StopCount = (u64, u64, u64);
 
-/// `None` while the gate is closed. Open and the closings are read at once, so no resume brings
-/// back an earlier answer (kureha#330).
+/// `None` while the gate is closed, or when a count moved during the look at it. Open and the
+/// closings are read at once, so no resume brings back an earlier answer (kureha#330).
 fn stops_now<D, M>(inner: &Inner<D, M>) -> Option<StopCount> {
-    // The counts first: the look at the gate can wait for its lock, and a stop and a resume that
-    // overtake that wait must read as a change.
-    let (asked, cancels) = (inner.stops.asked(), inner.outbox.cancels());
+    // The look at the gate can wait for its lock. The counts are read on both sides of it: the
+    // ones before, so that a stop and a resume that overtake the wait read as a change to a later
+    // comparison; the ones after, so that a stop that arrives during the wait of this look is seen.
+    let counts = || (inner.stops.asked(), inner.outbox.cancels());
+    let before = counts();
     let closings = inner.children.open_since()?;
-    Some((closings, asked, cancels))
+    (counts() == before).then_some((closings, before.0, before.1))
 }
 
 /// Takes a press on an answer button, or the form one opened; `None` for any other event.
