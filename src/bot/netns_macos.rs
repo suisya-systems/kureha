@@ -36,7 +36,7 @@ use super::workroot::{PREPARE_DEADLINE, WorkRoot, within};
 use crate::Error;
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixListener;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -155,7 +155,7 @@ impl Bound {
             socket: self.doors.lend()?,
             word: Arc::new(Word::fresh()?),
         };
-        Ok((lent, ChildSide::new()))
+        Ok((lent, ChildSide))
     }
 }
 
@@ -245,33 +245,17 @@ pub(crate) fn take_listener(ours: &Lent) -> io::Result<OwnedFd> {
     ours.socket.socket.try_clone()
 }
 
-/// What a bounded child runs between fork and exec.
-pub(crate) struct ChildSide {
-    /// Every descriptor is below it.
-    end: RawFd,
-}
+/// What the bound runs in the child between fork and exec: nothing on macOS, since the program the
+/// child becomes applies the profile. The profile does not refuse a socket that is connected
+/// already; `NoInherited` (`isolate_macos.rs`) leaves the child none.
+pub(crate) struct ChildSide;
 
 impl ChildSide {
-    fn new() -> ChildSide {
-        // SAFETY: a plain query.
-        let end = unsafe { libc::getdtablesize() };
-        ChildSide { end }
-    }
-
-    /// Nothing: the profile is applied by the program the child becomes.
     pub(crate) fn enter(&self) -> io::Result<()> {
         Ok(())
     }
 
-    /// Lets no descriptor but stdin, stdout and stderr outlive the exec: the profile does not
-    /// refuse a socket that is connected already, and one another thread is just making is not
-    /// close-on-exec yet. Plain system calls.
     pub(crate) fn seal(&self) -> io::Result<()> {
-        for fd in 3..self.end {
-            // SAFETY: sets a flag of this process's own descriptor; one that is not open is an
-            // error without effect.
-            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-        }
         Ok(())
     }
 }
@@ -296,7 +280,7 @@ fn prove(doors: &Doors) -> io::Result<()> {
         path.to_string_lossy().into_owned(),
     ];
     let line = seatbelt::bound_alone(&root.path, door.port, &argv)?;
-    judge(&answer_of(&line, &root.path, Some(ChildSide::new()))?)?;
+    judge(&answer_of(&line, &root.path)?)?;
     if byte_at(&door.socket)? != Some(b'k') {
         return Err(io::Error::other(NO_CHANNEL));
     }

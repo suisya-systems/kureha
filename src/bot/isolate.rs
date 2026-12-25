@@ -25,6 +25,10 @@
 //! its own folder, so layers the kernel will not enforce stop the bot before any model child
 //! runs.
 //!
+//! Landlock judges the opening of a file, not a read through a descriptor that is open already. So
+//! the child gets none but its stdin, stdout and stderr: not one kureha was started with either
+//! (`NoInherited`, kureha#349). The throwaway child takes that step too.
+//!
 //! `note_desk_folders` writes the outside program's folder into the DB as the first act of a start
 //! (kureha#341). It applies nothing.
 //!
@@ -186,6 +190,36 @@ impl Restrict {
     pub(crate) fn apply(self) -> io::Result<()> {
         restrict_self(self.0)?;
         restrict_self(self.1)
+    }
+}
+
+/// Lets no descriptor but stdin, stdout and stderr outlive a child's exec, whoever opened it
+/// (kureha#349). It marks them and closes none: until the exec the child still needs the layers,
+/// the bound's pair and the pipe that reports a failed start.
+pub(crate) struct NoInherited;
+
+impl NoInherited {
+    /// Linux needs nothing made before the fork.
+    pub(crate) fn prepare() -> io::Result<NoInherited> {
+        Ok(NoInherited)
+    }
+
+    /// Run in the child between fork and exec: one plain system call, whatever the limit of open
+    /// files is.
+    pub(crate) fn apply(&mut self) -> io::Result<()> {
+        // SAFETY: integer arguments; it sets a flag of this process's own descriptors.
+        let done = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                3u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if done != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 }
 
@@ -505,6 +539,7 @@ fn prove(
         };
         let code = if restrict_self(base)
             .and_then(|()| restrict_self(layer))
+            .and_then(|()| NoInherited.apply())
             .is_err()
         {
             2
