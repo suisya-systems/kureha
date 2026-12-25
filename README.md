@@ -430,19 +430,16 @@ that the record knows the folder:** otherwise a model may read the key once the 
 a link on the path is turned.
 
 1. Make the folder, and leave it empty.
-2. Stop **every** kureha that runs: the service (`systemctl --user stop kureha.service`, or on macOS the
-   `launchctl bootout` line that `kureha service install` prints), and each `kureha bot` started by hand,
-   in a terminal or in any other way. Then see that `pgrep -fl 'kureha bot'` names none; go on only when
-   it does not. A kureha that ran before the folder was written does not refuse it to the model, and
-   neither of the signs in step 5 shows that one still runs.
-3. In the settings file, add `KUREHA_DESK_DIR` with the folder's full path and, if it is not there,
+2. In the settings file, add `KUREHA_DESK_DIR` with the folder's full path and, if it is not there,
    `KUREHA_DB` with the full path of the record you use (the `database` line of `kureha doctor` shows
    your shell's).
-4. Run `kureha service install` again, and the lines it prints. That starts kureha; on Linux, where it
-   was enabled before, too.
+3. Run `kureha service install` again, and the lines it prints.
+4. **Restart the computer**, and log in. Nothing less is sure: a kureha that ran before the folder was
+   written, also one started by hand, does not refuse it to the model, a model process can outlive the
+   kureha that started it, and neither of the signs in step 5 shows that one is left.
 5. Look for these two signs. Both must be there, **with the same number** (`照合番号`):
    - The log of this start says `調べもの係のフォルダは、この kureha の記録にあります`. Read the last such line,
-     from after step 4: `journalctl --user -u kureha.service`, or on macOS
+     from after the restart: `journalctl --user -u kureha.service`, or on macOS
      `~/Library/Logs/kureha/kureha.log`.
    - `kureha doctor` has a line `ok   desk folder:` that names the service (`サービス`), and no
      `desk folder` line says `WARN`.
@@ -455,12 +452,12 @@ that names your shell (`このシェル`), in a shell with the same settings.
 
 If a sign is missing, or the numbers differ, put no key in. The start says why it could not write the
 folder (`調べもの係のフォルダを記録できませんでした`), and doctor what to do. If a key was moved in all the same,
-restart kureha and take the key as one that was read: replace it.
+restart the computer and take the key as one that was read: replace it.
 
-Do steps 2 to 5 again before a key goes in whenever you move the folder or make it anew, turn a link on its path, change
-`KUREHA_DB`, put back an old copy of the record, or update kureha (the number may change with it). On
-Linux doctor reads the service's file on the disk and does not ask systemd, so the line in the log is the
-one that speaks for the service that runs.
+Do steps 2 to 5 again before a key goes in whenever you move the folder or make it anew, turn a link on
+its path, change `KUREHA_DB`, put back an old copy of the record, or update kureha (the number may change
+with it). On Linux doctor reads the service's files on the disk and does not ask systemd, so the line in
+the log is the one that speaks for the service that runs.
 
 A folder that holds your model's command, the token, the temp folder, the record or your home is refused
 and not written. If one of those settings was wrong at a start, kureha could not know that and may have

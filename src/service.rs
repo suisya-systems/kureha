@@ -97,10 +97,8 @@ pub fn unit_dirs(get: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     let home = set("HOME").into_iter().next();
     let in_home = |below: &str| home.iter().map(|h| h.join(below)).collect::<Vec<_>>();
     let mut runtime = set("XDG_RUNTIME_DIR");
-    if runtime.is_empty() {
-        let owner = home.as_ref().and_then(|h| std::fs::metadata(h).ok());
-        runtime.extend(owner.map(|m| PathBuf::from(format!("/run/user/{}", m.uid()))));
-    }
+    let owner = home.as_ref().and_then(|h| std::fs::metadata(h).ok());
+    runtime.extend(owner.map(|m| PathBuf::from(format!("/run/user/{}", m.uid()))));
     let config = [set("XDG_CONFIG_HOME"), in_home(".config")].concat();
     let data = [
         set("XDG_CONFIG_DIRS"),
@@ -137,15 +135,41 @@ pub fn unit_dirs(get: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     .concat()
 }
 
-/// Whether something in `dirs` changes the unit from beside it, or that cannot be told: a
-/// `kureha.service.d`, or a file for every service (`service.d`) that sets more than time limits,
-/// which is all that the one some systems come with does.
-pub fn changed_beside(dirs: &[PathBuf]) -> bool {
+/// Whether systemd may run something else than `unit` says, by the settings `get` gives. With
+/// `SYSTEMD_UNIT_PATH` set it reads other folders, and that cannot be told.
+pub fn changed(unit: &Path, get: &dyn Fn(&str) -> Option<OsString>) -> bool {
+    get("SYSTEMD_UNIT_PATH").is_some() || changed_beside(unit, &unit_dirs(get))
+}
+
+/// The settings a file for every service may hold and change nothing of kureha's: those of the one
+/// some systems come with.
+const TIME_LIMITS: [&str; 6] = [
+    "TimeoutSec",
+    "TimeoutStartSec",
+    "TimeoutStopSec",
+    "TimeoutAbortSec",
+    "TimeoutStartFailureMode",
+    "TimeoutStopFailureMode",
+];
+
+/// Whether something in `dirs` changes `unit` or stands in its place, or that cannot be told:
+/// another `kureha.service`, a `kureha.service.d`, or a file for every service (`service.d`) that
+/// sets more than time limits.
+pub fn changed_beside(unit: &Path, dirs: &[PathBuf]) -> bool {
     let there = |path: PathBuf| !std::fs::symlink_metadata(path).is_err_and(|e| missing(&e));
+    let own = unit.canonicalize().ok();
+    let other =
+        |path: PathBuf| there(path.clone()) && (own.is_none() || path.canonicalize().ok() != own);
     let more = |text: String| {
-        text.lines().map(str::trim).any(|line| {
-            !(line.is_empty() || line.starts_with(['#', ';', '[']) || line.starts_with("Timeout"))
-        })
+        // systemd ends a line at these too, and goes on with one after a backslash.
+        text.contains(['\r', '\0', '\\'])
+            || text.lines().map(str::trim).any(|line| {
+                let key = line.split_once('=').map(|(key, _)| key.trim());
+                !(line.is_empty()
+                    || line.starts_with(['#', ';'])
+                    || line == "[Service]"
+                    || key.is_some_and(|key| TIME_LIMITS.contains(&key)))
+            })
     };
     let for_all = |dir: PathBuf| match std::fs::read_dir(dir) {
         Ok(files) => files.into_iter().any(|file| {
@@ -157,8 +181,11 @@ pub fn changed_beside(dirs: &[PathBuf]) -> bool {
         }),
         Err(e) => !missing(&e),
     };
-    dirs.iter()
-        .any(|dir| there(dir.join(format!("{UNIT_NAME}.d"))) || for_all(dir.join("service.d")))
+    dirs.iter().any(|dir| {
+        other(dir.join(UNIT_NAME))
+            || there(dir.join(format!("{UNIT_NAME}.d")))
+            || for_all(dir.join("service.d"))
+    })
 }
 
 fn missing(e: &io::Error) -> bool {
