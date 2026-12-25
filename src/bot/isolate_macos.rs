@@ -6,6 +6,9 @@
 //! every write outside its own fresh working folder, which is also its `HOME` and `TMPDIR`. The
 //! program is handed the prompt on stdin and its answer is read from stdout, as on Linux.
 //!
+//! `note_desk_folders` writes the outside program's folder into the DB as the first act of a start
+//! (kureha#341). It applies nothing.
+//!
 //! At startup a throwaway child under the same profile, started by the same command line, must
 //! be refused each protected file and a folder made in a sibling's folder and outside the work
 //! root, with the system's own words for a refusal; it must read a plain file, make a folder in
@@ -232,6 +235,13 @@ impl Isolation {
                 desk,
             )
         })
+    }
+
+    /// The first act of a start, before any setting that may end it is read: writes the outside
+    /// program's folder into the DB (`desk_folder::note`, kureha#341). Gives the lines to say.
+    pub fn note_desk_folders() -> Vec<String> {
+        // As in `built`: no mount is looked for here.
+        desk_folder::note(|| Ok(|folder: &Path| BTreeSet::from([folder.to_path_buf()])))
     }
 
     /// Makes the child's fresh folder in the work root.
