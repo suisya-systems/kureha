@@ -691,6 +691,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
             return tokio::spawn(async {});
         }
         let inner = self.inner.clone();
+        // What a stop holds a send or an answer press by is read as the press arrives, before
+        // anything that can wait: a resume there would pass a press made while stopped
+        // (kureha#330). At most one of the two reads anything. The presses' tasks start below,
+        // after the person's act.
+        let held = gate::held_at_press(&inner, &ev);
+        let stops = answer::stops_at_press(&inner, &ev);
         // Whatever becomes of it (a closed gate, an old button): the person used kureha.
         if let Some(events) = &inner.events {
             let what = match &ev {
@@ -701,9 +707,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
         }
         if let Some(task) = notice::press(&inner, &ev)
             .or_else(|| approval::press(&inner, &ev))
-            .or_else(|| gate::press(&inner, &ev))
+            .or_else(|| gate::press(&inner, &ev, held))
             .or_else(|| dismiss::press(&inner, &ev))
-            .or_else(|| answer::press(&inner, &ev))
+            .or_else(|| answer::press(&inner, &ev, stops))
         {
             return task;
         }
