@@ -227,15 +227,25 @@ impl Kept {
             return refused(Fault::Within, SYSTEM);
         }
         // A child may read and write all of its work root, and a new root's place is emptied first.
-        let of_a_root = |part: &str| {
-            let start = part.get(..WORK_ROOT_PREFIX.len());
-            start.is_some_and(|s| s.eq_ignore_ascii_case(WORK_ROOT_PREFIX))
-        };
-        if text.split('/').any(of_a_root) {
+        if text.split('/').any(is_a_work_root) {
             return refused(Fault::Within, "モデルの子プロセスの作業フォルダ");
         }
         Ok(())
     }
+}
+
+/// Whether `WorkRoot::make` may give this name, in any letter case, or the proof at the start: the
+/// prefix, two numbers, and `-proof` for the folder beside the root.
+fn is_a_work_root(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let Some(rest) = name.strip_prefix(WORK_ROOT_PREFIX) else {
+        return false;
+    };
+    let number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    rest.strip_suffix("-proof")
+        .unwrap_or(rest)
+        .split_once('-')
+        .is_some_and(|(pid, k)| number(pid) && number(k))
 }
 
 /// Whether the rules that refuse `folder` refuse `other` too, as the pattern of `seatbelt.rs` takes
@@ -328,7 +338,6 @@ pub(super) struct DeskFolders {
     given: BTreeSet<PathBuf>,
     /// The folder now set, when `KUREHA_DESK` is: it must be there.
     needed: Option<PathBuf>,
-    kept: Kept,
 }
 
 /// Where the folders lead at one moment.
@@ -343,28 +352,48 @@ pub(super) struct Names {
 impl DeskFolders {
     /// Follows each path, and writes down each that the record does not have, before any rule is
     /// built: a folder in which the start then finds a fault stays refused with the setting gone.
-    /// `shown` gives every place a folder is seen at, itself among them. Each must be one that may
-    /// be refused, or nothing is written.
+    /// `shown` gives every place a folder is seen at, itself among them; each must be one that may
+    /// be refused. Looks at the file system only where there is a path to follow.
     pub(super) fn resolve(&self, shown: impl Fn(&Path) -> BTreeSet<PathBuf>) -> io::Result<Names> {
-        let mut out = Names {
-            folders: BTreeSet::new(),
-            known: self.given.clone(),
-        };
-        for path in &self.given {
-            let end = follow(path, &self.kept)??;
-            out.folders.extend(end.names);
-            out.folders.insert(end.path.clone());
-            out.known.insert(end.path);
+        if self.given.is_empty() {
+            return Ok(Names::default());
         }
-        for place in out.folders.iter().flat_map(|folder| shown(folder)) {
-            self.kept.not_in(&place)?;
+        self.resolve_beside(&Kept::found(&var, &std::env::current_dir()?), shown)
+    }
+
+    /// The same, beside what `kept` holds. A path with a fault is not written, but keeps no other
+    /// from being written: where that one leads now may be forgotten by the next start.
+    fn resolve_beside(
+        &self,
+        kept: &Kept,
+        shown: impl Fn(&Path) -> BTreeSet<PathBuf>,
+    ) -> io::Result<Names> {
+        let one = |path: &Path| -> io::Result<End> {
+            let end = follow(path, kept)??;
+            for folder in end.names.iter().chain([&end.path]) {
+                for place in shown(folder) {
+                    kept.not_in(&place)?;
+                }
+            }
+            Ok(end)
+        };
+        let (mut out, mut wrong) = (Names::default(), None);
+        for path in &self.given {
+            match one(path) {
+                Ok(end) => {
+                    out.folders.extend(end.names);
+                    out.folders.insert(end.path.clone());
+                    out.known.extend([path.clone(), end.path]);
+                }
+                Err(e) => wrong = wrong.or(Some(e)),
+            }
         }
         if !out.known.is_empty() {
             let said = |e: Error| io::Error::other(e.to_string());
             let mut conn = store::open(&self.db).map_err(said)?;
             record(&mut conn, &out.known, Timestamp::now()).map_err(said)?;
         }
-        Ok(out)
+        wrong.map_or(Ok(out), Err)
     }
 
     /// Refuses a start whose `KUREHA_DESK` has no folder.
@@ -380,10 +409,23 @@ pub(super) fn for_bot<T>(
     cannot: impl Fn(&str) -> Error,
     build: impl Fn(DeskFolders) -> Result<(T, BTreeSet<PathBuf>), Error>,
 ) -> Result<T, Error> {
-    let get = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
-    let Desk { set, dir } = config::desk(&get).map_err(|f| Error::Config(f.to_string()))?;
-    let kept = Kept::found(&get, &std::env::current_dir()?);
     let conn = store::open(db)?;
+    let Desk { set, dir } = match config::desk(&var) {
+        Ok(desk) => desk,
+        Err(fault) => {
+            // Where the paths of the record lead now is written all the same; the bot stops anyway.
+            let given = recorded(&conn)?;
+            if !given.is_empty() {
+                let db = db.to_path_buf();
+                let _ = build(DeskFolders {
+                    db,
+                    given,
+                    needed: None,
+                });
+            }
+            return Err(Error::Config(fault.to_string()));
+        }
+    };
     for _ in 0..MAX_BUILDS {
         let mut given = recorded(&conn)?;
         given.extend(dir.clone());
@@ -391,13 +433,17 @@ pub(super) fn for_bot<T>(
             db: db.to_path_buf(),
             given,
             needed: dir.clone().filter(|_| set),
-            kept: kept.clone(),
         })?;
         if recorded(&conn)?.is_subset(&known) {
             return Ok(built);
         }
     }
     Err(cannot(CHANGED))
+}
+
+/// A setting of the environment; one set to nothing is not given.
+fn var(name: &str) -> Option<OsString> {
+    std::env::var_os(name).filter(|v| !v.is_empty())
 }
 
 /// Every path ever written.
@@ -596,7 +642,11 @@ mod tests {
             let fault = kept.not_in(Path::new(within)).unwrap_err();
             assert_eq!(fault, Fault::Within(within.into(), SYSTEM));
         }
-        for own in ["/t/kureha-isolated-1-0", "/t/Kureha-Isolated-1-0/a/desk"] {
+        for own in [
+            "/t/kureha-isolated-1-0",
+            "/t/Kureha-Isolated-12-3/a/desk",
+            "/t/kureha-isolated-1-0-proof",
+        ] {
             let fault = kept.not_in(Path::new(own)).unwrap_err();
             assert!(matches!(fault, Fault::Within(..)), "{own}: {fault}");
         }
@@ -604,7 +654,8 @@ mod tests {
             "/home/u/desk",
             "/usr/local/desk",
             "/System/Volumes/Data/w/desk",
-            "/t/kureha-isolate/desk",
+            "/t/kureha-isolated-notes/desk",
+            "/t/kureha-isolated-1/desk",
         ] {
             assert_eq!(kept.not_in(Path::new(good)), Ok(()));
         }
@@ -615,24 +666,34 @@ mod tests {
         let dir = Scratch::new("shown");
         let (db, home, given) = (dir.0.join("db"), dir.0.join("home"), dir.0.join("desk"));
         std::fs::create_dir_all(&given).unwrap();
-        let desk = DeskFolders {
+        let desk = |given: &[&Path]| DeskFolders {
             db: db.clone(),
-            given: BTreeSet::from([given.clone()]),
+            given: given.iter().map(|p| p.to_path_buf()).collect(),
             needed: None,
-            kept: Kept(vec![(
-                "ホームフォルダ",
-                home.to_string_lossy().into_owned(),
-            )]),
         };
+        let kept = Kept(vec![(
+            "ホームフォルダ",
+            home.to_string_lossy().into_owned(),
+        )]);
         let rows = || recorded(&store::open(&db).unwrap()).unwrap();
         // A mount shows the home there too.
-        let shown = |p: &Path| BTreeSet::from([p.to_path_buf(), home.clone()]);
-        let said = desk.resolve(shown).unwrap_err().to_string();
+        let shown = |p: &Path| match p == given {
+            true => BTreeSet::from([p.to_path_buf(), home.clone()]),
+            false => BTreeSet::from([p.to_path_buf()]),
+        };
+        let resolved = |given: &[&Path]| desk(given).resolve_beside(&kept, shown);
+        let said = resolved(&[&given]).unwrap_err().to_string();
         assert!(said.contains("ホームフォルダ を含む"), "{said}");
         assert_eq!(rows(), BTreeSet::new());
-        // With the mount gone it is.
-        desk.resolve(|p| BTreeSet::from([p.to_path_buf()])).unwrap();
-        assert_eq!(rows(), BTreeSet::from([given]));
+        // It keeps no other path from being written, nor where that one leads.
+        let (link, other) = (dir.0.join("link"), dir.0.join("other"));
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        resolved(&[&given, &link]).unwrap_err();
+        assert_eq!(rows(), BTreeSet::from([link.clone(), other.clone()]));
+        // With the mount gone it is written too.
+        let alone = |p: &Path| BTreeSet::from([p.to_path_buf()]);
+        desk(&[&given]).resolve_beside(&kept, alone).unwrap();
+        assert_eq!(rows(), BTreeSet::from([link, other, given.clone()]));
     }
 
     #[test]
