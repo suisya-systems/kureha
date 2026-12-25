@@ -61,6 +61,7 @@ src/bot/seatbelt.rs
 src/bot/workroot.rs
 src/bot/netns.rs
 src/bot/netns_macos.rs
+src/bot/desk_folder.rs
 src/bot/egress.rs
 src/model_tools.rs
 clippy.toml
@@ -148,12 +149,14 @@ tests/dm_layout.rs
 tests/dm_layout_morning.rs
 tests/dm_layout_morning_delivery.rs
 tests/explain.rs
+tests/press_at_arrival.rs
 tests/screen_interface3.rs
 tests/screen_shape.rs
 #
 # Tests: keys, settings and the model's child process
 tests/bot.rs
 tests/bot_model_tools.rs
+tests/desk_folder.rs
 tests/clippy_unbounded_child.rs
 tests/doctor.rs
 tests/doctor_linux.rs
