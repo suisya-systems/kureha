@@ -23,6 +23,9 @@ phases below on 2026-12-23 (kureha#227). A phase says when a part comes, not tha
    the fallback to "show only" of a kind with a check that is not in use (kureha#208), then the
    sends (kureha#187) and the person's own absence (kureha#189).
 
+Beside phase 2, and before phases 3 and 4, since it needs neither: **the first job handed outside**
+and its way back (kureha#311, `docs/outside-job.md`; see "Decided", 2026-12-25).
+
 In no phase yet: documents as a source, a second account, full-text search for the front agent, the
 narrow port as MCP tools, irreversible acts, seed writing samples and seed "about you", the audit
 of methods, the reconnect button, undo and "forget" on the screen.
@@ -40,7 +43,7 @@ by the gate from the content, never from fields the AI wrote.
 ## The five bands
 
 - **Outside world**: mail, calendar and documents; Discord; makiba (dev work, an outside system);
-  the people mail goes to.
+  the outside system that looks into a question (kureha#311); the people mail goes to.
 - **Program** (resident):
   - watcher and connectors: no AI, read-only; each connector writes a "last read at" time.
   - Discord bot: the person's DM only, approval buttons, "stop".
@@ -54,7 +57,7 @@ by the gate from the content, never from fields the AI wrote.
   network). It holds no key and no database. The program chooses the rows and the volume it
   reads. The model is swappable.
 - **Person**: approves only through Discord buttons (revocable kinds) or the local screen
-  (irreversible acts).
+  (irreversible acts), with the two exceptions named below.
 
 ### What crosses between the bands
 
@@ -67,7 +70,10 @@ by the gate from the content, never from fields the AI wrote.
 - AI to record: only what the narrow port allows (next section). The AI cannot write approvals or
   the track record, and an "about you" row it proposes becomes real only on the person's
   confirmation on the screen.
-- Record to outside world: only through the gate, as numbered sends.
+- Record to outside world: only through the gate, as numbered sends; a text handed to the outside
+  system of kureha#311 too, with a number and no undo window (second exception, below).
+- Outside system to person: the page and the question that come back are text from outside. They are
+  shown to the person and go into no prompt.
 - Person to program: Discord buttons and the local screen. "Stop" needs no AI.
 
 ## What the AI writes, and what only the person's act writes
@@ -78,11 +84,17 @@ you" proposals.
 Only the person's own act writes an approval: a Discord button for a revocable kind, or the local
 screen for an irreversible act. An approval is bound to the content it was given for.
 
-One exception, accepted by the person (kureha#9): a yes or no to a makiba entry is a Discord button
-though it cannot be taken back once makiba has passed it on. It is bound to the version shown, is
-off until the person turns it on at the machine, and is never offered on a merge. On one of makiba's
-own stops that lets something out or gives an agent more it is offered only for the stops named in
-the code, and only with a PIN that the person set at the machine (kureha#277).
+Two exceptions, accepted by the person. The first (kureha#9): a yes or no to a makiba entry is a
+Discord button though it cannot be taken back once makiba has passed it on. It is bound to the
+version shown, is off until the person turns it on at the machine, and is never offered on a merge.
+On one of makiba's own stops that lets something out or gives an agent more it is offered only for
+the stops named in the code, and only with a PIN that the person set at the machine (kureha#277).
+
+The second (kureha#311, 2026-12-25; not built yet): a press in the DM, and a form sent there, hand a
+text to the outside system that looks into a question, for good and with no undo window. Its bounds:
+the text is typed by the person and seen whole, and it goes to this one system and to no other person.
+The approval is bound to the bytes and to the limits of time and money its card showed. Those of money
+are estimates: what a job really costs can pass its limit.
 
 Approvals and the track record are written only from the person's operation (a Discord button or
 the screen). The AI can write neither. An "about you" row becomes real only when the person has
@@ -98,7 +110,7 @@ The gate is the only place the keys live. Read keys (watcher) and send keys (gat
 - An approval is bound to the body, the recipients and the source version.
 - It refuses new recipients, attachments and links.
 - Every send gets a number, and there is an undo window (a cancel window of a few minutes) before
-  it goes out.
+  it goes out. A text handed to the outside system of kureha#311 has the number and no window.
 - If the result of a send is unknown, it never resends; it shows the case on the screen.
 - It checks that the times in a draft fall in the free slots the program computed.
 
@@ -231,7 +243,19 @@ Added after research:
     and it is one with the check before the send.
   - Outside: work that takes long or needs outside tools. Development is asked of makiba. Making
     documents is a system apart from kureha.
-  - The first job to go outside is not chosen yet (kureha#311).
+  - The first job to go outside is chosen in the next entry (kureha#311).
+- 2026-12-25 (kureha#311): The first job to go outside, designed in `docs/outside-job.md`:
+  - The job: look into a question the person asks in the DM; one page with its sources comes back.
+  - It is done by a program in a new public repository, with a model key of its own. Its name is
+    decided later. It is built before phases 3 and 4.
+  - Only what the person typed goes out. kureha adds no mail, no earlier turn and no "about you".
+  - "Stop" ends outside jobs too; what was spent is lost.
+  - Every limit and rough figure of a job (its time and money, the money of a month, kureha's own stop
+    times) is a setting from outside, never written into the code. A change takes effect with a
+    restart. The card shows the job's own time, cost and wait as they are set.
+  - A finished job counts in the month with what it really cost, not with its limit.
+  - The first values: 20 minutes and 1.00 USD a job, 30 USD a month. They are estimates, which a job
+    can pass by part of one request.
 
 ## Open
 
