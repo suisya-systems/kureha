@@ -195,11 +195,7 @@ fn systemd_service() -> Option<Service> {
 /// `kureha service install` would name.
 fn installed_service() -> Service {
     let home = std::env::var_os("HOME");
-    let named = launchd::plist_file_in(home.clone())
-        .ok()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|text| launchd::env_file_of_plist(&text));
-    match named.map_or_else(crate::service::env_file, Ok) {
+    match launch_agent_env_file() {
         Ok(env_file) => judge(Manager::Launchd, home, &env_file),
         Err(e) => Service {
             check: fail("service", e.to_string(), "HOME を設定してください"),
@@ -207,6 +203,16 @@ fn installed_service() -> Service {
             hosts: None,
         },
     }
+}
+
+/// The settings file the installed LaunchAgent names, else the one `kureha service install` would
+/// name.
+fn launch_agent_env_file() -> Result<PathBuf, Error> {
+    launchd::plist_file_in(std::env::var_os("HOME"))
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|text| launchd::env_file_of_plist(&text))
+        .map_or_else(systemd::env_file, Ok)
 }
 
 /// Who runs the service.
@@ -663,18 +669,15 @@ fn last_start(shell: &dyn Fn(&str) -> Option<OsString>) -> Vec<Check> {
     records.into_iter().filter_map(line).collect()
 }
 
-/// The lines of the settings file `kureha service install` would name, else of the one the
-/// installed LaunchAgent names.
+/// The lines of the settings file the `service` line judges: the one the service that runs was
+/// started with.
 fn service_lines() -> Option<Vec<launchd::Line>> {
-    if let Ok(lines) = launchd::read_env_lines(&systemd::env_file().ok()?) {
-        return Some(lines);
-    }
-    if !cfg!(target_os = "macos") {
-        return None;
-    }
-    let plist = launchd::plist_file_in(std::env::var_os("HOME")).ok()?;
-    let named = launchd::env_file_of_plist(&std::fs::read_to_string(plist).ok()?)?;
-    launchd::read_env_lines(&named).ok()
+    let env_file = if cfg!(target_os = "macos") {
+        launch_agent_env_file()
+    } else {
+        systemd::env_file()
+    };
+    launchd::read_env_lines(&env_file.ok()?).ok()
 }
 
 /// Why the last start on the record `db` ran no model. A record that does not read is the
