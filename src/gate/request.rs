@@ -1,0 +1,1058 @@
+//! New work the person asks for in the DM (kureha#353): a card shows the exact text, and only the
+//! person's press hands that text over, once.
+//!
+//! Who takes it is handed in as a [`Receiver`]; nothing here names one, and with none set the word is
+//! ordinary talk. This file alone writes the table `request`. Three rules:
+//!
+//! - **A card takes one press, ever.** Whatever the press comes to is the card's end; the only way to
+//!   `offered` is the person's message.
+//! - **A stop ends every card that still waits.** The transaction that closes the gate does it, and
+//!   the one that opens it once more, for a stop that could not be written ([`end_offered`]). A
+//!   message and a press are held to the stops counted as they arrived ([`at_arrival`]), compared
+//!   under `gate_op` in the same hold as the write and the start.
+//! - **One loop makes Discord show what the row says** ([`Bot::request_loop`]): a row whose message
+//!   shows something older is edited, one with no message known is sent as it is now. So a restart, a
+//!   lost answer and a failed write need no case of their own. A card can come twice; only the newest
+//!   one's button works, as its name is new for each send.
+//!
+//! The text is in `request.text` alone: in no event, log line, `utterance` or prompt.
+
+use super::answer::{self, StopCount};
+use super::approval::random_hex;
+use super::layout::request::{self as drawn, View};
+use super::layout::{Laid, LaidError, Place, hidden_in};
+use super::outbox::EDIT_WAIT;
+use super::stop::Origin;
+use super::text::laid;
+use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, Outgoing, pin};
+use crate::Error;
+use crate::store::{self, EventLog, parse_time};
+use jiff::Timestamp;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// The event of every step of a request; its ref is `request@<id>`, its detail the new state and
+/// why, never the text or the key.
+pub const REQUEST: &str = "request";
+
+/// The one account there is.
+const ACCOUNT: i64 = 1;
+
+pub(super) const TAKE_PREFIX: &str = "kureha:request:take:";
+const NO_PREFIX: &str = "kureha:request:no:";
+
+/// How long the end of a hand-over is waited for; after it, it is not known.
+const LONGEST: Duration = Duration::from_secs(60);
+/// How long Discord may take to acknowledge a press.
+const ACK_WAIT: Duration = Duration::from_secs(3);
+/// How often the loop looks when nothing wakes it.
+const WAKE: Duration = Duration::from_secs(30);
+/// The longest a message that keeps failing waits for its next try.
+const LONGEST_WAIT: Duration = Duration::from_secs(3600);
+
+// ---- who takes a request
+
+/// What the card says of a receiver: kureha's own words, not escaped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Words {
+    /// What a message begins with, before a colon, in any letter case.
+    pub word: String,
+    pub name: String,
+    /// What becomes of the text, a sentence.
+    pub then: String,
+    /// What to look for in the text before the press, a sentence.
+    pub care: String,
+}
+
+/// Who takes a request.
+pub trait Receiver: Send + Sync + 'static {
+    fn words(&self) -> Words;
+    /// Starts to hand `text` over under `key`, and does not wait for its end: a stop waits for this
+    /// call. `may` is asked immediately before the start. An error means that nothing started.
+    fn start(
+        &self,
+        key: &str,
+        text: &str,
+        may: &mut dyn FnMut() -> bool,
+    ) -> Result<Box<dyn Waiting>, NotStarted>;
+}
+
+/// A hand-over that started.
+pub trait Waiting: Send {
+    /// Waits for its end.
+    fn finish(self: Box<Self>) -> Outcome;
+}
+
+/// How a hand-over ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The receiver has the text.
+    Held,
+    /// It refused, and wrote nothing.
+    Refused,
+    /// Anything else.
+    Unknown,
+}
+
+/// Why nothing started.
+#[derive(Debug)]
+pub enum NotStarted {
+    /// `may` said no.
+    Stopped,
+    /// The reason is for the log; it holds nothing of the text.
+    Failed(String),
+}
+
+/// What the bot keeps for requests.
+pub(super) struct Requests {
+    receiver: Mutex<Option<Arc<dyn Receiver>>>,
+    /// The name of this run: a row that is `calling` for another one was left on its way.
+    run: String,
+    /// The cards pressed in this run. It holds back a second press when the first could not be
+    /// written down.
+    pressed: Mutex<HashSet<i64>>,
+    wake: tokio::sync::Notify,
+}
+
+impl Default for Requests {
+    fn default() -> Self {
+        Requests {
+            receiver: Mutex::new(None),
+            run: random_hex(),
+            pressed: Mutex::default(),
+            wake: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+impl Requests {
+    fn receiver(&self) -> Option<Arc<dyn Receiver>> {
+        self.receiver.lock().unwrap().clone()
+    }
+}
+
+// ---- the record
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum State {
+    Offered,
+    Calling,
+    Held,
+    Refused,
+    Unknown,
+    Dismissed(Why),
+}
+
+/// Why a card ended with nothing handed over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Why {
+    Person,
+    Stop,
+    NotStarted,
+    /// Discord refused the card's layout, so the text could not be shown whole.
+    Layout,
+    /// No receiver is set any more, or another one.
+    Off,
+}
+
+impl State {
+    /// Every state a card can come to.
+    pub(super) const ALL: [State; 10] = [
+        State::Offered,
+        State::Calling,
+        State::Held,
+        State::Refused,
+        State::Unknown,
+        State::Dismissed(Why::Person),
+        State::Dismissed(Why::Stop),
+        State::Dismissed(Why::NotStarted),
+        State::Dismissed(Why::Layout),
+        State::Dismissed(Why::Off),
+    ];
+
+    /// As the columns `state` and `why` hold it.
+    fn names(self) -> (&'static str, &'static str) {
+        match self {
+            State::Offered => ("offered", ""),
+            State::Calling => ("calling", ""),
+            State::Held => ("held", ""),
+            State::Refused => ("refused", ""),
+            State::Unknown => ("unknown", ""),
+            State::Dismissed(why) => (
+                "dismissed",
+                match why {
+                    Why::Person => "person",
+                    Why::Stop => "stop",
+                    Why::NotStarted => "not_started",
+                    Why::Layout => "layout",
+                    Why::Off => "off",
+                },
+            ),
+        }
+    }
+
+    fn read(state: &str, why: &str) -> Result<State, Error> {
+        let mut all = State::ALL.into_iter();
+        all.find(|s| s.names() == (state, why))
+            .ok_or_else(|| Error::Command(format!("stored state of a request {state:?} {why:?}")))
+    }
+}
+
+struct Row {
+    id: i64,
+    receiver: String,
+    key: String,
+    text: String,
+    taken_out: usize,
+    state: State,
+    state_at: Timestamp,
+    name: String,
+    channel: u64,
+    message: Option<u64>,
+    /// How its message is made: `laid`, `least` (the short sentence, laid out) or `plain`.
+    form: String,
+}
+
+impl Row {
+    /// What a message drawn from this row shows, as the column `drawn` holds it.
+    fn shows(&self) -> String {
+        let (state, why) = self.state.names();
+        let text = if self.text.is_empty() { "" } else { "text" };
+        format!("{state}:{why}:{text}")
+    }
+}
+
+const COLUMNS: &str = "id, receiver, key, text, taken_out, state, why, state_at, name, channel, \
+                       message_id, form";
+
+fn row(conn: &Connection, id: i64) -> Result<Option<Row>, Error> {
+    let read = conn
+        .query_row(
+            &format!("SELECT {COLUMNS} FROM request WHERE id = ?1"),
+            [id],
+            |r| {
+                let row = Row {
+                    id: r.get(0)?,
+                    receiver: r.get(1)?,
+                    key: r.get(2)?,
+                    text: r.get(3)?,
+                    taken_out: r.get::<_, i64>(4)?.max(0) as usize,
+                    state: State::Offered,
+                    state_at: Timestamp::UNIX_EPOCH,
+                    name: r.get(8)?,
+                    channel: r.get::<_, i64>(9)? as u64,
+                    message: r.get::<_, Option<i64>>(10)?.map(|m| m as u64),
+                    form: r.get(11)?,
+                };
+                let state: (String, String, String) = (r.get(5)?, r.get(6)?, r.get(7)?);
+                Ok((row, state))
+            },
+        )
+        .optional()?;
+    let Some((mut row, (state, why, at))) = read else {
+        return Ok(None);
+    };
+    row.state = State::read(&state, &why)?;
+    row.state_at = parse_time(&at)?;
+    Ok(Some(row))
+}
+
+fn begin(conn: &Connection) -> Result<Transaction<'_>, Error> {
+    Ok(Transaction::new_unchecked(
+        conn,
+        TransactionBehavior::Immediate,
+    )?)
+}
+
+fn note(conn: &Connection, id: i64, state: State, now: Timestamp) -> Result<(), Error> {
+    let (state, why) = state.names();
+    let detail = format!("{state} {why}");
+    store::append(
+        conn,
+        now,
+        REQUEST,
+        &format!("request@{id}"),
+        detail.trim_end(),
+    )
+}
+
+/// Moves request `id` to `to`, when its state is one of `from`; whether it did.
+fn go(
+    conn: &Connection,
+    id: i64,
+    from: &[State],
+    to: State,
+    now: Timestamp,
+) -> Result<bool, Error> {
+    let Some(row) = row(conn, id)? else {
+        return Ok(false);
+    };
+    if !from.contains(&row.state) {
+        return Ok(false);
+    }
+    let (state, why) = to.names();
+    conn.execute(
+        "UPDATE request SET state = ?2, why = ?3, state_at = ?4 WHERE id = ?1",
+        params![id, state, why, now.to_string()],
+    )?;
+    note(conn, id, to, now)?;
+    Ok(true)
+}
+
+fn ids(conn: &Connection, which: &str, values: impl rusqlite::Params) -> Result<Vec<i64>, Error> {
+    let mut stmt = conn.prepare(&format!("SELECT id FROM request WHERE {which} ORDER BY id"))?;
+    let ids = stmt.query_map(values, |r| r.get(0))?;
+    Ok(ids.collect::<Result<_, _>>()?)
+}
+
+/// Ends every card that waits, in the transaction with which the gate closes or opens.
+pub(crate) fn end_offered(conn: &Connection, now: Timestamp) -> Result<(), Error> {
+    for id in ids(conn, "state = 'offered'", [])? {
+        let to = State::Dismissed(Why::Stop);
+        go(conn, id, &[State::Offered], to, now)?;
+    }
+    Ok(())
+}
+
+/// Ends what cannot go on: a hand-over of an earlier run, whose end nobody waits for, and a card whose
+/// receiver is not `receiver`.
+fn retire(
+    conn: &Connection,
+    run: &str,
+    receiver: Option<&str>,
+    now: Timestamp,
+) -> Result<(), Error> {
+    let left = |c: &Connection| ids(c, "state = 'calling' AND run <> ?1", [run]);
+    let off = |c: &Connection| ids(c, "state = 'offered' AND receiver IS NOT ?1", [receiver]);
+    if left(conn)?.is_empty() && off(conn)?.is_empty() {
+        return Ok(());
+    }
+    let tx = begin(conn)?;
+    for id in left(&tx)? {
+        go(&tx, id, &[State::Calling], State::Unknown, now)?;
+    }
+    for id in off(&tx)? {
+        let to = State::Dismissed(Why::Off);
+        go(&tx, id, &[State::Offered], to, now)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+// ---- the event as it arrives
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Press {
+    Take,
+    No,
+}
+
+/// A message that asks for work, or a press on a card.
+pub(super) enum Arrived {
+    Message {
+        channel: u64,
+        /// What follows the word.
+        body: String,
+        stops: Option<StopCount>,
+    },
+    Press {
+        channel: u64,
+        interaction: InteractionRef,
+        press: Press,
+        id: i64,
+        name: String,
+        stops: Option<StopCount>,
+    },
+}
+
+fn parse(custom_id: &str) -> Option<(Press, i64, &str)> {
+    let (press, rest) = match custom_id.strip_prefix(TAKE_PREFIX) {
+        Some(rest) => (Press::Take, rest),
+        None => (Press::No, custom_id.strip_prefix(NO_PREFIX)?),
+    };
+    let (id, name) = rest.split_once(':')?;
+    Some((press, id.parse().ok()?, name))
+}
+
+/// What follows `word` and a colon at the beginning of `text`.
+fn after_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let text = text.trim_start();
+    let head = text.get(..word.len()).filter(|_| !word.is_empty())?;
+    if !head.eq_ignore_ascii_case(word) {
+        return None;
+    }
+    text[word.len()..].strip_prefix(['：', ':'])
+}
+
+/// What of a request's `ev` is; `None` for any other event. The stops are read before anything that
+/// can wait.
+pub(super) fn at_arrival<D: Discord, M: Model>(
+    inner: &Inner<D, M>,
+    ev: &Incoming,
+) -> Option<Arrived> {
+    match ev {
+        Incoming::Message { channel, text, .. } => {
+            let receiver = inner.requests.receiver()?;
+            let body = after_word(text, &receiver.words().word)?;
+            Some(Arrived::Message {
+                channel: *channel,
+                body: body.to_string(),
+                stops: answer::stops_on_arrival(inner),
+            })
+        }
+        Incoming::Button {
+            channel,
+            interaction,
+            custom_id,
+            ..
+        } => {
+            let (press, id, name) = parse(custom_id)?;
+            Some(Arrived::Press {
+                channel: *channel,
+                interaction: interaction.clone(),
+                press,
+                id,
+                name: name.to_string(),
+                stops: answer::stops_on_arrival(inner),
+            })
+        }
+        Incoming::Form { .. } => None,
+    }
+}
+
+/// The step of a message or a press. Its task is not in `inner.work`: a stop does not abort it, so the
+/// hold of `gate_op` lasts as long as what is done under it.
+pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, arrived: Arrived) {
+    match arrived {
+        Arrived::Message {
+            channel,
+            body,
+            stops,
+        } => message(inner, channel, body, stops).await,
+        Arrived::Press {
+            channel,
+            interaction,
+            press,
+            id,
+            name,
+            stops,
+        } => {
+            let ack = inner.discord.acknowledge(&interaction);
+            match tokio::time::timeout(ACK_WAIT, ack).await {
+                Ok(Ok(())) => {}
+                // Discord tells the person that the press failed; the card can still be pressed.
+                Ok(Err(e)) => return inner.log.line(&format!("request {id}: no press: {e}")),
+                Err(_) => {
+                    let line = format!("request {id}: no press: not acknowledged in time");
+                    return inner.log.line(&line);
+                }
+            }
+            if let Some(words) = pressed(&inner, press, id, name, stops).await {
+                let to = Origin::Interaction(interaction, channel);
+                let dm = Outgoing::composed(words).into();
+                if let Err(e) = super::answer_past_stop(&inner, &to, dm).await {
+                    inner.log.line(&format!("reply to the press failed: {e}"));
+                }
+            }
+        }
+    }
+}
+
+// ---- the message
+
+/// Past the outbox, as every answer without a row.
+async fn say<D: Discord, M: Model>(inner: &Inner<D, M>, channel: u64, words: String) {
+    let turn = inner.outbox.replies.turn();
+    super::send_direct(inner, turn, channel, Outgoing::composed(words).into()).await;
+}
+
+/// `body` as it is shown and handed over, with no character that shows nothing, and how many of these
+/// were taken out.
+fn cleaned(body: &str) -> (String, usize) {
+    let mut text = body.replace("\r\n", "\n");
+    let mut taken_out = 0;
+    loop {
+        // Taking one out can bring two others together, so it is looked at again.
+        let hidden = hidden_in(&text, Place::Body);
+        if hidden.is_empty() {
+            return (text.trim().to_string(), taken_out);
+        }
+        taken_out += hidden.len();
+        for (at, _) in hidden.into_iter().rev() {
+            text.remove(at);
+        }
+    }
+}
+
+/// `n` with a comma at each thousand.
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+async fn message<D: Discord, M: Model>(
+    inner: Arc<Inner<D, M>>,
+    channel: u64,
+    body: String,
+    stops: Option<StopCount>,
+) {
+    // As any message at a closed gate.
+    if super::tell_closed(&inner, channel).await {
+        return;
+    }
+    // Stopped as it arrived, and open again by now.
+    let stopped = || laid("request_stopped", &[]);
+    if answer::stopped_since(&inner, stops) {
+        return say(&inner, channel, stopped()).await;
+    }
+    let Some(words) = inner.requests.receiver().map(|r| r.words()) else {
+        return;
+    };
+    let (text, taken_out) = cleaned(&body);
+    if text.is_empty() {
+        return say(&inner, channel, laid("request_empty", &[])).await;
+    }
+    if pin::may_be_one(&text) && pin::may_be_set(&inner).await {
+        return say(&inner, channel, laid("request_pin", &[])).await;
+    }
+    if text.contains("```") {
+        return say(&inner, channel, laid("request_fence", &[])).await;
+    }
+    if !drawn::fits_whole(&words, &text, taken_out) {
+        let n = thousands(text.chars().count());
+        return say(&inner, channel, laid("request_too_long", &[("n", n)])).await;
+    }
+    match offer(&inner, channel, words.name, text, taken_out, stops).await {
+        Ok(true) => inner.requests.wake.notify_one(),
+        Ok(false) => say(&inner, channel, stopped()).await,
+        Err(e) => {
+            inner
+                .log
+                .line(&format!("a request could not be written down: {e}"));
+            say(&inner, channel, laid("request_unwritten", &[])).await;
+        }
+    }
+}
+
+/// Writes a card down, unless a stop came with or since the message; whether it did.
+async fn offer<D: Discord, M: Model>(
+    inner: &Arc<Inner<D, M>>,
+    channel: u64,
+    receiver: String,
+    text: String,
+    taken_out: usize,
+    stops: Option<StopCount>,
+) -> Result<bool, String> {
+    // A stop is counted before it waits for this lock, so one that arrives meanwhile is seen.
+    let _op = inner.gate_op.lock().await;
+    let asked = inner.clone();
+    blocking(inner, move |c| {
+        let tx = begin(c)?;
+        let now = asked.now();
+        if answer::stopped_since(&asked, stops) {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO request
+                 (account, receiver, key, text, taken_out, state, why, state_at, run, made_at,
+                  name, channel, message_id, form, drawn, told_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'offered', '', ?6, '', ?6, ?7, ?8, NULL, 'laid', '', NULL)",
+            params![
+                ACCOUNT,
+                receiver,
+                random_hex(),
+                text,
+                taken_out as i64,
+                now.to_string(),
+                random_hex(),
+                channel as i64
+            ],
+        )?;
+        note(&tx, tx.last_insert_rowid(), State::Offered, now)?;
+        tx.commit()?;
+        Ok(true)
+    })
+    .await
+}
+
+/// Runs `f` on the record, off the runtime.
+async fn blocking<D: Discord, M: Model, T: Send + 'static>(
+    inner: &Inner<D, M>,
+    f: impl FnOnce(&Connection) -> Result<T, Error> + Send + 'static,
+) -> Result<T, String> {
+    let Some(events) = inner.events.clone() else {
+        return Err("this bot keeps no database".to_string());
+    };
+    tokio::task::spawn_blocking(move || events.with_conn(f))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+// ---- the press
+
+/// What a press came to under the lock.
+enum Begun {
+    /// Nothing of it was done: what the person is told.
+    Not(String),
+    /// This is its end already; `Err` holds the reason the record could not be written.
+    Ends(State, Result<(), String>),
+    /// The hand-over started.
+    Started(Box<dyn Waiting>),
+}
+
+/// Whether a press by `name` may go on, read before anything is marked: else what to say.
+fn may_press(
+    conn: &Connection,
+    requests: &Requests,
+    receiver: Option<&str>,
+    id: i64,
+    name: &str,
+) -> Result<Result<Row, String>, Error> {
+    let old = || laid("request_old", &[("id", id.to_string())]);
+    let already = || laid("request_already", &[]);
+    let Some(row) = row(conn, id)?.filter(|r| r.name == name) else {
+        return Ok(Err(old()));
+    };
+    if requests.pressed.lock().unwrap().contains(&id) {
+        return Ok(Err(already()));
+    }
+    Ok(match row.state {
+        State::Offered if receiver == Some(&row.receiver) => Ok(row),
+        State::Offered | State::Dismissed(Why::Stop | Why::Layout | Why::Off) => Err(old()),
+        _ => Err(already()),
+    })
+}
+
+/// Everything of a press that is done under `gate_op`: the write, and the start as the last thing.
+fn begun<D: Discord, M: Model>(
+    inner: &Inner<D, M>,
+    events: &EventLog,
+    press: Press,
+    id: i64,
+    name: &str,
+    stops: Option<StopCount>,
+) -> Begun {
+    let not_now = || Begun::Not(laid("request_not_now", &[]));
+    let receiver = inner.requests.receiver();
+    let set = receiver.as_ref().map(|r| r.words().name);
+    let now = inner.now();
+    let read = events.with_conn(|c| may_press(c, &inner.requests, set.as_deref(), id, name));
+    let row = match read {
+        Ok(Ok(row)) => row,
+        Ok(Err(words)) => return Begun::Not(words),
+        Err(e) => {
+            inner.log.line(&format!("request {id}: not read: {e}"));
+            return not_now();
+        }
+    };
+    // The read can have waited for another process's write.
+    if answer::stopped_since(inner, stops) {
+        return not_now();
+    }
+    inner.requests.pressed.lock().unwrap().insert(id);
+    let (to, instead) = match press {
+        Press::Take => (State::Calling, State::Dismissed(Why::NotStarted)),
+        Press::No => (State::Dismissed(Why::Person), State::Dismissed(Why::Person)),
+    };
+    let written = events.with_conn(|c| {
+        let tx = begin(c)?;
+        // Another process can have written since the read.
+        let same = may_still(&tx, id, name)? && go(&tx, id, &[State::Offered], to, now)?;
+        if same {
+            tx.execute(
+                "UPDATE request SET run = ?2 WHERE id = ?1",
+                params![id, inner.requests.run],
+            )?;
+        }
+        tx.commit()?;
+        Ok::<_, Error>(same)
+    });
+    match written {
+        Ok(true) => {}
+        Ok(false) => return Begun::Not(laid("request_old", &[("id", id.to_string())])),
+        Err(e) => return Begun::Ends(instead, Err(e.to_string())),
+    }
+    let Some(receiver) = receiver.filter(|_| press == Press::Take) else {
+        return Begun::Ends(to, Ok(()));
+    };
+    let mut may = || !answer::stopped_since(inner, stops);
+    if !may() {
+        return Begun::Ends(State::Dismissed(Why::Stop), Ok(()));
+    }
+    match receiver.start(&row.key, &row.text, &mut may) {
+        Ok(waiting) => Begun::Started(waiting),
+        Err(NotStarted::Stopped) => Begun::Ends(State::Dismissed(Why::Stop), Ok(())),
+        Err(NotStarted::Failed(e)) => {
+            inner.log.line(&format!("request {id}: not started: {e}"));
+            Begun::Ends(State::Dismissed(Why::NotStarted), Ok(()))
+        }
+    }
+}
+
+fn may_still(conn: &Connection, id: i64, name: &str) -> Result<bool, Error> {
+    Ok(row(conn, id)?.is_some_and(|r| r.name == name))
+}
+
+/// Carries a press out. Returns what to reply; `None` when the card says what became of it.
+async fn pressed<D: Discord, M: Model>(
+    inner: &Arc<Inner<D, M>>,
+    press: Press,
+    id: i64,
+    name: String,
+    stops: Option<StopCount>,
+) -> Option<String> {
+    let not_now = || Some(laid("request_not_now", &[]));
+    let events = inner.events.clone()?;
+    let begun = {
+        // A stop holds this lock while it closes the gate: it comes before the start, and ends the
+        // press, or after it. The end of the hand-over is waited for outside.
+        let _op = inner.gate_op.lock().await;
+        if answer::stopped_since(inner, stops) {
+            return not_now();
+        }
+        let inner = inner.clone();
+        tokio::task::spawn_blocking(move || begun(&inner, &events, press, id, &name, stops)).await
+    };
+    let (end, unwritten) = match begun {
+        Ok(Begun::Not(words)) => {
+            // The loop ends the card if its receiver is not the one that is set.
+            inner.requests.wake.notify_one();
+            return Some(words);
+        }
+        Ok(Begun::Ends(state, Ok(()))) => (state, false),
+        Ok(Begun::Ends(state, Err(e))) => {
+            inner.log.line(&format!(
+                "request {id}: the press could not be written, nothing was handed over: {e}"
+            ));
+            (state, true)
+        }
+        Ok(Begun::Started(waiting)) => {
+            inner.requests.wake.notify_one();
+            let end = tokio::task::spawn_blocking(move || waiting.finish());
+            let end = match tokio::time::timeout(LONGEST, end).await {
+                Ok(Ok(Outcome::Held)) => State::Held,
+                Ok(Ok(Outcome::Refused)) => State::Refused,
+                Ok(Ok(Outcome::Unknown)) | Ok(Err(_)) | Err(_) => State::Unknown,
+            };
+            (end, false)
+        }
+        // It broke off somewhere under the lock.
+        Err(e) => {
+            inner.log.line(&format!("request {id}: broken off: {e}"));
+            (State::Unknown, false)
+        }
+    };
+    let settled = settle(inner.clone(), id, end);
+    if unwritten {
+        // The person is told now; the card follows when the record can be written.
+        tokio::spawn(settled);
+        return not_now();
+    }
+    settled.await;
+    None
+}
+
+/// Writes the end of a press until it is written. The receiver is not called again for it; after a
+/// restart a row left `calling` is not known.
+async fn settle<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, id: i64, end: State) {
+    let mut wait = Duration::from_millis(100);
+    loop {
+        let now = inner.now();
+        let written = blocking(&inner, move |c| {
+            let tx = begin(c)?;
+            if row(&tx, id)?.is_some_and(|r| r.state != end) {
+                go(&tx, id, &[State::Offered, State::Calling], end, now)?;
+            }
+            tx.commit()?;
+            Ok(())
+        });
+        let Err(e) = written.await else { break };
+        let name = end.names().0;
+        inner.log.line(&format!(
+            "request {id}: could not write that it ended as {name}, trying again: {e}"
+        ));
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(Duration::from_secs(60));
+    }
+    inner.requests.wake.notify_one();
+}
+
+// ---- the loop
+
+/// How often a request's message failed in a row, and when it is tried again.
+type Waits = HashMap<i64, (u32, Instant)>;
+
+impl<D: Discord, M: Model> Inner<D, M> {
+    /// Whether a new message may go out: no stop holds and none is on its way.
+    fn may_send(&self) -> bool {
+        self.children.is_open() && !self.stops.on_the_way()
+    }
+
+    fn view<'a>(&self, row: &'a Row, words: Option<&'a Words>) -> View<'a> {
+        View {
+            id: row.id,
+            who: &row.receiver,
+            text: &row.text,
+            taken_out: row.taken_out,
+            state: row.state,
+            at: self
+                .zone()
+                .to_datetime(row.state_at)
+                .strftime("%H:%M")
+                .to_string(),
+            words: words.filter(|w| w.name == row.receiver),
+        }
+    }
+}
+
+fn buttons(row: &Row) -> Vec<Button> {
+    if row.state != State::Offered {
+        return Vec::new();
+    }
+    let button = |prefix: &str, label| Button {
+        custom_id: format!("{prefix}{}:{}", row.id, row.name),
+        label: laid(label, &[]),
+    };
+    vec![
+        button(TAKE_PREFIX, "request_take_label"),
+        button(NO_PREFIX, "request_no_label"),
+    ]
+}
+
+/// One call to Discord; one that is not answered in time may have been taken all the same.
+async fn in_time<T>(
+    call: impl std::future::Future<Output = Result<T, LaidError>>,
+) -> Result<T, LaidError> {
+    let late = || Err(LaidError::Failed("no answer in time".to_string()));
+    tokio::time::timeout(EDIT_WAIT, call)
+        .await
+        .unwrap_or_else(|_| late())
+}
+
+impl<D: Discord, M: Model> Bot<D, M> {
+    /// Sets who takes the person's requests; `None`, as at first, turns them off. To be set before
+    /// [`Bot::request_loop`] runs, which ends the cards of any other receiver.
+    pub fn set_receiver(&self, receiver: Option<Arc<dyn Receiver>>) {
+        *self.inner.requests.receiver.lock().unwrap() = receiver;
+    }
+
+    /// Keeps the cards as the record says; the only sender and editor of them.
+    pub async fn request_loop(&self) {
+        let mut waits = Waits::new();
+        loop {
+            self.show_requests(&mut waits).await;
+            let _ = tokio::time::timeout(WAKE, self.inner.requests.wake.notified()).await;
+        }
+    }
+
+    async fn show_requests(&self, waits: &mut Waits) {
+        let inner = &self.inner;
+        if inner.events.is_none() {
+            return;
+        }
+        let words = inner.requests.receiver().map(|r| r.words());
+        let (run, set) = (
+            inner.requests.run.clone(),
+            words.as_ref().map(|w| w.name.clone()),
+        );
+        let now = inner.now();
+        let behind = blocking(inner, move |c| {
+            retire(c, &run, set.as_deref(), now)?;
+            ids(
+                c,
+                "drawn <> state || ':' || why || ':' || CASE text WHEN '' THEN '' ELSE 'text' END
+                 OR (state = 'unknown' AND told_at IS NULL)",
+                [],
+            )
+        });
+        let behind = match behind.await {
+            Ok(ids) => ids,
+            Err(e) => {
+                return inner
+                    .log
+                    .line(&format!("the requests could not be looked at: {e}"));
+            }
+        };
+        waits.retain(|id, _| behind.contains(id));
+        for id in behind {
+            if waits.get(&id).is_some_and(|w| w.1 > Instant::now()) {
+                continue;
+            }
+            match self.show(id, words.as_ref()).await {
+                Ok(()) => {
+                    waits.remove(&id);
+                }
+                Err(e) => {
+                    inner.log.line(&format!("request {id}: not shown yet: {e}"));
+                    let failed = waits.get(&id).map_or(0, |w| w.0) + 1;
+                    let wait = WAKE * (1 << (failed - 1).min(7));
+                    let next = Instant::now() + wait.min(LONGEST_WAIT) - WAKE;
+                    waits.insert(id, (failed, next));
+                }
+            }
+        }
+    }
+
+    /// Brings what the person sees of request `id` up to its row.
+    async fn show(&self, id: i64, words: Option<&Words>) -> Result<(), String> {
+        let inner = &self.inner;
+        // Asked right before Discord. A message not known yet gets a name of its own.
+        let fresh = blocking(inner, move |c| {
+            let tx = begin(c)?;
+            tx.execute(
+                "UPDATE request SET name = ?2
+                 WHERE id = ?1 AND state = 'offered' AND message_id IS NULL",
+                params![id, random_hex()],
+            )?;
+            let drawn: Option<String> = tx
+                .query_row("SELECT drawn FROM request WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let row = row(&tx, id)?;
+            tx.commit()?;
+            Ok(row.zip(drawn))
+        });
+        let Some((row, was)) = fresh.await? else {
+            return Ok(());
+        };
+        if was != row.shows() {
+            self.draw(&row, words).await?;
+        }
+        if row.state == State::Unknown {
+            self.tell_unknown(&row).await?;
+        }
+        Ok(())
+    }
+
+    /// Sends or edits the message of `row`, and writes down what it shows.
+    async fn draw(&self, row: &Row, words: Option<&Words>) -> Result<(), String> {
+        let inner = &self.inner;
+        let view = inner.view(row, words);
+        let (channel, discord) = (row.channel, &inner.discord);
+        let laid = |form: &str| match form {
+            "laid" => drawn::card(&view, buttons(row)),
+            _ => drawn::least(&view),
+        };
+        let done = match (row.message, row.form.as_str()) {
+            (None, _) if !inner.may_send() => return Ok(()),
+            (None, "plain") => {
+                let sent = discord.send_note(channel, drawn::sentence(&view));
+                in_time(async { sent.await.map_err(LaidError::Failed) }).await
+            }
+            (None, form) => in_time(discord.send_laid_note(channel, laid(form))).await,
+            (Some(m), "plain") => {
+                let edited = discord.edit(channel, m, drawn::sentence(&view));
+                let edited = async { edited.await.map_err(LaidError::Failed) };
+                in_time(edited).await.map(|()| Some(m))
+            }
+            (Some(m), form) => in_time(discord.edit_laid(channel, m, laid(form)))
+                .await
+                .map(|()| Some(m)),
+        };
+        match done {
+            Ok(message) => {
+                let (id, shows) = (row.id, row.shows());
+                blocking(inner, move |c| {
+                    c.execute(
+                        "UPDATE request SET message_id = ?2, drawn = ?3 WHERE id = ?1",
+                        params![id, message.map(|m| m as i64), shows],
+                    )?;
+                    Ok(())
+                })
+                .await
+            }
+            Err(LaidError::Failed(e)) => Err(e),
+            Err(LaidError::Refused(e)) => self.refused(row, e).await,
+        }
+    }
+
+    /// Discord took nothing of a layout and never will: the short sentence goes instead, at the next
+    /// look. A card that could not be shown whole is over first.
+    async fn refused(&self, row: &Row, e: String) -> Result<(), String> {
+        let inner = &self.inner;
+        let id = row.id;
+        inner
+            .log
+            .line(&format!("the layout of request {id} was refused: {e}"));
+        if row.form != "laid" {
+            return Err("the short form was refused too".to_string());
+        }
+        // A message laid out once never becomes a plain one.
+        let form = if row.message.is_some() {
+            "least"
+        } else {
+            "plain"
+        };
+        let now = inner.now();
+        blocking(inner, move |c| {
+            let tx = begin(c)?;
+            let to = State::Dismissed(Why::Layout);
+            go(&tx, id, &[State::Offered], to, now)?;
+            tx.execute(
+                "UPDATE request SET form = ?2 WHERE id = ?1",
+                params![id, form],
+            )?;
+            let reference = format!("request@{id}");
+            store::append(&tx, now, store::kind::LAYOUT_REFUSED, &reference, "")?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+        inner.requests.wake.notify_one();
+        Ok(())
+    }
+
+    /// The one DM that says that it is not known whether the text arrived.
+    async fn tell_unknown(&self, row: &Row) -> Result<(), String> {
+        let inner = &self.inner;
+        let id = row.id;
+        let untold = blocking(inner, move |c| {
+            Ok(!ids(c, "id = ?1 AND told_at IS NULL", [id])?.is_empty())
+        });
+        if !untold.await? || !inner.may_send() {
+            return Ok(());
+        }
+        let Laid { components, plain } = drawn::unknown(&inner.view(row, None));
+        let dm = Laid {
+            components,
+            plain: plain.clone(),
+        };
+        match in_time(inner.discord.send_laid(row.channel, dm)).await {
+            Ok(()) => {}
+            Err(LaidError::Failed(e)) => return Err(e),
+            Err(LaidError::Refused(e)) => {
+                inner
+                    .log
+                    .line(&format!("a layout was refused, sent as plain text: {e}"));
+                if !inner.may_send() {
+                    return Ok(());
+                }
+                let sent = inner.discord.send(row.channel, plain);
+                in_time(async { sent.await.map_err(LaidError::Failed) })
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        let now = inner.now();
+        blocking(inner, move |c| {
+            c.execute(
+                "UPDATE request SET told_at = ?2 WHERE id = ?1",
+                params![id, now.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+}

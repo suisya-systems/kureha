@@ -719,6 +719,26 @@ own when the work is test-first.
 - `kureha forget --before` deletes the reminders made before the time, in any state
   (`store::forget_all_before`).
 
+## New work the person asks for (kureha#353)
+
+- `src/gate/request.rs` (`bot::request`) makes a card of a DM that begins with the receiver's word and a
+  colon, and hands its text over at the person's press. It alone writes the table `request`. Who takes a
+  request is a `Receiver` given to `Bot::set_receiver`; the file names no makiba. `kureha bot` sets none
+  and does not run `Bot::request_loop`: the word is ordinary talk until the way to makiba is built.
+- A request is never an approval and never an answer to makiba. The text shown is the text handed over,
+  byte for byte: whole in every state of the card (`layout::request::fits_whole`) or no card.
+- One press, ever: no state leads back to `offered`, whatever failed. Nothing is handed over twice by
+  kureha itself; an end that is not known is told, not tried again.
+- A stop ends every `offered` row in `EventLog::gate_closed`'s transaction, and a resume does it again in
+  `gate_opened`'s, for a stop that could not be written. Message and press are held to the stops counted
+  as they arrived; the comparison, the write and `Receiver::start` are in one hold of `gate_op`, in a
+  task that a stop does not abort. `Waiting::finish` is outside it: a stop never waits for the receiver.
+- `Bot::request_loop` is the only sender and editor of the cards: it makes Discord show what the row says
+  (`drawn`), sends nothing at a closed gate, and edits there too. A card can come twice; only the newest
+  one's name works.
+- The text is in `request.text` alone, the key in `request.key` alone: in no event, log line, `utterance`
+  or prompt. `kureha forget` does not reach them yet, and must before a receiver is set.
+
 ## What was said in the DM
 
 - A bot with an event log writes each DM it answers to the `utterance` table (`id`, `at`, `who`
