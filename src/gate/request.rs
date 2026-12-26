@@ -44,8 +44,8 @@ const ACCOUNT: i64 = 1;
 pub(super) const TAKE_PREFIX: &str = "kureha:request:take:";
 const NO_PREFIX: &str = "kureha:request:no:";
 
-/// How long the end of a hand-over is waited for; after it, it is not known.
-const LONGEST: Duration = Duration::from_secs(60);
+/// How long a hand-over may take from its start; after it, its end is not known.
+pub const LONGEST: Duration = Duration::from_secs(60);
 /// How long Discord may take to acknowledge a press.
 const ACK_WAIT: Duration = Duration::from_secs(3);
 /// How often the loop looks when nothing wakes it.
@@ -82,7 +82,10 @@ pub trait Receiver: Send + Sync + 'static {
 
 /// A hand-over that started.
 pub trait Waiting: Send {
-    /// Waits for its end.
+    /// Waits for its end, within [`LONGEST`] of the start: by then it has ended what it started, gives
+    /// [`Outcome::Unknown`] and returns, as `answer::Running` does. It runs on a thread of the
+    /// blocking pool that nothing can take back, and the process ends only after it returned. The
+    /// press waits no longer either way.
     fn finish(self: Box<Self>) -> Outcome;
 }
 
@@ -209,6 +212,8 @@ struct Row {
     taken_out: usize,
     state: State,
     state_at: Timestamp,
+    /// A press was written down: its run is in the row.
+    pressed: bool,
     name: String,
     channel: u64,
     message: Option<u64>,
@@ -226,7 +231,7 @@ impl Row {
 }
 
 const COLUMNS: &str = "id, receiver, key, text, taken_out, state, why, state_at, name, channel, \
-                       message_id, form";
+                       message_id, form, run <> ''";
 
 fn row(conn: &Connection, id: i64) -> Result<Option<Row>, Error> {
     let read = conn
@@ -246,6 +251,7 @@ fn row(conn: &Connection, id: i64) -> Result<Option<Row>, Error> {
                     channel: r.get::<_, i64>(9)? as u64,
                     message: r.get::<_, Option<i64>>(10)?.map(|m| m as u64),
                     form: r.get(11)?,
+                    pressed: r.get(12)?,
                 };
                 let state: (String, String, String) = (r.get(5)?, r.get(6)?, r.get(7)?);
                 Ok((row, state))
@@ -629,7 +635,10 @@ fn may_press(
     }
     Ok(match row.state {
         State::Offered if receiver == Some(&row.receiver) => Ok(row),
-        State::Offered | State::Dismissed(Why::Stop | Why::Layout | Why::Off) => Err(old()),
+        // Ended with no press; one that a stop ended after the press was pressed all the same.
+        State::Offered | State::Dismissed(Why::Stop | Why::Layout | Why::Off) if !row.pressed => {
+            Err(old())
+        }
         _ => Err(already()),
     })
 }
@@ -647,42 +656,42 @@ fn begun<D: Discord, M: Model>(
     let receiver = inner.requests.receiver();
     let set = receiver.as_ref().map(|r| r.words().name);
     let now = inner.now();
-    let read = events.with_conn(|c| may_press(c, &inner.requests, set.as_deref(), id, name));
-    let row = match read {
-        Ok(Ok(row)) => row,
-        Ok(Err(words)) => return Begun::Not(words),
+    let (to, instead) = match press {
+        Press::Take => (State::Calling, State::Dismissed(Why::NotStarted)),
+        Press::No => (State::Dismissed(Why::Person), State::Dismissed(Why::Person)),
+    };
+    let mut marked = false;
+    // One transaction reads, marks and writes: a card that got another name in between would be
+    // marked for a press that did nothing, and its good button would be dead.
+    let written = events.with_conn(|c| {
+        let tx = begin(c)?;
+        let may = may_press(&tx, &inner.requests, set.as_deref(), id, name)?;
+        // The transaction can have waited for another process's write.
+        if may.is_ok() && answer::stopped_since(inner, stops) {
+            return Ok(None);
+        }
+        if may.is_ok() {
+            inner.requests.pressed.lock().unwrap().insert(id);
+            marked = true;
+            go(&tx, id, &[State::Offered], to, now)?;
+            tx.execute(
+                "UPDATE request SET run = ?2 WHERE id = ?1",
+                params![id, inner.requests.run],
+            )?;
+            tx.commit()?;
+        }
+        Ok::<_, Error>(Some(may))
+    });
+    let row = match written {
+        Ok(Some(Ok(row))) => row,
+        Ok(Some(Err(words))) => return Begun::Not(words),
+        Ok(None) => return not_now(),
+        Err(e) if marked => return Begun::Ends(instead, Err(e.to_string())),
         Err(e) => {
             inner.log.line(&format!("request {id}: not read: {e}"));
             return not_now();
         }
     };
-    // The read can have waited for another process's write.
-    if answer::stopped_since(inner, stops) {
-        return not_now();
-    }
-    inner.requests.pressed.lock().unwrap().insert(id);
-    let (to, instead) = match press {
-        Press::Take => (State::Calling, State::Dismissed(Why::NotStarted)),
-        Press::No => (State::Dismissed(Why::Person), State::Dismissed(Why::Person)),
-    };
-    let written = events.with_conn(|c| {
-        let tx = begin(c)?;
-        // Another process can have written since the read.
-        let same = may_still(&tx, id, name)? && go(&tx, id, &[State::Offered], to, now)?;
-        if same {
-            tx.execute(
-                "UPDATE request SET run = ?2 WHERE id = ?1",
-                params![id, inner.requests.run],
-            )?;
-        }
-        tx.commit()?;
-        Ok::<_, Error>(same)
-    });
-    match written {
-        Ok(true) => {}
-        Ok(false) => return Begun::Not(laid("request_old", &[("id", id.to_string())])),
-        Err(e) => return Begun::Ends(instead, Err(e.to_string())),
-    }
     let Some(receiver) = receiver.filter(|_| press == Press::Take) else {
         return Begun::Ends(to, Ok(()));
     };
@@ -698,10 +707,6 @@ fn begun<D: Discord, M: Model>(
             Begun::Ends(State::Dismissed(Why::NotStarted), Ok(()))
         }
     }
-}
-
-fn may_still(conn: &Connection, id: i64, name: &str) -> Result<bool, Error> {
-    Ok(row(conn, id)?.is_some_and(|r| r.name == name))
 }
 
 /// Carries a press out. Returns what to reply; `None` when the card says what became of it.
@@ -927,13 +932,15 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let Some((row, was)) = fresh.await? else {
             return Ok(());
         };
-        if was != row.shows() {
-            self.draw(&row, words).await?;
-        }
+        let drawn = match was == row.shows() {
+            true => Ok(()),
+            false => self.draw(&row, words).await,
+        };
+        // Also when the card cannot be edited, for one because the person deleted it.
         if row.state == State::Unknown {
             self.tell_unknown(&row).await?;
         }
-        Ok(())
+        drawn
     }
 
     /// Sends or edits the message of `row`, and writes down what it shows.
