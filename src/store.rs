@@ -343,6 +343,45 @@ const MIGRATIONS: &[&str] = &[
         due_at      TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS reminder_notice_of ON reminder_notice (reminder_id);",
+    // kureha#390: one row for each text handed, or offered, to the outside program (`gate/job.rs`,
+    // which alone writes it; `docs/outside-job.md`, section 8). `key`: random, what the program
+    // knows the job by. `minutes` to `stop_hours`: the limits of its card, never changed. `desk`,
+    // `folder`: the program's name and folder on the card. `command`: a JSON array. `called_at`:
+    // the hand-over, never changed once the text is out; `wait_from`: where its waits begin.
+    // `cancel_asked_at`, `forgotten_at`: marks, never taken back. `asked_no`: the number of the
+    // last question about the job, `asked_at` when the one under way began. Amounts in millionths.
+    // As above, `account` is in no key and an older database may have the table.
+    "CREATE TABLE IF NOT EXISTS job (
+        id                INTEGER PRIMARY KEY AUTOINCREMENT,
+        account           INTEGER NOT NULL,
+        key               TEXT NOT NULL UNIQUE,
+        request           TEXT NOT NULL,
+        state             TEXT NOT NULL,
+        made_at           TEXT NOT NULL,
+        minutes           INTEGER NOT NULL,
+        cost_limit_micros INTEGER NOT NULL,
+        currency          TEXT NOT NULL,
+        wait_hours        INTEGER NOT NULL,
+        stop_work_minutes INTEGER NOT NULL,
+        stop_hours        INTEGER NOT NULL,
+        desk              TEXT NOT NULL,
+        folder            TEXT NOT NULL,
+        command           TEXT NOT NULL,
+        called_at         TEXT,
+        wait_from         TEXT,
+        taken             INTEGER NOT NULL,
+        worked_seconds    INTEGER NOT NULL,
+        cost_micros       INTEGER NOT NULL,
+        cost_final        INTEGER NOT NULL,
+        page              TEXT,
+        reason            TEXT,
+        ended_at          TEXT,
+        cancel_asked_at   TEXT,
+        cancel_why        TEXT,
+        forgotten_at      TEXT,
+        asked_no          INTEGER NOT NULL,
+        asked_at          TEXT
+    );",
 ];
 
 /// The version whose migration adds `answer_card.yes_no`.
