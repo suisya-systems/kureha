@@ -82,17 +82,18 @@ impl Log for Quiet {
     fn line(&self, _: &str) {}
 }
 
-/// How often it was handed a text; each end is `Unknown`.
+/// How often it was handed a text; an end is `Unknown` unless it `holds`.
 #[derive(Default)]
 struct Desk {
     handed: Mutex<usize>,
+    holds: AtomicBool,
     before: Mutex<Option<Act>>,
 }
 
-struct Lost;
-impl Waiting for Lost {
+struct Ends(Outcome);
+impl Waiting for Ends {
     fn finish(self: Box<Self>) -> Outcome {
-        Outcome::Unknown
+        self.0
     }
 }
 
@@ -118,7 +119,10 @@ impl Receiver for Desk {
             return Err(NotStarted::Stopped);
         }
         *self.handed.lock().unwrap() += 1;
-        Ok(Box::new(Lost))
+        Ok(Box::new(Ends(match self.holds.load(Ordering::SeqCst) {
+            true => Outcome::Held,
+            false => Outcome::Unknown,
+        })))
     }
 }
 
@@ -223,6 +227,34 @@ async fn an_unknown_end_is_told_once_though_the_card_can_never_be_edited() {
     let sent = discord.sent.lock().unwrap();
     let told = sent.iter().filter(|m| m.contains("途中で切れました"));
     assert_eq!(told.count(), 1, "{sent:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_press_while_stopped_never_says_that_nothing_was_handed_over() {
+    for holds in [true, false] {
+        let path = fresh(&format!("stopped-{holds}"));
+        let (discord, desk) = (Arc::new(StandIn::default()), Arc::new(Desk::default()));
+        desk.holds.store(holds, Ordering::SeqCst);
+        // The buttons stay on the card.
+        discord.no_edits.store(true, Ordering::SeqCst);
+        let bot = start(&path, &discord, &desk);
+        bot.handle(dm("desk：短くして")).await.unwrap();
+        settle(2).await;
+        let name = read(&path, "name");
+        bot.handle(press(&name)).await.unwrap();
+        settle(2).await;
+        bot.handle(dm("停止")).await.unwrap();
+        settle(2).await;
+        // This run, one after a restart, and a card of the same request with an older name.
+        bot.handle(press(&name)).await.unwrap();
+        let next = start(&path, &discord, &desk);
+        next.children().set_open(false);
+        next.handle(press(&name)).await.unwrap();
+        next.handle(press("older")).await.unwrap();
+        settle(2).await;
+        assert_eq!(*discord.replies.lock().unwrap(), [ALREADY; 3], "{holds}");
+        assert_eq!(*desk.handed.lock().unwrap(), 1);
+    }
 }
 
 #[tokio::test(start_paused = true)]

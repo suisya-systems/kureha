@@ -652,7 +652,19 @@ fn begun<D: Discord, M: Model>(
     name: &str,
     stops: Option<StopCount>,
 ) -> Begun {
-    let not_now = || Begun::Not(laid("request_not_now", &[]));
+    // "Nothing was handed over" is said only of a request that nobody pressed, by whatever name.
+    let not_now = || {
+        let row = events.with_conn(|c| row(c, id)).ok().flatten();
+        let pressed = inner.requests.pressed.lock().unwrap().contains(&id);
+        let words = match pressed || row.is_some_and(|r| r.pressed) {
+            true => "request_already",
+            false => "request_not_now",
+        };
+        Begun::Not(laid(words, &[]))
+    };
+    if answer::stopped_since(inner, stops) {
+        return not_now();
+    }
     let receiver = inner.requests.receiver();
     let set = receiver.as_ref().map(|r| r.words().name);
     let now = inner.now();
@@ -723,9 +735,6 @@ async fn pressed<D: Discord, M: Model>(
         // A stop holds this lock while it closes the gate: it comes before the start, and ends the
         // press, or after it. The end of the hand-over is waited for outside.
         let _op = inner.gate_op.lock().await;
-        if answer::stopped_since(inner, stops) {
-            return not_now();
-        }
         let inner = inner.clone();
         tokio::task::spawn_blocking(move || begun(&inner, &events, press, id, &name, stops)).await
     };
