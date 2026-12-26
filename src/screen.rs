@@ -630,7 +630,7 @@ impl Run {
                 let _ = self.child.wait();
                 return Ok(None);
             }
-            if has_exited(&self.child) {
+            if exit_seen(&self.child)? {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -671,28 +671,28 @@ fn timed_out(deadline: Duration) -> Error {
     ))
 }
 
-/// Whether the child has exited, without reaping it (it stays a zombie until `wait`).
-fn has_exited(child: &std::process::Child) -> bool {
-    // An error (not our child any more) is read as exited, so the loop cannot spin forever.
-    exit_seen(child).unwrap_or(true)
-}
-
-/// As [`has_exited`], but an error is told: then the child may be gone and its id another's, so
-/// its group may not be signalled any more.
+/// Whether the child has exited, without reaping it (it stays a zombie until `wait`). An error means
+/// that it is not our child any more: its id may be another's, so its group may not be signalled.
 pub(crate) fn exit_seen(child: &std::process::Child) -> std::io::Result<bool> {
-    // SAFETY: `info` is zeroed and only written by waitid; WNOWAIT leaves the child unreaped.
-    unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        let rc = libc::waitid(
-            libc::P_PID,
-            child.id() as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        );
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
+    loop {
+        // SAFETY: `info` is zeroed and only written by waitid; WNOWAIT leaves the child unreaped.
+        let (rc, pid) = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let rc = libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            );
+            (rc, info.si_pid())
+        };
+        if rc == 0 {
+            return Ok(pid != 0);
         }
-        Ok(info.si_pid() != 0)
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
     }
 }
 

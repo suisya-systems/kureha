@@ -264,4 +264,17 @@ mod tests {
         assert_eq!(got.out, None);
         assert!(said.recv().is_err(), "more was said");
     }
+
+    #[test]
+    fn a_child_that_is_not_ours_any_more_is_an_error_and_no_exit() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        while !exit_seen(&child).unwrap() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.wait().unwrap();
+        assert!(exit_seen(&child).is_err());
+    }
 }
