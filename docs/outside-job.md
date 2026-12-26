@@ -657,6 +657,11 @@ or days, not a page. kureha cannot give makiba its minutes and money. Forget doe
 a public repository. And kureha runs two makiba commands and no other (`AGENTS.md`); whether makiba has
 one for new work was not checked. So nothing is generalised now.
 
+Since then (kureha#353, 2026-12-26) new work for makiba has a form of its own, `src/gate/request.rs`: the
+card with the exact text, the one press and the key made before the call, as here; no limits of time or
+money, no page and no question. The two share no code or table. It names no makiba: who takes a request is
+handed in, and nobody is yet.
+
 ## 14. Slices
 
 In the order of building; each waits for the ones named. The numbers are those of this table, not of

@@ -1316,6 +1316,94 @@ const TABLE: &[Entry] = &[
         "remind_failing",
         "🔴 頼まれていたお知らせを、いまお届けできません。kureha の記録を読み書きできないためです。直りしだいお届けします。詳細は kureha のログにあります。",
     ),
+    e("request_title", "頼みごと {id}"),
+    e("request_open", "🟡 まだ渡していません"),
+    e("request_calling", "🟠 渡しています"),
+    e("request_held", "🟢 {who} が預かりました（{at}）"),
+    e(
+        "request_refused",
+        "↩️ {who} が受け取りませんでした ・ 文は渡っていません。",
+    ),
+    e("request_unknown", "❓ 届いたか分かりません"),
+    e("request_dismissed", "⚪ やめました ・ 何も渡していません。"),
+    e(
+        "request_stopped",
+        "⚪ 停止したので、やめました ・ 何も渡していません。頼むときは、もう一度書いてください。",
+    ),
+    e(
+        "request_off",
+        "⚪ 受け渡しが切られたので、やめました ・ 何も渡していません。",
+    ),
+    e(
+        "request_not_started",
+        "↩️ 渡せませんでした ・ {who} を動かせませんでした。文はどこにも渡っていません。頼むときは、もう一度書いてください。",
+    ),
+    e("request_whole", "{who} に渡す文（これがすべてです）"),
+    e(
+        "request_taken_out",
+        "見えない文字を{n}つ取り除きました。上の文が、渡すもののすべてです。",
+    ),
+    e("request_for_good", "渡すと取り消せません。{then}"),
+    e(
+        "request_no_approval",
+        "これは頼みごとです。承認にも、{who} の質問への答えにもなりません。",
+    ),
+    e("request_take_label", "この内容で頼む"),
+    e("request_no_label", "やめる"),
+    e(
+        "request_unknown_means",
+        "{who} の返事が途中で切れました。届いているかもしれません。二重にしないため、kureha からは渡し直しません。{who} の画面で確かめてください。",
+    ),
+    e(
+        "request_short_layout",
+        "頼みごと {id}：この形では全部を見せられないため、渡せません。何も渡していません。",
+    ),
+    e(
+        "request_short_calling",
+        "頼みごと {id}：{who} に渡しています。",
+    ),
+    e(
+        "request_short_held",
+        "頼みごと {id}：{who} が預かりました。",
+    ),
+    e(
+        "request_short_refused",
+        "頼みごと {id}：{who} が受け取りませんでした。文は渡っていません。",
+    ),
+    e(
+        "request_short_unknown",
+        "頼みごと {id}：届いたか分かりません。{who} の画面で確かめてください。",
+    ),
+    e(
+        "request_short_dismissed",
+        "頼みごと {id}：やめました。何も渡していません。",
+    ),
+    e(
+        "request_too_long",
+        "長すぎて全部を見せられません（{n}文字）。切って渡すことはしません。2つに分けてもらえれば渡せます。",
+    ),
+    e(
+        "request_fence",
+        "「```」が入っていると、そのままの形で見せられません。",
+    ),
+    e(
+        "request_empty",
+        "頼みたいことが書かれていません。添付ファイルは読めません。",
+    ),
+    e(
+        "request_pin",
+        "6桁以上の数字だけの文は PIN かもしれないので、扱いません。記録もしていません。",
+    ),
+    e(
+        "request_unwritten",
+        "記録に書けなかったため、カードを作れませんでした。",
+    ),
+    e("request_not_now", "いまは渡せません。何も渡していません。"),
+    e("request_already", "この頼みごとは、もう押されています。"),
+    e(
+        "request_old",
+        "このボタンはもう使えません。頼みごと {id} のいまの状態は、いちばん新しいカードにあります。",
+    ),
 ];
 
 /// The table's text `name`, found while the program is built: a name that is not in the table

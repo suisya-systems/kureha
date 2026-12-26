@@ -10,7 +10,8 @@
 //! nothing else, so words from outside make no heading, link, button or label of kureha's.
 //!
 //! The DMs of drafts, sends and the partner are drawn from the same pieces in `layout/sheet.rs`.
-//! What kureha says itself, notices and replies, is laid out in [`said`].
+//! What kureha says itself, notices and replies, is laid out in [`said`], and the card of a request
+//! for new work in [`request`].
 
 mod sheet;
 
@@ -34,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) mod request;
 pub(super) mod said;
 
 /// Discord's limits of one message with components.
@@ -373,6 +375,7 @@ pub(super) fn button_style(custom_id: &str) -> u8 {
         approval::APPROVE_PREFIX,
         gate::SEND_PREFIX,
         notice::USEFUL_PREFIX,
+        super::request::TAKE_PREFIX,
     ]) {
         3
     } else if custom_id == approval::PAGE_ID || answer::parse_explain(custom_id).is_some() {

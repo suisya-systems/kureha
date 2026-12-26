@@ -57,7 +57,7 @@ by the gate from the content, never from fields the AI wrote.
   network). It holds no key and no database. The program chooses the rows and the volume it
   reads. The model is swappable.
 - **Person**: approves only through Discord buttons (revocable kinds) or the local screen
-  (irreversible acts), with the two exceptions named below.
+  (irreversible acts), with the three exceptions named below.
 
 ### What crosses between the bands
 
@@ -71,7 +71,8 @@ by the gate from the content, never from fields the AI wrote.
   the track record, and an "about you" row it proposes becomes real only on the person's
   confirmation on the screen.
 - Record to outside world: only through the gate, as numbered sends; a text handed to the outside
-  system of kureha#311 too, with a number and no undo window (second exception, below).
+  system of kureha#311, or as a request for new work to makiba (kureha#353), too, with a number and no
+  undo window (second and third exception, below).
 - Outside system to person: the page and the question that come back are text from outside. They are
   shown to the person and go into no prompt.
 - Person to program: Discord buttons and the local screen. "Stop" needs no AI.
@@ -84,7 +85,7 @@ you" proposals.
 Only the person's own act writes an approval: a Discord button for a revocable kind, or the local
 screen for an irreversible act. An approval is bound to the content it was given for.
 
-Two exceptions, accepted by the person. The first (kureha#9): a yes or no to a makiba entry is a
+Three exceptions, accepted by the person. The first (kureha#9): a yes or no to a makiba entry is a
 Discord button though it cannot be taken back once makiba has passed it on. It is bound to the
 version shown, is off until the person turns it on at the machine, and is never offered on a merge.
 On one of makiba's own stops that lets something out or gives an agent more it is offered only for
@@ -95,6 +96,12 @@ text to the outside system that looks into a question, for good and with no undo
 the text is typed by the person and seen whole, and it goes to this one system and to no other person.
 The approval is bound to the bytes and to the limits of time and money its card showed. Those of money
 are estimates: what a job really costs can pass its limit.
+
+The third (kureha#353, 2026-12-26; the card and the press are built, the way to makiba is not): one
+press in the DM hands a request for new work to makiba, for good, with no undo window and no PIN. Its
+bounds: the text is seen whole and handed over byte for byte, to this one receiver; a card takes one
+press, ever; a stop ends every card that waits. A request is never an approval, nor an answer to one of
+makiba's questions.
 
 Approvals and the track record are written only from the person's operation (a Discord button or
 the screen). The AI can write neither. An "about you" row becomes real only when the person has

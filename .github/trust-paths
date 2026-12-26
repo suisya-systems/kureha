@@ -37,6 +37,8 @@ src/about_you.rs
 src/bot/methods.rs
 src/bot/track.rs
 src/bot/ladder.rs
+src/bot/remind.rs
+src/bot/remind_read.rs
 #
 # The answers to makiba and the PIN
 src/bot/answer.rs
@@ -139,6 +141,7 @@ tests/page_address.rs
 tests/page_policy.rs
 tests/page_session.rs
 tests/page_session_link.rs
+tests/reminder.rs
 tests/textarea_line_breaks.rs
 tests/track.rs
 #
@@ -160,6 +163,7 @@ tests/screen_shape.rs
 # Tests: keys, settings and the model's child process
 tests/bot.rs
 tests/bot_model_tools.rs
+tests/desk_call.rs
 tests/desk_folder.rs
 tests/desk_folder_early.rs
 tests/desk_folder_service_log.rs
