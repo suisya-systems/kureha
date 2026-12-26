@@ -912,8 +912,12 @@ fn look(
 
 /// Whether the words of the reminders' DM `id` still hold at `now`: one that says it is time, and
 /// waited for a retry until it is late, does not go. The sender asks right before Discord, and a
-/// later wake writes the late one.
-pub(super) fn in_time(conn: &Connection, id: i64, now: Timestamp) -> Result<bool, Error> {
+/// later wake writes the late one. `now` is read last, after all that can wait.
+pub(super) fn in_time(
+    conn: &Connection,
+    id: i64,
+    now: impl FnOnce() -> Timestamp,
+) -> Result<bool, Error> {
     let due: Option<String> = conn
         .query_row(
             "SELECT r.due_at FROM reminder r JOIN reminder_notice k ON k.reminder_id = r.id
@@ -923,7 +927,7 @@ pub(super) fn in_time(conn: &Connection, id: i64, now: Timestamp) -> Result<bool
         )
         .optional()?;
     let due = due.as_deref().map(parse_time).transpose()?;
-    Ok(due.is_none_or(|due| now.duration_since(due) <= LATE))
+    Ok(due.is_none_or(|due| now().duration_since(due) <= LATE))
 }
 
 /// Whether anything of a reminder is still to be sent once the gate is open: a DM is owed, or a
@@ -1173,8 +1177,13 @@ mod tests {
     /// does not go, whatever the loop saw by then, and is made anew as a late one.
     #[tokio::test(start_paused = true)]
     async fn a_retry_that_is_late_does_not_say_that_it_is_time() {
-        for (retry_at, late) in [("18:04:59", false), ("18:05:20", true)] {
-            let name = format!("remind-late-{late}");
+        // In the last case the retry comes in time, and the record is free only later.
+        for (retry_at, waits, late) in [
+            ("18:04:59", false, false),
+            ("18:05:20", false, true),
+            ("18:04:59", true, true),
+        ] {
+            let name = format!("remind-late-{waits}-{late}");
             let conn = db(&name);
             let now = at("2026-12-26T10:00");
             ask(
@@ -1185,13 +1194,14 @@ mod tests {
             );
             let wall = Arc::new(Wall(Mutex::new(at("2026-12-26T18:00"))));
             let discord = Arc::new(Flaky::default());
+            let events = Arc::new(EventLog::open(&path(&name)).unwrap());
             let outbox = Arc::new(Outbox::new(Arc::new(Children::new())));
             *outbox.clock.lock().unwrap() = wall.clone();
             spawn_sender(
                 outbox.clone(),
                 discord.clone(),
                 Arc::new(Quiet),
-                Some(Arc::new(EventLog::open(&path(&name)).unwrap())),
+                Some(events.clone()),
                 Arc::new(Mutex::new(Health::new())),
                 DmChannel::default(),
             );
@@ -1210,7 +1220,24 @@ mod tests {
             assert_eq!(wake(), 0, "it waits for its retry");
             discord.down.store(false, Ordering::SeqCst);
             *wall.0.lock().unwrap() = at(&format!("2026-12-26T{retry_at}"));
+            let holder = waits.then(|| {
+                let (taken, is_taken) = std::sync::mpsc::channel();
+                let (events, wall) = (events.clone(), wall.clone());
+                let holder = std::thread::spawn(move || {
+                    events.with_conn(|_| {
+                        taken.send(()).unwrap();
+                        // Real time, for the sender to come here and wait.
+                        std::thread::sleep(Duration::from_millis(300));
+                        *wall.0.lock().unwrap() = at("2026-12-26T18:05:20");
+                    });
+                });
+                is_taken.recv().unwrap();
+                holder
+            });
             tokio::time::sleep(Duration::from_secs(60)).await;
+            if let Some(holder) = holder {
+                holder.join().unwrap();
+            }
             let title = if late {
                 assert_eq!(discord.tries.load(Ordering::SeqCst), 1, "it did not go");
                 assert_eq!(wake(), 1);

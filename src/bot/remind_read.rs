@@ -800,6 +800,17 @@ fn may_date(body: &str) -> bool {
     weekday || body.contains(sign) || DATE_WORDS.iter().any(|w| body.contains(w))
 }
 
+/// Whether `body` ends in a number of a unit of time, which a `と` joins to the time behind it:
+/// `振込を1時間` before `と30分後`.
+fn ends_in_a_time(body: &str) -> bool {
+    let units = [
+        "時間", "時", "分", "週間", "日", "か月", "ヶ月", "カ月", "月", "年",
+    ];
+    let digit = |c: char| c.is_numeric() || "一二三四五六七八九十".contains(c);
+    let mut numbers = units.iter().filter_map(|unit| body.strip_suffix(unit));
+    numbers.any(|n| n.ends_with(digit))
+}
+
 /// Whether `body` can be a question.
 fn asks(body: &str) -> bool {
     let words = ["何", "いつ", "どこ", "誰", "どう", "なぜ", "いくら"];
@@ -930,7 +941,11 @@ pub(super) fn read(text: &str, now: Timestamp, zone: &TimeZone, words: &TimeWord
     }
     let unknown = |f: &Found| f.what == What::Unknown && f.end <= time.start;
     let belongs = if direct {
-        mark != Mark::None || !(found.iter().any(unknown) || may_date(body))
+        match mark {
+            Mark::None => !(found.iter().any(unknown) || may_date(body)),
+            Mark::Said => !ends_in_a_time(body),
+            Mark::Topic | Mark::Object => true,
+        }
     } else {
         opens && !loose && !taken && matches!(behind, Behind::At | Behind::Gap)
     };
@@ -1298,6 +1313,16 @@ mod tests {
                     "振込を元旦 11:00にリマインドして",
                     "card [振込を元旦] 12-26 11:00",
                 ),
+                // A `と` that joins two parts of a distance or a date marks no matter.
+                (
+                    "振込を1時間と30分後にリマインドして",
+                    "card [振込を1時間] +30m",
+                ),
+                (
+                    "振込を一日と 2時間後にリマインドして",
+                    "card [振込を一日] +120m",
+                ),
+                ("薬を飲むと30分後にリマインドして", "clear [薬を飲む] +30m"),
                 // With no such sign the matter needs no mark before a strong word.
                 ("振込 明日9:00にリマインドして", "clear [振込] 12-27 09:00"),
                 ("振込明日9:00にリマインドして", "clear [振込] 12-27 09:00"),

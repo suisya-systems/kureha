@@ -1140,14 +1140,14 @@ pub(super) fn spawn_sender<D: Discord>(
                 // (kureha#205). When the row cannot be read the DM waits like a failed send.
                 if let (Some(Notice { id: Some(id), .. }), Some(events)) = (&notice, &events) {
                     let on = outbox.answers.load(Ordering::SeqCst);
-                    let now_is = outbox.clock.lock().unwrap().now();
+                    let clock = outbox.clock.lock().unwrap().clone();
                     let ready = events.with_conn(|c| {
                         let now = match &mut laying {
                             Laying::Laid(layout) => super::answer::before_send(c, *id, layout, on)?,
                             _ => None,
                         };
                         let queued = crate::store::notice_queued(c, *id)?;
-                        let goes = queued && super::remind::in_time(c, *id, now_is)?;
+                        let goes = queued && super::remind::in_time(c, *id, || clock.now())?;
                         Ok::<_, crate::Error>((goes, now))
                     });
                     again.laying = laying.clone();
