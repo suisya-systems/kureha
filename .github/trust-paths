@@ -26,6 +26,7 @@ src/bot/about_you_ask.rs
 src/bot/notice.rs
 src/bot/why.rs
 src/forget.rs
+src/bot/history.rs
 #
 # The person's approvals, and the pages they are given on
 src/bot/approval.rs
@@ -62,6 +63,7 @@ src/bot/workroot.rs
 src/bot/netns.rs
 src/bot/netns_macos.rs
 src/bot/desk_folder.rs
+src/bot/no_model.rs
 src/bot/egress.rs
 src/model_tools.rs
 clippy.toml
@@ -95,6 +97,7 @@ tests/dm_layout_drafts.rs
 tests/dm_length.rs
 tests/draft.rs
 tests/draft_pass.rs
+tests/forget_answer.rs
 tests/forget_meanwhile.rs
 tests/forget_offer_205.rs
 tests/gate.rs
@@ -162,6 +165,7 @@ tests/desk_folder_service_log.rs
 tests/desk_folder_signs.rs
 tests/clippy_unbounded_child.rs
 tests/doctor.rs
+tests/doctor_last_start.rs
 tests/doctor_linux.rs
 tests/doctor_linux_values.rs
 tests/doctor_model_tools.rs
@@ -182,6 +186,8 @@ tests/makiba_keys_made_later.rs
 tests/model_deadline.rs
 tests/model_deadline_output.rs
 tests/model_writes.rs
+tests/no_model_child.rs
+tests/no_model_start.rs
 tests/sandbox_gate_343.rs
 tests/namespace_probe.rs
 #
