@@ -13,6 +13,9 @@
 //! only the person does, on the page. When a pass stored a proposal, the person gets one DM with a
 //! fresh link to the page; otherwise nothing is sent.
 //!
+//! Proposals are stored only while every utterance handed is still in the record: a forget during
+//! the call discards all of them ([`DISCARDED`]), and the cursor stays.
+//!
 //! The DM answer's prompt carries the confirmed rows ([`with_confirmed`]); rows waiting for the
 //! person's confirmation reach no prompt.
 
@@ -35,6 +38,8 @@ pub const HANDED: &str = "about_you_handed";
 pub const ASKED: &str = "about_you_asked";
 /// A call that gave no answer; the cursor stays.
 pub const FAILED: &str = "about_you_failed";
+/// Proposals not stored, since an utterance handed was forgotten meanwhile; the cursor stays.
+pub const DISCARDED: &str = "about_you_discarded";
 
 /// No pass asks while this many rows wait for the person's confirmation.
 pub const WAITING_MAX: i64 = 10;
@@ -81,7 +86,8 @@ struct Handed {
     /// The last utterance handed, as the cursor records it.
     upto_at: String,
     upto_id: i64,
-    count: usize,
+    /// The `(id, at, body)` of every utterance handed, as stored (the body whole).
+    rows: Vec<(i64, String, String)>,
 }
 
 /// The cursor: the (`at`, `id`) of the last utterance of the latest answered call.
@@ -162,7 +168,7 @@ fn hand_over(
     for (_, id, at, body) in said.into_iter().take(UTTERANCES) {
         let n = body.chars().count();
         if picked.is_empty() && n > CHARS {
-            picked.push((id, at, body.chars().take(CHARS).collect()));
+            picked.push((id, at, body));
             break;
         }
         if chars + n > CHARS {
@@ -211,13 +217,15 @@ fn hand_over(
     }
     prompt.push_str("The person's messages, oldest first:\n");
     for (_, _, body) in &picked {
+        // Only a single message longer than the cap is cut.
+        let body: String = body.chars().take(CHARS).collect();
         prompt.push_str(&format!("- {body}\n"));
     }
     Ok(Some(Handed {
         prompt,
         upto_at,
         upto_id,
-        count: picked.len(),
+        rows: picked,
     }))
 }
 
@@ -228,15 +236,42 @@ fn read(answer: &str) -> Option<Vec<about_you::Proposed>> {
         .filter(|p| p.len() <= ITEMS)
 }
 
+/// Whether every utterance handed is still in the record. An id is used again after a delete, so
+/// the row's time and words name it too.
+fn all_present(conn: &Connection, rows: &[(i64, String, String)]) -> Result<bool, Error> {
+    let mut there = conn.prepare(
+        "SELECT EXISTS (SELECT 1 FROM utterance
+                        WHERE id = ?1 AND who = 'person' AND at = ?2 AND body = ?3)",
+    )?;
+    for (id, at, body) in rows {
+        if !there.query_row(params![id, at, body], |r| r.get::<_, bool>(0))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Stores the proposals as `proposed` (a body the table already holds is dropped) and the call's
-/// end, in one transaction. Returns how many were stored.
+/// end, in one transaction. Returns how many were stored, or `None` when there were proposals
+/// but an utterance handed is gone: then only that is recorded.
 fn store_answer(
     conn: &Connection,
     h: &Handed,
     proposals: Option<&[about_you::Proposed]>,
     now: Timestamp,
-) -> Result<usize, Error> {
+) -> Result<Option<usize>, Error> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if proposals.is_some_and(|p| !p.is_empty()) && !all_present(&tx, &h.rows)? {
+        store::append(
+            &tx,
+            now,
+            DISCARDED,
+            &format!("utterance@{}", h.upto_id),
+            &format!("reason=forgotten handed={}", h.rows.len()),
+        )?;
+        tx.commit()?;
+        return Ok(None);
+    }
     let mut stored = 0;
     for p in proposals.unwrap_or_default() {
         let held: bool = tx.query_row(
@@ -265,11 +300,13 @@ fn store_answer(
         &format!("utterance@{}", h.upto_id),
         &format!(
             "outcome={outcome} proposed={stored} handed={} upto_at={} upto_id={}",
-            h.count, h.upto_at, h.upto_id
+            h.rows.len(),
+            h.upto_at,
+            h.upto_id
         ),
     )?;
     tx.commit()?;
-    Ok(stored)
+    Ok(Some(stored))
 }
 
 /// The DM answer's prompt with the confirmed rows first, when there are any: their text and ids
@@ -356,6 +393,13 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         let proposals = read(&answer);
         let stored = events.with_conn(|c| store_answer(c, &handed, proposals.as_deref(), now))?;
+        let Some(stored) = stored else {
+            self.inner.log.line(
+                "the about-you proposals were not stored: a message they were made from is no \
+                 longer in the record",
+            );
+            return Ok(Pass::Stored(0));
+        };
         if proposals.is_none() {
             return Ok(Pass::Unreadable);
         }
