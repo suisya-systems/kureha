@@ -789,6 +789,8 @@ struct Look {
     next: Option<Timestamp>,
     /// Whether a DM is owed that the outbox does not hold.
     owed: bool,
+    /// DMs the outbox holds that say it is time, more than [`LATE`] after it.
+    outdated: Vec<i64>,
     /// The DMs written down for it, to be handed over.
     dms: Vec<(Notice, Dm)>,
 }
@@ -866,7 +868,12 @@ fn look(
             )?
             .query_map(params![row.id, what, at], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
+        let turned_late =
+            row.state == "told" && !row.late && now.duration_since(row.time()?.0) > LATE;
         if written.iter().any(|id| held.contains(id)) {
+            if turned_late {
+                look.outdated.extend(written);
+            }
             continue;
         }
         look.owed = true;
@@ -874,7 +881,7 @@ fn look(
             continue;
         }
         drop_queued(&tx, row.id, what, now)?;
-        if row.state == "told" && !row.late && now.duration_since(row.time()?.0) > LATE {
+        if turned_late {
             row.late = true;
             tx.execute(
                 "UPDATE reminder SET late = 1 WHERE id = ?1",
@@ -1007,7 +1014,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
 
     /// Fires first, also while the DM channel cannot be opened; then hands over what is owed.
     async fn look_and_hand(&self) -> Result<Option<Timestamp>, String> {
-        let first = self.look(false).await?;
+        let mut first = self.look(false).await?;
+        for id in &first.outdated {
+            // One that waits for its retry is made anew, as a late one; one in flight is not touched.
+            first.owed |= self.inner.outbox.withdraw(*id);
+        }
         if !first.owed {
             return Ok(first.next);
         }
@@ -1099,6 +1110,40 @@ mod tests {
         let card = rows(&conn, "r.state = 'asked'", []).unwrap().remove(0);
         let held = act(&conn, Press::Take(1), &card.name, &zone(9), now).unwrap();
         assert!(matches!(held, Held::Took((t, _)) if t == at("2026-12-27T17:00")));
+    }
+
+    /// A DM that waited too long for its retry goes as a late one, once.
+    #[test]
+    fn a_due_dm_that_waits_past_five_minutes_is_made_anew_as_late() {
+        let conn = db("remind-late");
+        let now = at("2026-12-26T10:00");
+        let words = TimeWords::default();
+        ask(&conn, "18:00に、振込のこと言って", now, &words);
+        let see = |held: &HashSet<i64>, time: &str| {
+            let look = look(&conn, held, &[], &zone(9), at(time), true).unwrap();
+            let dms = look.dms.into_iter();
+            let dms: Vec<_> = dms.map(|(n, dm)| (n.id.unwrap(), dm.plain.text)).collect();
+            (look.outdated, dms)
+        };
+        let none = HashSet::new();
+        see(&none, "2026-12-26T10:00");
+        let (_, first) = see(&none, "2026-12-26T18:00");
+        assert_eq!(first.len(), 1);
+        assert!(first[0].1.contains("お知らせの時刻です"), "{first:?}");
+        let id = first[0].0;
+        let held = HashSet::from([id]);
+        assert_eq!(see(&held, "2026-12-26T18:05"), (vec![], vec![]));
+        // The row stays as it is: the DM may be in flight.
+        assert_eq!(see(&held, "2026-12-26T18:06"), (vec![id], vec![]));
+        assert!(store::notice_queued(&conn, id).unwrap());
+        // Taken out of the outbox.
+        let (_, second) = see(&none, "2026-12-26T18:06");
+        assert_eq!(second.len(), 1);
+        assert!(second[0].1.contains("遅れてのお知らせです"), "{second:?}");
+        assert!(!store::notice_queued(&conn, id).unwrap());
+        // That one keeps its words, and is left alone while it waits.
+        let held = HashSet::from([second[0].0]);
+        assert_eq!(see(&held, "2026-12-26T19:00"), (vec![], vec![]));
     }
 
     #[test]

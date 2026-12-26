@@ -484,6 +484,23 @@ impl Chars<'_> {
         }
     }
 
+    /// The end of a date with its year (`2028年1月1日`, `2028/1/1`). It is not read, and its month
+    /// and day alone would be another date.
+    fn with_year(&self, at: usize) -> Option<usize> {
+        let (year, _) = self.number(at)?;
+        let signs = ["/", "-"].iter().find_map(|sign| {
+            let (month, _) = self.number(self.starts(year, sign)?)?;
+            Some(self.number(self.starts(month, sign)?)?.0)
+        });
+        let words = || {
+            let from = self.starts(year, "年")?;
+            let mut joints = ["の", "、", " ", ""].iter();
+            joints.find_map(|joint| Some(self.day(self.starts(from, joint)?)?.0))
+        };
+        let end = signs.or_else(words)?;
+        Some(self.clock_of_day(end).map_or(end, |(end, _)| end))
+    }
+
     /// The time that begins at `at`.
     fn time(&self, at: usize) -> Option<(usize, What)> {
         let before = at.checked_sub(1).map(|i| self.0[i]);
@@ -495,6 +512,9 @@ impl Chars<'_> {
         }
         if let Some(end) = self.unknown(at) {
             return Some((end, What::Unknown));
+        }
+        if let Some(end) = self.with_year(at) {
+            return Some((end, What::Unread));
         }
         for word in ["あとで", "後で"] {
             if let Some(end) = self.starts(at, word) {
@@ -894,8 +914,15 @@ pub(super) fn read(text: &str, now: Timestamp, zone: &TimeZone, words: &TimeWord
     if meant.times.is_empty() {
         return Read::NotTaken;
     }
-    let belongs =
-        direct || (opens && !loose && !taken && matches!(behind, Behind::At | Behind::Gap));
+    // `第2金曜9:00に`, `来月、3日9:00に`: what stands right before the time can be a part of it.
+    let end = raw.trim_end_matches(GAPS).chars().count();
+    let unknown = |f: &Found| f.what == What::Unknown && f.end == end;
+    let joined = mark == Mark::None && (!raw.ends_with(GAPS) || found.iter().any(unknown));
+    let belongs = if direct {
+        !joined
+    } else {
+        opens && !loose && !taken && matches!(behind, Behind::At | Behind::Gap)
+    };
     let to_tell = match mark {
         Mark::Topic => true,
         // `田中さんに遅れるって言って` can mean telling somebody else.
@@ -1195,6 +1222,45 @@ mod tests {
         assert_eq!(
             said("2026-12-26T06:00", "土曜7時に、振込のこと言って"),
             "card [振込] 12-26 07:00, 12-26 19:00, 01-02 07:00, 01-02 19:00"
+        );
+    }
+
+    /// Words before a time that change which one is meant: never remembered at once.
+    #[test]
+    fn a_part_of_a_time_that_is_not_read_is_never_plain() {
+        check(
+            NOW,
+            &[
+                ("振込を2028年1月1日9:00にリマインドして", "not taken"),
+                ("振込を2028年の1月1日 9:00にリマインドして", "not taken"),
+                ("2028年1月1日9:00に、振込のこと言って", "not taken"),
+                ("令和10年1月1日9:00に、振込のこと言って", "not taken"),
+                ("振込を2028/1/1 9:00にリマインドして", "not taken"),
+                ("振込を2028-01-01 9:00にリマインドして", "not taken"),
+                ("振込を来年1月1日9:00にリマインドして", "not taken"),
+                (
+                    "振込を第2金曜9:00にリマインドして",
+                    "card [振込を第2] 01-01 09:00",
+                ),
+                (
+                    "振込を来月、3日9:00にリマインドして",
+                    "card [振込を来月] 01-03 09:00",
+                ),
+                // A year or an unknown word in the matter itself.
+                (
+                    "2028年の予算を明日9:00にリマインドして",
+                    "clear [2028年の予算] 12-27 09:00",
+                ),
+                (
+                    "明日9:00に来月の予算のこと言って",
+                    "clear [来月の予算] 12-27 09:00",
+                ),
+                (
+                    "来月の予算のこと、明日9:00に言って",
+                    "clear [来月の予算] 12-27 09:00",
+                ),
+                ("振込 明日9:00にリマインドして", "clear [振込] 12-27 09:00"),
+            ],
         );
     }
 

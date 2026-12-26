@@ -382,6 +382,15 @@ impl Outbox {
         held
     }
 
+    /// Takes the notice `id` out of the queue; false when it does not wait here. One in flight is
+    /// left alone: Discord may take it.
+    pub(super) fn withdraw(&self, id: i64) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        let before = queue.len();
+        queue.retain(|i| i.notice.as_ref().and_then(|n| n.id) != Some(id));
+        queue.len() < before
+    }
+
     /// What Discord took of the reminders' DMs without a mark in the record.
     pub(super) fn unmarked(&self) -> Vec<Sent> {
         self.unmarked.lock().unwrap().clone()
@@ -1398,7 +1407,7 @@ mod tests {
     }
 
     /// A notice is held while it waits, in flight and while it waits for its retry, and no more
-    /// once a stop cancelled it and its send is over.
+    /// once it is withdrawn, which one in flight is not, and its send is over.
     #[tokio::test(start_paused = true)]
     async fn a_notice_is_held_until_its_end() {
         let outbox = Outbox::new(Arc::new(Children::new()));
@@ -1413,9 +1422,11 @@ mod tests {
         assert_eq!(outbox.held(), held);
         let (item, generation) = outbox.pop().unwrap();
         assert_eq!(outbox.held(), held, "in flight");
+        assert!(!outbox.withdraw(5), "in flight");
         outbox.retry(item, generation);
         assert_eq!(outbox.held(), held, "waits for its retry");
-        outbox.cancel_all_notices();
+        assert!(outbox.withdraw(5));
+        assert_eq!(outbox.len(), 0);
         outbox.flying.lock().unwrap().clear();
         assert!(outbox.held().is_empty());
     }
