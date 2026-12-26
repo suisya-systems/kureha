@@ -677,7 +677,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
             let times = self.inner.list_times.lock().unwrap().clone();
             let local = zone.to_datetime(now);
             let date = local.date();
+            // With no model in this run the slot stays open for a start with one (kureha#335).
             if self.inner.children.is_open()
+                && self.inner.children.no_model().is_none()
                 && let Some(t) = times.iter().filter(|t| **t <= local.time()).max()
             {
                 let slot = format!("notice {date} {}", t.strftime("%H:%M"));
@@ -759,7 +761,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             .await
         {
             Ok(answer) => answer,
-            Err(ModelError::GateClosed | ModelError::Stopped) => return,
+            Err(ModelError::GateClosed | ModelError::Stopped | ModelError::NoModel) => return,
             Err(e) => {
                 self.log_notice("ask the partner", &format!("{e:?}"));
                 self.close_slot(conn, slot, now, cap, &[], None).await;

@@ -309,6 +309,7 @@ pub(super) fn with_confirmed(
 fn why(e: &ModelError) -> String {
     match e {
         ModelError::GateClosed => "gate_closed".to_string(),
+        ModelError::NoModel => "no_model".to_string(),
         ModelError::Stopped => "stopped".to_string(),
         ModelError::TimedOut => "timed_out".to_string(),
         ModelError::CapReached(n) => format!("call_cap={n}"),
@@ -324,7 +325,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let Some(events) = self.inner.events.clone() else {
             return Ok(Pass::NotAsked);
         };
-        if !self.inner.children.is_open() {
+        let children = &self.inner.children;
+        if !children.is_open() || children.no_model().is_some() {
             return Ok(Pass::NotAsked);
         }
         let now = self.inner.now();

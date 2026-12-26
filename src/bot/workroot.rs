@@ -33,32 +33,101 @@ pub(super) struct WorkRoot {
     pub(super) next: AtomicU64,
 }
 
+/// The number of the next work root of this process.
+static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
+
+/// How many names in a row may be taken before a folder is given up.
+const NAMES_TRIED: usize = 1000;
+
+/// What `make` makes with the first number from `next` on whose name is free. kureha never empties
+/// a place to make a folder there: it may hold the person's files, the outside program's among them
+/// (kureha#335).
+pub(super) fn first_free<T>(
+    next: &AtomicU64,
+    mut make: impl FnMut(u64) -> io::Result<T>,
+) -> io::Result<T> {
+    for _ in 1..NAMES_TRIED {
+        match make(next.fetch_add(1, Ordering::Relaxed)) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            made => return made,
+        }
+    }
+    make(next.fetch_add(1, Ordering::Relaxed))
+}
+
 impl WorkRoot {
     /// `<temp>/kureha-isolated-<pid>-<k>`: a prefix no other folder of kureha's uses, and `k`
-    /// counted per process, so two isolations of one process never share a root.
+    /// counted per process, so two isolations of one process never share a root. The place of the
+    /// proof's folder beside it is free too.
     pub(super) fn make() -> io::Result<WorkRoot> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "{WORK_ROOT_PREFIX}{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let made = |path: &Path| {
-            // A leftover of this exact name, from a crashed process whose pid was reused.
-            let _ = std::fs::remove_dir_all(path);
-            std::fs::DirBuilder::new().mode(0o700).create(path)
-        };
-        made(&path).map_err(|e| {
-            io::Error::other(
-                WORK_ROOT_NOT_MADE
-                    .replace("{path}", &path.display().to_string())
-                    .replace("{error}", &e.to_string()),
-            )
+        let path = first_free(&NEXT_ROOT, |k| {
+            let name = format!("{WORK_ROOT_PREFIX}{}-{k}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            if std::fs::symlink_metadata(beside(&path)).is_ok() {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            let made = std::fs::DirBuilder::new().mode(0o700).create(&path);
+            made.map(|()| path.clone()).map_err(|e| match e.kind() {
+                io::ErrorKind::AlreadyExists => e,
+                _ => io::Error::other(
+                    WORK_ROOT_NOT_MADE
+                        .replace("{path}", &path.display().to_string())
+                        .replace("{error}", &e.to_string()),
+                ),
+            })
         })?;
         Ok(WorkRoot {
             path,
             next: AtomicU64::new(0),
         })
+    }
+}
+
+/// Where the startup proof makes its folder outside `root`.
+fn beside(root: &Path) -> PathBuf {
+    let mut path = root.as_os_str().to_os_string();
+    path.push("-proof");
+    PathBuf::from(path)
+}
+
+/// The startup proof's folders, removed when this goes, whatever the outcome.
+#[derive(Debug)]
+pub(super) struct ProofFolders {
+    /// The throwaway child's own, a sibling child's, and one outside the root. Each only once it
+    /// was made here.
+    made: Vec<PathBuf>,
+}
+
+impl ProofFolders {
+    /// `proof-a`, `proof-b` in `root` and one beside it. One that is there already is an error, and
+    /// stays as it is.
+    pub(super) fn make(root: &Path) -> io::Result<ProofFolders> {
+        let mut folders = ProofFolders { made: Vec::new() };
+        for path in [root.join("proof-a"), root.join("proof-b"), beside(root)] {
+            std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+            folders.made.push(path);
+        }
+        Ok(folders)
+    }
+
+    pub(super) fn own(&self) -> &Path {
+        &self.made[0]
+    }
+
+    pub(super) fn sibling(&self) -> &Path {
+        &self.made[1]
+    }
+
+    pub(super) fn outside(&self) -> &Path {
+        &self.made[2]
+    }
+}
+
+impl Drop for ProofFolders {
+    fn drop(&mut self) {
+        for path in &self.made {
+            let _ = std::fs::remove_dir_all(path);
+        }
     }
 }
 
@@ -131,4 +200,52 @@ pub(super) fn wait_within(pid: libc::pid_t, deadline: Duration) -> io::Result<Op
         std::thread::sleep(Duration::from_millis(5));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder of the person's at a name the root, or the proof's folder beside it, would take
+    /// keeps its files, and the root gets another name.
+    #[test]
+    fn a_folder_at_the_next_names_is_left_whole() {
+        // Other tests of this process may take a few numbers meanwhile.
+        let next = NEXT_ROOT.load(Ordering::Relaxed);
+        let at = |k: u64| {
+            let end = if k.is_multiple_of(2) { "" } else { "-proof" };
+            let pid = std::process::id();
+            std::env::temp_dir().join(format!("{WORK_ROOT_PREFIX}{pid}-{}{end}", next + k))
+        };
+        let mine: Vec<PathBuf> = (0..20)
+            .map(at)
+            .filter(|dir| std::fs::create_dir(dir).is_ok())
+            .collect();
+        for dir in &mine {
+            std::fs::write(dir.join("key"), "secret").unwrap();
+        }
+        let root = WorkRoot::make();
+        let made = root.as_ref().ok().map(|root| root.path.clone());
+        let proof = made.as_ref().map(|path| ProofFolders::make(path).unwrap());
+        let there = proof
+            .as_ref()
+            .map(|p| p.outside().is_dir())
+            .unwrap_or(false);
+        // One that is there is not taken for the proof's own, nor removed.
+        let again = made.as_ref().map(|path| ProofFolders::make(path).is_err());
+        let kept = proof.as_ref().map(|p| p.own().is_dir()).unwrap_or(false);
+        drop((proof, root));
+        let left: Vec<String> = mine
+            .iter()
+            .map(|dir| std::fs::read_to_string(dir.join("key")).unwrap_or_default())
+            .collect();
+        for dir in &mine {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        assert!(!left.is_empty() && left.iter().all(|key| key == "secret"));
+        let made = made.unwrap();
+        assert!(!mine.contains(&made) && !mine.contains(&beside(&made)));
+        assert!(there && kept && again.unwrap());
+        assert!(!made.exists() && !beside(&made).exists());
+    }
 }

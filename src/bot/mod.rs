@@ -62,6 +62,7 @@ pub mod netns;
 #[cfg(target_os = "macos")]
 #[path = "netns_macos.rs"]
 pub mod netns;
+pub mod no_model;
 mod notice;
 mod notify;
 mod outbox;
@@ -82,6 +83,7 @@ pub mod weekly;
 pub mod why;
 mod workroot;
 
+pub use desk_folder::ForBot;
 pub use event::{Button, Form, Incoming, InteractionRef, Outgoing};
 pub use filter::{Ignored, filter};
 pub use later::{Clock, SystemClock};
@@ -385,8 +387,11 @@ impl<D: Discord, M: Model> Inner<D, M> {
     }
 
     /// Takes a call about mail before the mail is handed over; `None` when none is left for mail
-    /// today (kureha#228).
+    /// today (kureha#228), and in a run with no model (kureha#335).
     fn take_mail_call(&self) -> Option<cap::MailCall> {
+        if self.children.no_model().is_some() {
+            return None;
+        }
         cap::MailCall::take(&self.cap)
     }
 
@@ -399,6 +404,9 @@ impl<D: Discord, M: Model> Inner<D, M> {
         prompt: String,
         deadline: Duration,
     ) -> Result<String, ModelError> {
+        if self.children.no_model().is_some() {
+            return Err(ModelError::NoModel);
+        }
         if !self.children.is_open() {
             return Err(ModelError::GateClosed);
         }
@@ -407,14 +415,17 @@ impl<D: Discord, M: Model> Inner<D, M> {
     }
 
     /// Every model call goes through here, or [`Inner::ask_about_mail`] when it is about mail:
-    /// past the day's cap no child is started, and each call is written to the event log with
-    /// its duration. `what` says what it is for.
+    /// in a run with no model nothing is counted, past the day's cap no child is started, and each
+    /// call is written to the event log with its duration. `what` says what it is for.
     async fn ask_model(
         &self,
         what: &'static str,
         prompt: String,
         deadline: Option<Duration>,
     ) -> Result<String, ModelError> {
+        if self.children.no_model().is_some() {
+            return Err(ModelError::NoModel);
+        }
         if !self.children.is_open() {
             return Err(ModelError::GateClosed);
         }
@@ -463,7 +474,9 @@ impl<D: Discord, M: Model> Inner<D, M> {
             Err(ModelError::Failed(_)) => "failed",
             Err(ModelError::TimedOut) => "timed_out",
             Err(ModelError::Stopped) => "stopped",
-            Err(ModelError::GateClosed | ModelError::CapReached(_)) => "refused",
+            Err(ModelError::GateClosed | ModelError::CapReached(_) | ModelError::NoModel) => {
+                "refused"
+            }
         });
         result
     }
@@ -786,6 +799,11 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
         inner.outbox.enqueue_dm(channel, said.into());
         return;
     }
+    // kureha#335: neither recorded nor handed on either. The answer asks for it again.
+    if let Some(why) = inner.children.no_model() {
+        inner.outbox.enqueue_dm(channel, said::no_model_answer(why));
+        return;
+    }
     // What the person said is recorded and the prompt built from the turns before it, by the
     // program; a bot with no event log has no record and asks with the message alone. The answer
     // is recorded as stopped when this task is dropped before it is given (a stop aborts it).
@@ -842,6 +860,14 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
             tell_closed(&inner, channel).await;
             Text::NoteStopped
         }
+        Err(ModelError::NoModel) => {
+            // The mark is set before the first message, which was answered above.
+            pending.none();
+            if let Some(why) = inner.children.no_model() {
+                inner.outbox.enqueue_dm(channel, said::no_model_answer(why));
+            }
+            Text::NoteFailed
+        }
         Err(ModelError::Stopped) => {
             // Dropping `pending` records the answer as stopped.
             drop(pending);
@@ -889,6 +915,49 @@ async fn edit_ended<D: Discord, M: Model>(inner: &Inner<D, M>, note: outbox::Sen
     if let Err(e) = note.end(inner.discord.as_ref(), text).await {
         inner.log.line(&format!("edit failed: {e}"));
     }
+}
+
+/// The model of `kureha bot`: none in a run with no model (kureha#335).
+pub type StartedModel = money::Priced<Option<ChildModel>>;
+
+/// From what came of the isolation to the bot, for `kureha bot`: its model with the money caps,
+/// which `child` makes out of the isolation, or none, with the mark that this run has none. What
+/// kind of start it was is written down last, when nothing but the connection to Discord is left to
+/// do; a start that cannot write that ends. Must be called inside a tokio runtime.
+pub fn start<D: Discord>(
+    isolated: ForBot,
+    child: impl FnOnce(isolate::Isolation) -> Result<ChildModel, crate::Error>,
+    config: Config,
+    discord: Arc<D>,
+    db: &std::path::Path,
+    log: Arc<dyn Log>,
+    events: Arc<EventLog>,
+) -> Result<Bot<D, StartedModel>, crate::Error> {
+    let (model, why, person_key) = match isolated {
+        ForBot::Model(isolation) => {
+            let key = isolation.protected_person_key().map(Into::into);
+            (Some(child(isolation)?), None, key)
+        }
+        ForBot::NoModel {
+            why,
+            said,
+            person_key,
+        } => {
+            // The one line that may name the folder.
+            log.line(&format!(
+                "調べもの係のフォルダをモデルの子プロセスから守れないため、この起動ではモデルを動かしません：{said}"
+            ));
+            (None, Some(why), person_key)
+        }
+    };
+    let priced = money::Priced::from_env(model, db)?;
+    let bot = Bot::with_events(config, discord, priced, log, events.clone());
+    if let Some(why) = why {
+        bot.children().set_no_model(why);
+    }
+    bot.set_protected_person_key(person_key);
+    events.with_conn(|c| no_model::on_start(c, why, jiff::Timestamp::now()))?;
+    Ok(bot)
 }
 
 /// Discord refuses message content over this many characters.

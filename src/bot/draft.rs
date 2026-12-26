@@ -643,6 +643,7 @@ fn store_event(
 pub(super) fn model_reason(e: &ModelError) -> String {
     match e {
         ModelError::GateClosed => "gate_closed".to_string(),
+        ModelError::NoModel => "no_model".to_string(),
         ModelError::Stopped => "stopped".to_string(),
         ModelError::TimedOut => "timed_out".to_string(),
         ModelError::CapReached(n) => format!("call_cap={n}"),
@@ -673,8 +674,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 break;
             }
             // kureha#228: the call is taken before anything is handed over (one not used is given
-            // back). With none left for mail today the matters wait for the next day; nothing is
-            // handed over or written as failed.
+            // back). With none left for mail today the matters wait for the next day, and in a run
+            // with no model for a start with one; nothing is handed over or written as failed.
             let Some(call) = self.inner.take_mail_call() else {
                 break;
             };
@@ -698,7 +699,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     }
                     continue;
                 }
-                Err(Refused::Model(ModelError::GateClosed | ModelError::Stopped)) => break,
+                Err(Refused::Model(
+                    ModelError::GateClosed | ModelError::Stopped | ModelError::NoModel,
+                )) => break,
                 // Not a refusal of the matter: the next pass writes it, without what was forgotten.
                 Err(Refused::MethodForgotten | Refused::SourceForgotten) => continue,
                 Err(r) => r,

@@ -165,6 +165,8 @@ what to do.
   line decides.
 - Where `KUREHA_DESK_DIR` is set, a `desk folder` line says for the service, for your shell or for both
   whether kureha's record knows that folder; see "The outside program's folder".
+- `FAIL last start` says that kureha runs without a model since its last start, why, and what to do; see
+  "When kureha runs without a model". The line stays until a start has a model.
 
 It also names what would leave the bot running and doing nothing: money settings, a variable of
 `KUREHA_MODEL_ENV` that is not set, and the mail folders and address. It never prints the token,
@@ -403,7 +405,7 @@ All are optional.
 | `KUREHA_PAGE_PORT` | the system picks | First of the four ports on `127.0.0.1` the pages listen at (screen, about you, approval, ways of writing), 1024 to 49148 and none a browser refuses; see "Opening the pages from another machine" |
 | `KUREHA_ANSWER_BUTTONS` | off | `on` puts yes and no buttons on the DM of a makiba entry; see "Answering makiba from the DM" |
 | `KUREHA_DESK` | none | The command of the outside program that looks into questions. Leave it unset: nothing uses it yet; see "The outside program's folder" |
-| `KUREHA_DESK_DIR` | none | That program's own folder and no other, a full path; the model's process cannot read it. Needed with `KUREHA_DESK`. A folder named here once stays closed to the model, also after the setting is gone. `kureha bot` does not start when it cannot keep the folder closed. Put no key in it before the steps of "The outside program's folder" |
+| `KUREHA_DESK_DIR` | none | That program's own folder and no other, a full path; the model's process cannot read it. Needed with `KUREHA_DESK`. A folder named here once stays closed to the model, also after the setting is gone. When kureha cannot keep the folder closed it runs without a model; see "When kureha runs without a model". Put no key in it before the steps of "The outside program's folder" |
 | `KUREHA_LIST_TIMES` | `09:00` | Morning list times, `HH:MM` separated by commas |
 | `KUREHA_TIME_ZONE` | the system's | IANA name, such as `Asia/Tokyo` |
 | `KUREHA_NON_URGENT_CAP` | 3 | Morning lists and returns of put-off entries a day |
@@ -485,4 +487,26 @@ the log is the one that speaks for the service that runs.
 
 A folder that holds your model's command, the token, the temp folder, the record or your home is refused
 and not written. If one of those settings was wrong at a start, kureha could not know that and may have
-written the folder: then it does not start, and names the folder, until you move that thing out of it.
+written the folder: then it runs without a model until you move that thing out of it.
+
+### When kureha runs without a model
+
+When kureha cannot keep the model out of the outside program's folder, or out of one its record knows, it
+starts all the same and runs no model until the next start. A DM says why and what to do, once for each
+reason until a start has a model again; a message to kureha is answered with the same; and `kureha doctor`
+has the line `FAIL last start`. None of these names the folder's path; kureha's log does.
+
+- What stops: answers to your messages, judging whether new mail needs a reply, and drafts.
+- What goes on: reading mail, pending entries, the morning list, what you put off, approved sends, the
+  answer buttons, the pages, backups, stop and resume. A resume word does not bring the model back.
+- Mail that comes meanwhile is judged after a start with a model, but not a mail whose date is more than 7
+  days back by then.
+
+To repair it, first take a key in the folder away. Then do what the DM says and restart kureha. For a
+folder that is in kureha's record a change of `KUREHA_DESK_DIR` repairs nothing, since kureha keeps the
+model out of every folder it was ever given: move what is in the way out of that folder, or put back or
+take away the link or mount on its path. Then do the steps above again before a new key goes in.
+
+When another file cannot be kept from the model either, such as the token, `kureha bot` does not start, as
+without such a folder. Whether the model's network can be bounded is not tried in a run without a model: if
+that is wrong too, the next start, with the folder repaired, stops and says so.

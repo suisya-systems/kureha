@@ -8,11 +8,12 @@
 use super::egress::Door;
 use super::isolate::{Isolation, NoInherited};
 use super::netns::Bound;
+use super::no_model::Why;
 use std::collections::HashMap;
 use std::future::Future;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
@@ -23,6 +24,8 @@ use tokio::sync::{oneshot, watch};
 pub enum ModelError {
     /// The gate is closed: no model call is started.
     GateClosed,
+    /// This run has no model ([`Children::set_no_model`]): nothing was handed over or counted.
+    NoModel,
     /// Stop killed the call: nothing is to be sent for it.
     Stopped,
     /// The call's own deadline passed: its child, if any, was killed and reaped.
@@ -55,6 +58,29 @@ pub trait Model: Send + Sync + 'static {
             tokio::time::timeout(deadline, ask)
                 .await
                 .unwrap_or(Err(ModelError::TimedOut))
+        }
+    }
+}
+
+/// The model of a start that may have none (kureha#335): without one every call is refused, and the
+/// program holds nothing that could start a child.
+impl<M: Model> Model for Option<M> {
+    async fn ask(&self, children: &Arc<Children>, prompt: String) -> Result<String, ModelError> {
+        match self {
+            Some(model) => model.ask(children, prompt).await,
+            None => Err(ModelError::NoModel),
+        }
+    }
+
+    async fn ask_within(
+        &self,
+        children: &Arc<Children>,
+        prompt: String,
+        deadline: Duration,
+    ) -> Result<String, ModelError> {
+        match self {
+            Some(model) => model.ask_within(children, prompt, deadline).await,
+            None => Err(ModelError::NoModel),
         }
     }
 }
@@ -177,6 +203,8 @@ struct State {
 /// The running model processes and the gate, under one lock.
 pub struct Children {
     state: Mutex<State>,
+    /// Why this run has no model (kureha#335). Not the gate: a resume lifts nothing of it.
+    no_model: OnceLock<Why>,
     count: watch::Sender<usize>,
     env_allow: Vec<String>,
     /// How many relays of bounded children are alive (kureha#155).
@@ -281,6 +309,7 @@ impl Children {
                 spawned: 0,
                 entries: HashMap::new(),
             }),
+            no_model: OnceLock::new(),
             count: watch::Sender::new(0),
             env_allow: DEFAULT_ENV_ALLOW.iter().map(|s| s.to_string()).collect(),
             relays: watch::Sender::new(0),
@@ -357,6 +386,19 @@ impl Children {
         std::mem::replace(&mut state.open, open)
     }
 
+    /// Marks this run as one with no model, for good: no child starts in it, whatever the gate is.
+    /// To be set before anything can ask the model; a second mark changes nothing.
+    pub fn set_no_model(&self, why: Why) {
+        let _ = self.no_model.set(why);
+    }
+
+    /// Why this run has no model; `None` in a run with one. Whoever asks the model, or hands a text
+    /// out, asks this first: before a call is counted, a cost or a `handover` row is written, or a
+    /// slot is used up.
+    pub fn no_model(&self) -> Option<Why> {
+        self.no_model.get().copied()
+    }
+
     /// How many model processes were started in all.
     pub fn spawned(&self) -> u64 {
         self.state.lock().unwrap().spawned
@@ -371,7 +413,7 @@ impl Children {
     }
 
     /// Starts `argv` in a process group of its own with `prompt` on its stdin, unless the gate
-    /// is closed. The gate check and the registration happen under the lock `stop_all` takes,
+    /// is closed or the run has no model. The gate check and the registration happen under the lock `stop_all` takes,
     /// so no process starts after a stop closed the gate. With a `deadline`, the runner kills
     /// and reaps this child's group when it passes and answers `TimedOut`; nothing else is
     /// touched and the gate stays open.
@@ -398,6 +440,10 @@ impl Children {
         bound: Option<&Bound>,
         extra_env: &[String],
     ) -> Result<oneshot::Receiver<Result<String, ModelError>>, ModelError> {
+        // Before a folder is made for the child.
+        if self.no_model().is_some() {
+            return Err(ModelError::NoModel);
+        }
         let program = argv
             .first()
             .ok_or_else(|| ModelError::Failed("no model command".into()))?;
@@ -433,6 +479,9 @@ impl Children {
             .transpose()
             .map_err(|e| ModelError::Failed(format!("no isolation for {program}: {e}")))?;
         let mut state = self.state.lock().unwrap();
+        if self.no_model().is_some() {
+            return Err(ModelError::NoModel);
+        }
         if !state.open {
             return Err(ModelError::GateClosed);
         }
@@ -646,17 +695,18 @@ impl WorkDir {
 /// A fresh empty folder under the temp folder, removed on drop.
 struct TempDir(std::path::PathBuf);
 
+/// The number of the next [`TempDir`].
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
 impl TempDir {
+    /// What stands at a name (a folder left by a crashed bot whose pid was reused, or one of the
+    /// person's) is left as it is, and the next number taken.
     fn new() -> std::io::Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "kureha-model-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        // A folder left by a crashed bot whose pid was reused: start from an empty one.
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir(&path)?;
+        let path = super::workroot::first_free(&NEXT_DIR, |n| {
+            let path =
+                std::env::temp_dir().join(format!("kureha-model-{}-{n}", std::process::id()));
+            std::fs::create_dir(&path).map(|()| path)
+        })?;
         Ok(TempDir(path))
     }
 }
@@ -815,6 +865,42 @@ mod tests {
         let list = children.refused();
         assert_eq!(list.len(), MAX_REFUSED);
         assert_eq!(list[0], Some("h0.test".to_string()));
+    }
+
+    /// A folder of the person's at a name a child's working folder would take keeps its files
+    /// (kureha#335), whether the call is refused for want of a model or starts a child.
+    #[tokio::test]
+    async fn a_folder_at_the_next_names_is_left_whole() {
+        // Other tests of this process may take a few numbers meanwhile.
+        let next = NEXT_DIR.load(std::sync::atomic::Ordering::Relaxed);
+        let at = |n: u64| {
+            let name = format!("kureha-model-{}-{}", std::process::id(), next + n);
+            std::env::temp_dir().join(name)
+        };
+        let mine: Vec<_> = (0..20)
+            .map(at)
+            .filter(|dir| std::fs::create_dir(dir).is_ok())
+            .collect();
+        for dir in &mine {
+            std::fs::write(dir.join("key"), "secret").unwrap();
+        }
+        let argv = ["/bin/echo".to_string(), "hi".to_string()];
+        let without = Arc::new(Children::new());
+        without.set_no_model(Why::Unset);
+        let refused = without.run(&argv, String::new(), None);
+        let with = Arc::new(Children::new());
+        let answer = with.run(&argv, String::new(), None).unwrap().await;
+        let left: Vec<_> = mine
+            .iter()
+            .map(|dir| std::fs::read_to_string(dir.join("key")).unwrap_or_default())
+            .collect();
+        for dir in &mine {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        assert_eq!(refused.err(), Some(ModelError::NoModel));
+        assert_eq!((without.spawned(), with.spawned()), (0, 1));
+        assert_eq!(answer.unwrap(), Ok("hi".to_string()));
+        assert!(!left.is_empty() && left.iter().all(|key| key == "secret"));
     }
 
     /// What a send press is held by (kureha#309): a close and a resume between two looks do not

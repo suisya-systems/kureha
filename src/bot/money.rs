@@ -234,7 +234,11 @@ impl<M: Model> Priced<M> {
         Ok(price.per_call_micros)
     }
 
-    fn check(&self) -> Result<(), ModelError> {
+    fn check(&self, children: &Children) -> Result<(), ModelError> {
+        // Before the caps and the `spend` row: such a call costs nothing and tells of no cap.
+        if children.no_model().is_some() {
+            return Err(ModelError::NoModel);
+        }
         match self.reserve(Timestamp::now()) {
             Ok(()) => Ok(()),
             Err(refusal) => {
@@ -256,7 +260,7 @@ impl<M: Model> Model for Priced<M> {
         children: &std::sync::Arc<Children>,
         prompt: String,
     ) -> Result<String, ModelError> {
-        self.check()?;
+        self.check(children)?;
         self.inner.ask(children, prompt).await
     }
 
@@ -266,7 +270,7 @@ impl<M: Model> Model for Priced<M> {
         prompt: String,
         deadline: Duration,
     ) -> Result<String, ModelError> {
-        self.check()?;
+        self.check(children)?;
         self.inner.ask_within(children, prompt, deadline).await
     }
 }

@@ -10,9 +10,13 @@
 //! instead, and not written: one that holds what the model needs or what kureha is made of, and one
 //! whose own name the macOS rule could only take as any name (`any_case` in `seatbelt.rs`).
 //!
+//! When a folder cannot be kept from the model and nothing else is wrong, the bot starts and starts
+//! no model child in that run (`for_bot_or_no_model`, kureha#335); `no_model.rs` tells the person.
+//!
 //! What this does not cover:
-//! - a copy of a file elsewhere; a hard link to one made while kureha runs (one that is there at the
-//!   start stops it); a link inside the folder to a file outside it: that file is not in the folder;
+//! - a copy of a file elsewhere; a hard link to one made while kureha runs (with one that is there
+//!   at the start no model runs); a link inside the folder to a file outside it: that file is not
+//!   in the folder;
 //! - the time before kureha was first given the folder. That includes a second kureha that already
 //!   runs on the same record when this one is given it;
 //! - a start that cannot write the folder down. The write is a start's first act (`note`,
@@ -28,8 +32,8 @@
 //!   before both say so with one check code (`README.md`, "The outside program's folder");
 //! - a link turned twice with no start in between: nobody saw the folder in the middle;
 //! - a model command that is not known at the start (`KUREHA_MODEL` missing or unreadable, or a bare
-//!   name that is not on `PATH`): its folder may be written down as the outside program's, and stops
-//!   each start once the command is known, until the command is moved out of it. The same goes for the
+//!   name that is not on `PATH`): its folder may be written down as the outside program's, and no
+//!   start has a model once the command is known, until it is moved out of it. The same goes for the
 //!   token, the temp folder, the DB and the home when their settings are wrong at a start;
 //! - a folder refused as too wide or by its name: it is not written, so with the setting taken away
 //!   kureha does not know it;
@@ -43,7 +47,9 @@
 //!   ASCII that open by an ASCII name (listed in `makiba_keys.rs`).
 
 use super::config::{self, Desk};
+use super::isolate::Isolation;
 use super::makiba_keys::{End, MAX_BUILDS, absent, walk};
+use super::no_model::Why;
 use super::seatbelt::{ANY_CHARACTER, DATA_VOLUME};
 use super::workroot::{PREPARE_DEADLINE, WORK_ROOT_PREFIX, within};
 use crate::{Error, store};
@@ -78,6 +84,8 @@ pub(crate) enum Fault {
     Name(PathBuf),
     Unlisted(PathBuf, String),
     SecondName(PathBuf),
+    /// The proof's child opened something of the folders, and no other protected file.
+    Opened,
 }
 
 impl Fault {
@@ -136,6 +144,29 @@ impl Fault {
                 ),
                 "外の名前を消してください".into(),
             ),
+            Fault::Opened => (
+                "隔離した試しの子プロセスが、調べもの係のフォルダを開けました".into(),
+                "フォルダが別の場所からも見えていないか（マウントや共有）を確かめてください".into(),
+            ),
+        }
+    }
+
+    /// The reason the person is told (kureha#335). `recorded`: the folder is one of the record, which
+    /// is followed at every start whatever the setting says, so its repair is another one.
+    fn why(&self, recorded: bool) -> Why {
+        match (self, recorded) {
+            (Fault::Unset, _) => Why::Unset,
+            (Fault::NotAPath, _) => Why::NotAPath,
+            (Fault::NotThere(_), _) => Why::NotThere,
+            (Fault::TooWide(..), false) => Why::TooWide,
+            (Fault::TooWide(..), true) => Why::TooWideRecorded,
+            (Fault::Within(..), false) => Why::Within,
+            (Fault::Within(..), true) => Why::WithinRecorded,
+            (Fault::Name(_), false) => Why::Name,
+            (Fault::Name(_), true) => Why::NameRecorded,
+            (Fault::Unlisted(..), _) => Why::Unlisted,
+            (Fault::SecondName(_), _) => Why::SecondName,
+            (Fault::Opened, _) => Why::Opened,
         }
     }
 }
@@ -155,10 +186,44 @@ impl std::fmt::Display for Fault {
     }
 }
 
+/// A fault as an `io::Error` carries it through the steps of a start.
+#[derive(Debug)]
+struct Found {
+    fault: Fault,
+    /// The folder is one of the record.
+    recorded: bool,
+}
+
+impl std::fmt::Display for Found {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.fault.fmt(f)
+    }
+}
+
+impl std::error::Error for Found {}
+
 impl From<Fault> for io::Error {
     fn from(fault: Fault) -> io::Error {
-        io::Error::other(fault.to_string())
+        io::Error::other(Found {
+            fault,
+            recorded: false,
+        })
     }
+}
+
+/// `e`, met on the way of a path of the record.
+fn of_the_record(mut e: io::Error) -> io::Error {
+    if let Some(found) = e.get_mut().and_then(|e| e.downcast_mut::<Found>()) {
+        found.recorded = true;
+    }
+    e
+}
+
+/// The reason the person is told of `e`.
+fn why(e: &io::Error) -> Why {
+    e.get_ref()
+        .and_then(|e| e.downcast_ref::<Found>())
+        .map_or(Why::Unproven, |found| found.fault.why(found.recorded))
 }
 
 const CHANGED: &str = "調べもの係のフォルダの記録が、確かめている間に何度も変わりました。ほかに動いている kureha bot を止めてください";
@@ -263,7 +328,7 @@ impl Kept {
         if SYSTEM_FOLDERS.iter().any(|system| covers(system, &text)) {
             return refused(Fault::Within, SYSTEM);
         }
-        // A child may read and write all of its work root, and a new root's place is emptied first.
+        // A child may read and write all of its work root.
         if text.split('/').any(is_a_work_root) {
             return refused(Fault::Within, "モデルの子プロセスの作業フォルダ");
         }
@@ -432,6 +497,7 @@ impl DeskFolders {
     ) -> io::Result<Names> {
         let said = |e: Error| io::Error::other(e.to_string());
         let mut conn = store::open(&self.db).map_err(said)?;
+        let rows = recorded(&conn).map_err(said)?;
         let (mut out, mut wrong) = (Names::default(), None);
         for path in &self.given {
             match placed(path, kept, &shown) {
@@ -442,6 +508,7 @@ impl DeskFolders {
                     out.folders.extend(end.names);
                     out.folders.insert(end.path);
                 }
+                Err(e) if rows.contains(path) => wrong = wrong.or(Some(of_the_record(e))),
                 Err(e) => wrong = wrong.or(Some(e)),
             }
         }
@@ -454,19 +521,89 @@ impl DeskFolders {
     }
 }
 
+/// What came of the isolation of a start (kureha#335).
+#[derive(Debug)]
+pub enum ForBot<T = Isolation> {
+    /// It holds every folder: the model runs under it.
+    Model(T),
+    /// The folders alone stand in the way: the bot goes on, and starts no model child in this run.
+    NoModel {
+        why: Why,
+        /// The reason in detail, for the log alone: it may name the folder's path.
+        said: String,
+        /// makiba's person key, as an isolation without the folders protects it.
+        person_key: Option<PathBuf>,
+    },
+}
+
+/// Why a start has no isolation that holds every folder.
+struct Failed {
+    /// What a start that ends of it says.
+    error: Error,
+    why: Why,
+    /// The reason alone.
+    said: String,
+    /// The settings or the record name a folder, or the settings are at fault.
+    at_stake: bool,
+}
+
+impl Failed {
+    /// The record itself does not open or read: that ends a start whatever the folders are.
+    fn record(error: impl Into<Error>) -> Failed {
+        let error = error.into();
+        Failed {
+            why: Why::Unproven,
+            said: error.to_string(),
+            error,
+            at_stake: false,
+        }
+    }
+}
+
 /// Builds the bot's isolation with `build`, which gives it with the paths of the record its rules
 /// hold, and again when another start wrote one meanwhile. `cannot` makes the startup error.
 pub(super) fn for_bot<T>(
     db: &Path,
     cannot: impl Fn(&str) -> Error,
-    build: impl Fn(DeskFolders) -> Result<(T, BTreeSet<PathBuf>), Error>,
+    build: impl Fn(DeskFolders) -> io::Result<(T, BTreeSet<PathBuf>)>,
 ) -> Result<T, Error> {
-    let conn = store::open(db)?;
+    with_folders(db, &cannot, &build).map_err(|failed| failed.error)
+}
+
+/// The same, but where the folders alone stand in the way the answer is `ForBot::NoModel`. That is
+/// known by building once more without them, which must hold: what else is wrong still ends the
+/// start. This second isolation goes no further than here; `person_key` takes makiba's person key
+/// out of it.
+pub(super) fn for_bot_or_no_model<T>(
+    db: &Path,
+    cannot: impl Fn(&str) -> Error,
+    build: impl Fn(DeskFolders) -> io::Result<(T, BTreeSet<PathBuf>)>,
+    person_key: impl Fn(&T) -> Option<PathBuf>,
+) -> Result<ForBot<T>, Error> {
+    let failed = match with_folders(db, &cannot, &build) {
+        Ok(built) => return Ok(ForBot::Model(built)),
+        Err(failed) if failed.at_stake => failed,
+        Err(failed) => return Err(failed.error),
+    };
+    let (without, _) = build(DeskFolders::default()).map_err(|e| cannot(&e.to_string()))?;
+    Ok(ForBot::NoModel {
+        why: failed.why,
+        said: failed.said,
+        person_key: person_key(&without),
+    })
+}
+
+fn with_folders<T>(
+    db: &Path,
+    cannot: &impl Fn(&str) -> Error,
+    build: &impl Fn(DeskFolders) -> io::Result<(T, BTreeSet<PathBuf>)>,
+) -> Result<T, Failed> {
+    let conn = store::open(db).map_err(Failed::record)?;
     let Desk { set, dir } = match config::desk(&var) {
         Ok(desk) => desk,
         Err(fault) => {
-            // Where the paths of the record lead now is written all the same; the bot stops anyway.
-            let given = recorded(&conn)?;
+            // Where the paths of the record lead now is written all the same.
+            let given = recorded(&conn).map_err(Failed::record)?;
             if !given.is_empty() {
                 let db = db.to_path_buf();
                 let _ = build(DeskFolders {
@@ -475,22 +612,36 @@ pub(super) fn for_bot<T>(
                     needed: None,
                 });
             }
-            return Err(Error::Config(fault.to_string()));
+            let (found, todo) = fault.told();
+            return Err(Failed {
+                error: Error::Config(fault.to_string()),
+                why: fault.why(false),
+                said: format!("{found}。{todo}"),
+                at_stake: true,
+            });
         }
     };
+    let failed = |e: io::Error, at_stake: bool| Failed {
+        error: cannot(&e.to_string()),
+        why: why(&e),
+        said: e.to_string(),
+        at_stake,
+    };
     for _ in 0..MAX_BUILDS {
-        let mut given = recorded(&conn)?;
+        let mut given = recorded(&conn).map_err(Failed::record)?;
         given.extend(dir.clone());
+        let at_stake = !given.is_empty();
         let (built, known) = build(DeskFolders {
             db: db.to_path_buf(),
             given,
             needed: dir.clone().filter(|_| set),
-        })?;
-        if recorded(&conn)?.is_subset(&known) {
+        })
+        .map_err(|e| failed(e, at_stake))?;
+        if recorded(&conn).map_err(Failed::record)?.is_subset(&known) {
             return Ok(built);
         }
     }
-    Err(cannot(CHANGED))
+    Err(failed(io::Error::other(CHANGED), true))
 }
 
 /// The first act of a start (kureha#341), before any setting that may end it is read: writes down
@@ -1203,8 +1354,8 @@ mod tests {
             |desk| {
                 built.borrow_mut().push(desk.given.clone());
                 if built.borrow().len() == 1 {
-                    let mut other = store::open(&db)?;
-                    record(&mut other, &paths(&["/d"]), Timestamp::now())?;
+                    let mut other = store::open(&db).unwrap();
+                    record(&mut other, &paths(&["/d"]), Timestamp::now()).unwrap();
                 }
                 Ok(((), desk.given))
             },

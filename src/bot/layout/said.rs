@@ -13,6 +13,7 @@ use super::{
 };
 use crate::bot::connector::{Silence, Stale};
 use crate::bot::event::{Button, Outgoing};
+use crate::bot::no_model::Why;
 use crate::bot::text::{self, Text};
 use jiff::tz::TimeZone;
 use serde_json::Value;
@@ -85,6 +86,11 @@ impl Said {
         self.line(line.after("- "))
     }
 
+    /// A heading within the message.
+    fn head(self, name: &str) -> Said {
+        self.line(Md(format!("**{}**", Md::word(name).0)))
+    }
+
     /// The message as laid out; `plain` carries its buttons.
     pub(super) fn laid(&self, plain: Outgoing) -> Laid {
         let text = text_display(Md::lines(self.lines.clone()));
@@ -118,6 +124,12 @@ impl Said {
             plain,
             laying: Laying::Said(Box::new(self)),
         }
+    }
+
+    /// The message whose plain text is the same lines, with no button.
+    fn alone(self) -> Dm {
+        let plain = self.stand_in(Vec::new());
+        self.dm(plain)
     }
 }
 
@@ -404,6 +416,84 @@ pub(in crate::bot) fn money_cap(plain: Outgoing) -> Dm {
     told(said, plain)
 }
 
+/// `md`, a sentence of the table without its full stop.
+fn full(md: Md) -> Md {
+    Md(format!("{}。", md.0))
+}
+
+fn found(why: Why) -> Md {
+    full(Md(why.found().to_string()))
+}
+
+/// How to repair `why`, in numbered steps; `last` is the one with the restart.
+fn repair(said: Said, why: Why, last: &str) -> Said {
+    let key = why.key().map(|key| Md(key.to_string()));
+    let todo = full(Md(why.todo().to_string()));
+    let steps = key.into_iter().chain([todo, Md::word(last)]);
+    let said = said.head("no_model_repair");
+    ["1. ", "2. ", "3. "]
+        .into_iter()
+        .zip(steps)
+        .fold(said, |said, (n, step)| said.line(step.after(n)))
+        .line(Md::default())
+}
+
+/// This run has no model, and what that means (kureha#335). Its plain text is its stand-in.
+pub(in crate::bot) fn no_model(why: Why) -> Dm {
+    let said = Said::new(Tone::Trouble, Md::word("no_model_state"))
+        .title(Md::word("no_model_title"))
+        .line(found(why))
+        .word("no_model_run");
+    let list = |said: Said, head: &str, items: &[&str]| {
+        let said = said.head(head);
+        let said = items.iter().fold(said, |said, i| said.item(Md::word(i)));
+        said.line(Md::default())
+    };
+    let said = repair(said, why, "no_model_restart");
+    let said = list(
+        said,
+        "no_model_stops",
+        &[
+            "no_model_stops_answers",
+            "no_model_stops_mail",
+            "no_model_stops_drafts",
+        ],
+    );
+    let said = list(
+        said,
+        "no_model_goes_on",
+        &[
+            "no_model_on_mail",
+            "no_model_on_pending",
+            "no_model_on_list",
+            "no_model_on_put_off",
+            "no_model_on_sends",
+            "no_model_on_buttons",
+            "no_model_on_pages",
+            "no_model_on_backups",
+            "no_model_on_stop",
+        ],
+    );
+    list(
+        said,
+        "no_model_meanwhile",
+        &["no_model_mail_later", "no_model_mail_old"],
+    )
+    .word("no_model_log")
+    .alone()
+}
+
+/// The answer to a message in such a run.
+pub(in crate::bot) fn no_model_answer(why: Why) -> Dm {
+    let said = Said::new(Tone::Trouble, Md::word("no_model_state"))
+        .title(Md::word("no_model_answer_title"))
+        .word("no_model_answer")
+        .line(found(why));
+    repair(said, why, "no_model_answer_again")
+        .word("no_model_answer_unrecorded")
+        .alone()
+}
+
 /// A check that is not in use, or is again (`in_use`); the row's text names it and says why.
 pub(in crate::bot) fn check(in_use: bool, plain: Outgoing) -> Dm {
     let said = if in_use {
@@ -602,6 +692,8 @@ mod tests {
         out.push(money_cap(plain()));
         out.push(check(true, plain()));
         out.push(check(false, plain()));
+        out.extend(Why::ALL.map(no_model));
+        out.extend(Why::ALL.map(no_model_answer));
         for waits in [
             Waits::Pending(Some(left)),
             Waits::Pending(None),
