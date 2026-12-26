@@ -1171,9 +1171,16 @@ pub(super) fn spawn_sender<D: Discord>(
                     let on = outbox.answers.load(Ordering::SeqCst);
                     let clock = outbox.clock.lock().unwrap().clone();
                     let ready = events.with_conn(|c| {
-                        if unwritten && !crate::store::layout_refused(c, &reference)? {
+                        if unwritten && !crate::store::layout_refused(c, &reference, *id)? {
                             let now = Timestamp::now();
-                            crate::store::append(c, now, kind::LAYOUT_REFUSED, &reference, "")?;
+                            let detail = crate::store::refused_detail(*id);
+                            crate::store::append(
+                                c,
+                                now,
+                                kind::LAYOUT_REFUSED,
+                                &reference,
+                                &detail,
+                            )?;
                         }
                         // A new-entry DM whose entries are all gone is not sent as news.
                         let stored = crate::store::notice_layout(c, *id)?;
@@ -1197,7 +1204,7 @@ pub(super) fn spawn_sender<D: Discord>(
                             return Ok(Ready::Instead(line));
                         }
                         // A layout Discord refused is not sent again, also by a replay.
-                        let refused = crate::store::layout_refused(c, &reference)?;
+                        let refused = crate::store::layout_refused(c, &reference, *id)?;
                         let now = match &mut laying {
                             Laying::Laid(layout) if !refused => {
                                 super::answer::before_send(c, *id, layout, on)?
@@ -1317,9 +1324,13 @@ pub(super) fn spawn_sender<D: Discord>(
                     again.msg = stand_in;
                     again.laying = next;
                     if let Some(events) = &events {
+                        let detail = match &notice {
+                            Some(Notice { id: Some(id), .. }) => crate::store::refused_detail(*id),
+                            _ => String::new(),
+                        };
                         let written = events.with_conn(|c| {
                             let now = Timestamp::now();
-                            crate::store::append(c, now, kind::LAYOUT_REFUSED, &reference, "")
+                            crate::store::append(c, now, kind::LAYOUT_REFUSED, &reference, &detail)
                         });
                         if let Err(e) = written {
                             log.line(&format!("could not write that a layout was refused: {e}"));

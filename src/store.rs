@@ -2045,11 +2045,17 @@ pub fn notice_queued(conn: &Connection, id: i64) -> Result<bool, Error> {
     )?)
 }
 
-/// Whether the event record holds that Discord refused the layout of the notice with `reference`.
-pub(crate) fn layout_refused(conn: &Connection, reference: &str) -> Result<bool, Error> {
+/// What the record of a refused layout says of the notice, beside its reference: notices queued
+/// in one pass can share that.
+pub(crate) fn refused_detail(id: i64) -> String {
+    format!("notice={id}")
+}
+
+/// Whether the event record holds that Discord refused the layout of notice `id` at its send.
+pub(crate) fn layout_refused(conn: &Connection, reference: &str, id: i64) -> Result<bool, Error> {
     Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM event WHERE kind = ?1 AND \"ref\" = ?2)",
-        params![kind::LAYOUT_REFUSED, reference],
+        "SELECT EXISTS (SELECT 1 FROM event WHERE kind = ?1 AND \"ref\" = ?2 AND detail = ?3)",
+        params![kind::LAYOUT_REFUSED, reference, refused_detail(id)],
         |r| r.get(0),
     )?)
 }

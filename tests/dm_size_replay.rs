@@ -27,6 +27,8 @@ const CLOSED_ONE: &str =
 struct StandIn {
     plain: Mutex<Vec<String>>,
     refuses: AtomicBool,
+    /// Refuses the next laid-out message alone.
+    refuse_next: AtomicBool,
     plain_down: AtomicBool,
     down: AtomicBool,
     tried: Mutex<usize>,
@@ -51,7 +53,7 @@ impl Discord for StandIn {
         if self.down.load(Ordering::SeqCst) {
             return Err(LaidError::Failed("no answer".into()));
         }
-        if self.refuses.load(Ordering::SeqCst) {
+        if self.refuses.load(Ordering::SeqCst) || self.refuse_next.swap(false, Ordering::SeqCst) {
             return Err(LaidError::Refused("too large".into()));
         }
         Ok(Some(1))
@@ -73,11 +75,11 @@ impl Discord for StandIn {
     }
 }
 
-/// Refuses each draft it is asked for.
+/// Answers what is no draft, so that each matter it is asked about is refused.
 struct NoModel;
 impl Model for NoModel {
     async fn ask(&self, _: &Arc<Children>, _: String) -> Result<String, ModelError> {
-        Err(ModelError::Failed("not used".into()))
+        Ok("not a draft".into())
     }
 }
 
@@ -86,13 +88,21 @@ impl Log for Quiet {
     fn line(&self, _: &str) {}
 }
 
+/// What a test does the next time the clock is read.
+type Hook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
 struct Ticking {
     base: Timestamp,
     start: tokio::time::Instant,
+    hook: Arc<Hook>,
 }
 
 impl Clock for Ticking {
     fn now(&self) -> Timestamp {
+        let hook = self.hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
         self.base + SignedDuration::try_from(self.start.elapsed()).unwrap()
     }
 }
@@ -149,6 +159,7 @@ struct Rig {
     discord: Arc<StandIn>,
     screen: Arc<Screen>,
     bot: Bot<StandIn, NoModel>,
+    hook: Arc<Hook>,
 }
 
 fn run(path: PathBuf, discord: Arc<StandIn>, screen: Arc<Screen>, at: &str) -> Rig {
@@ -159,9 +170,11 @@ fn run(path: PathBuf, discord: Arc<StandIn>, screen: Arc<Screen>, at: &str) -> R
     };
     let events = Arc::new(EventLog::open(&path).unwrap());
     let bot = Bot::with_events(config, discord.clone(), NoModel, Arc::new(Quiet), events);
+    let hook: Arc<Hook> = Arc::default();
     bot.set_clock(Arc::new(Ticking {
         base: at.parse().unwrap(),
         start: tokio::time::Instant::now(),
+        hook: hook.clone(),
     }));
     bot.set_time_zone(TimeZone::UTC);
     bot.set_protected_person_key(Some("/keys/person.key".into()));
@@ -171,6 +184,7 @@ fn run(path: PathBuf, discord: Arc<StandIn>, screen: Arc<Screen>, at: &str) -> R
         discord,
         screen,
         bot,
+        hook,
     }
 }
 
@@ -279,8 +293,75 @@ async fn a_refused_draft_refusal_frame_is_not_sent_again_after_a_restart() {
     assert_eq!(rig.state(1), "sent");
 }
 
-/// Guard: the stop finds the send waiting for its retry. One that finds it in flight is not made
-/// to happen here.
+/// The outbox is cancelled, as a stop cancels it, while the send is in flight: its row is read
+/// and the write that replaces it fails.
+#[tokio::test(start_paused = true)]
+async fn a_send_cancelled_before_discord_drops_its_row() {
+    let rig = fresh("flight");
+    rig.discord.down.store(true, Ordering::SeqCst);
+    rig.show(vec![entry()]);
+    rig.announce().await;
+    rig.show(Vec::new());
+    rig.announce().await;
+    rig.conn()
+        .execute_batch(
+            "CREATE TRIGGER no_line BEFORE INSERT ON event WHEN NEW.detail = 'entries gone'
+             BEGIN SELECT RAISE(ABORT, 'no'); END",
+        )
+        .unwrap();
+    rig.discord.down.store(false, Ordering::SeqCst);
+    let rig = rig.restart();
+    let outbox = rig.bot.clone();
+    *rig.hook.lock().unwrap() = Some(Box::new(move || {
+        outbox.outbox().cancel_all();
+    }));
+    rig.replay().await;
+    assert!(rig.hook.lock().unwrap().is_none());
+    rig.conn().execute_batch("DROP TRIGGER no_line").unwrap();
+    assert_eq!(rig.state(1), "dropped");
+    let rig = rig.restart();
+    rig.replay().await;
+    assert_eq!(*rig.discord.plain.lock().unwrap(), Vec::<String>::new());
+}
+
+/// Refused one layout, the other notice of the same pass, with the same reference, still has its
+/// own tried.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_counts_for_its_own_notice_alone() {
+    let rig = fresh("two");
+    for n in ["a", "b"] {
+        let sql = "INSERT INTO source_observation
+                       (account, source, source_ref, version, body, detail, observed_at)
+                   VALUES (1, 'mail', ?1, 'v1', 'hello', ?2, '2026-12-23T10:00:00Z')";
+        let id = format!("<{n}@example.com>");
+        let detail = json!({"thread": id, "from": "sender@example.com",
+                            "subject": n, "date": "2026-12-23T10:00:00Z"});
+        let conn = rig.conn();
+        conn.execute(sql, params![id, detail.to_string()]).unwrap();
+        conn.execute(
+            "INSERT INTO matter (account, kind, summary, source_observation_id, state,
+                                 written_by, created_at)
+             VALUES (1, 'needs_reply', ?1, ?2, 'open', 'ai', '2026-12-23T10:00:00Z')",
+            params![n, conn.last_insert_rowid()],
+        )
+        .unwrap();
+    }
+    rig.discord.refuse_next.store(true, Ordering::SeqCst);
+    assert_eq!(rig.bot.draft_matters().await.unwrap().told, 2);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(*rig.discord.tried.lock().unwrap(), 2);
+    let references: i64 = rig
+        .conn()
+        .query_row(
+            "SELECT count(DISTINCT \"ref\") FROM event WHERE kind = 'notice_sent'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(references, 1, "the two share their reference");
+}
+
+/// Guard: the stop finds the send waiting for its retry.
 #[tokio::test(start_paused = true)]
 async fn a_stop_while_the_refusal_cannot_be_written_drops_the_notice() {
     let rig = fresh("stop");
