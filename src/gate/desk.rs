@@ -492,15 +492,13 @@ fn job(of: &Map<String, Value>) -> Option<Job> {
 /// Whether the fields say what section 4 of the design says of the state. One that does not could
 /// close a job, or its cost, that is still open.
 fn fits(job: &Job) -> bool {
-    let free = job.cost_micros == 0;
+    // What a job that was never taken cannot have.
+    let nothing = job.answered.is_none() && job.worked_seconds == 0 && job.cost_micros == 0;
     match job.state {
         State::Waiting | State::Working | State::Question => job.taken && !job.cost_final,
         State::Done | State::Failed => job.taken,
-        State::Cancelled | State::Forgotten => job.taken || (free && job.cost_final),
-        State::None => {
-            let nothing = job.answered.is_none() && job.worked_seconds == 0 && free;
-            !job.taken && !job.cost_final && nothing
-        }
+        State::Cancelled | State::Forgotten => job.taken || (nothing && job.cost_final),
+        State::None => !job.taken && !job.cost_final && nothing,
     }
 }
 
@@ -740,4 +738,28 @@ fn ended(run: Running, verb: &str, log: &dyn Log) -> (bool, Option<Printed>) {
     };
     log.line(&format!("調べもの係の {verb} が失敗しました：{how}"));
     (false, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_that_was_never_taken_has_no_answer_and_no_worked_time() {
+        let reads = |state: &str, answered: &str, worked: u32| {
+            let desk = "0".repeat(32);
+            let text = format!(
+                r#"{{"interface": 1, "desk": "{desk}", "folder": "/made-up", "job": {{
+                    "state": "{state}", "taken": false, "answered": {answered},
+                    "worked_seconds": {worked}, "cost": "0.00", "cost_final": true,
+                    "runner_seen_at": null}}}}"#
+            );
+            printed(text.as_bytes()).is_some()
+        };
+        for state in ["cancelled", "forgotten"] {
+            assert!(reads(state, "null", 0), "{state}");
+            assert!(!reads(state, r#""q1""#, 0), "{state}");
+            assert!(!reads(state, "null", 1), "{state}");
+        }
+    }
 }

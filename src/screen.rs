@@ -672,7 +672,14 @@ fn timed_out(deadline: Duration) -> Error {
 }
 
 /// Whether the child has exited, without reaping it (it stays a zombie until `wait`).
-pub(crate) fn has_exited(child: &std::process::Child) -> bool {
+fn has_exited(child: &std::process::Child) -> bool {
+    // An error (not our child any more) is read as exited, so the loop cannot spin forever.
+    exit_seen(child).unwrap_or(true)
+}
+
+/// As [`has_exited`], but an error is told: then the child may be gone and its id another's, so
+/// its group may not be signalled any more.
+pub(crate) fn exit_seen(child: &std::process::Child) -> std::io::Result<bool> {
     // SAFETY: `info` is zeroed and only written by waitid; WNOWAIT leaves the child unreaped.
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
@@ -682,8 +689,10 @@ pub(crate) fn has_exited(child: &std::process::Child) -> bool {
             &mut info,
             libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
         );
-        // An error (not our child any more) is read as exited, so the loop cannot spin forever.
-        rc != 0 || info.si_pid() != 0
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(info.si_pid() != 0)
     }
 }
 

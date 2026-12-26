@@ -7,7 +7,7 @@
 //! that can fail here is done before it is started, [`start`] fails only when nothing ran, and the
 //! caller's `may` is asked immediately before each attempt.
 
-use crate::screen::{has_exited, kill_group};
+use crate::screen::{exit_seen, kill_group};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -55,6 +55,8 @@ enum Said {
     Out(Vec<u8>),
     Err(Vec<u8>),
     TooMuch,
+    /// An output could not be read to its end: what came before may look whole and is not used.
+    Broken(std::io::Error),
     Wrote(bool),
 }
 
@@ -67,15 +69,16 @@ struct Got {
 }
 
 impl Got {
-    /// `false` when an output was longer than the bound.
-    fn take(&mut self, said: Said) -> bool {
+    /// What the run came to, when this ends it.
+    fn take(&mut self, said: Said) -> Option<std::io::Result<Finished>> {
         match said {
             Said::Out(bytes) => self.out = Some(bytes),
             Said::Err(bytes) => self.err = Some(bytes),
             Said::Wrote(all) => self.wrote = all,
-            Said::TooMuch => return false,
+            Said::TooMuch => return Some(Ok(Finished::TooMuch)),
+            Said::Broken(e) => return Some(Err(e)),
         }
-        true
+        None
     }
 }
 
@@ -156,7 +159,10 @@ fn reader<R: Read + Send + 'static>(
                 Ok(0) => break,
                 Ok(n) => bytes.extend_from_slice(&part[..n]),
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(_) => break,
+                Err(e) => {
+                    let _ = tx.send(Said::Broken(e));
+                    return;
+                }
             }
             if bytes.len() > most {
                 let _ = tx.send(Said::TooMuch);
@@ -173,14 +179,15 @@ impl Running {
     pub fn finish(mut self) -> std::io::Result<Finished> {
         let mut got = Got::default();
         // The deadline is checked before an exit is accepted. The exit is only observed (not
-        // reaped) until the group has been killed, so the group id cannot have been reused.
-        while !has_exited(&self.child) || Instant::now() >= self.end {
+        // reaped) until the group has been killed, so the group id cannot have been reused. Where it
+        // cannot be observed the child may be gone, and nothing is signalled.
+        while !exit_seen(&self.child)? || Instant::now() >= self.end {
             if Instant::now() >= self.end {
-                return self.kill(Finished::TimedOut);
+                return self.kill(Ok(Finished::TimedOut));
             }
             while let Ok(said) = self.said.try_recv() {
-                if !got.take(said) {
-                    return self.kill(Finished::TooMuch);
+                if let Some(came) = got.take(said) {
+                    return self.kill(came);
                 }
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -191,16 +198,21 @@ impl Running {
         // The senders are gone once all three have said what they had to.
         loop {
             let left = self.end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                // Both outputs came in time; only a process outside the group still holds the stdin.
+                if got.out.is_some() && got.err.is_some() {
+                    break;
+                }
+                return Ok(Finished::TimedOut);
+            }
             match self.said.recv_timeout(left) {
                 Ok(said) => {
-                    if !got.take(said) {
-                        return Ok(Finished::TooMuch);
+                    if let Some(came) = got.take(said) {
+                        return came;
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
-                // Both outputs are whole; only a process outside the group still holds the stdin.
-                Err(RecvTimeoutError::Timeout) if got.out.is_some() && got.err.is_some() => break,
-                Err(RecvTimeoutError::Timeout) => return Ok(Finished::TimedOut),
+                Err(RecvTimeoutError::Timeout) => {}
             }
         }
         let (Some(out), Some(err)) = (got.out, got.err) else {
@@ -214,9 +226,42 @@ impl Running {
         }))
     }
 
-    fn kill(&mut self, came: Finished) -> std::io::Result<Finished> {
+    /// Kills the group of a leader that was not reaped. A thread of its own reaps it: a killed
+    /// process that hangs in the kernel must not hold the caller past the deadline.
+    fn kill(self, came: std::io::Result<Finished>) -> std::io::Result<Finished> {
         kill_group(&self.child);
-        let _ = self.child.wait();
-        Ok(came)
+        let mut child = self.child;
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _ = child.wait();
+        });
+        came
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Gives a text that looks whole, then fails.
+    struct Fails(bool);
+    impl Read for Fails {
+        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+            if std::mem::replace(&mut self.0, true) {
+                return Err(std::io::Error::other("made up"));
+            }
+            into[..2].copy_from_slice(b"{}");
+            Ok(2)
+        }
+    }
+
+    #[test]
+    fn an_output_that_cannot_be_read_to_its_end_is_no_output() {
+        let (tx, said) = mpsc::channel();
+        let give = reader(9, tx, Said::Out).unwrap();
+        give.send(Fails(false)).unwrap();
+        let mut got = Got::default();
+        assert!(matches!(got.take(said.recv().unwrap()), Some(Err(_))));
+        assert_eq!(got.out, None);
+        assert!(said.recv().is_err(), "more was said");
     }
 }
