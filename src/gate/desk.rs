@@ -15,6 +15,7 @@ use super::Log;
 use super::money::{format_micros, parse_micros};
 use super::stdin_run::{self, Ended, Finished, NotStarted, Running};
 use jiff::{SignedDuration, Timestamp};
+use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::ffi::OsString;
 use std::process::Command;
@@ -362,11 +363,64 @@ enum Form {
     Refused(Refusal),
 }
 
+/// A JSON value in which no object, at any depth, gives a field twice. `Value` alone keeps the last
+/// one and says nothing, so an answer with two different `taken` would read.
+struct Once(Value);
+
+impl<'de> Deserialize<'de> for Once {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Once, D::Error> {
+        struct Reads;
+        impl<'de> Visitor<'de> for Reads {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("JSON with each field given once")
+            }
+            fn visit_unit<E>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+                let mut all = Vec::new();
+                while let Some(Once(v)) = seq.next_element()? {
+                    all.push(v);
+                }
+                Ok(Value::Array(all))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+                let mut all = Map::new();
+                while let Some((name, Once(v))) = map.next_entry::<String, Once>()? {
+                    if all.insert(name, v).is_some() {
+                        return Err(A::Error::custom("a field is given twice"));
+                    }
+                }
+                Ok(Value::Object(all))
+            }
+        }
+        from.deserialize_any(Reads).map(Once)
+    }
+}
+
 /// The interface of the desk kureha reads.
 const INTERFACE: u64 = 1;
 
 fn printed(out: &[u8]) -> Option<Printed> {
-    let all: Map<String, Value> = serde_json::from_slice(out).ok()?;
+    let Once(all) = serde_json::from_slice(out).ok()?;
+    let all = all.as_object()?;
     if all.get("interface")?.as_u64()? != INTERFACE {
         return None;
     }
@@ -761,5 +815,32 @@ mod tests {
             assert!(!reads(state, r#""q1""#, 0), "{state}");
             assert!(!reads(state, "null", 1), "{state}");
         }
+    }
+
+    #[test]
+    fn a_field_given_twice_does_not_read_at_any_depth() {
+        const D: &str = "0123456789abcdef0123456789abcdef";
+        // Each `more` stands behind the fields of its object: of the answer, the job, the question.
+        let reads = |answer: &str, job: &str, question: &str| {
+            let text = format!(
+                r#"{{"interface": 1, "desk": "{D}", "folder": "/made-up", "job": {{
+                    "state": "question", "taken": true, "answered": null, "worked_seconds": 1,
+                    "cost": "0.25", "cost_final": false, "runner_seen_at": 15,
+                    "question": {{"id": "q1", "text": "Which?"{question}}}{job}}}{answer}}}"#
+            );
+            printed(text.as_bytes()).is_some()
+        };
+        assert!(reads("", "", ""));
+        // Fields kureha does not know are passed over, whatever they hold.
+        assert!(reads(r#", "new": [null, -1, 1.5, {"a": true}]"#, "", ""));
+        let other = format!(r#", "desk": "{}""#, "f".repeat(32));
+        assert!(!reads(&other, "", ""));
+        assert!(!reads(r#", "interface": 1"#, "", ""));
+        assert!(!reads("", r#", "taken": false"#, ""));
+        assert!(!reads("", r#", "cost_final": true"#, ""));
+        assert!(!reads("", "", r#", "text": "Another?""#));
+        assert!(!reads(r#", "new": [{"a": 1, "a": 2}]"#, "", ""));
+        // The same name in another spelling of JSON.
+        assert!(!reads("", r#", "t\u0061ken": false"#, ""));
     }
 }
