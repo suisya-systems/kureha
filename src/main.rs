@@ -390,13 +390,16 @@ fn run_bot() -> Result<(), Error> {
     let stale_limit = bot::config::stale_limit()?;
     let mail_silent_limit = bot::config::mail_silent_limit()?;
     // A wrong one turns off look-ups alone, never the start (kureha#318). Nothing makes any yet.
-    bot::desk::at_start(&StderrLog);
+    let look_ups = bot::desk::at_start(&StderrLog);
     let db = db_path()?;
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let conn = store::open(&db)?;
     bot::expire::spawn(db.clone(), bot::expire::days()?);
+    // Follows the jobs of the record, with look-ups off as well (kureha#390).
+    let caller = bot::desk::Caller::new(Arc::new(StderrLog));
+    bot::job::Jobs::new(&db, look_ups, zone.clone(), caller, Arc::new(StderrLog))?.spawn();
     let events = Arc::new(store::EventLog::open(&db)?);
     events.record(store::kind::START, "bot", "");
     bot::ladder::on_start(&conn, &argv, Timestamp::now())?;

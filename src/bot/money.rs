@@ -409,7 +409,7 @@ fn day_of(zone: &TimeZone, now: Timestamp) -> Result<(Timestamp, String), Error>
 }
 
 /// The start of the local month `now` is in, and `YYYY-MM` as the reference's key.
-fn month_of(zone: &TimeZone, now: Timestamp) -> Result<(Timestamp, String), Error> {
+pub(super) fn month_of(zone: &TimeZone, now: Timestamp) -> Result<(Timestamp, String), Error> {
     let date = zone.to_datetime(now).date();
     let first = date.first_of_month();
     let start = zone
