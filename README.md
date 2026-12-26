@@ -165,6 +165,8 @@ what to do.
   line decides.
 - Where `KUREHA_DESK_DIR` is set, a `desk folder` line says for the service, for your shell or for both
   whether kureha's record knows that folder; see "The outside program's folder".
+- Where `KUREHA_DESK` is set, a `look-ups` line judges that command and its seven limits in your
+  shell, and the `service` line those of the settings file; see "The limits of a look-up".
 - `FAIL last start` says that kureha runs without a model since its last start, why, and what to do; see
   "When kureha runs without a model". The line stays until a start has a model.
 
@@ -410,7 +412,7 @@ All are optional.
 | --- | --- | --- |
 | `KUREHA_PAGE_PORT` | the system picks | First of the four ports on `127.0.0.1` the pages listen at (screen, about you, approval, ways of writing), 1024 to 49148 and none a browser refuses; see "Opening the pages from another machine" |
 | `KUREHA_ANSWER_BUTTONS` | off | `on` puts yes and no buttons on the DM of a makiba entry; see "Answering makiba from the DM" |
-| `KUREHA_DESK` | none | The command of the outside program that looks into questions. Leave it unset: nothing uses it yet; see "The outside program's folder" |
+| `KUREHA_DESK` | none | The command of the outside program that looks into questions, as a JSON array of texts. Leave it unset: nothing uses it yet; see "The outside program's folder" and "The limits of a look-up" |
 | `KUREHA_DESK_DIR` | none | That program's own folder and no other, a full path; the model's process cannot read it. Needed with `KUREHA_DESK`. A folder named here once stays closed to the model, also after the setting is gone. When kureha cannot keep the folder closed it runs without a model; see "When kureha runs without a model". Put no key in it before the steps of "The outside program's folder" |
 | `KUREHA_LIST_TIMES` | `09:00` | Morning list times, `HH:MM` separated by commas |
 | `KUREHA_TIME_MORNING` | `09:00` | What `朝` means when you ask to be told of something, `HH:MM`. A change counts for what you ask from then on. Each of these four must be later than the one before |
@@ -433,6 +435,26 @@ All are optional.
 | `KUREHA_READY_LOST` | 0 | `kureha ready`: entries lost at most |
 | `KUREHA_READY_RESTARTS` | 3 | `kureha ready`: restarts survived at least |
 | `KUREHA_READY_MEDIAN_SECONDS` | 120 | `kureha ready`: median time to tell, under |
+
+### The limits of a look-up
+
+Nothing makes a look-up yet. With `KUREHA_DESK` set, these seven are all needed: kureha has no value of
+its own for any of them. With it unset, none is asked for.
+
+| Setting | First value to set | How it is written | Meaning |
+| --- | --- | --- | --- |
+| `KUREHA_DESK_JOB_MINUTES` | `20` | whole minutes | Time for one look-up |
+| `KUREHA_DESK_JOB_COST` | `1.00` | an amount, at most 6 decimals | Cost of one look-up |
+| `KUREHA_DESK_WAIT_HOURS` | `24` | whole hours | How long a question of the outside program waits for you |
+| `KUREHA_DESK_MONTH_COST` | `30.00` | an amount, at most 6 decimals | Cost of all look-ups in a calendar month |
+| `KUREHA_DESK_CURRENCY` | `USD` | three capital letters | The currency of the two amounts |
+| `KUREHA_DESK_STOP_WORK_MINUTES` | `30` | whole minutes, more than `KUREHA_DESK_JOB_MINUTES` | When kureha itself ends a look-up, by the time it worked |
+| `KUREHA_DESK_STOP_HOURS` | `26` | whole hours, more than `KUREHA_DESK_WAIT_HOURS` and `KUREHA_DESK_JOB_MINUTES` together | When kureha itself ends a look-up, by the time since it was handed over |
+
+One that is missing, zero, negative, too large or not written this way turns look-ups off, and so does
+a `KUREHA_DESK` that is no such array. kureha starts all the same, and mail and everything else go on;
+its log and `kureha doctor` name the setting. A change counts after a restart. To turn look-ups off
+on purpose, take `KUREHA_DESK` away.
 
 ### The outside program's folder
 

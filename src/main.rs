@@ -389,6 +389,8 @@ fn run_bot() -> Result<(), Error> {
     let mail_window = bot::config::mail_window()?;
     let stale_limit = bot::config::stale_limit()?;
     let mail_silent_limit = bot::config::mail_silent_limit()?;
+    // A wrong one turns off look-ups alone, never the start (kureha#318). Nothing makes any yet.
+    bot::desk::at_start(&StderrLog);
     let db = db_path()?;
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir)?;

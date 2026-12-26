@@ -25,6 +25,8 @@ pub mod checks;
 pub mod claims;
 pub mod config;
 pub mod connector;
+#[path = "../gate/desk.rs"]
+pub mod desk;
 pub(crate) mod desk_folder;
 pub mod discord;
 pub mod dismiss;
@@ -78,6 +80,8 @@ pub mod seatbelt;
 pub mod sender;
 pub mod slots;
 mod stalled;
+#[path = "../gate/stdin_run.rs"]
+pub mod stdin_run;
 mod stop;
 pub mod text;
 pub mod track;
