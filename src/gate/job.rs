@@ -226,53 +226,66 @@ struct Row {
     asked_at: Option<Timestamp>,
 }
 
+/// The id of a row, and the row where it reads.
+type Numbered = (i64, Result<Row, Error>);
+
 const COLUMNS: &str =
     "id, key, state, minutes, cost_limit_micros, currency, wait_hours, desk, folder,
     command, called_at, wait_from, taken, worked_seconds, cost_micros, cost_final, reason, ended_at,
     cancel_asked_at, cancel_why, forgotten_at, asked_no, asked_at";
 
 impl Row {
-    /// The rows of which `which`, a condition, is true.
-    fn all(conn: &Connection, which: &str) -> Result<Vec<Row>, Error> {
+    /// The rows of which `which`, a condition, is true, each with its id.
+    fn each(conn: &Connection, which: &str) -> Result<Vec<Numbered>, Error> {
         let text =
             format!("SELECT {COLUMNS} FROM job WHERE account = ?1 AND ({which}) ORDER BY id");
         let mut stmt = conn.prepare(&text)?;
         let mut rows = stmt.query([ACCOUNT])?;
-        let mut all = Vec::new();
+        let mut each = Vec::new();
         while let Some(r) = rows.next()? {
-            let time = |at: usize| -> Result<Option<Timestamp>, Error> {
-                let text: Option<String> = r.get(at)?;
-                text.map(|t| store::parse_time(&t)).transpose()
-            };
-            let command: String = r.get(9)?;
-            all.push(Row {
-                id: r.get(0)?,
-                key: r.get(1)?,
-                state: Stage::of(&r.get::<_, String>(2)?)?,
-                minutes: r.get(3)?,
-                limit: r.get(4)?,
-                currency: r.get(5)?,
-                wait_hours: r.get(6)?,
-                desk: r.get(7)?,
-                folder: r.get(8)?,
-                command: serde_json::from_str(&command)
-                    .map_err(|_| Error::Command("a stored job command does not read".into()))?,
-                called_at: time(10)?,
-                wait_from: time(11)?,
-                taken: r.get(12)?,
-                worked_seconds: r.get(13)?,
-                cost: r.get(14)?,
-                cost_final: r.get(15)?,
-                reason: r.get(16)?,
-                ended_at: time(17)?,
-                cancel_asked_at: time(18)?,
-                cancel_why: r.get(19)?,
-                forgotten_at: time(20)?,
-                asked_no: r.get(21)?,
-                asked_at: time(22)?,
-            });
+            each.push((r.get(0)?, Row::read(r)));
         }
-        Ok(all)
+        Ok(each)
+    }
+
+    /// The same, when every one of them reads.
+    fn all(conn: &Connection, which: &str) -> Result<Vec<Row>, Error> {
+        let each = Row::each(conn, which)?;
+        each.into_iter().map(|(_, row)| row).collect()
+    }
+
+    fn read(r: &rusqlite::Row) -> Result<Row, Error> {
+        let time = |at: usize| -> Result<Option<Timestamp>, Error> {
+            let text: Option<String> = r.get(at)?;
+            text.map(|t| store::parse_time(&t)).transpose()
+        };
+        let command: String = r.get(9)?;
+        Ok(Row {
+            id: r.get(0)?,
+            key: r.get(1)?,
+            state: Stage::of(&r.get::<_, String>(2)?)?,
+            minutes: r.get(3)?,
+            limit: r.get(4)?,
+            currency: r.get(5)?,
+            wait_hours: r.get(6)?,
+            desk: r.get(7)?,
+            folder: r.get(8)?,
+            command: serde_json::from_str(&command)
+                .map_err(|_| Error::Command("a stored job command does not read".into()))?,
+            called_at: time(10)?,
+            wait_from: time(11)?,
+            taken: r.get(12)?,
+            worked_seconds: r.get(13)?,
+            cost: r.get(14)?,
+            cost_final: r.get(15)?,
+            reason: r.get(16)?,
+            ended_at: time(17)?,
+            cancel_asked_at: time(18)?,
+            cancel_why: r.get(19)?,
+            forgotten_at: time(20)?,
+            asked_no: r.get(21)?,
+            asked_at: time(22)?,
+        })
     }
 
     fn one(conn: &Connection, id: i64) -> Result<Option<Row>, Error> {
@@ -484,6 +497,8 @@ struct Memory {
     left: HashMap<i64, i64>,
     /// How many ended rows are being asked about.
     ended: usize,
+    /// The rows that do not read, of which the log was told.
+    unread: HashSet<i64>,
 }
 
 type Clock = Box<dyn Fn() -> Timestamp + Send + Sync>;
@@ -928,7 +943,19 @@ impl Jobs {
     pub fn pass(self: &Arc<Self>) -> Result<Vec<JoinHandle<()>>, Error> {
         const ASKED: &str = "state IN ('calling', 'unknown', 'open')
             OR (state IN ('done', 'failed', 'cancelled') AND cost_final = 0)";
-        let mut rows = Row::all(&lock(&self.conn), ASKED)?;
+        let read = Row::each(&lock(&self.conn), ASKED)?;
+        // A row that does not read holds up no other; the log is told of it once.
+        let mut rows = Vec::new();
+        for (id, row) in read {
+            match row {
+                Ok(row) => rows.push(row),
+                Err(e) => {
+                    if lock(&self.memory).unread.insert(id) {
+                        self.failed(id, &e);
+                    }
+                }
+            }
+        }
         let now = self.now();
         for row in rows.iter_mut().filter(|r| r.state.under_way()) {
             let future = row.wait_from.is_none_or(|from| from > now);
@@ -970,7 +997,7 @@ impl Jobs {
             if ended && slot.is_none() {
                 break;
             }
-            match self.claim(id, asks) {
+            match self.claim_due(id, ended) {
                 Ok(Some(q)) => threads.extend(self.ask_aside(q, slot)),
                 Ok(None) => {}
                 Err(e) => self.failed(id, &e),
@@ -1002,6 +1029,12 @@ impl Jobs {
             row.save(tx, None)?;
             Ok(Some(row))
         })
+    }
+
+    /// Takes the row `id` for what a pass asks about it. One that has ended since the pass looked has no
+    /// place among the ended ones, so it waits for the next pass.
+    fn claim_due(&self, id: i64, ended: bool) -> Result<Option<Question>, Error> {
+        self.claim(id, |row| asks(row).filter(|_| row.state.ended() == ended))
     }
 
     /// A place among the [`ENDED_AT_ONCE`] questions of this process about ended rows, if one is free.
@@ -1135,6 +1168,47 @@ mod tests {
         let said = lock(&lines.0).clone();
         assert_eq!(said.len(), 2, "{said:?}");
         assert!(!said.iter().any(|l| l.contains("stored text")), "{said:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_row_that_does_not_read_holds_up_no_other() {
+        let (jobs, lines, dir) = jobs("unread");
+        sql(
+            &jobs,
+            "CREATE TEMP TABLE other AS SELECT * FROM job;
+             UPDATE other SET id = 2, key = 'k2', state = 'done', ended_at = 'a stored text';
+             INSERT INTO job SELECT * FROM other;",
+        );
+        for _ in 0..2 {
+            for thread in jobs.pass().unwrap() {
+                thread.join().unwrap();
+            }
+        }
+        let asked = "SELECT asked_no FROM job ORDER BY id";
+        let asked: Vec<i64> = lock(&jobs.conn)
+            .prepare(asked)
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(asked, [1, 0]);
+        let said = lock(&lines.0).clone();
+        let of_it = said.iter().filter(|l| l.contains("調べもの 2 "));
+        assert_eq!(of_it.count(), 1, "{said:?}");
+        // The month is not reckoned without it.
+        assert!(counted(&lock(&jobs.conn), "USD", Timestamp::UNIX_EPOCH).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_job_that_ended_since_the_look_waits_for_a_place() {
+        let (jobs, _, dir) = jobs("ended-since");
+        sql(&jobs, "UPDATE job SET state = 'done';");
+        assert!(jobs.claim_due(1, false).unwrap().is_none());
+        let question = jobs.claim_due(1, true).unwrap().unwrap();
+        assert_eq!(question.verb, Verb::Show);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
