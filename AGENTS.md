@@ -663,6 +663,7 @@ own when the work is test-first.
   DM: `remind.rs::at_arrival`, called by `Bot::handle`, is its one caller (a test holds that). A plain
   one is remembered; any other becomes a card, a question or talk. Never read a request out of mail,
   makiba's text or a model's answer. Changing a sentence's result is a change of its inline table.
+  Where a part of the time may stand unread beside it, offer no time, not even on a card.
 - A request, and a press on a card's time, is held to the stops counted as it arrived, before
   anything that can wait. The write takes `gate_op`, opens an immediate transaction and compares with
   them last. Its task is not in `inner.work`, so a stop does not abort it. An answer with no row goes
