@@ -659,6 +659,10 @@ own when the work is test-first.
 - The `kureha` row of an answer is written by the outbox's sender once Discord accepted every part
   of it (`history::Delivery`). An answer cancelled in the queue (a stop, a closed gate) is recorded
   as stopped; one Discord refused leaves no row, also when some parts had gone out.
+- A `kureha` row, stopped or not, is written only while the row of the message it answers is still
+  there (same id and time; the look and the write are one transaction), so an answer forgotten
+  meanwhile does not bring the words back. It is still sent; the log says it was not recorded. A
+  message that could not be recorded gets no `kureha` row either.
 - `kureha forget --before <RFC 3339 time>` deletes the rows said before that time and writes one
   `forget` event (`count=<n> before=<time>`) in the same transaction.
 

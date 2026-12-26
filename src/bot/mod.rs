@@ -794,7 +794,7 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
             let limits = *inner.history.lock().unwrap();
             let model = inner.handover_model.lock().unwrap().clone();
             // None: the message was forgotten before it was handed over; nothing is asked or sent.
-            let Some(prompt) =
+            let Some((prompt, asked)) =
                 history::record_person(events, limits, model.as_deref(), &text, inner.log.as_ref())
             else {
                 return;
@@ -808,10 +808,13 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
                     prompt,
                     inner.log.as_ref(),
                 ),
-                history::Pending::new(Some(events.clone())),
+                history::Pending::new(
+                    asked.map(|asked| (events.clone(), asked)),
+                    inner.log.clone(),
+                ),
             )
         }
-        None => (text, history::Pending::new(None)),
+        None => (text, history::Pending::new(None, inner.log.clone())),
     };
     let ask = inner.ask_model("dm", prompt, None);
     tokio::pin!(ask);
