@@ -376,6 +376,26 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_is_not_recorded_for_another_message_that_took_the_forgotten_ones_id() {
+        let mut conn = mem();
+        let at = Timestamp::now();
+        let id = store::utterance_add(&conn, at, Who::Person, "msg", false).unwrap();
+        let later = at + std::time::Duration::from_secs(60);
+        store::forget_before(&mut conn, later, later).unwrap();
+        // The same words again, under the id the forgotten row had.
+        assert_eq!(say(&conn, Who::Person, "msg"), id);
+        assert!(!record_answer(&conn, Asked { id, at }, "answer", false).unwrap());
+        let kureha: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM utterance WHERE who = 'kureha'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kureha, 0);
+    }
+
+    #[test]
     fn no_earlier_turn_leaves_the_message_alone() {
         assert_eq!(prompt(&[], "hello"), "hello");
     }
