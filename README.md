@@ -412,7 +412,7 @@ All are optional.
 | --- | --- | --- |
 | `KUREHA_PAGE_PORT` | the system picks | First of the four ports on `127.0.0.1` the pages listen at (screen, about you, approval, ways of writing), 1024 to 49148 and none a browser refuses; see "Opening the pages from another machine" |
 | `KUREHA_ANSWER_BUTTONS` | off | `on` puts yes and no buttons on the DM of a makiba entry; see "Answering makiba from the DM" |
-| `KUREHA_DESK` | none | The command of the outside program that looks into questions, as a JSON array of texts. Leave it unset: nothing uses it yet; see "The outside program's folder" and "The limits of a look-up" |
+| `KUREHA_DESK` | none | The command of the outside program that looks into questions, as a JSON array of texts. Leave it unset: nothing makes a look-up yet; see "The outside program's folder" and "The limits of a look-up" |
 | `KUREHA_DESK_DIR` | none | That program's own folder and no other, a full path; the model's process cannot read it. Needed with `KUREHA_DESK`. A folder named here once stays closed to the model, also after the setting is gone. When kureha cannot keep the folder closed it runs without a model; see "When kureha runs without a model". Put no key in it before the steps of "The outside program's folder" |
 | `KUREHA_LIST_TIMES` | `09:00` | Morning list times, `HH:MM` separated by commas |
 | `KUREHA_TIME_MORNING` | `09:00` | What `朝` means when you ask to be told of something, `HH:MM`. A change counts for what you ask from then on. Each of these four must be later than the one before |
@@ -455,6 +455,11 @@ One that is missing, zero, negative, too large or not written this way turns loo
 a `KUREHA_DESK` that is no such array. kureha starts all the same, and mail and everything else go on;
 its log and `kureha doctor` name the setting. A change counts after a restart. To turn look-ups off
 on purpose, take `KUREHA_DESK` away.
+
+What a look-up cost is what the outside program says: kureha cannot check the figure. One under way counts
+in the month with its whole limit, a finished one with what it really cost. Only look-ups in the currency
+set now count: after a change of `KUREHA_DESK_CURRENCY`, what was spent in the old one no longer counts
+in the month, until you set it back.
 
 ### The outside program's folder
 

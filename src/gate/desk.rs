@@ -2,7 +2,7 @@
 //! its command and its answers (kureha#318).
 //!
 //! This file alone builds and starts the desk's command. It writes no table: what an answer does to
-//! a job is for the file that keeps the jobs. Nothing calls [`Caller`] yet.
+//! a job is for `job.rs`, which keeps the jobs and alone calls [`Caller`].
 //!
 //! - A text goes out by [`Caller::ask`] alone, on stdin, never as an argument.
 //! - The command is given `PATH`, `HOME` and `LANG` and none of kureha's settings.

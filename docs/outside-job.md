@@ -125,6 +125,11 @@ off (section 7).
   is ambiguous, while `refused` is printed only where nothing was written. A desk that refuses before it
   reads stdin may close the pipe while kureha still writes: an exit 0 with a printed refusal is that
   refusal, also when the write of the text failed.
+- **Odd answers that are read** (decided by the person on 2026-12-26, kureha#390). A `failed` that carries a
+  `page` is `failed`, and the page is dropped. A `question` whose `answered` is not `null` is a job under way;
+  slice 13 decides from the desk's real output whether a question whose id stands in `answered` is told. A
+  refusal `busy`, `key` or `limit` with the card's D and another F is that refusal. In each of them what
+  kureha acts on is not in doubt, and a failed read would keep an ended or refused job under way.
 - **The forms of the arguments.** `--cost` is digits, then optionally a point and 1 to 6 decimals (`1`,
   `1.00`, `0.25`), and is compared as an amount. `--minutes` and `--wait-hours` are whole numbers from 1.
   `--currency`, like `currency` in an answer, is three capital letters. D and K are each 32 lower-case
@@ -449,6 +454,8 @@ cannot pass the month unnoticed. A job belongs to the local month of its hand-ov
 - kureha goes on asking `desk show` for an ended job until `cost_final`, also at a closed gate: every
   30 s for the first hour after its end, then once an hour. The number is written also into a
   forgotten row.
+- The month is counted from its start on with no upper end, and the time of a hand-over never changes. So a
+  job stays in its month when the computer's clock is set back over the start of one and put right again.
 - The month can still be passed by the part a job goes over its own limit. Then the message that ends
   the job says so, and no job is handed over until the next month or a higher setting.
 - Only rows in the currency now set are added. So after a change of `KUREHA_DESK_CURRENCY` what was
@@ -525,6 +532,15 @@ kureha's local one.
   job or stores a page or question; it can only end the row (`cancelled`, also when the desk says
   `done` or `failed`; `not_taken`; `refused`, from `calling` alone). kureha repeats `desk cancel`
   until the desk has answered, also after a restart.
+- **One question at a time for a row** (kureha#390), also with two kurehas on one record. A question first
+  takes the row: it raises the row's number `asked_no` and writes when it began (`asked_at`). Its answer is
+  written only while the row still has that number, else it is dropped whole, and an end is written
+  with its numbers, page and command at once. A question that was cut off keeps the row 90 s at most. The
+  hand-over takes the row as well; a `calling` that becomes `unknown` after 60 s raises the number, so a
+  later answer to its `ask` changes nothing and `show` tells what became of the job.
+- The two waits of 60 s run from `wait_from`: the time of the hand-over, or the moment kureha finds that the
+  clock was set back behind it. The second is counted to the begin of the question that said `none`.
+- A `cancel` answered by a job that has not ended writes the numbers and is asked again.
 - `withheld_at` is written once, in `done` with no `told_at`. A page is due when the row is `done` and
   has none of `told_at`, `withheld_at`, `forgotten_at`.
 - The row holds the limits its card showed (minutes, cost, currency, wait hours), the two backstops,
@@ -554,7 +570,8 @@ table, not null and in no key or index, since that test drops the column from la
 - **Reached:** request, question, answer and page in kureha's record and, by `desk forget`, the desk's
   copy, also in the files beside its record. The command writes `forget_asked_at`; the bot calls
   `desk forget` until the desk has said yes, also after a restart and at a closed gate, and while
-  look-ups are off, by the command section 7 names. Until then the command's answer says that the desk's
+  look-ups are off, by the command section 7 names. Yes is the state `forgotten` alone; any other answer
+  is asked again. Until then the command's answer says that the desk's
   part is open. `desk forget` keeps `taken`, `cost` and
   `cost_final`, so a job forgotten while `unknown` still ends as `cancelled` or `not_taken`, and a
   forgotten job goes on counting in its month as section 7 says: with its limit, or the last reported
