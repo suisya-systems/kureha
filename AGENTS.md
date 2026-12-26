@@ -565,6 +565,25 @@ own when the work is test-first.
   program's may stand at that name.
 - What stays open is at the head of `src/bot/desk_folder.rs`.
 
+## The outside program's command (kureha#318)
+
+- `src/gate/desk.rs` alone builds and starts the command of `KUREHA_DESK` ("the desk",
+  `docs/outside-job.md`), and alone reads what it prints. `tests/desk_call.rs` holds that no other file
+  names its arguments. Nothing calls it yet; the table of jobs comes next, in a file of its own.
+- A text goes out by `Caller::ask` alone, on stdin and never as an argument. Its `may` is asked
+  immediately before each attempt to start: the caller gives it the stop, the gate and
+  `Children::no_model`. `NotStarted` means that nothing ran. After a start, all that is not a clear
+  yes or a refusal is `Asked::Unknown`, and the text is never asked for again.
+- The command gets `PATH`, `HOME` and `LANG` and no setting of kureha's. The log is told the verb and how
+  it ended, never what it printed, a key or a folder.
+- An answer reads whole or not at all: each command has its own form (`who` a `most`, the others a
+  `job` or a refusal), words come from closed lists, and an answer that contradicts itself is unread.
+- The seven limits have no value in the code, in no default, message or example; the first values are
+  in `README.md`. A wrong one is a cause in `Settings::Off`, never an error that ends the start.
+- `src/gate/stdin_run.rs` runs one command with a text on stdin, a deadline and a bound on each output. It
+  knows nothing of the desk: use it for another command that is handed a text, and write no second one.
+- `tests/fixtures/desk/` holds what the outside program really printed, byte for byte.
+
 ## The model child on macOS (kureha#111, kureha#221)
 
 - `src/bot/mod.rs` picks the modules by system: `isolate.rs` and `netns.rs` on Linux,

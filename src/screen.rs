@@ -672,7 +672,7 @@ fn timed_out(deadline: Duration) -> Error {
 }
 
 /// Whether the child has exited, without reaping it (it stays a zombie until `wait`).
-fn has_exited(child: &std::process::Child) -> bool {
+pub(crate) fn has_exited(child: &std::process::Child) -> bool {
     // SAFETY: `info` is zeroed and only written by waitid; WNOWAIT leaves the child unreaped.
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
@@ -689,7 +689,7 @@ fn has_exited(child: &std::process::Child) -> bool {
 
 /// SIGKILLs the process group of an unreaped leader. A pid below 2 names the caller's own group
 /// or init, so it is refused.
-fn kill_group(child: &std::process::Child) {
+pub(crate) fn kill_group(child: &std::process::Child) {
     let Ok(pgid) = i32::try_from(child.id()) else {
         return;
     };
