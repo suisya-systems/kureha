@@ -285,7 +285,8 @@ fn note(conn: &Connection, id: i64, state: State, now: Timestamp) -> Result<(), 
     )
 }
 
-/// Moves request `id` to `to`, when its state is one of `from`; whether it did.
+/// Moves request `id` to `to`, when its state is one of `from`; whether it did. It reads nothing else
+/// of the row, so that a damaged one holds up neither a stop nor the other cards.
 fn go(
     conn: &Connection,
     id: i64,
@@ -293,19 +294,18 @@ fn go(
     to: State,
     now: Timestamp,
 ) -> Result<bool, Error> {
-    let Some(row) = row(conn, id)? else {
-        return Ok(false);
-    };
-    if !from.contains(&row.state) {
-        return Ok(false);
-    }
     let (state, why) = to.names();
-    conn.execute(
-        "UPDATE request SET state = ?2, why = ?3, state_at = ?4 WHERE id = ?1",
-        params![id, state, why, now.to_string()],
-    )?;
-    note(conn, id, to, now)?;
-    Ok(true)
+    let mut moved = 0;
+    for from in from {
+        moved += conn.execute(
+            "UPDATE request SET state = ?2, why = ?3, state_at = ?4 WHERE id = ?1 AND state = ?5",
+            params![id, state, why, now.to_string(), from.names().0],
+        )?;
+    }
+    if moved > 0 {
+        note(conn, id, to, now)?;
+    }
+    Ok(moved > 0)
 }
 
 fn ids(conn: &Connection, which: &str, values: impl rusqlite::Params) -> Result<Vec<i64>, Error> {
@@ -787,9 +787,7 @@ async fn settle<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, id: i64, end: Sta
         let now = inner.now();
         let written = blocking(&inner, move |c| {
             let tx = begin(c)?;
-            if row(&tx, id)?.is_some_and(|r| r.state != end) {
-                go(&tx, id, &[State::Offered, State::Calling], end, now)?;
-            }
+            go(&tx, id, &[State::Offered, State::Calling], end, now)?;
             tx.commit()?;
             Ok(())
         });

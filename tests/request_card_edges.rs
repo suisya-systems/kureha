@@ -286,6 +286,32 @@ async fn a_press_that_cannot_look_at_the_record_claims_nothing_of_the_hand_over(
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_damaged_request_keeps_no_stop_from_being_written_and_no_other_card_from_its_end() {
+    let path = fresh("damaged");
+    let (discord, desk) = (Arc::new(StandIn::default()), Arc::new(Desk::default()));
+    let bot = start(&path, &discord, &desk);
+    bot.handle(dm("desk：一つめ")).await.unwrap();
+    bot.handle(dm("desk：二つめ")).await.unwrap();
+    settle(2).await;
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("UPDATE request SET state_at = 'no time' WHERE id = 1;")
+        .unwrap();
+    bot.handle(dm("停止")).await.unwrap();
+    settle(2).await;
+    let one = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(one("SELECT open FROM gate"), 0);
+    let ended = "SELECT count(*) FROM request WHERE state = 'dismissed' AND why = 'stop'";
+    assert_eq!(one(ended), 2);
+    // Damaged again, and waiting: the resume ends it too, and the gate opens.
+    conn.execute_batch("UPDATE request SET state = 'offered', why = '', state_at = 'no time';")
+        .unwrap();
+    bot.handle(dm("再開")).await.unwrap();
+    settle(2).await;
+    assert_eq!(one("SELECT open FROM gate"), 1);
+    assert_eq!(one(ended), 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_pressed_card_that_a_stop_ended_says_pressed_also_after_a_restart() {
     let path = fresh("pressed");
     let (discord, desk) = (Arc::new(StandIn::default()), Arc::new(Desk::default()));
