@@ -823,19 +823,29 @@ fn one_phrase(body: &str) -> bool {
     object && !body.contains("のこと") && !body.contains("の件")
 }
 
+/// Whether `body`, right before a time, ends as an event that the time can count from: `退院後`,
+/// `退院したら`, `退院してから` before `月曜9:00`.
+fn ends_in_an_event(body: &str) -> bool {
+    let mut ends = "の 後 あと から たら だら て で 次第".split(' ');
+    ends.any(|e| body.ends_with(e))
+}
+
 /// Whether `body`, which stands behind a time, begins with words that change it: `七時に`, `PM に`,
-/// and behind a part of the day (`word`) also `遅くに`, `食後に`.
+/// and behind a part of the day or a distance (`word`) also `遅くに`, `食後に`. An event that is
+/// waited for (`会議が終わったら`) does so anywhere.
 fn begins_with_a_time(body: &str, word: bool) -> bool {
+    let events = ["たら", "だら", "次第", "てから", "でから"];
+    if events.iter().any(|e| body.contains(e)) {
+        return true;
+    }
     let Some((head, _)) = body.split_once(['に', '、', ' ', '\u{3000}']) else {
         return false;
     };
     let letters: String = head.chars().filter(|c| c.is_alphanumeric()).collect();
     let half = matches!(letters.to_ascii_lowercase().as_str(), "am" | "pm");
-    let ends = [
-        "前", "後", "頃", "ごろ", "過ぎ", "すぎ", "以降", "まで", "早く", "早め", "遅く", "遅め",
-    ];
+    let mut ends = "前 後 あと 頃 ごろ 過ぎ すぎ 以降 まで 早く 早め 遅く 遅め".split(' ');
     half || ends_in_a_time(head.strip_suffix('半').unwrap_or(head))
-        || (word && ends.iter().any(|e| head.ends_with(e)))
+        || (word && ends.any(|e| head.ends_with(e)))
 }
 
 /// Whether `body` can be a question.
@@ -967,15 +977,16 @@ pub(super) fn read(text: &str, now: Timestamp, zone: &TimeZone, words: &TimeWord
         return Read::NotTaken;
     }
     let unknown = |f: &Found| f.what == What::Unknown && f.end <= time.start;
-    // A distance can count from what stands before it: `会議の30分後に`, `会議が終わって30分後に`.
-    let distance = matches!(when, When::After(_));
+    // A distance can count from what stands before it, whatever word that is: `会議終了30分後に`,
+    // `会議が終わって30分後に`, `退院から2日後の朝に`. Only `を`, `のこと` or `の件` parts the two.
+    let said: String = chars[time.start..time.end].iter().collect();
+    let days = said.contains("日後") || said.contains("週間後");
+    let distance = days || matches!(when, When::After(_));
     let phrase = mark != Mark::None || one_phrase(body);
     let belongs = if direct {
-        let last = body.chars().next_back();
-        let noun = last.is_some_and(|c| is_word(c) && c != '後');
         let parts = found.iter().any(unknown) || may_date(body) || body.contains(GAPS);
         match mark {
-            Mark::None => phrase && !parts && last != Some('の') && (noun || !distance),
+            Mark::None => phrase && !parts && !distance && !ends_in_an_event(body),
             Mark::Said => !distance && !ends_in_a_time(body),
             Mark::Topic | Mark::Object => true,
         }
@@ -983,7 +994,7 @@ pub(super) fn read(text: &str, now: Timestamp, zone: &TimeZone, words: &TimeWord
         // `明日の朝、七時に`: an hour in signs behind the time can be the one that is meant.
         let hour = |f: &Found| f.what == What::Unknown && SIGNS.contains(chars[f.start]);
         let word = matches!(when, When::At(_, Some(Clock::Word(_))));
-        let more = found.iter().any(hour) || begins_with_a_time(body, word);
+        let more = found.iter().any(hour) || begins_with_a_time(body, word || distance);
         let alone = !loose && !taken && !more && phrase;
         opens && alone && matches!(behind, Behind::At | Behind::Gap)
     };
@@ -1447,6 +1458,95 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// A time that counts from an event is not known here: never remembered at once, whatever the
+    /// unit, the words that join the two, and the place of the matter.
+    #[test]
+    fn a_time_that_counts_from_an_event_is_never_plain() {
+        let times = [
+            "30分後",
+            "2時間後",
+            "2日後の9:00",
+            "2日後の朝",
+            "2週間後の9:00",
+            "1週間後の夕方",
+        ];
+        let events = [
+            "会議",
+            "会議 ",
+            "会議、",
+            "会議の",
+            "会議終了",
+            "会議終了の",
+            "会議から",
+            "会議の終了から",
+            "会議して",
+            "会議してから",
+            "会議が終わって",
+            "会議が済んで",
+            "会議したら",
+            "会議が済んだら",
+            "会議すると",
+            "会議が終わると",
+            "会議後",
+            "会議の後",
+            "会議したあと",
+            "会議終了次第",
+        ];
+        // Here the time itself is known, and the event is waited for.
+        let waited = [
+            "会議したら",
+            "会議が済んだら",
+            "会議してから",
+            "会議後に",
+            "会議の後に",
+            "会議したあとに",
+            "会議終了次第",
+        ];
+        let mut texts = Vec::new();
+        for time in times {
+            for event in events {
+                texts.extend([
+                    format!("{event}{time}にリマインドして"),
+                    format!("{event}{time}に薬をリマインドして"),
+                    format!("{event}{time}に、薬のこと言って"),
+                    format!("薬を{event}{time}にリマインドして"),
+                    format!("薬を、{event}{time}に知らせて"),
+                    format!("薬のこと、{event}{time}に言って"),
+                    format!("薬のことを{event}{time}にリマインドして"),
+                    format!("薬の件、{event}{time}にリマインドして"),
+                    format!("薬 {event}{time}にリマインドして"),
+                ]);
+            }
+            for event in waited {
+                texts.extend([
+                    format!("{time}、{event}薬をリマインドして"),
+                    format!("{time}に{event}、薬のこと言って"),
+                    format!("{time} {event} 薬をリマインドして"),
+                ]);
+            }
+        }
+        let before = "退院後 退院したら 退院してから 退院後の 退院次第";
+        for event in before.split(' ') {
+            texts.push(format!("{event}月曜9:00にリマインドして"));
+            texts.push(format!("薬を{event}月曜9:00にリマインドして"));
+        }
+        let plain = |text: &String| said(NOW, text).starts_with("clear");
+        let wrong: Vec<&String> = texts.iter().filter(|t| plain(t)).collect();
+        let count = (wrong.len(), texts.len());
+        assert!(wrong.is_empty(), "{count:?}: {wrong:#?}");
+        // With its own mark, or behind a distance from now, the matter is the event's name.
+        for time in times {
+            for text in [
+                format!("会議終了を{time}にリマインドして"),
+                format!("会議終了のこと、{time}に言って"),
+                format!("{time}に会議終了をリマインドして"),
+                format!("{time}に、会議終了のこと言って"),
+            ] {
+                assert!(plain(&text), "{text}: {}", said(NOW, &text));
+            }
+        }
+    }
+
     /// Words before a time that change which one is meant: never remembered at once.
     #[test]
     fn a_part_of_a_time_that_is_not_read_is_never_plain() {
@@ -1527,8 +1627,31 @@ mod tests {
                 ),
                 ("会議が終わって30分後に言って", "card [会議が終わ] +30m"),
                 ("起きたら30分後にリマインドして", "card [起きたら] +30m"),
-                ("会議 30分後にリマインドして", "clear [会議] +30m"),
+                ("会議 30分後にリマインドして", "card [会議] +30m"),
+                ("会議終了30分後にリマインドして", "card [会議終了] +30m"),
+                ("服薬2時間後にリマインドして", "card [服薬] +120m"),
+                (
+                    "退院から2日後の朝にリマインドして",
+                    "card [退院から] 12-28 09:00",
+                ),
+                (
+                    "退院2週間後の9:00にリマインドして",
+                    "card [退院] 01-09 09:00",
+                ),
+                (
+                    "退院して3日後の9:00にリマインドして",
+                    "card [退院して] 12-29 09:00",
+                ),
                 ("会議を30分後にリマインドして", "clear [会議] +30m"),
+                ("振込のこと、2日後の朝に言って", "clear [振込] 12-28 09:00"),
+                (
+                    "2日後の朝に振込をリマインドして",
+                    "clear [振込] 12-28 09:00",
+                ),
+                (
+                    "振込 5日の午後3時にリマインドして",
+                    "clear [振込] 01-05 15:00",
+                ),
                 // Behind the time, words that change it, and others that look like them.
                 (
                     "明日の夜、寝る前に薬をリマインドして",
