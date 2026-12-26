@@ -2045,6 +2045,71 @@ pub fn notice_queued(conn: &Connection, id: i64) -> Result<bool, Error> {
     )?)
 }
 
+/// Whether the event record holds that Discord refused the layout of the notice with `reference`.
+pub(crate) fn layout_refused(conn: &Connection, reference: &str) -> Result<bool, Error> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM event WHERE kind = ?1 AND \"ref\" = ?2)",
+        params![kind::LAYOUT_REFUSED, reference],
+        |r| r.get(0),
+    )?)
+}
+
+/// Drops the still-queued notice `id` when it names entries and none of them is present any more,
+/// so that it does not arrive as if they were new (kureha#395). A failure is never kept silent:
+/// in the same transaction the line `line` makes of their count is queued as a notice with no
+/// entries. Returns that notice's id, reference and text; `None` when `id` is to be sent.
+pub(crate) fn drop_closed_notice(
+    conn: &Connection,
+    id: i64,
+    reference: &str,
+    now: Timestamp,
+    line: impl FnOnce(usize) -> String,
+) -> Result<Option<(i64, String, String)>, Error> {
+    let tx = conn.unchecked_transaction()?;
+    let (entries, open): (i64, bool) = tx.query_row(
+        "SELECT count(*), coalesce(max(p.source_id IS NOT NULL), 0)
+         FROM notice_entry ne
+         JOIN observation o ON o.id = ne.observation_id
+         LEFT JOIN present p ON p.source_id = o.source_id
+         WHERE ne.notice_id = ?1",
+        params![id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if entries == 0 || open {
+        return Ok(None);
+    }
+    let dropped = tx.execute(
+        "UPDATE notice SET state = 'dropped' WHERE id = ?1 AND state = 'queued'",
+        params![id],
+    )?;
+    if dropped == 0 {
+        return Ok(None);
+    }
+    append(
+        &tx,
+        now,
+        kind::NOTICE_DROPPED,
+        reference,
+        "its entries are gone",
+    )?;
+    let body = line(entries as usize);
+    tx.execute(
+        "INSERT INTO notice (state, body, created_at) VALUES ('queued', ?1, ?2)",
+        params![body, now.to_string()],
+    )?;
+    let new = tx.last_insert_rowid();
+    let new_reference = notice_ref(now);
+    append(
+        &tx,
+        now,
+        kind::NOTICE_QUEUED,
+        &new_reference,
+        "entries gone",
+    )?;
+    tx.commit()?;
+    Ok(Some((new, new_reference, body)))
+}
+
 /// Whether notice `id` still has its text: asked right before its message is edited, since a
 /// forget may have emptied it after it was read.
 pub fn notice_has_text(conn: &Connection, id: i64) -> Result<bool, Error> {

@@ -477,6 +477,21 @@ fn fits(parts: &[Value]) -> bool {
     n <= COMPONENT_LIMIT && size <= TEXT_LIMIT
 }
 
+/// The most bytes of the `components` JSON that a list of pending entries is laid out to.
+/// Discord documents no such limit, but refuses messages above about 10,170 bytes and refused
+/// kureha's of 10,357 (kureha#395). A refusal all the same ends in the plain stand-in.
+const BYTE_LIMIT: usize = 10_000;
+
+/// [`fits`], and within [`BYTE_LIMIT`] as sent.
+fn fits_sent(parts: &[Value]) -> bool {
+    fits(parts) && serde_json::to_vec(parts).is_ok_and(|b| b.len() <= BYTE_LIMIT)
+}
+
+/// The line that stands for a DM of `n` new entries that never arrived (kureha#395).
+pub(super) fn closed_line(n: usize) -> String {
+    Md::fixed("pending_closed_untold", vec![("n", Hole::N(n))]).0
+}
+
 // ---- the data
 
 /// The words above the lines under an entry's title.
@@ -1696,18 +1711,23 @@ impl Layout {
         let framed: Vec<&Card> = self.cards.iter().filter(|c| c.framed).collect();
         // Only a frame says what became of a press, so a pressed card keeps its own.
         let pressed = framed.iter().filter(|c| c.has_news()).count();
-        let components = (pressed..=framed.len())
+        let with = |n: usize, fits: fn(&[Value]) -> bool| {
+            let mut room = n - pressed;
+            let mut kept = framed.clone();
+            kept.retain(|c| {
+                let keep = c.has_news() || room > 0;
+                room -= usize::from(keep && !c.has_news());
+                keep
+            });
+            self.with_frames(&kept, &plain.buttons, n <= pressed.max(1), fits)
+        };
+        // The byte limit only shrinks: it never takes the last frame away. When even that does
+        // not fit, the message is built by Discord's documented limits alone.
+        let fewest = pressed.max(1).min(framed.len());
+        let components = (fewest..=framed.len())
             .rev()
-            .find_map(|n| {
-                let mut room = n - pressed;
-                let mut kept = framed.clone();
-                kept.retain(|c| {
-                    let keep = c.has_news() || room > 0;
-                    room -= usize::from(keep && !c.has_news());
-                    keep
-                });
-                self.with_frames(&kept, &plain.buttons, n <= pressed.max(1))
-            })
+            .find_map(|n| with(n, fits_sent))
+            .or_else(|| (pressed..=framed.len()).rev().find_map(|n| with(n, fits)))
             // The bounds above leave room for one frame; words alone always fit.
             .unwrap_or_else(|| {
                 if pressed > 0 {
@@ -1736,7 +1756,13 @@ impl Layout {
 
     /// The message with `framed` in frames, the most of everything else that fits; `None` when
     /// not even the least does. Only the `last` try leaves out parts of a frame.
-    fn with_frames(&self, framed: &[&Card], buttons: &[Button], last: bool) -> Option<Vec<Value>> {
+    fn with_frames(
+        &self,
+        framed: &[&Card],
+        buttons: &[Button],
+        last: bool,
+        fits: fn(&[Value]) -> bool,
+    ) -> Option<Vec<Value>> {
         let build = |room, others, leads| self.components(framed, buttons, room, others, leads);
         let room = |original, why, background| Room {
             alone: self.total == 1,

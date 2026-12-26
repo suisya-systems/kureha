@@ -399,6 +399,11 @@ impl Layout {
         self
     }
 
+    /// Whether it is the DM of new pending entries, or the explanation of one.
+    pub(in crate::bot) fn is_of_new_entries(&self) -> bool {
+        matches!(self.own, None | Some(Own::Explained))
+    }
+
     pub(super) fn is_returned(&self) -> bool {
         matches!(self.own, Some(Own::Returned(_)))
     }
@@ -481,7 +486,7 @@ impl Layout {
     pub(super) fn list_components(&self, list: &List, buttons: &[Button]) -> Vec<Value> {
         let drawn = list.drawn(&self.cards, &LAID);
         let build = |shown: &Shown| self.list_parts(list, &drawn, buttons, shown);
-        let shown = list.most(self.cards.len(), FOLD_LIMIT, |s| fits(&build(s)));
+        let shown = list.most(self.cards.len(), FOLD_LIMIT, |s| fits_sent(&build(s)));
         build(&shown)
     }
 
