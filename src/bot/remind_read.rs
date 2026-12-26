@@ -250,6 +250,9 @@ const UNKNOWN: &str = "再来週 再来月 再来年 来月 来年 今月 今年
     おととい 週末 月末 年末 年始 深夜 夜中 早朝 未明 明け方 今朝 昨夜 昨晩 朝晩 一晩 翌日 翌朝 翌晩 翌週 毎日 毎朝 毎晩 毎週 \
     毎月 毎年 今日中 明日中 しあさって 明々後日 明明後日 やのあさって";
 
+/// Those that name a part of the day.
+const HOURS: &str = "深夜 夜中 早朝 未明 明け方";
+
 const SIGNS: &str = "一二三四五六七八九十";
 
 const DAYS: &[(&str, i64)] = &[
@@ -270,8 +273,8 @@ const PARTS: &[(&str, Part)] = &[
     ("晩", Part::Night),
 ];
 
-/// What makes another word of `朝`, `昼`, `夜` or `晩` when it follows: `朝ごはん`, `夜勤`, `晩酌`.
-const COMPOUNDS: &str = "ご御食会礼刊練市晩顔飯休寝間勤景更酌餐年";
+/// What makes another word of `朝`, `昼`, `夜` or `晩` when it follows: `朝ごはん`, `夜勤`, `夜中`.
+const COMPOUNDS: &str = "ご御食会礼刊練市晩顔飯休寝間勤景更酌餐年中明半";
 
 struct Chars<'a>(&'a [char]);
 
@@ -845,8 +848,23 @@ const EVENTS: &str = "たら だら 次第 後 あと まで から なら 今�
 /// Only such a matter is remembered at once.
 fn is_plain(body: &str) -> bool {
     let event = EVENTS.split(' ').any(|e| body.contains(e));
-    let apart = body.contains(['は', 'に']) || body.contains(GAPS);
-    !event && !apart && !may_date(body) && one_phrase(body)
+    !event && !body.contains('は') && !parted(body) && !may_date(body) && one_phrase(body)
+}
+
+/// Whether `body` has the `は`, but for the one of `ごはん`, that sets words apart from the rest.
+fn has_topic(body: &str) -> bool {
+    body.replace("ごはん", "").contains('は')
+}
+
+/// Whether `body` holds more than one phrase: `元旦は薬`, `病院に電話`.
+fn parted(body: &str) -> bool {
+    has_topic(body) || body.contains('に') || body.contains(GAPS)
+}
+
+/// Whether a matter with no time that is read names one: `昼休みに薬`, `大晦日に振込`.
+fn names_a_time(body: &str) -> bool {
+    let words = "たら だら 次第 後に 後、 あとに まで 前に 休みに 明けに";
+    may_date(body) || words.split(' ').any(|w| body.contains(w))
 }
 
 /// Whether `body`, which stands behind a time, begins with the rest of that time: `PM に`, and
@@ -937,8 +955,7 @@ pub(super) fn read(text: &str, now: Timestamp, zone: &TimeZone, words: &TimeWord
         if !body.chars().any(char::is_alphanumeric) {
             return Read::Ask(Missing::Words);
         }
-        if may_date(body) {
-            // `三十分後に`, `大晦日に`: a time may be named.
+        if names_a_time(body) {
             return Read::NotTaken;
         }
         return match meant(When::Later, now, zone, words) {
@@ -1022,17 +1039,16 @@ pub(super) fn read(text: &str, now: Timestamp, zone: &TimeZone, words: &TimeWord
     let earlier = found.iter().any(|f| f.end <= time.start);
     let signs = earlier || may_date(&lead);
     let (whole, belongs) = if direct && matches!(mark, Mark::Topic | Mark::Object) {
-        let apart = body.contains(['は', 'に']) || body.contains(GAPS);
         // `元旦は薬を7:00に`, and `あすの会議を9:00に`: the day of the clock time stands ahead, or
         // the month of a day (`来月の振込を28日9:00に`).
         let ahead = earlier || DAY_NAMES.split(' ').any(|name| body.starts_with(name));
         let alone = matches!(when, When::At(None | Some(Day::OfMonth(_)), _));
-        let torn = (apart && signs) || (mark == Mark::Object && alone && ahead);
+        let torn = (parted(body) && signs) || (mark == Mark::Object && alone && ahead);
         let plain = is_plain(body) && !earlier && !body.contains(['て', 'で']);
         (named || !torn, plain && !loose)
     } else if direct {
         // With no mark, or with `は`: one phrase alone, `会議終了` before `30分後に`.
-        let one = !body.contains(['は', 'を']) && !body.contains(GAPS);
+        let one = !has_topic(body) && !body.contains('を') && !body.contains(GAPS);
         (one && !signs, false)
     } else {
         let exact = matches!(clock, Some(Clock::Exact(_)));
@@ -1043,14 +1059,27 @@ pub(super) fn read(text: &str, now: Timestamp, zone: &TimeZone, words: &TimeWord
             let head = tail.split_once(['に', 'は', '、', ' ', '\u{3000}']);
             head.is_some_and(|(head, _)| may_date(head))
         };
-        let more = (!exact && found.iter().any(hour))
+        // `明日の早朝6:00に`: an unknown time right behind the one that is read, or a part of the
+        // day anywhere behind it. `明日の昼休みに`: words that name the time within the day.
+        let next = |f: &Found| {
+            let between = chars.get(time.end..f.start);
+            let near = between.is_some_and(|b| matches!(b, [] | ['の' | ' ']));
+            let mut hours = HOURS.split(' ');
+            let hour = hours.any(|h| sentence.starts(f.start, h).is_some());
+            near || (hour && f.start >= time.end)
+        };
+        let unread = found.iter().any(|f| f.what == What::Unknown && next(f));
+        let within_day = behind == Behind::Of && !exact && (!opens || parted(tail));
+        let more = unread
+            || within_day
+            || (!exact && found.iter().any(hour))
             || begins_with_a_time(tail, exact)
             || (matches!(when, When::At(None, _)) && dated(tail));
         let later = found.iter().any(|f| f.start >= time.end);
         let plain = is_plain(body) && !later && !loose && !taken && mark != Mark::None;
         let lead = lead.trim_matches(GAPS);
         let ahead = if distance {
-            !lead.contains(['は', 'を']) && !lead.contains(GAPS)
+            !has_topic(lead) && !lead.contains('を') && !lead.contains(GAPS)
         } else {
             named || matches!(day, Some(Day::Dated(..)))
         };
@@ -1471,6 +1500,23 @@ mod tests {
             ("明日の夕方", "once", "+1 17:00"),
             ("明日の夕方5時", "once", "+1 17:00"),
             ("明日の夕方、5時", "no", ""),
+            // A part of the day that is not read, behind a day that is.
+            ("明日の早朝6:00", "no", ""),
+            ("明日の早朝", "no", ""),
+            ("明日早朝6時", "no", ""),
+            ("明日、早朝6:00", "no", ""),
+            ("明日の深夜1:00", "no", ""),
+            ("明日の夜中", "no", ""),
+            ("明日の明け方5時", "no", ""),
+            ("今日の深夜", "no", ""),
+            ("月曜の早朝6:00", "no", ""),
+            ("28日の未明", "no", ""),
+            ("12月28日 早朝6:00", "no", ""),
+            ("2日後の早朝6:00", "no", ""),
+            ("明日の昼休み", "no", ""),
+            ("明日の始業前", "no", ""),
+            ("明日の夕食後", "no", ""),
+            ("月曜の放課後", "no", ""),
             ("夜8時", "once", "20:00"),
             ("夜の8時", "no", ""),
             ("晩8時", "once", "20:00"),
@@ -1694,6 +1740,19 @@ mod tests {
                 ),
                 ("振込を18:00ごろリマインドして", "card [振込] 12-26 18:00"),
                 ("お金を18:00にリマインドして", "clear [お金] 12-26 18:00"),
+                // No time that is read, but words that name one.
+                ("昼休みに薬をリマインドして", "not taken"),
+                ("夕食後に薬をリマインドして", "not taken"),
+                ("会議が終わったら薬をリマインドして", "not taken"),
+                ("明日の夜明けに薬をリマインドして", "not taken"),
+                (
+                    "病院に電話をリマインドして",
+                    "card [病院に電話] +60m, 12-27 09:00",
+                ),
+                (
+                    "晩ごはん 明日18:00にリマインドして",
+                    "card [晩ごはん] 12-27 18:00",
+                ),
                 (
                     "明日の晩ごはんをリマインドして",
                     "card [晩ごはん] 12-27 09:00, 12-27 17:00",
