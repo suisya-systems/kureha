@@ -16,6 +16,7 @@ use super::replies::Replies;
 use super::text::Text;
 use super::{Children, Clock, Discord, Log, Outgoing};
 use crate::store::{EventLog, Sent, Took, kind};
+use jiff::Timestamp;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -196,6 +197,9 @@ struct Item {
     answer: Option<Arc<Delivery>>,
     /// A draft's approval DM (see [`Outbox::enqueue_offer`]).
     offer: Option<Offer>,
+    /// The refusal of this item's layout is still to be written to the record: it is not sent
+    /// until it is, so that a replay never sends that layout again (kureha#395).
+    unwritten: bool,
     /// Failed sends of this item so far.
     attempts: u32,
     /// Not to be sent before this: a failed send waits here for its retry.
@@ -403,18 +407,21 @@ impl Outbox {
     /// again after a wait that doubles with each failure. It stays in the queue, so a stop's
     /// cancel counts and drops it like any waiting send, and a closed gate holds it back. A send
     /// that was in flight when a stop cancelled (`generation` is no longer current) is not put
-    /// back: the stop withheld it, and its notice row stays `queued` for the next start. A health
+    /// back, and false says so: the stop withheld it. Its notice row stays `queued` for the next
+    /// start where the send's result is not known; one that never reached Discord is the
+    /// caller's to drop. A health
     /// DM waiting here counts as the one queued for its source, so no second one is queued, and
     /// [`Health::hand_over`] asks again when it is due.
-    fn retry(&self, mut item: Item, generation: u64) {
+    fn retry(&self, mut item: Item, generation: u64) -> bool {
         item.attempts = item.attempts.saturating_add(1);
         item.due =
             Some(Instant::now() + DEFAULT_RETRY_DELAY * (1u32 << (item.attempts - 1).min(6)));
         let mut queue = self.queue.lock().unwrap();
-        if self.generation.load(Ordering::SeqCst) != generation
-            || item.late.as_ref().is_some_and(|l| self.superseded(l.turn))
-        {
-            return;
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return false;
+        }
+        if item.late.as_ref().is_some_and(|l| self.superseded(l.turn)) {
+            return true;
         }
         // The same health DM queued meanwhile has the fresher text: it replaces this one.
         if item.health.is_some()
@@ -422,14 +429,15 @@ impl Outbox {
                 .iter()
                 .any(|i| i.health.is_some() && i.health == item.health)
         {
-            return;
+            return true;
         }
         if item.stale.is_some() && queue.iter().any(|i| i.stale == item.stale) {
-            return;
+            return true;
         }
         queue.push_front(item);
         drop(queue);
         self.ready.notify_one();
+        true
     }
 
     /// Puts an item taken at `generation` back at the head of the queue; one that a stop
@@ -517,6 +525,7 @@ impl Outbox {
             stale: None,
             answer: None,
             offer: None,
+            unwritten: false,
             attempts: 0,
             due: None,
         });
@@ -570,6 +579,7 @@ impl Outbox {
             stale: Some(watch),
             answer: None,
             offer: None,
+            unwritten: false,
             attempts: 0,
             due: None,
         });
@@ -605,6 +615,7 @@ impl Outbox {
             stale: None,
             answer: None,
             offer: Some(offer),
+            unwritten: false,
             attempts: 0,
             due: None,
         });
@@ -672,6 +683,7 @@ impl Outbox {
             stale: None,
             answer: None,
             offer: None,
+            unwritten: false,
             attempts: u32::from(waits),
             due: waits.then(|| Instant::now() + DEFAULT_RETRY_DELAY),
         });
@@ -721,6 +733,7 @@ impl Outbox {
             stale: None,
             answer: None,
             offer: None,
+            unwritten: false,
             attempts: 0,
             due: None,
         });
@@ -754,6 +767,7 @@ impl Outbox {
             stale: None,
             answer: Some(answer),
             offer: None,
+            unwritten: false,
             attempts: 0,
             due: None,
         });
@@ -791,6 +805,7 @@ impl Outbox {
             stale: None,
             answer: None,
             offer: None,
+            unwritten: false,
             attempts: 0,
             due: None,
         });
@@ -828,6 +843,7 @@ impl Outbox {
             stale: None,
             answer: None,
             offer: None,
+            unwritten: false,
             attempts: 0,
             due: None,
         });
@@ -972,6 +988,16 @@ impl Outbox {
     }
 }
 
+/// What the sender finds of a notice's row right before Discord.
+enum Ready {
+    /// It goes; with what this send shows, and whether Discord already refused its layout.
+    Goes(Option<Box<layout::Layout>>, bool),
+    /// It does not.
+    No,
+    /// Its entries are all gone: the queued line (id, reference, text) goes in its place.
+    Instead((i64, String, String)),
+}
+
 /// Starts the one sender task; it runs as long as the runtime does.
 pub(super) fn spawn_sender<D: Discord>(
     outbox: Arc<Outbox>,
@@ -1020,6 +1046,7 @@ pub(super) fn spawn_sender<D: Discord>(
                 stale,
                 answer,
                 offer,
+                unwritten,
                 attempts,
                 due,
             } = item;
@@ -1043,6 +1070,7 @@ pub(super) fn spawn_sender<D: Discord>(
                     stale,
                     answer,
                     offer,
+                    unwritten,
                     attempts,
                     due,
                 };
@@ -1101,6 +1129,7 @@ pub(super) fn spawn_sender<D: Discord>(
                     stale: stale.clone(),
                     answer: None,
                     offer,
+                    unwritten,
                     attempts,
                     due,
                 };
@@ -1142,26 +1171,98 @@ pub(super) fn spawn_sender<D: Discord>(
                     let on = outbox.answers.load(Ordering::SeqCst);
                     let clock = outbox.clock.lock().unwrap().clone();
                     let ready = events.with_conn(|c| {
+                        if unwritten && !crate::store::layout_refused(c, &reference, *id)? {
+                            let now = Timestamp::now();
+                            let detail = crate::store::refused_detail(*id);
+                            crate::store::append(
+                                c,
+                                now,
+                                kind::LAYOUT_REFUSED,
+                                &reference,
+                                &detail,
+                            )?;
+                        }
+                        // A new-entry DM whose entries are all gone is not sent as news.
+                        let stored = crate::store::notice_layout(c, *id)?;
+                        // One with no layout, or one that does not read, is asked too.
+                        let of_new = stored
+                            .as_deref()
+                            .and_then(layout::Layout::read)
+                            .is_none_or(|l| l.is_of_new_entries());
+                        let closed = if of_new {
+                            crate::store::drop_closed_notice(
+                                c,
+                                *id,
+                                &reference,
+                                clock.now(),
+                                layout::closed_line,
+                            )?
+                        } else {
+                            None
+                        };
+                        if let Some(line) = closed {
+                            return Ok(Ready::Instead(line));
+                        }
+                        // A layout Discord refused is not sent again, also by a replay.
+                        let refused = crate::store::layout_refused(c, &reference, *id)?;
                         let now = match &mut laying {
-                            Laying::Laid(layout) => super::answer::before_send(c, *id, layout, on)?,
+                            Laying::Laid(layout) if !refused => {
+                                super::answer::before_send(c, *id, layout, on)?
+                            }
                             _ => None,
                         };
                         let queued = crate::store::notice_queued(c, *id)?;
                         let goes = queued && super::remind::in_time(c, *id, || clock.now())?;
-                        Ok::<_, crate::Error>((goes, now))
+                        Ok::<_, crate::Error>(if goes {
+                            Ready::Goes(now.map(Box::new), refused)
+                        } else {
+                            Ready::No
+                        })
                     });
                     again.laying = laying.clone();
                     match ready {
                         // What this one send shows; a later one is asked anew.
-                        Ok((true, now)) => {
+                        Ok(Ready::Goes(now, refused)) => {
+                            again.unwritten = false;
                             if let Some(now) = now {
-                                laying = Laying::Laid(Box::new(now));
+                                laying = Laying::Laid(now);
+                            }
+                            if refused
+                                && let Some((stand_in, next)) = laying.refused(again.msg.clone())
+                            {
+                                again.msg = stand_in.clone();
+                                again.laying = next.clone();
+                                msg = stand_in;
+                                laying = next;
                             }
                         }
-                        Ok((false, _)) => continue,
+                        Ok(Ready::No) => continue,
+                        Ok(Ready::Instead((line_id, line_ref, body))) => {
+                            again.msg = Outgoing::composed(body);
+                            again.laying = Laying::Plain;
+                            again.notice = Some(Notice {
+                                kind: NoticeKind::PendingList,
+                                id: Some(line_id),
+                                reference: line_ref.clone(),
+                            });
+                            again.unwritten = false;
+                            again.attempts = 0;
+                            again.due = None;
+                            if !outbox.requeue(again, generation)
+                                && let Err(e) = events.notices_dropped(&[(line_id, line_ref)])
+                            {
+                                log.line(&format!("could not mark notice {line_id} dropped: {e}"));
+                            }
+                            continue;
+                        }
                         Err(e) => {
                             log.line(&format!("notice {id} could not be read, not sent yet: {e}"));
-                            outbox.retry(again, generation);
+                            // A stop that cancelled meanwhile left the row to this send.
+                            if !outbox.retry(again, generation)
+                                && let Err(e) = events.notices_dropped(&[(*id, reference.clone())])
+                            {
+                                log.line(&format!("could not mark notice {id} dropped: {e}"));
+                            }
                             continue;
                         }
                     }
@@ -1220,9 +1321,22 @@ pub(super) fn spawn_sender<D: Discord>(
                     && let Some((stand_in, next)) = laying.refused(again.msg.clone())
                 {
                     log.line(&format!("a layout was refused, sent as plain text: {e}"));
-                    event(kind::LAYOUT_REFUSED, &reference, "");
                     again.msg = stand_in;
                     again.laying = next;
+                    if let Some(events) = &events {
+                        let detail = match &notice {
+                            Some(Notice { id: Some(id), .. }) => crate::store::refused_detail(*id),
+                            _ => String::new(),
+                        };
+                        let written = events.with_conn(|c| {
+                            let now = Timestamp::now();
+                            crate::store::append(c, now, kind::LAYOUT_REFUSED, &reference, &detail)
+                        });
+                        if let Err(e) = written {
+                            log.line(&format!("could not write that a layout was refused: {e}"));
+                            again.unwritten = matches!(&notice, Some(Notice { id: Some(_), .. }));
+                        }
+                    }
                     // A stop that cancelled meanwhile left the row to this send, which is over.
                     if !outbox.requeue(again, generation)
                         && let (Some(Notice { id: Some(id), .. }), Some(events)) =
@@ -1353,6 +1467,7 @@ pub(super) fn spawn_sender<D: Discord>(
                         stale: None,
                         answer: None,
                         offer: None,
+                        unwritten: false,
                         attempts,
                         due,
                     };

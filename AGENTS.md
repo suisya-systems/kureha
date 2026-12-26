@@ -108,9 +108,17 @@ own when the work is test-first.
 - `notice.layout` holds the DM's data as JSON with a version, so a replay and an edit are laid out
   too; one that does not read is replaced by fixed words, never by `notice.body`. `forget` empties
   it with `body`.
-- A layout Discord refuses (status 400) goes out once as a plain stand-in from the same data, back
-  through the queue, so the stop, the gate and the row are asked again; `layout_refused` is
-  written. `notice_message.form` keeps how Discord took the message, since a laid-out one can never
+- A list of pending entries (new, explanation, returned, morning) is also held to 10,000 bytes of
+  its `components` JSON (kureha#395; Discord documents no byte limit). The bound only shrinks: it
+  cuts folds, rows and extra frames, never the last frame; where even that does not fit, Discord's
+  documented limits alone apply.
+- A layout Discord refuses (status 400 or 413, code 40005, or "Message size exceeds maximum
+  allowed") goes out once as a plain stand-in from the same data, back through the queue, so the
+  stop, the gate and the row are asked again; `layout_refused` is written, the stand-in of a notice
+  waits until it is, and a replay does not send that layout again.
+- A queued DM of new entries whose entries are all gone is not sent: it is dropped, and one line
+  saying so is queued in the same write (`store::drop_closed_notice`).
+- `notice_message.form` keeps how Discord took the message, since a laid-out one can never
   be edited to plain text; `notice_message.shown` keeps its words for the page.
 - Drafts, the gate's offers, warnings and outcomes, refusals to draft and the partner's notices are
   each a `Sheet` (`src/bot/layout/sheet.rs`, kureha#274): one frame whose first line says the state

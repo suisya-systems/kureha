@@ -133,6 +133,10 @@ const TABLE: &[Entry] = &[
         "…ほか{n}件（makiba の画面で全て見られます）",
     ),
     e(
+        "pending_closed_untold",
+        "お知らせできていなかった判断待ちが{n}件ありました。どれもすでに片づいています。",
+    ),
+    e(
         "pending_footer",
         "ここからは回答できません。回答は、あなた自身のシェルでの `makiba answer` で行います。",
     ),

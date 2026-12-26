@@ -395,6 +395,11 @@ fn says(parts: &Value, name: &str) -> bool {
 /// Fails unless the explanation's fold in `card` is open, with its label alone, and each other fold
 /// is closed, with a line under its label on what it holds.
 fn only_the_explanation_is_open(card: &Value) {
+    assert!(open_explanation_among(card) > 1, "{card}");
+}
+
+/// The same checks of each fold; returns how many folds `card` has.
+fn open_explanation_among(card: &Value) -> usize {
     fn folds(parts: &Value, out: &mut Vec<Value>) {
         for p in parts.as_array().into_iter().flatten() {
             out.extend(p["items"].as_array().into_iter().flatten().cloned());
@@ -412,7 +417,7 @@ fn only_the_explanation_is_open(card: &Value) {
         open += usize::from(explanation);
     }
     assert_eq!(open, 1, "{card}");
-    assert!(all.len() > 1, "{card}");
+    all.len()
 }
 
 // ---- the new card
@@ -783,7 +788,10 @@ async fn the_longest_entry_a_pin_answers_has_room_for_its_explanation() {
             let card = rig.discord.now(2);
             assert_eq!(says(&card, "explain_unknown"), asked, "{card}");
             assert!(says(&card, "explain_head"), "{folded}: {card}");
-            only_the_explanation_is_open(&card);
+            // With no yes and no, the background and the original may give way to the size
+            // bound, which the DM says (kureha#395): the explanation is then the only fold.
+            let folds = open_explanation_among(&card);
+            assert!(folds > 1 || answers == 0, "{card}");
             let read = words(&card, true);
             assert!(read.contains(&"説明の文です。".repeat(30)), "{folded}");
             assert_eq!(pins(&rig, 2), answers, "{folded}");

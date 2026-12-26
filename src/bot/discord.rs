@@ -89,13 +89,26 @@ fn laid_body(msg: &Laid) -> serde_json::Value {
     })
 }
 
-/// Only a 400 says that Discord refuses the message as it is, and took nothing.
+/// Discord's JSON code for "Request entity too large".
+const ENTITY_TOO_LARGE: isize = 40005;
+/// How its words begin when a message is over a size it does not document (kureha#395).
+const SIZE_EXCEEDED: &str = "Message size exceeds maximum allowed";
+
+/// A 400, a 413 and the answers that say the message is too large say that Discord refuses the
+/// message as it is, and took nothing.
 fn laid_error(e: serenity::Error) -> LaidError {
-    match &e {
-        serenity::Error::Http(http) if http.status_code().is_some_and(|s| s.as_u16() == 400) => {
-            LaidError::Refused(e.to_string())
+    let refused = match &e {
+        serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(r)) => {
+            matches!(r.status_code.as_u16(), 400 | 413)
+                || r.error.code == ENTITY_TOO_LARGE
+                || r.error.message.starts_with(SIZE_EXCEEDED)
         }
-        _ => LaidError::Failed(e.to_string()),
+        _ => false,
+    };
+    if refused {
+        LaidError::Refused(e.to_string())
+    } else {
+        LaidError::Failed(e.to_string())
     }
 }
 
