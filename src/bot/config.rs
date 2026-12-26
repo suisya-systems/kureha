@@ -277,6 +277,53 @@ pub fn list_times() -> Result<Vec<jiff::civil::Time>, Error> {
     }
 }
 
+/// What the words for a part of the day mean in a request to be reminded (kureha#359): 朝, 昼, 夕方
+/// and 夜.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeWords {
+    pub morning: jiff::civil::Time,
+    pub noon: jiff::civil::Time,
+    pub evening: jiff::civil::Time,
+    pub night: jiff::civil::Time,
+}
+
+impl Default for TimeWords {
+    fn default() -> Self {
+        let at = |hour| jiff::civil::Time::constant(hour, 0, 0, 0);
+        TimeWords {
+            morning: at(9),
+            noon: at(12),
+            evening: at(17),
+            night: at(20),
+        }
+    }
+}
+
+/// [`TimeWords`] from `KUREHA_TIME_MORNING`, `KUREHA_TIME_NOON`, `KUREHA_TIME_EVENING` and
+/// `KUREHA_TIME_NIGHT` (`HH:MM`; default 09:00, 12:00, 17:00 and 20:00), read in the person's time
+/// zone. Each must be later in the day than the one before.
+pub fn time_words() -> Result<TimeWords, Error> {
+    let mut words = TimeWords::default();
+    let all = [
+        ("KUREHA_TIME_MORNING", &mut words.morning),
+        ("KUREHA_TIME_NOON", &mut words.noon),
+        ("KUREHA_TIME_EVENING", &mut words.evening),
+        ("KUREHA_TIME_NIGHT", &mut words.night),
+    ];
+    let mut before: Option<(&str, jiff::civil::Time)> = None;
+    for (name, time) in all {
+        if let Some(raw) = var(name) {
+            *time = jiff::civil::Time::strptime("%H:%M", raw.to_string_lossy().trim())
+                .map_err(|_| Error::Config(format!("{name} is not an HH:MM time")))?;
+        }
+        if let Some((earlier, _)) = before.filter(|(_, t)| *t >= *time) {
+            return Err(Error::Config(format!("{name} is not later than {earlier}")));
+        }
+        before = Some((name, *time));
+    }
+    Ok(words)
+}
+
 /// The non-urgent notices (morning lists, returns of put-off entries) allowed a day, from
 /// `KUREHA_NON_URGENT_CAP` (a whole number; default 3).
 pub fn non_urgent_cap() -> Result<u32, Error> {

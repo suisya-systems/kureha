@@ -235,15 +235,26 @@ fn run_week(args: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Deletes the recorded utterances said before `<time>` (RFC 3339) and writes one `forget`
-/// event with the count.
+/// Deletes the recorded utterances said before `<time>` (RFC 3339) and the reminders asked for
+/// before it, and writes one `forget` event with the count.
 fn run_forget(before: &str) -> Result<(), Error> {
     let before: Timestamp = before
         .parse()
         .map_err(|e: jiff::Error| Error::Command(format!("--before {before:?}: {e}")))?;
     let mut conn = store::open(&db_path()?)?;
-    let (count, handed) = store::forget_before_listing(&mut conn, before, Timestamp::now())?;
+    let forgot = store::forget_all_before(&mut conn, before, Timestamp::now())?;
+    let (count, handed) = (forgot.utterances, forgot.handed);
     println!("forgot {count} utterance(s) said before {before}");
+    if forgot.reminders > 0 {
+        let n = forgot.reminders;
+        let to_come = match forgot.to_come {
+            0 => String::new(),
+            n => format!(
+                "このうち {n}件は、まだ時刻が来ていませんでした。もうお知らせしません（いま送信中の DM があれば、それだけは届くことがあります）。"
+            ),
+        };
+        println!("お知らせ {n}件も削除しました。{to_come}");
+    }
     // The DM conversation was handed to the model before it was recorded as such (kureha#181), so
     // "none" can only be said of the record.
     if handed.is_empty() {
@@ -371,6 +382,7 @@ fn run_bot() -> Result<(), Error> {
     let zone = bot::config::time_zone()?;
     let (history_turns, history_chars) = bot::config::history_limits()?;
     let list_times = bot::config::list_times()?;
+    let time_words = bot::config::time_words()?;
     let non_urgent_cap = bot::config::non_urgent_cap()?;
     let awaited = bot::awaited::Settings::from_env()?;
     let mail_interval = bot::config::mail_interval()?;
@@ -423,6 +435,7 @@ fn run_bot() -> Result<(), Error> {
         bot.set_time_zone(zone);
         bot.set_history(history_turns, history_chars);
         bot.set_list_times(list_times);
+        bot.set_time_words(time_words);
         bot.set_non_urgent_cap(non_urgent_cap);
         bot.set_awaited(awaited);
         bot.set_mail_interval(mail_interval);

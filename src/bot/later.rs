@@ -192,7 +192,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
     /// gate is open, it fires the due promises and hands every queued return notice it has not
     /// handed in this run to the outbox; then it sleeps until the earliest review time, at most
     /// [`MAX_WAIT`], or until a press or a resume wakes it. A bot without an event log keeps no
-    /// promise and returns at once.
+    /// promise and returns at once. What the person asked in words to be told of has its step here
+    /// too ([`Bot::remind`], kureha#359).
     pub async fn promise_loop(&self) {
         let Some(events) = self.inner.events.clone() else {
             return;
@@ -200,7 +201,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
         // The return notices handed to the outbox in this run: never handed twice. A new run
         // starts with none, and takes over those an earlier run left `queued`.
         let mut handed: HashSet<i64> = HashSet::new();
+        let mut wakes = super::remind::Wakes::default();
         loop {
+            // What the person asked to be told of: a step of its own, whatever fails in the other.
+            let reminder = self.remind(&mut wakes).await;
             let now = self.inner.now();
             let mut unhanded = false;
             if self.inner.children.is_open() {
@@ -262,10 +266,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     None
                 }
             };
+            let next = next.filter(|_| !unhanded);
             let mut wait = MAX_WAIT;
             if self.inner.children.is_open()
-                && !unhanded
-                && let Some(next) = next
+                && let Some(next) = [next, reminder].into_iter().flatten().min()
             {
                 let left = now.duration_until(next);
                 wait = if left.is_positive() {

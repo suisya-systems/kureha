@@ -256,6 +256,8 @@ Added after research:
   - A finished job counts in the month with what it really cost, not with its limit.
   - The first values: 20 minutes and 1.00 USD a job, 30 USD a month. They are estimates, which a job
     can pass by part of one request.
+- 2026-12-26 (kureha#359): Every notice of kureha: with nothing to say it stays silent; a failure, or
+  a source that can no longer be read, is never kept silent.
 
 ## Open
 

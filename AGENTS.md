@@ -676,6 +676,31 @@ own when the work is test-first.
   read). A press on a button of a DM not yet edited answers that the entry is no longer pending
   and writes nothing.
 
+## What the person asks to be told of (kureha#359)
+
+- `bot/remind_read.rs` reads a request with no model call, and only from a message of the person's own
+  DM: `remind.rs::at_arrival`, called by `Bot::handle`, is its one caller (a test holds that). A plain
+  one is remembered; any other becomes a card, a question or talk. Never read a request out of mail,
+  makiba's text or a model's answer. Changing a sentence's result is a change of its inline table.
+  Where a part of the time may stand unread beside it, offer no time, not even on a card.
+- A request, and a press on a card's time, is held to the stops counted as it arrived, before
+  anything that can wait. The write takes `gate_op`, opens an immediate transaction and compares with
+  them last. Its task is not in `inner.work`, so a stop does not abort it. An answer with no row goes
+  past the outbox (`send_direct`), so that a stop drops none.
+- Table `reminder`: `asked` owes a card, `waiting` a receipt, `told` the DM of its time; `cancelled`,
+  `declined` and `lapsed` owe nothing and hold no words, neither in the row nor in its DMs' rows. An
+  event of kind `reminder` holds the id, the state and the time, never the words.
+- `Bot::remind`, in `promise_loop`, is the only sender of these DMs. At each wake with the gate open it
+  fires what is due, then writes a new row for each DM owed that is neither `sent` nor held by the
+  outbox. So after a stop, a restart or a lost hand-over the DM comes again (`NoticeKind::Reminder`
+  is the one kind that does): rather twice than never. A sent DM whose mark failed is kept in the
+  outbox (`unmarked`) and marked at a later wake. The sender asks right before Discord whether the
+  words still hold (`remind::in_time`): one that became late while it waited for a retry does not go.
+- `due_local` is the clock time the person read: it holds when `KUREHA_TIME_ZONE` changes. A distance
+  (`10時間後`) has none and keeps its instant.
+- `kureha forget --before` deletes the reminders made before the time, in any state
+  (`store::forget_all_before`).
+
 ## What was said in the DM
 
 - A bot with an event log writes each DM it answers to the `utterance` table (`id`, `at`, `who`

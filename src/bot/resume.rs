@@ -1,7 +1,8 @@
 //! Resume: the person's resume word (`text::RESUME_WORDS`) opens a closed gate again, with no
 //! model call. The open gate is written down before it opens; when that cannot be written the
 //! gate stays closed. The reply says what the stops had dropped; nothing dropped is sent, except
-//! notices whose drop the stop could not write down and said so.
+//! notices whose drop the stop could not write down and said so, and the DMs of what the person
+//! asked to be told of, which the reply then names (`remind.rs`).
 
 use super::layout::said;
 use super::text::Text;
@@ -28,11 +29,12 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: 
                 inner.children.set_open(true);
                 // Promises that came due while the gate was closed return now.
                 inner.promise_wake.notify_one();
-                Text::Resumed {
+                let dropped = Dropped {
                     sends: stored.sends + kept.sends,
                     notices: stored.notices + kept.notices,
                     calls: stored.calls + kept.calls,
-                }
+                };
+                super::remind::resumed(&inner, dropped).await
             }
             Err(e) => {
                 inner.log.line(&format!(

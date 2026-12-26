@@ -944,6 +944,12 @@ fn stops_now<D, M>(inner: &Inner<D, M>) -> Option<StopCount> {
     (counts() == before).then_some((closings, before.0, before.1))
 }
 
+/// Whether a stop came with or since the event whose [`stops_on_arrival`] was `arrived`, also when a
+/// resume came after it.
+pub(super) fn stopped_since<D, M>(inner: &Inner<D, M>, arrived: Option<StopCount>) -> bool {
+    arrived.is_none() || stops_now(inner) != arrived
+}
+
 /// Takes a press on an answer button, or the form one opened; `None` for any other event.
 /// `stops` is [`stops_at_press`] as the event arrived.
 pub(super) fn press<D: Discord, M: Model>(
@@ -998,6 +1004,12 @@ pub(super) fn stops_at_press<D, M>(inner: &Inner<D, M>, ev: &Incoming) -> Option
     if !answers {
         return None;
     }
+    stops_on_arrival(inner)
+}
+
+/// The counts as an event that a stop must end arrives, read before anything waits; `None` when a
+/// stop is on its way or the gate is closed. It asks nothing about the event itself.
+pub(super) fn stops_on_arrival<D, M>(inner: &Inner<D, M>) -> Option<StopCount> {
     // A stop on its way is asked about before the look that can wait, and after the count that
     // the later comparisons hold the press to.
     let asked = inner.stops.asked();
