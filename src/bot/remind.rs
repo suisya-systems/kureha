@@ -789,8 +789,6 @@ struct Look {
     next: Option<Timestamp>,
     /// Whether a DM is owed that the outbox does not hold.
     owed: bool,
-    /// DMs the outbox holds that say it is time, more than [`LATE`] after it.
-    outdated: Vec<i64>,
     /// The DMs written down for it, to be handed over.
     dms: Vec<(Notice, Dm)>,
 }
@@ -868,12 +866,7 @@ fn look(
             )?
             .query_map(params![row.id, what, at], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
-        let turned_late =
-            row.state == "told" && !row.late && now.duration_since(row.time()?.0) > LATE;
         if written.iter().any(|id| held.contains(id)) {
-            if turned_late {
-                look.outdated.extend(written);
-            }
             continue;
         }
         look.owed = true;
@@ -881,7 +874,7 @@ fn look(
             continue;
         }
         drop_queued(&tx, row.id, what, now)?;
-        if turned_late {
+        if row.state == "told" && !row.late && now.duration_since(row.time()?.0) > LATE {
             row.late = true;
             tx.execute(
                 "UPDATE reminder SET late = 1 WHERE id = ?1",
@@ -915,6 +908,22 @@ fn look(
     }
     tx.commit()?;
     Ok(look)
+}
+
+/// Whether the words of the reminders' DM `id` still hold at `now`: one that says it is time, and
+/// waited for a retry until it is late, does not go. The sender asks right before Discord, and a
+/// later wake writes the late one.
+pub(super) fn in_time(conn: &Connection, id: i64, now: Timestamp) -> Result<bool, Error> {
+    let due: Option<String> = conn
+        .query_row(
+            "SELECT r.due_at FROM reminder r JOIN reminder_notice k ON k.reminder_id = r.id
+             WHERE k.notice_id = ?1 AND k.what = 'due' AND r.late = 0",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let due = due.as_deref().map(parse_time).transpose()?;
+    Ok(due.is_none_or(|due| now.duration_since(due) <= LATE))
 }
 
 /// Whether anything of a reminder is still to be sent once the gate is open: a DM is owed, or a
@@ -1014,11 +1023,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
 
     /// Fires first, also while the DM channel cannot be opened; then hands over what is owed.
     async fn look_and_hand(&self) -> Result<Option<Timestamp>, String> {
-        let mut first = self.look(false).await?;
-        for id in &first.outdated {
-            // One that waits for its retry is made anew, as a late one; one in flight is not touched.
-            first.owed |= self.inner.outbox.withdraw(*id);
-        }
+        let first = self.look(false).await?;
         if !first.owed {
             return Ok(first.next);
         }
@@ -1050,8 +1055,16 @@ impl<D: Discord, M: Model> Bot<D, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bot::health::Health;
     use crate::bot::layout::Laying;
+    use crate::bot::outbox::{DmChannel, Outbox, spawn_sender};
+    use crate::bot::{Children, Clock, Log, Outgoing};
+    use crate::store::EventLog;
     use jiff::tz;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
 
     fn zone(hours: i8) -> TimeZone {
         TimeZone::fixed(tz::offset(hours))
@@ -1061,8 +1074,12 @@ mod tests {
         zone(9).to_timestamp(s.parse().unwrap()).unwrap()
     }
 
+    fn path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("kureha-{name}-{}.db", std::process::id()))
+    }
+
     fn db(name: &str) -> Connection {
-        let path = std::env::temp_dir().join(format!("kureha-{name}-{}.db", std::process::id()));
+        let path = path(name);
         let _ = std::fs::remove_file(&path);
         store::open(&path).unwrap()
     }
@@ -1112,38 +1129,101 @@ mod tests {
         assert!(matches!(held, Held::Took((t, _)) if t == at("2026-12-27T17:00")));
     }
 
-    /// A DM that waited too long for its retry goes as a late one, once.
-    #[test]
-    fn a_due_dm_that_waits_past_five_minutes_is_made_anew_as_late() {
-        let conn = db("remind-late");
-        let now = at("2026-12-26T10:00");
-        let words = TimeWords::default();
-        ask(&conn, "18:00に、振込のこと言って", now, &words);
-        let see = |held: &HashSet<i64>, time: &str| {
-            let look = look(&conn, held, &[], &zone(9), at(time), true).unwrap();
-            let dms = look.dms.into_iter();
-            let dms: Vec<_> = dms.map(|(n, dm)| (n.id.unwrap(), dm.plain.text)).collect();
-            (look.outdated, dms)
-        };
-        let none = HashSet::new();
-        see(&none, "2026-12-26T10:00");
-        let (_, first) = see(&none, "2026-12-26T18:00");
-        assert_eq!(first.len(), 1);
-        assert!(first[0].1.contains("お知らせの時刻です"), "{first:?}");
-        let id = first[0].0;
-        let held = HashSet::from([id]);
-        assert_eq!(see(&held, "2026-12-26T18:05"), (vec![], vec![]));
-        // The row stays as it is: the DM may be in flight.
-        assert_eq!(see(&held, "2026-12-26T18:06"), (vec![id], vec![]));
-        assert!(store::notice_queued(&conn, id).unwrap());
-        // Taken out of the outbox.
-        let (_, second) = see(&none, "2026-12-26T18:06");
-        assert_eq!(second.len(), 1);
-        assert!(second[0].1.contains("遅れてのお知らせです"), "{second:?}");
-        assert!(!store::notice_queued(&conn, id).unwrap());
-        // That one keeps its words, and is left alone while it waits.
-        let held = HashSet::from([second[0].0]);
-        assert_eq!(see(&held, "2026-12-26T19:00"), (vec![], vec![]));
+    /// Takes nothing while `down`; counts the tries.
+    #[derive(Default)]
+    struct Flaky {
+        down: AtomicBool,
+        tries: AtomicUsize,
+        taken: Mutex<Vec<String>>,
+    }
+
+    impl Discord for Flaky {
+        async fn send(&self, _: u64, msg: Outgoing) -> Result<(), String> {
+            self.tries.fetch_add(1, Ordering::SeqCst);
+            if self.down.load(Ordering::SeqCst) {
+                return Err("down".to_string());
+            }
+            self.taken.lock().unwrap().push(msg.text);
+            Ok(())
+        }
+        async fn respond(&self, _: &InteractionRef, _: Outgoing) -> Result<(), String> {
+            Ok(())
+        }
+        async fn defer(&self, _: &InteractionRef) -> Result<(), String> {
+            Ok(())
+        }
+        async fn followup(&self, _: &InteractionRef, _: Outgoing) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct Quiet;
+    impl Log for Quiet {
+        fn line(&self, _: &str) {}
+    }
+
+    struct Wall(Mutex<Timestamp>);
+    impl Clock for Wall {
+        fn now(&self) -> Timestamp {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    /// Through the sender itself: a DM whose retry comes more than five minutes after its time
+    /// does not go, whatever the loop saw by then, and is made anew as a late one.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_that_is_late_does_not_say_that_it_is_time() {
+        for (retry_at, late) in [("18:04:59", false), ("18:05:20", true)] {
+            let name = format!("remind-late-{late}");
+            let conn = db(&name);
+            let now = at("2026-12-26T10:00");
+            ask(
+                &conn,
+                "18:00に、振込のこと言って",
+                now,
+                &TimeWords::default(),
+            );
+            let wall = Arc::new(Wall(Mutex::new(at("2026-12-26T18:00"))));
+            let discord = Arc::new(Flaky::default());
+            let outbox = Arc::new(Outbox::new(Arc::new(Children::new())));
+            *outbox.clock.lock().unwrap() = wall.clone();
+            spawn_sender(
+                outbox.clone(),
+                discord.clone(),
+                Arc::new(Quiet),
+                Some(Arc::new(EventLog::open(&path(&name)).unwrap())),
+                Arc::new(Mutex::new(Health::new())),
+                DmChannel::default(),
+            );
+            let wake = || {
+                let look = look(&conn, &outbox.held(), &[], &zone(9), wall.now(), true).unwrap();
+                let count = look.dms.len();
+                for (notice, dm) in look.dms {
+                    assert!(outbox.enqueue_notice(1, dm, notice));
+                }
+                count
+            };
+            discord.down.store(true, Ordering::SeqCst);
+            assert_eq!(wake(), 1);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(discord.tries.load(Ordering::SeqCst), 1);
+            assert_eq!(wake(), 0, "it waits for its retry");
+            discord.down.store(false, Ordering::SeqCst);
+            *wall.0.lock().unwrap() = at(&format!("2026-12-26T{retry_at}"));
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let title = if late {
+                assert_eq!(discord.tries.load(Ordering::SeqCst), 1, "it did not go");
+                assert_eq!(wake(), 1);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                "遅れてのお知らせです"
+            } else {
+                "お知らせの時刻です"
+            };
+            assert_eq!(wake(), 0);
+            let taken = discord.taken.lock().unwrap();
+            assert_eq!(taken.len(), 1, "{taken:?}");
+            assert!(taken[0].contains(title), "{taken:?}");
+        }
     }
 
     #[test]

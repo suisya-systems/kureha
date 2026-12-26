@@ -786,6 +786,20 @@ fn takes_a_time(body: &str) -> bool {
             .any(|w| "うくぐすつぬぶむるただい".contains(w[0]) && is_word(w[1]))
 }
 
+/// Signs and words that a date can hold beside what is read as a time.
+const DATE_SIGNS: &str = "一二三四五六七八九十年月日週曜旬旦末毎隔翌盆祝";
+const DATE_WORDS: [&str; 4] = ["次の", "クリスマス", "イブ", "連休"];
+
+/// Whether `body`, which stands before a time with no mark between, may hold a part of that time
+/// that was not read: `振込を2028年12月` before `28日9:00`, `振込を第2` before `金曜9:00`.
+fn may_date(body: &str) -> bool {
+    let sign = |c: char| c.is_numeric() || DATE_SIGNS.contains(c);
+    // A weekday by its sign alone, as in `（金）`: not the end of a word such as `入金`.
+    let mut words = body.split(|c| !is_word(c)).filter(|w| !w.is_empty());
+    let weekday = words.any(|w| matches!(w, "火" | "水" | "木" | "金" | "土"));
+    weekday || body.contains(sign) || DATE_WORDS.iter().any(|w| body.contains(w))
+}
+
 /// Whether `body` can be a question.
 fn asks(body: &str) -> bool {
     let words = ["何", "いつ", "どこ", "誰", "どう", "なぜ", "いくら"];
@@ -914,12 +928,9 @@ pub(super) fn read(text: &str, now: Timestamp, zone: &TimeZone, words: &TimeWord
     if meant.times.is_empty() {
         return Read::NotTaken;
     }
-    // `第2金曜9:00に`, `来月、3日9:00に`: what stands right before the time can be a part of it.
-    let end = raw.trim_end_matches(GAPS).chars().count();
-    let unknown = |f: &Found| f.what == What::Unknown && f.end == end;
-    let joined = mark == Mark::None && (!raw.ends_with(GAPS) || found.iter().any(unknown));
+    let unknown = |f: &Found| f.what == What::Unknown && f.end <= time.start;
     let belongs = if direct {
-        !joined
+        mark != Mark::None || !(found.iter().any(unknown) || may_date(body))
     } else {
         opens && !loose && !taken && matches!(behind, Behind::At | Behind::Gap)
     };
@@ -1259,7 +1270,47 @@ mod tests {
                     "来月の予算のこと、明日9:00に言って",
                     "clear [来月の予算] 12-27 09:00",
                 ),
+                (
+                    "振込を2028年12月 28日9:00にリマインドして",
+                    "card [振込を2028年12月] 12-28 09:00",
+                ),
+                (
+                    "2028年12月 28日9:00に、振込のこと言って",
+                    "card [2028年12月 28日9:00に、振込] 12-28 09:00",
+                ),
+                (
+                    "振込を２０２８年１２月　２８日9:00にリマインドして",
+                    "card [振込を２０２８年１２月] 12-28 09:00",
+                ),
+                (
+                    "振込を十二月 28日9:00にリマインドして",
+                    "card [振込を十二月] 12-28 09:00",
+                ),
+                (
+                    "振込を次の 金曜9:00にリマインドして",
+                    "card [振込を次の] 01-01 09:00",
+                ),
+                (
+                    "振込を（金） 9:00にリマインドして",
+                    "card past [振込を（金）] 12-27 09:00",
+                ),
+                (
+                    "振込を元旦 11:00にリマインドして",
+                    "card [振込を元旦] 12-26 11:00",
+                ),
+                // With no such sign the matter needs no mark before a strong word.
                 ("振込 明日9:00にリマインドして", "clear [振込] 12-27 09:00"),
+                ("振込明日9:00にリマインドして", "clear [振込] 12-27 09:00"),
+                ("入金 明日9:00にリマインドして", "clear [入金] 12-27 09:00"),
+                (
+                    "薬を飲む 明日9:00にリマインドして",
+                    "clear [薬を飲む] 12-27 09:00",
+                ),
+                // With a mark the signs are the matter's own.
+                (
+                    "12月分の振込を明日9:00にリマインドして",
+                    "clear [12月分の振込] 12-27 09:00",
+                ),
             ],
         );
     }

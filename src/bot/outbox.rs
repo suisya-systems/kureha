@@ -382,15 +382,6 @@ impl Outbox {
         held
     }
 
-    /// Takes the notice `id` out of the queue; false when it does not wait here. One in flight is
-    /// left alone: Discord may take it.
-    pub(super) fn withdraw(&self, id: i64) -> bool {
-        let mut queue = self.queue.lock().unwrap();
-        let before = queue.len();
-        queue.retain(|i| i.notice.as_ref().and_then(|n| n.id) != Some(id));
-        queue.len() < before
-    }
-
     /// What Discord took of the reminders' DMs without a mark in the record.
     pub(super) fn unmarked(&self) -> Vec<Sent> {
         self.unmarked.lock().unwrap().clone()
@@ -1149,12 +1140,15 @@ pub(super) fn spawn_sender<D: Discord>(
                 // (kureha#205). When the row cannot be read the DM waits like a failed send.
                 if let (Some(Notice { id: Some(id), .. }), Some(events)) = (&notice, &events) {
                     let on = outbox.answers.load(Ordering::SeqCst);
+                    let now_is = outbox.clock.lock().unwrap().now();
                     let ready = events.with_conn(|c| {
                         let now = match &mut laying {
                             Laying::Laid(layout) => super::answer::before_send(c, *id, layout, on)?,
                             _ => None,
                         };
-                        Ok::<_, crate::Error>((crate::store::notice_queued(c, *id)?, now))
+                        let queued = crate::store::notice_queued(c, *id)?;
+                        let goes = queued && super::remind::in_time(c, *id, now_is)?;
+                        Ok::<_, crate::Error>((goes, now))
                     });
                     again.laying = laying.clone();
                     match ready {
@@ -1407,7 +1401,7 @@ mod tests {
     }
 
     /// A notice is held while it waits, in flight and while it waits for its retry, and no more
-    /// once it is withdrawn, which one in flight is not, and its send is over.
+    /// once a stop cancelled it and its send is over.
     #[tokio::test(start_paused = true)]
     async fn a_notice_is_held_until_its_end() {
         let outbox = Outbox::new(Arc::new(Children::new()));
@@ -1422,11 +1416,9 @@ mod tests {
         assert_eq!(outbox.held(), held);
         let (item, generation) = outbox.pop().unwrap();
         assert_eq!(outbox.held(), held, "in flight");
-        assert!(!outbox.withdraw(5), "in flight");
         outbox.retry(item, generation);
         assert_eq!(outbox.held(), held, "waits for its retry");
-        assert!(outbox.withdraw(5));
-        assert_eq!(outbox.len(), 0);
+        outbox.cancel_all_notices();
         outbox.flying.lock().unwrap().clear();
         assert!(outbox.held().is_empty());
     }

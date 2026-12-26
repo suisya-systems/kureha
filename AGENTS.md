@@ -674,7 +674,8 @@ own when the work is test-first.
   fires what is due, then writes a new row for each DM owed that is neither `sent` nor held by the
   outbox. So after a stop, a restart or a lost hand-over the DM comes again (`NoticeKind::Reminder`
   is the one kind that does): rather twice than never. A sent DM whose mark failed is kept in the
-  outbox (`unmarked`) and marked at a later wake.
+  outbox (`unmarked`) and marked at a later wake. The sender asks right before Discord whether the
+  words still hold (`remind::in_time`): one that became late while it waited for a retry does not go.
 - `due_local` is the clock time the person read: it holds when `KUREHA_TIME_ZONE` changes. A distance
   (`10時間後`) has none and keeps its instant.
 - `kureha forget --before` deletes the reminders made before the time, in any state
