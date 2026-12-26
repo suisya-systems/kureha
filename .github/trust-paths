@@ -126,6 +126,7 @@ tests/approval_retry_open.rs
 tests/approval_shown.rs
 tests/approval_take_out.rs
 tests/approval_take_out_label.rs
+tests/forget_about_you.rs
 tests/forget_shown.rs
 tests/ladder.rs
 tests/ladder_hold.rs
