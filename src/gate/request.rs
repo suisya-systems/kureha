@@ -652,15 +652,17 @@ fn begun<D: Discord, M: Model>(
     name: &str,
     stops: Option<StopCount>,
 ) -> Begun {
-    // "Nothing was handed over" is said only of a request that nobody pressed, by whatever name.
+    // "Nothing was handed over" is said only of a request that nobody pressed, by whatever name; when
+    // the record cannot tell, the words claim nothing of it.
     let not_now = || {
-        let row = events.with_conn(|c| row(c, id)).ok().flatten();
-        let pressed = inner.requests.pressed.lock().unwrap().contains(&id);
-        let words = match pressed || row.is_some_and(|r| r.pressed) {
-            true => "request_already",
-            false => "request_not_now",
-        };
-        Begun::Not(laid(words, &[]))
+        let row = events.with_conn(|c| row(c, id));
+        let marked = inner.requests.pressed.lock().unwrap().contains(&id);
+        Begun::Not(match row {
+            _ if marked => laid("request_already", &[]),
+            Ok(Some(row)) if row.pressed => laid("request_already", &[]),
+            Ok(_) => laid("request_not_now", &[]),
+            Err(_) => laid("request_old", &[("id", id.to_string())]),
+        })
     };
     if answer::stopped_since(inner, stops) {
         return not_now();

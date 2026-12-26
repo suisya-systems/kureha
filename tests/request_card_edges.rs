@@ -258,6 +258,34 @@ async fn a_second_press_while_stopped_never_says_that_nothing_was_handed_over() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_press_that_cannot_look_at_the_record_claims_nothing_of_the_hand_over() {
+    let path = fresh("unread");
+    let (discord, desk) = (Arc::new(StandIn::default()), Arc::new(Desk::default()));
+    desk.holds.store(true, Ordering::SeqCst);
+    discord.no_edits.store(true, Ordering::SeqCst);
+    let bot = start(&path, &discord, &desk);
+    bot.handle(dm("desk：短くして")).await.unwrap();
+    settle(2).await;
+    let name = read(&path, "name");
+    bot.handle(press(&name)).await.unwrap();
+    settle(2).await;
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("ALTER TABLE request RENAME TO away;")
+        .unwrap();
+    // After a restart nothing but the record knows of the press: with the gate open, then closed.
+    let next = start(&path, &discord, &desk);
+    next.handle(press(&name)).await.unwrap();
+    next.children().set_open(false);
+    next.handle(press(&name)).await.unwrap();
+    settle(2).await;
+    let replies = discord.replies.lock().unwrap();
+    assert_eq!(replies.len(), 2);
+    let old = "このボタンはもう使えません。頼みごと 1 のいまの状態は、";
+    assert!(replies.iter().all(|r| r.starts_with(old)), "{replies:?}");
+    assert_eq!(*desk.handed.lock().unwrap(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_pressed_card_that_a_stop_ended_says_pressed_also_after_a_restart() {
     let path = fresh("pressed");
     let (discord, desk) = (Arc::new(StandIn::default()), Arc::new(Desk::default()));
