@@ -46,6 +46,8 @@ pub mod isolate;
 #[cfg(target_os = "macos")]
 #[path = "isolate_macos.rs"]
 pub mod isolate;
+#[path = "../gate/job.rs"]
+pub mod job;
 #[path = "../gate/kind.rs"]
 pub mod kind;
 pub mod ladder;

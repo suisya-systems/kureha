@@ -487,7 +487,7 @@ pub fn answer_buttons() -> Result<bool, String> {
 /// The outside program that looks into questions, as the settings name it (kureha#317).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Desk {
-    /// Whether `KUREHA_DESK`, its command, is set. Nothing runs it yet.
+    /// Whether `KUREHA_DESK`, its command, is set. `src/gate/job.rs` runs it for the jobs.
     pub(crate) set: bool,
     /// Its folder, `KUREHA_DESK_DIR`: a full path that is text.
     pub(crate) dir: Option<PathBuf>,

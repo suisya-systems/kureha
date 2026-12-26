@@ -569,7 +569,7 @@ own when the work is test-first.
 
 - `src/gate/desk.rs` alone builds and starts the command of `KUREHA_DESK` ("the desk",
   `docs/outside-job.md`), and alone reads what it prints. `tests/desk_call.rs` holds that no other file
-  names its arguments. Nothing calls it yet; the table of jobs comes next, in a file of its own.
+  names its arguments. `src/gate/job.rs` alone calls it (below).
 - A text goes out by `Caller::ask` alone, on stdin and never as an argument. Its `may` is asked
   immediately before each attempt to start: the caller gives it the stop, the gate and
   `Children::no_model`. `NotStarted` means that nothing ran. After a start, all that is not a clear
@@ -578,11 +578,29 @@ own when the work is test-first.
   it ended, never what it printed, a key or a folder.
 - An answer reads whole or not at all: each command has its own form (`who` a `most`, the others a
   `job` or a refusal), words come from closed lists, and an answer that contradicts itself is unread.
+  Three odd ones are read on purpose (`docs/outside-job.md`, section 4, "Odd answers that are read").
 - The seven limits have no value in the code, in no default, message or example; the first values are
   in `README.md`. A wrong one is a cause in `Settings::Off`, never an error that ends the start.
 - `src/gate/stdin_run.rs` runs one command with a text on stdin, a deadline and a bound on each output. It
   knows nothing of the desk: use it for another command that is handed a text, and write no second one.
 - `tests/fixtures/desk/` holds what the outside program really printed, byte for byte.
+
+## The record of the jobs (kureha#390)
+
+- `src/gate/job.rs` alone writes the table `job`, one row for each text offered or handed to the desk, and
+  alone calls `desk::Caller`; `tests/job_record.rs` holds both. No button or card makes a job yet. The bot's
+  start runs the thread that follows the rows, also with look-ups off; it carries no text.
+- A hand-over is three calls: `Jobs::who` and `Jobs::finish` are slow and are called with no lock,
+  `Jobs::begin` is the one between them that a caller may put under `gate_op`. The commit in `begin`
+  counts as gone out. No row is ever handed over twice, unless its command did not start.
+- **A question claims its row first** (`asked_no`, `asked_at`), and its answer is written only while the row
+  has that number. A new write of an answer goes through `Jobs::settle`; a new question through
+  `Jobs::claim`. No transaction or lock is held while a command runs.
+- `cancel_asked_at` and `forgotten_at` win over any answer, also when they were set while a question ran: no
+  page is kept and no row is opened. `save` writes no `forgotten_at` and no `request`.
+- `called_at` puts a job in its month and never changes once the text is out; waits run from `wait_from`.
+- What a job counts with is in `counted` alone. The figures are the desk's word.
+- The events `job_state` and `job_cost` and the log hold numbers, states and reasons from closed lists.
 
 ## The model child on macOS (kureha#111, kureha#221)
 

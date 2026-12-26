@@ -1,0 +1,1283 @@
+//! The record of each text handed to the outside program (`docs/outside-job.md`, kureha#390): one row
+//! of the table `job` for each card, from the moment it is made until its real cost is known.
+//!
+//! This file alone writes that table, and alone asks [`desk::Caller`] for a job.
+//!
+//! - **A text goes out once at most.** [`Jobs::begin`] writes `calling` before the command starts; from
+//!   that commit on the text counts as gone out. What is not clear is asked for with `show` and closed
+//!   by `cancel`, never by another `ask`.
+//! - **One question at a time for a row, held in the record.** A question first raises the row's
+//!   `asked_no`. Its answer is written only while the row still has that number, else it is dropped
+//!   whole, so an older answer never overwrites a newer one, also with two kurehas on one record.
+//! - **A mark wins.** The write of an answer reads `cancel_asked_at` and `forgotten_at` in its own
+//!   transaction. With one of them set no answer opens a row or stores a page.
+//! - No lock and no transaction is held while a command runs.
+//! - Events and the log hold numbers, states and reasons: no text, key, desk or folder.
+
+use super::desk::{
+    self, Asked, Asking, Caller, Limits, Order, Refusal, Settings, State, Verb, Who,
+};
+use super::stdin_run::NotStarted;
+use super::{Children, Log, money};
+use crate::{Error, store};
+use jiff::{SignedDuration, Timestamp, tz::TimeZone};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// The one account there is (see `docs/design-concept.md`: every row carries its account).
+const ACCOUNT: i64 = 1;
+/// What the `handover` row says the text went to.
+const PROVIDER: &str = "desk";
+
+/// The event of a row's change of state, and of its cost.
+pub const STATE: &str = "job_state";
+pub const COST: &str = "job_cost";
+
+/// From here on a call has ended in whichever process it ran, and a job the desk does not know is
+/// closed.
+const WAIT: SignedDuration = SignedDuration::from_secs(60);
+/// How long a question keeps its row: longer than its two commands may take.
+const CLAIM: SignedDuration = SignedDuration::from_secs(90);
+/// How often a job is asked about, and an ended one from an hour after its end on.
+const OFTEN: SignedDuration = SignedDuration::from_secs(30);
+const RARELY: SignedDuration = SignedDuration::from_secs(3600);
+/// How many ended rows are asked about at once. The job under way always is.
+const ENDED_AT_ONCE: usize = 8;
+/// How long the thread of [`Jobs::spawn`] sleeps between two passes.
+const EVERY: Duration = Duration::from_secs(1);
+
+/// The state of a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Offered,
+    Dismissed,
+    Calling,
+    Unknown,
+    Open,
+    Done,
+    Failed,
+    Cancelled,
+    Refused,
+    NotTaken,
+}
+
+impl Stage {
+    const ALL: [Stage; 10] = [
+        Stage::Offered,
+        Stage::Dismissed,
+        Stage::Calling,
+        Stage::Unknown,
+        Stage::Open,
+        Stage::Done,
+        Stage::Failed,
+        Stage::Cancelled,
+        Stage::Refused,
+        Stage::NotTaken,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Stage::Offered => "offered",
+            Stage::Dismissed => "dismissed",
+            Stage::Calling => "calling",
+            Stage::Unknown => "unknown",
+            Stage::Open => "open",
+            Stage::Done => "done",
+            Stage::Failed => "failed",
+            Stage::Cancelled => "cancelled",
+            Stage::Refused => "refused",
+            Stage::NotTaken => "not_taken",
+        }
+    }
+
+    fn of(name: &str) -> Result<Stage, Error> {
+        let found = Stage::ALL.into_iter().find(|s| s.name() == name);
+        found.ok_or_else(|| Error::Command(format!("stored job state {name:?}")))
+    }
+
+    /// It has the one place, and counts with its limit.
+    fn under_way(self) -> bool {
+        matches!(self, Stage::Calling | Stage::Unknown | Stage::Open)
+    }
+
+    /// It was taken and has ended: it is asked about until its cost is final.
+    fn ended(self) -> bool {
+        matches!(self, Stage::Done | Stage::Failed | Stage::Cancelled)
+    }
+}
+
+/// Why nothing was handed over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Held {
+    /// Look-ups are off, or not set.
+    Off,
+    /// This run has no model, so nothing goes outside either.
+    NoModel,
+    /// The gate is closed.
+    Closed,
+    /// A stop came since the press, or before the command started.
+    Stopped,
+    /// `who` did not answer.
+    NoAnswer,
+    /// It is another desk than the card's, or it has moved.
+    OtherDesk,
+    OtherFolder,
+    /// The desk's folder is not among those the model is refused.
+    FolderNotKept,
+    /// The row's limit is above the desk's ceiling, or in another currency than the desk's.
+    CeilingMinutes,
+    CeilingCost,
+    CeilingWaitHours,
+    CeilingCurrency,
+    /// The row is not there, or is no card that waits for a press.
+    NotOffered,
+    Cancelled,
+    Forgotten,
+    /// Another job is under way.
+    Busy,
+    /// The currency set now is not the row's.
+    OtherCurrency,
+    /// It does not fit in what is left of the month.
+    Month,
+    /// The command did not start.
+    NotStarted,
+    /// The record could not be read or written.
+    Record(String),
+}
+
+impl From<Error> for Held {
+    fn from(e: Error) -> Held {
+        Held::Record(e.to_string())
+    }
+}
+
+impl From<rusqlite::Error> for Held {
+    fn from(e: rusqlite::Error) -> Held {
+        Error::from(e).into()
+    }
+}
+
+/// What became of [`Jobs::forget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Forgot {
+    /// The desk said that it has forgotten the job.
+    Done,
+    /// To be asked again.
+    NotYet,
+}
+
+/// A text on its way: its command runs. For [`Jobs::finish`].
+pub struct HandOver {
+    id: i64,
+    no: i64,
+    began: Timestamp,
+    command: Vec<String>,
+    asking: Asking,
+}
+
+/// A question that has its row, and what it needs to be asked.
+struct Question {
+    id: i64,
+    no: i64,
+    began: Timestamp,
+    verb: Verb,
+    desk: String,
+    key: String,
+    command: Vec<String>,
+}
+
+/// What came back.
+enum Word<'a> {
+    Refused(Refusal),
+    /// The text may have arrived.
+    Unclear,
+    Job(&'a desk::Job, &'a [String]),
+}
+
+/// A row, without its texts.
+struct Row {
+    id: i64,
+    key: String,
+    state: Stage,
+    minutes: i64,
+    limit: i64,
+    currency: String,
+    wait_hours: i64,
+    desk: String,
+    folder: String,
+    command: Vec<String>,
+    called_at: Option<Timestamp>,
+    /// Where the waits of 60 s begin: `called_at`, or later when the clock was set back.
+    wait_from: Option<Timestamp>,
+    taken: bool,
+    worked_seconds: i64,
+    cost: i64,
+    cost_final: bool,
+    reason: Option<String>,
+    ended_at: Option<Timestamp>,
+    cancel_asked_at: Option<Timestamp>,
+    cancel_why: Option<String>,
+    forgotten_at: Option<Timestamp>,
+    asked_no: i64,
+    asked_at: Option<Timestamp>,
+}
+
+/// The id of a row, and the row where it reads.
+type Numbered = (i64, Result<Row, Error>);
+
+const COLUMNS: &str =
+    "id, key, state, minutes, cost_limit_micros, currency, wait_hours, desk, folder,
+    command, called_at, wait_from, taken, worked_seconds, cost_micros, cost_final, reason, ended_at,
+    cancel_asked_at, cancel_why, forgotten_at, asked_no, asked_at";
+
+impl Row {
+    /// The rows of which `which`, a condition, is true, each with its id.
+    fn each(conn: &Connection, which: &str) -> Result<Vec<Numbered>, Error> {
+        let text =
+            format!("SELECT {COLUMNS} FROM job WHERE account = ?1 AND ({which}) ORDER BY id");
+        let mut stmt = conn.prepare(&text)?;
+        let mut rows = stmt.query([ACCOUNT])?;
+        let mut each = Vec::new();
+        while let Some(r) = rows.next()? {
+            each.push((r.get(0)?, Row::read(r)));
+        }
+        Ok(each)
+    }
+
+    /// The same, when every one of them reads.
+    fn all(conn: &Connection, which: &str) -> Result<Vec<Row>, Error> {
+        let each = Row::each(conn, which)?;
+        each.into_iter().map(|(_, row)| row).collect()
+    }
+
+    fn read(r: &rusqlite::Row) -> Result<Row, Error> {
+        let time = |at: usize| -> Result<Option<Timestamp>, Error> {
+            let text: Option<String> = r.get(at)?;
+            text.map(|t| store::parse_time(&t)).transpose()
+        };
+        let command: String = r.get(9)?;
+        Ok(Row {
+            id: r.get(0)?,
+            key: r.get(1)?,
+            state: Stage::of(&r.get::<_, String>(2)?)?,
+            minutes: r.get(3)?,
+            limit: r.get(4)?,
+            currency: r.get(5)?,
+            wait_hours: r.get(6)?,
+            desk: r.get(7)?,
+            folder: r.get(8)?,
+            command: serde_json::from_str(&command)
+                .map_err(|_| Error::Command("a stored job command does not read".into()))?,
+            called_at: time(10)?,
+            wait_from: time(11)?,
+            taken: r.get(12)?,
+            worked_seconds: r.get(13)?,
+            cost: r.get(14)?,
+            cost_final: r.get(15)?,
+            reason: r.get(16)?,
+            ended_at: time(17)?,
+            cancel_asked_at: time(18)?,
+            cancel_why: r.get(19)?,
+            forgotten_at: time(20)?,
+            asked_no: r.get(21)?,
+            asked_at: time(22)?,
+        })
+    }
+
+    fn one(conn: &Connection, id: i64) -> Result<Option<Row>, Error> {
+        Ok(Row::all(conn, &format!("id = {id}"))?.pop())
+    }
+
+    /// Writes what may change after the row was made. `page` is written with `done` alone.
+    fn save(&self, tx: &Transaction, page: Option<&str>) -> Result<(), Error> {
+        let time = |at: Option<Timestamp>| at.map(|t| t.to_string());
+        tx.execute(
+            "UPDATE job SET state = ?2, command = ?3, called_at = ?4, wait_from = ?5, taken = ?6,
+                 worked_seconds = ?7, cost_micros = ?8, cost_final = ?9, reason = ?10, ended_at = ?11,
+                 cancel_asked_at = ?12, cancel_why = ?13, asked_no = ?14, asked_at = ?15,
+                 page = COALESCE(?16, page)
+             WHERE id = ?1",
+            params![
+                self.id,
+                self.state.name(),
+                words(&self.command),
+                time(self.called_at),
+                time(self.wait_from),
+                self.taken,
+                self.worked_seconds,
+                self.cost,
+                self.cost_final,
+                self.reason,
+                time(self.ended_at),
+                time(self.cancel_asked_at),
+                self.cancel_why,
+                self.asked_no,
+                time(self.asked_at),
+                page,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn marked(&self) -> bool {
+        self.cancel_asked_at.is_some() || self.forgotten_at.is_some()
+    }
+
+    /// Whether another question has the row at `now`.
+    fn claimed(&self, now: Timestamp, left: Option<&i64>) -> bool {
+        let stands = |at: Timestamp| at <= now && now.duration_since(at) < CLAIM;
+        self.asked_at.is_some_and(stands) && left != Some(&self.asked_no)
+    }
+
+    /// Gives the row to a question that begins now, and its number.
+    fn claim(&mut self, now: Timestamp) -> i64 {
+        self.asked_no += 1;
+        self.asked_at = Some(now);
+        self.asked_no
+    }
+
+    /// Goes to `to` and writes the event of it.
+    fn go(&mut self, tx: &Transaction, now: Timestamp, to: Stage, why: &str) -> Result<(), Error> {
+        let from = std::mem::replace(&mut self.state, to);
+        if to != Stage::Offered && !to.under_way() {
+            self.ended_at = Some(now);
+        }
+        let detail = format!("from={} to={} reason={why}", from.name(), to.name());
+        store::append(tx, now, STATE, &format!("job@{}", self.id), &detail)
+    }
+
+    /// Takes the numbers of `job`, unless the desk does not know it, or no longer knows that it took
+    /// it: one that lost its record must not lower the month.
+    fn count(&mut self, tx: &Transaction, now: Timestamp, job: &desk::Job) -> Result<(), Error> {
+        if job.state == State::None || (self.taken && !job.taken) || self.cost_final {
+            return Ok(());
+        }
+        self.taken = job.taken;
+        self.worked_seconds = job.worked_seconds;
+        if (self.cost, self.cost_final) == (job.cost_micros, job.cost_final) {
+            return Ok(());
+        }
+        (self.cost, self.cost_final) = (job.cost_micros, job.cost_final);
+        let detail = format!(
+            "micros={} currency={} final={}",
+            self.cost, self.currency, self.cost_final
+        );
+        store::append(tx, now, COST, &format!("job@{}", self.id), &detail)
+    }
+
+    /// Takes the answer to a question that began at `began`, and gives the page to keep.
+    fn answered<'a>(
+        &mut self,
+        tx: &Transaction,
+        (began, now): (Timestamp, Timestamp),
+        job: &'a desk::Job,
+        command: &[String],
+    ) -> Result<Option<&'a str>, Error> {
+        if job.state != State::None {
+            self.command = command.to_vec();
+        }
+        if !self.state.under_way() {
+            if self.state.ended() {
+                self.count(tx, now, job)?;
+            }
+            return Ok(None);
+        }
+        self.count(tx, now, job)?;
+        let marked = self.marked();
+        match job.state {
+            State::None if marked => {}
+            State::None if self.state == Stage::Open => {
+                self.reason = Some("gone".to_string());
+                self.go(tx, now, Stage::Failed, "gone")?;
+            }
+            State::None => {
+                let waited = self.wait_from.map(|from| began.duration_since(from));
+                if waited.is_some_and(|w| w >= WAIT) {
+                    self.cancel_asked_at = Some(now);
+                    self.cancel_why = Some("missing".to_string());
+                }
+            }
+            State::Waiting | State::Working | State::Question => {
+                if !marked && self.state != Stage::Open {
+                    self.go(tx, now, Stage::Open, "")?;
+                } else if marked && self.state == Stage::Calling {
+                    self.go(tx, now, Stage::Unknown, "")?;
+                }
+            }
+            State::Done | State::Failed if !marked => {
+                if self.state != Stage::Open {
+                    self.go(tx, now, Stage::Open, "")?;
+                }
+                if job.state == State::Done {
+                    self.go(tx, now, Stage::Done, "")?;
+                    return Ok(job.page.as_deref());
+                }
+                let why = job.reason.map_or("error", reason);
+                self.reason = Some(why.to_string());
+                self.go(tx, now, Stage::Failed, why)?;
+            }
+            State::Done | State::Failed | State::Cancelled | State::Forgotten => {
+                let to = if self.taken {
+                    Stage::Cancelled
+                } else {
+                    Stage::NotTaken
+                };
+                let why = self.cancel_why.clone().unwrap_or_default();
+                self.go(tx, now, to, &why)?;
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn words(command: &[String]) -> String {
+    serde_json::to_string(command).expect("words are JSON")
+}
+
+fn reason(why: desk::Reason) -> &'static str {
+    match why {
+        desk::Reason::Time => "time",
+        desk::Reason::Cost => "cost",
+        desk::Reason::ProviderLimit => "provider_limit",
+        desk::Reason::Interrupted => "interrupted",
+        desk::Reason::NoAnswer => "no_answer",
+        desk::Reason::Error => "error",
+    }
+}
+
+fn refusal(why: Refusal) -> &'static str {
+    match why {
+        Refusal::Limit => "limit",
+        Refusal::Busy => "busy",
+        Refusal::Key => "key",
+        Refusal::Question => "question",
+        Refusal::Desk => "desk",
+    }
+}
+
+/// A key: 128 random bits in lower-case hexadecimal.
+fn new_key() -> Result<String, Error> {
+    let mut bytes = [0; 16];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// What the rows of `currency` handed over at or after `since` count with (section 7); `None` when
+/// that is too large to reckon with. There is no upper end: a row whose time lies in the future,
+/// since the clock was set back, counts as well.
+fn counted(conn: &Connection, currency: &str, since: Timestamp) -> Result<Option<i64>, Error> {
+    let mut sum = Some(0_i64);
+    for row in Row::all(
+        conn,
+        "state IN ('calling', 'unknown', 'open', 'done', 'failed', 'cancelled')",
+    )? {
+        if row.currency == currency && row.called_at.is_some_and(|at| at >= since) {
+            let counts = if row.cost_final {
+                row.cost
+            } else {
+                row.limit.max(row.cost)
+            };
+            sum = sum.and_then(|s| s.checked_add(counts));
+        }
+    }
+    Ok(sum)
+}
+
+/// What this process remembers of its questions.
+#[derive(Default)]
+struct Memory {
+    /// When the last question about a row began.
+    last: HashMap<i64, Timestamp>,
+    /// The number of a question of this process that ended and could not be written: it no longer
+    /// has its row.
+    left: HashMap<i64, i64>,
+    /// How many ended rows are being asked about.
+    ended: usize,
+    /// The rows that do not read, of which the log was told.
+    unread: HashSet<i64>,
+}
+
+type Clock = Box<dyn Fn() -> Timestamp + Send + Sync>;
+
+/// The jobs of the record at one path.
+pub struct Jobs {
+    conn: Mutex<Connection>,
+    settings: Settings,
+    zone: TimeZone,
+    caller: Caller,
+    log: Arc<dyn Log>,
+    clock: Clock,
+    memory: Mutex<Memory>,
+}
+
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A transaction that was not committed is rolled back when it is dropped.
+    of.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Jobs {
+    pub fn new(
+        db: &Path,
+        settings: Settings,
+        zone: TimeZone,
+        caller: Caller,
+        log: Arc<dyn Log>,
+    ) -> Result<Jobs, Error> {
+        Ok(Jobs {
+            conn: Mutex::new(store::open(db)?),
+            settings,
+            zone,
+            caller,
+            log,
+            clock: Box::new(Timestamp::now),
+            memory: Mutex::default(),
+        })
+    }
+
+    /// The same with another clock, for the tests.
+    pub fn with_clock(self, clock: impl Fn() -> Timestamp + Send + Sync + 'static) -> Jobs {
+        Jobs {
+            clock: Box::new(clock),
+            ..self
+        }
+    }
+
+    fn now(&self) -> Timestamp {
+        (self.clock)()
+    }
+
+    fn on(&self) -> Result<(&[String], &Limits), Held> {
+        match &self.settings {
+            Settings::On { command, limits } => Ok((command, limits)),
+            Settings::Unset | Settings::Off { .. } => Err(Held::Off),
+        }
+    }
+
+    /// The command set now, where that setting reads.
+    fn set(&self) -> Option<&[String]> {
+        match &self.settings {
+            Settings::On { command, .. } => Some(command),
+            Settings::Off { command, .. } => command.as_deref(),
+            Settings::Unset => None,
+        }
+    }
+
+    /// Runs `f` in one immediate transaction and commits what it wrote, unless it fails.
+    fn write<T, E: From<rusqlite::Error>>(
+        &self,
+        f: impl FnOnce(&Transaction) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    // ---- the hand-over ----
+
+    /// The desk as it is now: the first step of a hand-over. Slow, and to be called with no lock.
+    pub fn who(&self) -> Result<Who, Held> {
+        let (command, _) = self.on()?;
+        self.caller.who(command).map_err(|_| Held::NoAnswer)
+    }
+
+    /// Makes the row of a new card for `text`, with the limits set now and the desk `who`.
+    pub fn make(&self, text: &str, who: &Who) -> Result<i64, Held> {
+        let (command, limits) = self.on()?;
+        let key = new_key()?;
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO job (account, key, request, state, made_at, minutes, cost_limit_micros,
+                     currency, wait_hours, stop_work_minutes, stop_hours, desk, folder, command, taken,
+                     worked_seconds, cost_micros, cost_final, asked_no)
+                 VALUES (?1, ?2, ?3, 'offered', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                     0, 0, 0, 0, 0)",
+                params![
+                    ACCOUNT,
+                    key,
+                    text,
+                    self.now().to_string(),
+                    limits.job_minutes,
+                    limits.job_cost_micros,
+                    limits.currency,
+                    limits.wait_hours,
+                    limits.stop_work_minutes,
+                    limits.stop_hours,
+                    who.desk,
+                    who.folder,
+                    words(command),
+                ],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })
+    }
+
+    /// Hands the text of the card `id` over: the second step. `who` is what [`Jobs::who`] just
+    /// said, and `stopped` tells whether a stop came since the press; it is asked here and again
+    /// immediately before each attempt to start the command. An error means that nothing went out.
+    pub fn begin(
+        &self,
+        children: &Children,
+        id: i64,
+        who: &Who,
+        stopped: &mut dyn FnMut() -> bool,
+    ) -> Result<HandOver, Held> {
+        let (command, limits) = self.on()?;
+        if children.no_model().is_some() {
+            return Err(Held::NoModel);
+        }
+        if !children.is_open() {
+            return Err(Held::Closed);
+        }
+        if stopped() {
+            return Err(Held::Stopped);
+        }
+        let (no, began, order, text) = self.write(|tx| {
+            let now = self.now();
+            let mut row = Row::one(tx, id)?.ok_or(Held::NotOffered)?;
+            self.may_go(tx, now, &row, who, limits)?;
+            let text: String =
+                tx.query_row("SELECT request FROM job WHERE id = ?1", [id], |r| r.get(0))?;
+            row.command = command.to_vec();
+            row.called_at = Some(now);
+            row.wait_from = Some(now);
+            let no = row.claim(now);
+            row.go(tx, now, Stage::Calling, "")?;
+            row.save(tx, None)?;
+            tx.execute(
+                "INSERT INTO handover (account, at, provider, model, source_table, source_id)
+                 VALUES (?1, ?2, ?3, NULL, 'job', ?4)",
+                params![ACCOUNT, now.to_string(), PROVIDER, id],
+            )?;
+            let order = Order {
+                desk: row.desk,
+                folder: row.folder,
+                key: row.key,
+                minutes: row.minutes,
+                cost_micros: row.limit,
+                currency: row.currency,
+                wait_hours: row.wait_hours,
+            };
+            Ok::<_, Held>((no, now, order, text.into_bytes()))
+        })?;
+        // From here on the text counts as gone out, unless the command did not start.
+        lock(&self.memory).last.insert(id, began);
+        let mut may = || !stopped() && children.is_open() && children.no_model().is_none();
+        match self.caller.ask(command, &order, text, &mut may) {
+            Ok(asking) => Ok(HandOver {
+                id,
+                no,
+                began,
+                command: command.to_vec(),
+                asking,
+            }),
+            Err(not) => {
+                let (held, why) = match not {
+                    NotStarted::Held => (Held::Stopped, "held"),
+                    NotStarted::Failed(_) => (Held::NotStarted, "not_started"),
+                };
+                if let Err(e) = self.back(id, no, why) {
+                    self.failed(id, &e);
+                }
+                Err(held)
+            }
+        }
+    }
+
+    /// Whether the card `row` may go to `who` now.
+    fn may_go(
+        &self,
+        tx: &Transaction,
+        now: Timestamp,
+        row: &Row,
+        who: &Who,
+        limits: &Limits,
+    ) -> Result<(), Held> {
+        let kept: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM desk_folder WHERE account = ?1 AND path = ?2)",
+            params![ACCOUNT, who.folder],
+            |r| r.get(0),
+        )?;
+        let busy: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM job
+                 WHERE account = ?1 AND state IN ('calling', 'unknown', 'open'))",
+            [ACCOUNT],
+            |r| r.get(0),
+        )?;
+        let (month, _) = money::month_of(&self.zone, now)?;
+        let fits = counted(tx, &limits.currency, month)?
+            .and_then(|sum| sum.checked_add(row.limit))
+            .is_some_and(|sum| sum <= limits.month_cost_micros);
+        let most = &who.most;
+        for (wrong, why) in [
+            (row.forgotten_at.is_some(), Held::Forgotten),
+            (row.cancel_asked_at.is_some(), Held::Cancelled),
+            (row.state != Stage::Offered, Held::NotOffered),
+            (who.desk != row.desk, Held::OtherDesk),
+            (who.folder != row.folder, Held::OtherFolder),
+            (!kept, Held::FolderNotKept),
+            (most.currency != row.currency, Held::CeilingCurrency),
+            (row.minutes > most.minutes, Held::CeilingMinutes),
+            (row.limit > most.cost_micros, Held::CeilingCost),
+            (row.wait_hours > most.wait_hours, Held::CeilingWaitHours),
+            (busy, Held::Busy),
+            (limits.currency != row.currency, Held::OtherCurrency),
+            (!fits, Held::Month),
+        ] {
+            if wrong {
+                return Err(why);
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes a row back whose command did not start.
+    fn back(&self, id: i64, no: i64, why: &str) -> Result<(), Error> {
+        self.write(|tx| {
+            let now = self.now();
+            let Some(mut row) = Row::one(tx, id)?.filter(|r| r.asked_no == no) else {
+                return Ok(());
+            };
+            if row.marked() {
+                row.go(tx, now, Stage::NotTaken, why)?;
+            } else {
+                row.go(tx, now, Stage::Offered, why)?;
+                (row.called_at, row.wait_from) = (None, None);
+            }
+            row.asked_at = None;
+            row.save(tx, None)
+        })
+    }
+
+    /// Waits for the end of the hand-over, up to 30 s, and writes what came of it: the third step, to
+    /// be called with no lock. Gives the state the row is in then.
+    pub fn finish(&self, over: HandOver) -> Result<Stage, Error> {
+        let HandOver {
+            id,
+            no,
+            began,
+            command,
+            asking,
+        } = over;
+        let asked = asking.finish();
+        let word = match &asked {
+            Asked::Refused(why) => Word::Refused(*why),
+            Asked::Taken(job) => Word::Job(job, &command),
+            Asked::Unknown => Word::Unclear,
+        };
+        self.settle(id, no, began, word, true)?;
+        let row = Row::one(&lock(&self.conn), id)?;
+        row.map(|r| r.state)
+            .ok_or_else(|| Error::Command(format!("job {id} is not in the record")))
+    }
+
+    // ---- the answers ----
+
+    /// Writes `word`, the answer to question `no`, and ends its claim. False, with nothing written,
+    /// when the row has gone on to another question. `opens` is for a question that did not yet
+    /// know of a mark: when there is one, the `cancel` follows at once.
+    fn settle(
+        &self,
+        id: i64,
+        no: i64,
+        began: Timestamp,
+        word: Word,
+        opens: bool,
+    ) -> Result<bool, Error> {
+        let wrote = self.write(|tx| {
+            let now = self.now();
+            let Some(mut row) = Row::one(tx, id)?.filter(|r| r.asked_no == no) else {
+                return Ok(None);
+            };
+            row.asked_at = None;
+            let mut page = None;
+            match word {
+                Word::Refused(why) => {
+                    row.reason = Some(refusal(why).to_string());
+                    row.go(tx, now, Stage::Refused, refusal(why))?;
+                }
+                Word::Unclear if row.state == Stage::Calling => {
+                    row.go(tx, now, Stage::Unknown, "unclear")?;
+                }
+                Word::Unclear => {}
+                Word::Job(job, command) => {
+                    page = row.answered(tx, (began, now), job, command)?;
+                }
+            }
+            row.save(tx, page)?;
+            Ok::<_, Error>(Some(opens && row.marked() && row.state.under_way()))
+        });
+        match wrote {
+            Ok(Some(cancel)) => {
+                if cancel {
+                    lock(&self.memory).last.remove(&id);
+                }
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(e) => {
+                lock(&self.memory).left.insert(id, no);
+                Err(e)
+            }
+        }
+    }
+
+    fn failed(&self, id: i64, e: &Error) {
+        let why = fault(e);
+        self.log
+            .line(&format!("調べもの {id} を記録できません：{why}"));
+    }
+
+    /// Puts `q` to the desk and writes the answer. Gives the state the desk named, where that was
+    /// written.
+    fn put(&self, q: &Question) -> Option<State> {
+        let reached = self
+            .caller
+            .reach(self.set(), &q.command, &q.desk, &q.key, q.verb);
+        let word = match &reached {
+            Ok(r) => Word::Job(&r.job, &r.command),
+            Err(_) => Word::Unclear,
+        };
+        match self.settle(q.id, q.no, q.began, word, q.verb == Verb::Show) {
+            Ok(true) => reached.ok().map(|r| r.job.state),
+            Ok(false) => None,
+            Err(e) => {
+                self.failed(q.id, &e);
+                None
+            }
+        }
+    }
+
+    /// Gives the row `id` to a new question, unless another has it or `verb` has none for it.
+    fn claim(
+        &self,
+        id: i64,
+        verb: impl FnOnce(&Row) -> Option<Verb>,
+    ) -> Result<Option<Question>, Error> {
+        let left = lock(&self.memory).left.get(&id).copied();
+        let question = self.write(|tx| {
+            let now = self.now();
+            let Some(mut row) = Row::one(tx, id)?.filter(|r| !r.claimed(now, left.as_ref())) else {
+                return Ok::<_, Error>(None);
+            };
+            let Some(verb) = verb(&row) else {
+                return Ok(None);
+            };
+            let no = row.claim(now);
+            row.save(tx, None)?;
+            Ok(Some(Question {
+                id,
+                no,
+                began: now,
+                verb,
+                desk: row.desk,
+                key: row.key,
+                command: row.command,
+            }))
+        })?;
+        if question.is_some() {
+            lock(&self.memory).left.remove(&id);
+        }
+        Ok(question)
+    }
+
+    /// Asks the desk to forget the job of the row `id`, which was handed over and has its
+    /// `forgotten_at`. To be called again until it says [`Forgot::Done`]. The one error is a row that
+    /// is not such a one; a record that cannot be read or written now is "not yet".
+    pub fn forget(&self, id: i64) -> Result<Forgot, Error> {
+        let row = Row::one(&lock(&self.conn), id);
+        // In `calling` its `ask` is the question under way.
+        let verb = |row: &Row| (row.state != Stage::Calling).then_some(Verb::Forget);
+        let question = match row {
+            Ok(Some(r)) if r.called_at.is_some() && r.forgotten_at.is_some() => {
+                self.claim(id, verb)
+            }
+            Ok(_) => {
+                return Err(Error::Command(format!(
+                    "job {id} was not handed over, or is not forgotten here"
+                )));
+            }
+            Err(e) => Err(e),
+        };
+        let said = match question {
+            Ok(question) => question.and_then(|q| self.put(&q)),
+            Err(e) => {
+                self.failed(id, &e);
+                None
+            }
+        };
+        Ok(if said == Some(State::Forgotten) {
+            Forgot::Done
+        } else {
+            Forgot::NotYet
+        })
+    }
+
+    // ---- the pass ----
+
+    /// Looks each second for the rows to ask about, on a thread of its own, also at a closed gate,
+    /// with look-ups off and with no command set. It carries no text.
+    pub fn spawn(self) {
+        let jobs = Arc::new(self);
+        std::thread::spawn(move || {
+            let mut told = None;
+            loop {
+                // The same fault is one line, not one each second.
+                let why = jobs.pass().err().map(|e| fault(&e));
+                if let Some(e) = why.as_ref().filter(|_| why != told) {
+                    jobs.log.line(&format!("調べものの記録を読めません：{e}"));
+                }
+                told = why;
+                std::thread::sleep(EVERY);
+            }
+        });
+    }
+
+    /// One look: gives each row that is due a short-lived thread that asks about it, and gives
+    /// those threads.
+    pub fn pass(self: &Arc<Self>) -> Result<Vec<JoinHandle<()>>, Error> {
+        const ASKED: &str = "state IN ('calling', 'unknown', 'open')
+            OR (state IN ('done', 'failed', 'cancelled') AND cost_final = 0)";
+        let read = Row::each(&lock(&self.conn), ASKED)?;
+        // A row that does not read holds up no other; the log is told of it once.
+        let mut rows = Vec::new();
+        for (id, row) in read {
+            match row {
+                Ok(row) => rows.push(row),
+                Err(e) => {
+                    if lock(&self.memory).unread.insert(id) {
+                        self.failed(id, &e);
+                    }
+                }
+            }
+        }
+        let now = self.now();
+        for row in rows.iter_mut().filter(|r| r.state.under_way()) {
+            let future = row.wait_from.is_none_or(|from| from > now);
+            let over = |from: Timestamp| now.duration_since(from) >= WAIT;
+            if future || (row.state == Stage::Calling && row.wait_from.is_some_and(over)) {
+                match self.waited(row.id) {
+                    Ok(Some(new)) => *row = new,
+                    Ok(None) => {}
+                    Err(e) => self.failed(row.id, &e),
+                }
+            }
+        }
+        let mut due: Vec<(bool, Option<Timestamp>, i64)> = {
+            let mut memory = lock(&self.memory);
+            let ids: HashSet<i64> = rows.iter().map(|r| r.id).collect();
+            memory.last.retain(|id, _| ids.contains(id));
+            memory.left.retain(|id, _| ids.contains(id));
+            let due = rows.iter().filter_map(|row| {
+                let last = memory.last.get(&row.id).copied();
+                let long = |at: Timestamp| at <= now && now.duration_since(at) >= RARELY;
+                let every = if row.ended_at.is_some_and(long) {
+                    RARELY
+                } else {
+                    OFTEN
+                };
+                let rests = |at: Timestamp| at <= now && now.duration_since(at) < every;
+                let not = row.state == Stage::Calling
+                    || last.is_some_and(rests)
+                    || row.claimed(now, memory.left.get(&row.id));
+                (!not).then_some((row.state.ended(), last, row.id))
+            });
+            due.collect()
+        };
+        // The job under way first, then the ended ones, the one not asked about for longest first.
+        due.sort_unstable();
+        let mut threads = Vec::new();
+        for (ended, _, id) in due {
+            let slot = if ended { self.slot() } else { None };
+            if ended && slot.is_none() {
+                break;
+            }
+            match self.claim_due(id, ended) {
+                Ok(Some(q)) => threads.extend(self.ask_aside(q, slot)),
+                Ok(None) => {}
+                Err(e) => self.failed(id, &e),
+            }
+        }
+        Ok(threads)
+    }
+
+    /// Takes a row under way whose 60 s are over from `calling` to `unknown`, and starts them anew
+    /// where the clock was set back behind them. Gives the row when it changed.
+    fn waited(&self, id: i64) -> Result<Option<Row>, Error> {
+        self.write(|tx| {
+            let now = self.now();
+            let Some(mut row) = Row::one(tx, id)?.filter(|r| r.state.under_way()) else {
+                return Ok(None);
+            };
+            match row.wait_from {
+                Some(from) if from <= now => {
+                    if row.state != Stage::Calling || now.duration_since(from) < WAIT {
+                        return Ok(None);
+                    }
+                    // A result of the `ask` that still comes belongs to an older question now.
+                    row.asked_no += 1;
+                    row.asked_at = None;
+                    row.go(tx, now, Stage::Unknown, "no_word")?;
+                }
+                _ => {
+                    row.wait_from = Some(now);
+                    // A question from before began by the other time, so its `none` would seem to
+                    // come after the 60 s. Only what an `ask` brings is still wanted.
+                    if row.state != Stage::Calling {
+                        row.asked_no += 1;
+                        row.asked_at = None;
+                    }
+                }
+            }
+            row.save(tx, None)?;
+            Ok(Some(row))
+        })
+    }
+
+    /// Takes the row `id` for what a pass asks about it. One that has ended since the pass looked has no
+    /// place among the ended ones, so it waits for the next pass.
+    fn claim_due(&self, id: i64, ended: bool) -> Result<Option<Question>, Error> {
+        self.claim(id, |row| asks(row).filter(|_| row.state.ended() == ended))
+    }
+
+    /// A place among the [`ENDED_AT_ONCE`] questions of this process about ended rows, if one is free.
+    /// The look and the count are one step, so two passes at once do not take the same place.
+    fn slot(self: &Arc<Self>) -> Option<Slot> {
+        let mut memory = lock(&self.memory);
+        if memory.ended >= ENDED_AT_ONCE {
+            return None;
+        }
+        memory.ended += 1;
+        Some(Slot(self.clone()))
+    }
+
+    /// Asks `q` on a thread of its own, which keeps `slot` until it ends.
+    fn ask_aside(self: &Arc<Self>, q: Question, slot: Option<Slot>) -> Option<JoinHandle<()>> {
+        let (id, no) = (q.id, q.no);
+        lock(&self.memory).last.insert(id, q.began);
+        let jobs = self.clone();
+        let thread = std::thread::Builder::new().spawn(move || {
+            let _slot = slot;
+            jobs.put(&q);
+        });
+        match thread {
+            Ok(thread) => Some(thread),
+            Err(e) => {
+                lock(&self.memory).left.insert(id, no);
+                self.failed(id, &e.into());
+                None
+            }
+        }
+    }
+
+    // ---- the month ----
+
+    /// What the jobs of this local month count with, in the currency set now.
+    pub fn month(&self) -> Result<i64, Held> {
+        let (_, limits) = self.on()?;
+        let (month, _) = money::month_of(&self.zone, self.now())?;
+        counted(&lock(&self.conn), &limits.currency, month)?.ok_or(Held::Month)
+    }
+}
+
+/// Counts one ended row that is being asked about, until it is dropped.
+struct Slot(Arc<Jobs>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        lock(&self.0.memory).ended -= 1;
+    }
+}
+
+/// What the log is told of `e`: its kind alone, since its own words may repeat what is stored.
+fn fault(e: &Error) -> String {
+    match e {
+        Error::Sql(e) => match e.sqlite_error_code() {
+            Some(code) => format!("データベースのエラー（{code:?}）"),
+            None => "データベースのエラー".to_string(),
+        },
+        Error::Io(e) => format!("入出力のエラー（{:?}）", e.kind()),
+        _ => "記録の値が読めません".to_string(),
+    }
+}
+
+/// What a pass asks about `row`.
+fn asks(row: &Row) -> Option<Verb> {
+    if row.state.ended() {
+        return (!row.cost_final).then_some(Verb::Show);
+    }
+    match row.state {
+        Stage::Unknown | Stage::Open if row.marked() => Some(Verb::Cancel),
+        Stage::Unknown | Stage::Open => Some(Verb::Show),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Lines(Mutex<Vec<String>>);
+    impl Log for Lines {
+        fn line(&self, line: &str) {
+            lock(&self.0).push(line.to_string());
+        }
+    }
+
+    /// Jobs on a record of its own, with one row that was handed over and is forgotten. Its command
+    /// is not there.
+    fn jobs(name: &str) -> (Arc<Jobs>, Arc<Lines>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("kureha-job-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lines = Arc::new(Lines::default());
+        let caller = Caller::within(lines.clone(), Duration::from_secs(30));
+        let db = dir.join("kureha.db");
+        let jobs = Jobs::new(&db, Settings::Unset, TimeZone::UTC, caller, lines.clone()).unwrap();
+        let at = "2026-03-15T12:00:00Z";
+        lock(&jobs.conn)
+            .execute(
+                "INSERT INTO job (account, key, request, state, made_at, minutes, cost_limit_micros,
+                     currency, wait_hours, stop_work_minutes, stop_hours, desk, folder, command,
+                     called_at, wait_from, taken, worked_seconds, cost_micros, cost_final,
+                     forgotten_at, asked_no)
+                 VALUES (1, 'k', 'r', 'open', ?1, 1, 1, 'USD', 1, 2, 3, 'd', '/f', '[\"/nowhere\"]',
+                     ?1, ?1, 1, 0, 0, 0, ?1, 0)",
+                [at],
+            )
+            .unwrap();
+        (Arc::new(jobs), lines, dir)
+    }
+
+    fn sql(jobs: &Jobs, text: &str) {
+        lock(&jobs.conn).execute_batch(text).unwrap();
+    }
+
+    #[test]
+    fn a_forget_whose_question_cannot_be_written_or_read_is_not_yet() {
+        let (jobs, lines, dir) = jobs("forget");
+        sql(
+            &jobs,
+            "CREATE TRIGGER refused BEFORE UPDATE ON job WHEN NEW.asked_at IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'a stored text'); END;",
+        );
+        assert_eq!(jobs.forget(1).unwrap(), Forgot::NotYet);
+        sql(&jobs, "DROP TRIGGER refused;");
+        sql(&jobs, "UPDATE job SET wait_from = 'a stored text';");
+        assert_eq!(jobs.forget(1).unwrap(), Forgot::NotYet);
+        assert!(jobs.forget(2).is_err(), "no such row");
+        // The log names the kind of each fault and none of its words.
+        let said = lock(&lines.0).clone();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(!said.iter().any(|l| l.contains("stored text")), "{said:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_row_that_does_not_read_holds_up_no_other() {
+        let (jobs, lines, dir) = jobs("unread");
+        sql(
+            &jobs,
+            "CREATE TEMP TABLE other AS SELECT * FROM job;
+             UPDATE other SET id = 2, key = 'k2', state = 'done', ended_at = 'a stored text';
+             INSERT INTO job SELECT * FROM other;",
+        );
+        for _ in 0..2 {
+            for thread in jobs.pass().unwrap() {
+                thread.join().unwrap();
+            }
+        }
+        let asked = "SELECT asked_no FROM job ORDER BY id";
+        let asked: Vec<i64> = lock(&jobs.conn)
+            .prepare(asked)
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(asked, [1, 0]);
+        let said = lock(&lines.0).clone();
+        let of_it = said.iter().filter(|l| l.contains("調べもの 2 "));
+        assert_eq!(of_it.count(), 1, "{said:?}");
+        // The month is not reckoned without it.
+        assert!(counted(&lock(&jobs.conn), "USD", Timestamp::UNIX_EPOCH).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_job_that_ended_since_the_look_waits_for_a_place() {
+        let (jobs, _, dir) = jobs("ended-since");
+        sql(&jobs, "UPDATE job SET state = 'done';");
+        assert!(jobs.claim_due(1, false).unwrap().is_none());
+        let question = jobs.claim_due(1, true).unwrap().unwrap();
+        assert_eq!(question.verb, Verb::Show);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_question_from_before_the_clock_was_set_back_does_not_end_the_wait() {
+        let (made, _, dir) = jobs("set-back");
+        let clock = Arc::new(Mutex::new(
+            store::parse_time("2026-03-15T12:00:10Z").unwrap(),
+        ));
+        let its = clock.clone();
+        let made = Arc::try_unwrap(made).ok().unwrap();
+        let jobs = Arc::new(made.with_clock(move || *lock(&its)));
+        sql(
+            &jobs,
+            "UPDATE job SET state = 'unknown', taken = 0, forgotten_at = NULL;",
+        );
+        // Ten seconds after the hand-over a `show` begins, and the clock goes back an hour under it.
+        let question = jobs.claim_due(1, false).unwrap().unwrap();
+        *lock(&clock) = store::parse_time("2026-03-15T11:00:00Z").unwrap();
+        assert!(jobs.waited(1).unwrap().is_some());
+        let none = desk::Job {
+            state: State::None,
+            taken: false,
+            answered: None,
+            worked_seconds: 0,
+            cost_micros: 0,
+            cost_final: false,
+            runner_seen_at: None,
+            question: None,
+            page: None,
+            reason: None,
+        };
+        let word = Word::Job(&none, &question.command);
+        jobs.settle(1, question.no, question.began, word, true)
+            .unwrap();
+        let row = Row::one(&lock(&jobs.conn), 1).unwrap().unwrap();
+        assert_eq!(row.cancel_asked_at, None);
+        // The row is free for the next question at once.
+        assert!(jobs.claim_due(1, false).unwrap().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn many_passes_at_once_take_no_more_than_the_places_there_are() {
+        let (jobs, _, dir) = jobs("slots");
+        let start = std::sync::Barrier::new(32);
+        let taken: Vec<Option<Slot>> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..32)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        jobs.slot()
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(taken.iter().flatten().count(), ENDED_AT_ONCE);
+        assert!(jobs.slot().is_none());
+        drop(taken);
+        assert!(jobs.slot().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
