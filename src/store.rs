@@ -2054,7 +2054,8 @@ pub(crate) fn layout_refused(conn: &Connection, reference: &str) -> Result<bool,
     )?)
 }
 
-/// Drops the still-queued notice `id` when it names entries and none of them is present any more,
+/// Drops the still-queued notice `id`, one that is no returned entry's and no morning list's,
+/// when it names entries and none of them is present any more,
 /// so that it does not arrive as if they were new (kureha#395). A failure is never kept silent:
 /// in the same transaction the line `line` makes of their count is queued as a notice with no
 /// entries. Returns that notice's id, reference and text; `None` when `id` is to be sent.
@@ -2071,7 +2072,10 @@ pub(crate) fn drop_closed_notice(
          FROM notice_entry ne
          JOIN observation o ON o.id = ne.observation_id
          LEFT JOIN present p ON p.source_id = o.source_id
-         WHERE ne.notice_id = ?1",
+         WHERE ne.notice_id = ?1
+           AND ne.notice_id NOT IN (SELECT notice_id FROM return_notice)
+           AND ne.notice_id NOT IN
+               (SELECT notice_id FROM list_slot WHERE notice_id IS NOT NULL)",
         params![id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
