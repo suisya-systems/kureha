@@ -19,7 +19,8 @@ use crate::{Error, bot, launchd, screen, service as systemd, store};
 use bot::config::{self, PagePort};
 use bot::desk_folder::Fault;
 use bot::page::Page;
-use bot::{awaited, mail, money};
+use bot::{awaited, desk, mail, money};
+use jiff::Timestamp;
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
@@ -105,6 +106,7 @@ pub fn run() -> Vec<Check> {
         &shell,
         &std::env::current_dir().unwrap_or_default(),
     ));
+    checks.extend(look_ups(&shell));
     let service = if cfg!(target_os = "macos") {
         Some(installed_service())
     } else {
@@ -431,6 +433,10 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
         Some(check) if check.warn => warnings.push(check.found),
         _ => {}
     }
+    // The limits of the look-ups (kureha#318), named without a value of the file on both systems.
+    if let desk::Settings::Off { causes, .. } = desk::read(&get, Timestamp::now()) {
+        lacks.push(format!("調べものの設定（{}）", desk::told(&causes, false)));
+    }
     // Only a database the file names: the `database` line opens the shell's (kureha#256).
     if let Some(db) = get("KUREHA_DB") {
         let db = root.join(db);
@@ -569,6 +575,30 @@ fn desk_folder(get: &dyn Fn(&str) -> Option<OsString>, root: &Path) -> Option<Ch
         Err(fault) => {
             let (found, todo) = fault.told();
             Some(mark(fail(WHAT, found, todo), fault == Fault::Unset))
+        }
+    }
+}
+
+/// The `look-ups` line, where `get` gives `KUREHA_DESK` (kureha#318): whether that command and the
+/// seven limits read and fit each other. It runs nothing and repeats no value that does not read.
+fn look_ups(get: &dyn Fn(&str) -> Option<OsString>) -> Option<Check> {
+    const WHAT: &str = "look-ups";
+    match desk::read(get, Timestamp::now()) {
+        desk::Settings::Unset => None,
+        desk::Settings::On { .. } => Some(pass(WHAT, "調べもののコマンドと上限の設定は読めます")),
+        desk::Settings::Off { causes, .. } => {
+            let only_unset = causes.iter().all(|c| c.why == desk::Wrong::Unset);
+            Some(mark(
+                fail(
+                    WHAT,
+                    format!(
+                        "この設定では調べものを使えません（ほかの機能はそのまま動きます）：{}",
+                        desk::told(&causes, true)
+                    ),
+                    "直して kureha を再起動してください。調べものを使わないなら KUREHA_DESK を消してください",
+                ),
+                only_unset,
+            ))
         }
     }
 }

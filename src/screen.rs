@@ -630,7 +630,7 @@ impl Run {
                 let _ = self.child.wait();
                 return Ok(None);
             }
-            if has_exited(&self.child) {
+            if exit_seen(&self.child)? {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -671,25 +671,34 @@ fn timed_out(deadline: Duration) -> Error {
     ))
 }
 
-/// Whether the child has exited, without reaping it (it stays a zombie until `wait`).
-fn has_exited(child: &std::process::Child) -> bool {
-    // SAFETY: `info` is zeroed and only written by waitid; WNOWAIT leaves the child unreaped.
-    unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        let rc = libc::waitid(
-            libc::P_PID,
-            child.id() as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        );
-        // An error (not our child any more) is read as exited, so the loop cannot spin forever.
-        rc != 0 || info.si_pid() != 0
+/// Whether the child has exited, without reaping it (it stays a zombie until `wait`). An error means
+/// that it is not our child any more: its id may be another's, so its group may not be signalled.
+pub(crate) fn exit_seen(child: &std::process::Child) -> std::io::Result<bool> {
+    loop {
+        // SAFETY: `info` is zeroed and only written by waitid; WNOWAIT leaves the child unreaped.
+        let (rc, pid) = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let rc = libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            );
+            (rc, info.si_pid())
+        };
+        if rc == 0 {
+            return Ok(pid != 0);
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
     }
 }
 
 /// SIGKILLs the process group of an unreaped leader. A pid below 2 names the caller's own group
 /// or init, so it is refused.
-fn kill_group(child: &std::process::Child) {
+pub(crate) fn kill_group(child: &std::process::Child) {
     let Ok(pgid) = i32::try_from(child.id()) else {
         return;
     };
