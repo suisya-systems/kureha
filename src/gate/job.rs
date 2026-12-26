@@ -813,8 +813,9 @@ impl Jobs {
     }
 
     fn failed(&self, id: i64, e: &Error) {
+        let why = fault(e);
         self.log
-            .line(&format!("調べもの {id} を記録できません：{e}"));
+            .line(&format!("調べもの {id} を記録できません：{why}"));
     }
 
     /// Puts `q` to the desk and writes the answer. Gives the state the desk named, where that was
@@ -871,18 +872,30 @@ impl Jobs {
     }
 
     /// Asks the desk to forget the job of the row `id`, which was handed over and has its
-    /// `forgotten_at`. To be called again until it says [`Forgot::Done`].
+    /// `forgotten_at`. To be called again until it says [`Forgot::Done`]. The one error is a row that
+    /// is not such a one; a record that cannot be read or written now is "not yet".
     pub fn forget(&self, id: i64) -> Result<Forgot, Error> {
-        let row = Row::one(&lock(&self.conn), id)?
-            .filter(|r| r.called_at.is_some() && r.forgotten_at.is_some());
-        if row.is_none() {
-            return Err(Error::Command(format!(
-                "job {id} was not handed over, or is not forgotten here"
-            )));
-        }
+        let row = Row::one(&lock(&self.conn), id);
         // In `calling` its `ask` is the question under way.
         let verb = |row: &Row| (row.state != Stage::Calling).then_some(Verb::Forget);
-        let said = self.claim(id, verb)?.and_then(|q| self.put(&q));
+        let question = match row {
+            Ok(Some(r)) if r.called_at.is_some() && r.forgotten_at.is_some() => {
+                self.claim(id, verb)
+            }
+            Ok(_) => {
+                return Err(Error::Command(format!(
+                    "job {id} was not handed over, or is not forgotten here"
+                )));
+            }
+            Err(e) => Err(e),
+        };
+        let said = match question {
+            Ok(question) => question.and_then(|q| self.put(&q)),
+            Err(e) => {
+                self.failed(id, &e);
+                None
+            }
+        };
         Ok(if said == Some(State::Forgotten) {
             Forgot::Done
         } else {
@@ -900,11 +913,11 @@ impl Jobs {
             let mut told = None;
             loop {
                 // The same fault is one line, not one each second.
-                let fault = jobs.pass().err().map(|e| e.to_string());
-                if let Some(e) = fault.as_ref().filter(|_| fault != told) {
+                let why = jobs.pass().err().map(|e| fault(&e));
+                if let Some(e) = why.as_ref().filter(|_| why != told) {
                     jobs.log.line(&format!("調べものの記録を読めません：{e}"));
                 }
-                told = fault;
+                told = why;
                 std::thread::sleep(EVERY);
             }
         });
@@ -953,11 +966,12 @@ impl Jobs {
         due.sort_unstable();
         let mut threads = Vec::new();
         for (ended, _, id) in due {
-            if ended && lock(&self.memory).ended >= ENDED_AT_ONCE {
+            let slot = if ended { self.slot() } else { None };
+            if ended && slot.is_none() {
                 break;
             }
             match self.claim(id, asks) {
-                Ok(Some(q)) => threads.extend(self.ask_aside(q, ended)),
+                Ok(Some(q)) => threads.extend(self.ask_aside(q, slot)),
                 Ok(None) => {}
                 Err(e) => self.failed(id, &e),
             }
@@ -990,19 +1004,19 @@ impl Jobs {
         })
     }
 
-    /// Asks `q` on a thread of its own.
-    fn ask_aside(self: &Arc<Self>, q: Question, ended: bool) -> Option<JoinHandle<()>> {
-        /// Counts one ended row that is being asked about, until it is dropped.
-        struct Slot(Arc<Jobs>);
-        impl Drop for Slot {
-            fn drop(&mut self) {
-                lock(&self.0.memory).ended -= 1;
-            }
+    /// A place among the [`ENDED_AT_ONCE`] questions of this process about ended rows, if one is free.
+    /// The look and the count are one step, so two passes at once do not take the same place.
+    fn slot(self: &Arc<Self>) -> Option<Slot> {
+        let mut memory = lock(&self.memory);
+        if memory.ended >= ENDED_AT_ONCE {
+            return None;
         }
-        let slot = ended.then(|| {
-            lock(&self.memory).ended += 1;
-            Slot(self.clone())
-        });
+        memory.ended += 1;
+        Some(Slot(self.clone()))
+    }
+
+    /// Asks `q` on a thread of its own, which keeps `slot` until it ends.
+    fn ask_aside(self: &Arc<Self>, q: Question, slot: Option<Slot>) -> Option<JoinHandle<()>> {
         let (id, no) = (q.id, q.no);
         lock(&self.memory).last.insert(id, q.began);
         let jobs = self.clone();
@@ -1030,6 +1044,27 @@ impl Jobs {
     }
 }
 
+/// Counts one ended row that is being asked about, until it is dropped.
+struct Slot(Arc<Jobs>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        lock(&self.0.memory).ended -= 1;
+    }
+}
+
+/// What the log is told of `e`: its kind alone, since its own words may repeat what is stored.
+fn fault(e: &Error) -> String {
+    match e {
+        Error::Sql(e) => match e.sqlite_error_code() {
+            Some(code) => format!("データベースのエラー（{code:?}）"),
+            None => "データベースのエラー".to_string(),
+        },
+        Error::Io(e) => format!("入出力のエラー（{:?}）", e.kind()),
+        _ => "記録の値が読めません".to_string(),
+    }
+}
+
 /// What a pass asks about `row`.
 fn asks(row: &Row) -> Option<Verb> {
     if row.state.ended() {
@@ -1039,5 +1074,89 @@ fn asks(row: &Row) -> Option<Verb> {
         Stage::Unknown | Stage::Open if row.marked() => Some(Verb::Cancel),
         Stage::Unknown | Stage::Open => Some(Verb::Show),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Lines(Mutex<Vec<String>>);
+    impl Log for Lines {
+        fn line(&self, line: &str) {
+            lock(&self.0).push(line.to_string());
+        }
+    }
+
+    /// Jobs on a record of its own, with one row that was handed over and is forgotten. Its command
+    /// is not there.
+    fn jobs(name: &str) -> (Arc<Jobs>, Arc<Lines>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("kureha-job-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lines = Arc::new(Lines::default());
+        let caller = Caller::within(lines.clone(), Duration::from_secs(30));
+        let db = dir.join("kureha.db");
+        let jobs = Jobs::new(&db, Settings::Unset, TimeZone::UTC, caller, lines.clone()).unwrap();
+        let at = "2026-03-15T12:00:00Z";
+        lock(&jobs.conn)
+            .execute(
+                "INSERT INTO job (account, key, request, state, made_at, minutes, cost_limit_micros,
+                     currency, wait_hours, stop_work_minutes, stop_hours, desk, folder, command,
+                     called_at, wait_from, taken, worked_seconds, cost_micros, cost_final,
+                     forgotten_at, asked_no)
+                 VALUES (1, 'k', 'r', 'open', ?1, 1, 1, 'USD', 1, 2, 3, 'd', '/f', '[\"/nowhere\"]',
+                     ?1, ?1, 1, 0, 0, 0, ?1, 0)",
+                [at],
+            )
+            .unwrap();
+        (Arc::new(jobs), lines, dir)
+    }
+
+    fn sql(jobs: &Jobs, text: &str) {
+        lock(&jobs.conn).execute_batch(text).unwrap();
+    }
+
+    #[test]
+    fn a_forget_whose_question_cannot_be_written_or_read_is_not_yet() {
+        let (jobs, lines, dir) = jobs("forget");
+        sql(
+            &jobs,
+            "CREATE TRIGGER refused BEFORE UPDATE ON job WHEN NEW.asked_at IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'a stored text'); END;",
+        );
+        assert_eq!(jobs.forget(1).unwrap(), Forgot::NotYet);
+        sql(&jobs, "DROP TRIGGER refused;");
+        sql(&jobs, "UPDATE job SET wait_from = 'a stored text';");
+        assert_eq!(jobs.forget(1).unwrap(), Forgot::NotYet);
+        assert!(jobs.forget(2).is_err(), "no such row");
+        // The log names the kind of each fault and none of its words.
+        let said = lock(&lines.0).clone();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(!said.iter().any(|l| l.contains("stored text")), "{said:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn many_passes_at_once_take_no_more_than_the_places_there_are() {
+        let (jobs, _, dir) = jobs("slots");
+        let start = std::sync::Barrier::new(32);
+        let taken: Vec<Option<Slot>> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..32)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        jobs.slot()
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(taken.iter().flatten().count(), ENDED_AT_ONCE);
+        assert!(jobs.slot().is_none());
+        drop(taken);
+        assert!(jobs.slot().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
