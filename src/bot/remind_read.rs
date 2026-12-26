@@ -246,7 +246,9 @@ struct Found {
 /// Words of time that are not known, a space between two.
 const UNKNOWN: &str = "再来週 再来月 再来年 来月 来年 今月 今年 先週 先月 昨日 きのう 一昨日 \
     おととい 週末 月末 年末 年始 深夜 夜中 早朝 未明 明け方 今朝 翌日 翌朝 翌週 毎日 毎朝 毎晩 毎週 \
-    毎月 毎年 今日中 明日中";
+    毎月 毎年 今日中 明日中 しあさって 明々後日 明明後日 やのあさって";
+
+const SIGNS: &str = "一二三四五六七八九十";
 
 const DAYS: &[(&str, i64)] = &[
     ("今日", 0),
@@ -464,7 +466,7 @@ impl Chars<'_> {
         };
         // An hour in signs is not read, and is no reason to answer that it was not.
         let signs = || {
-            let sign = |c: &&char| "一二三四五六七八九十".contains(**c);
+            let sign = |c: &&char| SIGNS.contains(**c);
             let n = self.0.get(at..)?.iter().take_while(sign).count();
             let hour = self.starts(at + n, "時").filter(|_| n > 0)?;
             self.starts(hour, "間").is_none().then_some(hour)
@@ -806,9 +808,34 @@ fn ends_in_a_time(body: &str) -> bool {
     let units = [
         "時間", "時", "分", "週間", "日", "か月", "ヶ月", "カ月", "月", "年",
     ];
-    let digit = |c: char| c.is_numeric() || "一二三四五六七八九十".contains(c);
+    let digit = |c: char| c.is_numeric() || SIGNS.contains(c);
     let mut numbers = units.iter().filter_map(|unit| body.strip_suffix(unit));
     numbers.any(|n| n.ends_with(digit))
+}
+
+/// Whether a matter with no mark is one phrase: what follows an `を` or a `のこと` within it is not
+/// of the matter (`振込を元旦` before `18:00`, `薬を早めに` behind `明日の朝`), but for a verb
+/// (`薬を飲む`).
+fn one_phrase(body: &str) -> bool {
+    let ends = |c: char| "うくぐすつぬぶむる".contains(c);
+    let verb = |tail: &str| tail.contains(is_word) && tail.ends_with(ends);
+    let object = body.rsplit_once('を').is_none_or(|(_, tail)| verb(tail));
+    object && !body.contains("のこと") && !body.contains("の件")
+}
+
+/// Whether `body`, which stands behind a time, begins with words that change it: `七時に`, `PM に`,
+/// and behind a part of the day (`word`) also `遅くに`, `食後に`.
+fn begins_with_a_time(body: &str, word: bool) -> bool {
+    let Some((head, _)) = body.split_once(['に', '、', ' ', '\u{3000}']) else {
+        return false;
+    };
+    let letters: String = head.chars().filter(|c| c.is_alphanumeric()).collect();
+    let half = matches!(letters.to_ascii_lowercase().as_str(), "am" | "pm");
+    let ends = [
+        "前", "後", "頃", "ごろ", "過ぎ", "すぎ", "以降", "まで", "早く", "早め", "遅く", "遅め",
+    ];
+    half || ends_in_a_time(head.strip_suffix('半').unwrap_or(head))
+        || (word && ends.iter().any(|e| head.ends_with(e)))
 }
 
 /// Whether `body` can be a question.
@@ -818,7 +845,7 @@ fn asks(body: &str) -> bool {
 }
 
 /// Words behind a time that make it less than exact, a longer one before the one it begins with.
-const LOOSE: &str = "までに まで ごろに ごろ 頃に 頃 ころ から 以降に 以降 過ぎに 過ぎ くらいに くらい ぐらいに ぐらい";
+const LOOSE: &str = "には までに までごろに ごろ 頃に 頃 ころ から 以降に 以降 過ぎに 過ぎ くらいに くらい ぐらいに ぐらい";
 
 /// What stands behind a time that opens the sentence or stands within it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -940,14 +967,25 @@ pub(super) fn read(text: &str, now: Timestamp, zone: &TimeZone, words: &TimeWord
         return Read::NotTaken;
     }
     let unknown = |f: &Found| f.what == What::Unknown && f.end <= time.start;
+    // A distance can count from what stands before it: `会議の30分後に`, `会議が終わって30分後に`.
+    let distance = matches!(when, When::After(_));
+    let phrase = mark != Mark::None || one_phrase(body);
     let belongs = if direct {
+        let last = body.chars().next_back();
+        let noun = last.is_some_and(|c| is_word(c) && c != '後');
+        let parts = found.iter().any(unknown) || may_date(body) || body.contains(GAPS);
         match mark {
-            Mark::None => !(found.iter().any(unknown) || may_date(body)),
-            Mark::Said => !ends_in_a_time(body),
+            Mark::None => phrase && !parts && last != Some('の') && (noun || !distance),
+            Mark::Said => !distance && !ends_in_a_time(body),
             Mark::Topic | Mark::Object => true,
         }
     } else {
-        opens && !loose && !taken && matches!(behind, Behind::At | Behind::Gap)
+        // `明日の朝、七時に`: an hour in signs behind the time can be the one that is meant.
+        let hour = |f: &Found| f.what == What::Unknown && SIGNS.contains(chars[f.start]);
+        let word = matches!(when, When::At(_, Some(Clock::Word(_))));
+        let more = found.iter().any(hour) || begins_with_a_time(body, word);
+        let alone = !loose && !taken && !more && phrase;
+        opens && alone && matches!(behind, Behind::At | Behind::Gap)
     };
     let to_tell = match mark {
         Mark::Topic => true,
@@ -1251,6 +1289,164 @@ mod tests {
         );
     }
 
+    /// Ordinary ways to say a time, each with its one right outcome when it opens a request: the
+    /// time, a card (`card`), or nothing remembered (`no`). In any other place of the sentence the
+    /// same words are remembered at once for that very time or not at all.
+    #[test]
+    fn ordinary_ways_to_say_a_time() {
+        let table = [
+            // The hour, in digits, wide digits and signs.
+            ("18:00", "12-26 18:00"),
+            ("１８：００", "12-26 18:00"),
+            ("18時", "12-26 18:00"),
+            ("１８時", "12-26 18:00"),
+            ("18時半", "12-26 18:30"),
+            ("9:00", "card"),
+            ("6時", "card"),
+            ("６時", "card"),
+            ("六時", "no"),
+            ("十八時", "no"),
+            ("正午", "12-26 12:00"),
+            ("明日9:00", "12-27 09:00"),
+            ("明日の9:30", "12-27 09:30"),
+            ("明日9時", "card"),
+            ("明日の9時半", "card"),
+            ("明日の六時", "card"),
+            ("明日の25時", "no"),
+            // Not quite that time.
+            ("明日9時前", "no"),
+            ("明日9時5分前", "no"),
+            ("明日9時過ぎ", "card"),
+            ("明日9:00過ぎ", "card"),
+            ("明日9:00ごろ", "card"),
+            ("明日9:00頃", "card"),
+            ("明日9:00までに", "card"),
+            ("明日9:00には", "card"),
+            ("明日9:00以降", "card"),
+            // The half and the part of the day, with an hour and without, before and behind it.
+            ("午後6時", "12-26 18:00"),
+            ("明日の午前9時", "12-27 09:00"),
+            ("明日の午後3時半", "12-27 15:30"),
+            ("明日の午前", "no"),
+            ("明日の午前中", "no"),
+            ("明日の午後", "no"),
+            ("明日11:00 PM", "card"),
+            ("明日PM 11:00", "no"),
+            ("朝", "card"),
+            ("明日の朝", "12-27 09:00"),
+            ("明日の朝には", "card"),
+            ("明日の朝7時", "12-27 07:00"),
+            ("明日朝7時", "12-27 07:00"),
+            ("明日の朝9時半", "12-27 09:30"),
+            ("明日の朝の9時", "no"),
+            ("明日の朝七時", "card"),
+            ("明日の朝、七時", "card"),
+            ("明日9時、朝", "no"),
+            ("明日の昼", "12-27 12:00"),
+            ("明日の昼1時", "12-27 13:00"),
+            ("明日の昼の1時", "no"),
+            ("明日のお昼過ぎ", "card"),
+            ("明日の昼前", "no"),
+            ("明日の夕方", "12-27 17:00"),
+            ("明日の夕方5時", "12-27 17:00"),
+            ("明日の夕方、5時", "no"),
+            ("夜8時", "12-26 20:00"),
+            ("夜の8時", "no"),
+            ("明日の夜12時", "no"),
+            ("明日の夜遅く", "card"),
+            ("明日の夜、遅く", "card"),
+            ("今夜", "12-26 20:00"),
+            ("今夜9時", "12-26 21:00"),
+            ("今夜1時", "no"),
+            ("今晩", "12-26 20:00"),
+            // Days.
+            ("今日", "card"),
+            ("今日の夕方", "12-26 17:00"),
+            ("今日中", "no"),
+            ("本日18:00", "card"),
+            ("明日", "card"),
+            ("あす18:00", "card"),
+            ("明朝9:00", "card"),
+            ("明日中", "no"),
+            ("明後日の9:00", "12-28 09:00"),
+            ("あさって9:00", "12-28 09:00"),
+            ("しあさっての9:00", "no"),
+            ("来週9:00", "no"),
+            ("来週の月曜9:00", "12-28 09:00"),
+            ("再来週の月曜9:00", "no"),
+            ("月曜9:00", "12-28 09:00"),
+            ("月曜の朝", "12-28 09:00"),
+            ("次の月曜9:00", "card"),
+            ("今度の月曜9:00", "card"),
+            ("隔週の月曜9:00", "card"),
+            ("週末", "no"),
+            ("月末の9:00", "no"),
+            ("毎朝9:00", "no"),
+            ("大晦日18:00", "card"),
+            ("平日の18:00", "card"),
+            // Dates.
+            ("12月28日9:00", "12-28 09:00"),
+            ("１２月２８日の朝", "12-28 09:00"),
+            ("12/28 9:00", "12-28 09:00"),
+            // Over in this year: the next one is asked about.
+            ("1月5日9:00", "card"),
+            ("1/5 9:00", "card"),
+            ("5日の9:00", "01-05 09:00"),
+            ("一月五日18:00", "card"),
+            ("2027年1月5日9:00", "no"),
+            ("2027/1/5 9:00", "no"),
+            ("来月の5日9:00", "no"),
+            ("1月5日（火）9:00", "no"),
+            // Distances.
+            ("30分後", "+30m"),
+            ("３０分後", "+30m"),
+            ("1時間後", "+60m"),
+            ("今から30分後", "card"),
+            ("1時間半後", "no"),
+            ("1時間30分後", "no"),
+            ("1、2時間後", "card"),
+            ("三十分後", "card"),
+            ("30分以内", "card"),
+            ("2日後", "card"),
+            ("2日後の朝", "12-28 09:00"),
+            ("1週間後の9:00", "01-02 09:00"),
+            ("あとで", "card"),
+            // Two times.
+            ("9時か10時", "no"),
+            ("9:00から10:00", "no"),
+            ("明日かあさっての9:00", "no"),
+            ("明日9:00とあさって10:00", "no"),
+        ];
+        let mut wrong = Vec::new();
+        for (time, right) in table {
+            let class = said(NOW, &format!("{time}、振込をリマインドして"));
+            let got = match class.split_once("] ") {
+                Some(("clear [振込", at)) => at,
+                _ if class.starts_with("clear") => &class,
+                _ if class.starts_with("card") => "card",
+                _ => "no",
+            };
+            if got != right {
+                wrong.push(format!("{time}: {class}, not {right}"));
+            }
+            for text in [
+                format!("{time}に、振込のこと言って"),
+                format!("{time}に振込をリマインドして"),
+                format!("{time} 振込をリマインドして"),
+                format!("振込を{time}にリマインドして"),
+                format!("振込 {time}にリマインドして"),
+                format!("振込を {time} リマインドして"),
+                format!("振込のこと、{time}に言って"),
+            ] {
+                let class = said(NOW, &text);
+                if class.starts_with("clear") && class != format!("clear [振込] {right}") {
+                    wrong.push(format!("{text}: {class}, not {right}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// Words before a time that change which one is meant: never remembered at once.
     #[test]
     fn a_part_of_a_time_that_is_not_read_is_never_plain() {
@@ -1322,7 +1518,55 @@ mod tests {
                     "振込を一日と 2時間後にリマインドして",
                     "card [振込を一日] +120m",
                 ),
-                ("薬を飲むと30分後にリマインドして", "clear [薬を飲む] +30m"),
+                // A distance that can count from something else than now.
+                ("薬を飲むと30分後にリマインドして", "card [薬を飲む] +30m"),
+                ("会議の30分後にリマインドして", "card [会議の] +30m"),
+                (
+                    "振込を会議の30分後にリマインドして",
+                    "card [振込を会議の] +30m",
+                ),
+                ("会議が終わって30分後に言って", "card [会議が終わ] +30m"),
+                ("起きたら30分後にリマインドして", "card [起きたら] +30m"),
+                ("会議 30分後にリマインドして", "clear [会議] +30m"),
+                ("会議を30分後にリマインドして", "clear [会議] +30m"),
+                // Behind the time, words that change it, and others that look like them.
+                (
+                    "明日の夜、寝る前に薬をリマインドして",
+                    "card [寝る前に薬] 12-27 20:00",
+                ),
+                (
+                    "明日の朝、薬を早めにリマインドして",
+                    "card [薬を早めに] 12-27 09:00",
+                ),
+                (
+                    "明日9:00に病院に電話をリマインドして",
+                    "clear [病院に電話] 12-27 09:00",
+                ),
+                (
+                    "明日9:00に、家の前に荷物のこと言って",
+                    "clear [家の前に荷物] 12-27 09:00",
+                ),
+                (
+                    "明日9:00に12月分の振込をリマインドして",
+                    "clear [12月分の振込] 12-27 09:00",
+                ),
+                // An hour in signs behind a part of the day.
+                (
+                    "明日の朝、七時に薬をリマインドして",
+                    "card [七時に薬] 12-27 09:00",
+                ),
+                (
+                    "明日の夕方 五時半に、薬のこと言って",
+                    "card [五時半に、薬] 12-27 17:00",
+                ),
+                ("明日の朝、一覧をリマインドして", "clear [一覧] 12-27 09:00"),
+                // Days whose name ends in the name of another one.
+                ("振込をしあさって18時にリマインドして", "not taken"),
+                ("しあさっての18時に振込をリマインドして", "not taken"),
+                (
+                    "振込をあさって18時にリマインドして",
+                    "clear [振込] 12-28 18:00",
+                ),
                 // With no such sign the matter needs no mark before a strong word.
                 ("振込 明日9:00にリマインドして", "clear [振込] 12-27 09:00"),
                 ("振込明日9:00にリマインドして", "clear [振込] 12-27 09:00"),
