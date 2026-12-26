@@ -2,7 +2,7 @@
 //! is written to the `utterance` table by the program, and the prompt of a DM is built here from
 //! the last turns, then the new message. The model child never sees the database.
 
-use crate::store::{EventLog, Utterance, Who};
+use crate::store::{EventLog, Utterance, Who, utterance_add};
 use jiff::Timestamp;
 use std::sync::Arc;
 
@@ -49,9 +49,18 @@ pub fn prompt(earlier: &[Utterance], message: &str) -> String {
     out
 }
 
+/// The row of the person's message that an answer is for. An id is used again after a delete,
+/// so the row's time names it too.
+#[derive(Debug, Clone, Copy)]
+pub struct Asked {
+    id: i64,
+    at: Timestamp,
+}
+
 /// Records the person's message and returns the prompt for it, with the latest turns before it
-/// within `limits`. A record that cannot be written or read is a log line, and the prompt is the
-/// message alone: the record never stops an answer.
+/// within `limits`, and the row it was recorded as (`None` when it could not be written). A
+/// record that cannot be written or read is a log line, and the prompt is the message alone: the
+/// record never stops an answer.
 ///
 /// kureha#181: one `handover` row (`source_table` `utterance`) is written per turn the prompt
 /// carries, the new message included, in one transaction before the prompt is used (a stopped
@@ -64,14 +73,17 @@ pub fn record_person(
     handover: Option<&str>,
     message: &str,
     log: &dyn super::Log,
-) -> Option<String> {
-    let id = match events.say(Who::Person, message, false) {
+) -> Option<(String, Option<Asked>)> {
+    let at = Timestamp::now();
+    let said = events.with_conn(|c| utterance_add(c, at, Who::Person, message, false));
+    let id = match said {
         Ok(id) => id,
         Err(e) => {
             log.line(&format!("could not record the person's message: {e}"));
-            return Some(message.to_string());
+            return Some((message.to_string(), None));
         }
     };
+    let asked = Some(Asked { id, at });
     // Taken after the utterance was made, so a handover is never dated before the turn it names
     // (forget lists a turn's handovers by that order; the utterance's own time is the wall clock).
     let now = Timestamp::now();
@@ -80,7 +92,7 @@ pub fn record_person(
     // that runs meanwhile either deleted a turn first (it is not carried) or finds its row.
     let carried = events.with_conn(|c| hand_over(c, limits, model, now, id, message));
     match carried {
-        Ok(Some(earlier)) => Some(prompt(&earlier, message)),
+        Ok(Some(earlier)) => Some((prompt(&earlier, message), asked)),
         // A `forget --before` deleted the message between its record and now: nothing of it is
         // handed over, no row is written and no model is asked.
         Ok(None) => {
@@ -100,7 +112,7 @@ pub fn record_person(
                 }
                 Err(e) => log.line(&format!("could not record the message handed over: {e}")),
             }
-            Some(message.to_string())
+            Some((message.to_string(), asked))
         }
     }
 }
@@ -180,25 +192,60 @@ fn insert_rows(
     Ok(())
 }
 
+/// Records kureha's answer, or that it was stopped, only while the message it answers is still
+/// in the record: a forget meanwhile must not have its words brought back. The look and the write
+/// are one transaction, so no forget fits between them. False, with nothing written, when the
+/// message is gone.
+fn record_answer(
+    conn: &rusqlite::Connection,
+    asked: Asked,
+    body: &str,
+    stopped: bool,
+) -> Result<bool, crate::Error> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let there: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM utterance WHERE id = ?1 AND who = 'person' AND at = ?2)",
+        rusqlite::params![asked.id, asked.at.to_string()],
+        |r| r.get(0),
+    )?;
+    if !there {
+        return Ok(false);
+    }
+    utterance_add(&tx, Timestamp::now(), Who::Kureha, body, stopped)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+const NOT_RECORDED: &str =
+    "the answer was not recorded: the message it answers is no longer in the record";
+
 /// The answer to one DM, until it is given or given up. Dropped without either (a stop aborted
 /// the work, or the model call ended `Stopped`) it records the answer as stopped.
 pub struct Pending {
-    events: Option<Arc<EventLog>>,
+    /// Where the answer is recorded, and for which message; `None` records nothing.
+    to: Option<(Arc<EventLog>, Asked)>,
+    log: Arc<dyn super::Log>,
     open: bool,
 }
 
 impl Pending {
-    pub fn new(events: Option<Arc<EventLog>>) -> Self {
-        Pending { events, open: true }
+    pub fn new(to: Option<(Arc<EventLog>, Asked)>, log: Arc<dyn super::Log>) -> Self {
+        Pending {
+            to,
+            log,
+            open: true,
+        }
     }
 
     /// Kureha answered with `body`.
     pub fn given(mut self, body: &str, log: &dyn super::Log) {
         self.open = false;
-        if let Some(events) = &self.events
-            && let Err(e) = events.say(Who::Kureha, body, false)
-        {
-            log.line(&format!("could not record the answer: {e}"));
+        if let Some((events, asked)) = &self.to {
+            match events.with_conn(|c| record_answer(c, *asked, body, false)) {
+                Ok(true) => {}
+                Ok(false) => log.line(NOT_RECORDED),
+                Err(e) => log.line(&format!("could not record the answer: {e}")),
+            }
         }
     }
 
@@ -253,10 +300,15 @@ impl Delivery {
 impl Drop for Pending {
     fn drop(&mut self) {
         if self.open
-            && let Some(events) = &self.events
-            && let Err(e) = events.say(Who::Kureha, "", true)
+            && let Some((events, asked)) = &self.to
         {
-            eprintln!("kureha: could not record the stopped answer: {e}");
+            match events.with_conn(|c| record_answer(c, *asked, "", true)) {
+                Ok(true) => {}
+                Ok(false) => self.log.line(NOT_RECORDED),
+                Err(e) => self
+                    .log
+                    .line(&format!("could not record the stopped answer: {e}")),
+            }
         }
     }
 }
@@ -321,6 +373,26 @@ mod tests {
         store::forget_before(&mut conn, later, later).unwrap();
         assert!(!write_row(&conn, None, now, id, "msg").unwrap());
         assert_eq!(rows(&conn), 1);
+    }
+
+    #[test]
+    fn an_answer_is_not_recorded_for_another_message_that_took_the_forgotten_ones_id() {
+        let mut conn = mem();
+        let at = Timestamp::now();
+        let id = store::utterance_add(&conn, at, Who::Person, "msg", false).unwrap();
+        let later = at + std::time::Duration::from_secs(60);
+        store::forget_before(&mut conn, later, later).unwrap();
+        // The same words again, under the id the forgotten row had.
+        assert_eq!(say(&conn, Who::Person, "msg"), id);
+        assert!(!record_answer(&conn, Asked { id, at }, "answer", false).unwrap());
+        let kureha: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM utterance WHERE who = 'kureha'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kureha, 0);
     }
 
     #[test]
