@@ -315,6 +315,34 @@ const MIGRATIONS: &[&str] = &[
         path    TEXT NOT NULL UNIQUE,
         at      TEXT NOT NULL
     );",
+    // kureha#359: what the person asked in the DM to be told of, and when (`bot/remind.rs`, which
+    // alone writes both tables, a forget apart). `name` is random and what a button names the row
+    // by. `state`: asked (a card waits for a press), waiting (for its time), told, cancelled,
+    // declined, lapsed. `choices`: of a card, its times and how it asks, as JSON; else ''. `due_at`:
+    // the instant, NULL while asked. `due_local`: the date and clock time as shown, NULL for a
+    // distance. `late`: 1 once found late, never set back. `reminder_notice`: the DMs of a
+    // reminder; `what` is card, receipt or due, `due_at` the time it speaks of, '' for a card. As
+    // above, `account` is in no key and a database put back to an older version may have the tables.
+    "CREATE TABLE IF NOT EXISTS reminder (
+        id        INTEGER PRIMARY KEY AUTOINCREMENT,
+        account   INTEGER NOT NULL,
+        name      TEXT NOT NULL UNIQUE,
+        body      TEXT NOT NULL,
+        state     TEXT NOT NULL,
+        choices   TEXT NOT NULL,
+        due_at    TEXT,
+        due_local TEXT,
+        late      INTEGER NOT NULL,
+        made_at   TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS reminder_notice (
+        notice_id   INTEGER PRIMARY KEY,
+        account     INTEGER NOT NULL,
+        reminder_id INTEGER NOT NULL,
+        what        TEXT NOT NULL,
+        due_at      TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS reminder_notice_of ON reminder_notice (reminder_id);",
 ];
 
 /// The version whose migration adds `answer_card.yes_no`.
@@ -806,7 +834,30 @@ pub fn forget_before_listing(
     before: Timestamp,
     now: Timestamp,
 ) -> Result<(usize, Vec<crate::bot::forget::Handed>), Error> {
-    let tx = conn.transaction()?;
+    let forgot = forget_all_before(conn, before, now)?;
+    Ok((forgot.utterances, forgot.handed))
+}
+
+/// What [`forget_all_before`] deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Forgot {
+    pub utterances: usize,
+    /// The handovers to a model provider of those utterances.
+    pub handed: Vec<crate::bot::forget::Handed>,
+    /// The reminders that waited for their time or were told (kureha#359).
+    pub reminders: usize,
+    /// Those of them whose time had not come.
+    pub to_come: usize,
+}
+
+/// The whole of `kureha forget --before`, in one transaction: the utterances said before `before`,
+/// and every reminder asked for before it, in any state, with the words in its DMs' rows.
+pub fn forget_all_before(
+    conn: &mut Connection,
+    before: Timestamp,
+    now: Timestamp,
+) -> Result<Forgot, Error> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Times are RFC 3339 in UTC with the same shape, so text order is time order only when
     // compared as instants: read them back and compare.
     let mut ids = Vec::new();
@@ -831,8 +882,14 @@ pub fn forget_before_listing(
         "utterance",
         &format!("count={} before={before}", ids.len()),
     )?;
+    let (reminders, to_come) = crate::bot::remind::forget_before(&tx, before, now)?;
     tx.commit()?;
-    Ok((ids.len(), handed))
+    Ok(Forgot {
+        utterances: ids.len(),
+        handed,
+        reminders,
+        to_come,
+    })
 }
 
 /// What the stops dropped while the gate was closed.
@@ -1172,7 +1229,8 @@ impl EventLog {
     /// `message` is the (channel, message id) the send became, for a notice that carries the
     /// put-off buttons: kept so that they can be taken off later ([`EventLog::gone_buttons`]).
     /// `took` is what Discord took, for a notice that has a layout. Its words are not kept when a
-    /// forget emptied the notice while Discord was taking it (kureha#273).
+    /// forget emptied the notice while Discord was taking it (kureha#273). Returns whether it was
+    /// written.
     pub fn notice_sent(
         &self,
         id: i64,
@@ -1180,38 +1238,26 @@ impl EventLog {
         detail: &str,
         message: Option<(u64, u64)>,
         took: Option<&Took>,
-    ) {
+    ) -> bool {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let sent = Sent {
+            id,
+            reference: reference.to_string(),
+            detail: detail.to_string(),
+            message,
+            took: took.cloned(),
+        };
         let mut write = || -> Result<(), Error> {
             let tx = conn.transaction()?;
-            let now = Timestamp::now();
-            tx.execute(
-                "UPDATE notice SET state = 'sent', sent_at = ?2 WHERE id = ?1 AND state = 'queued'",
-                params![id, now.to_string()],
-            )?;
-            if let Some((channel, message_id)) = message {
-                // A notice sent twice (a kill before the mark) is the newer message.
-                tx.execute(
-                    "INSERT OR REPLACE INTO notice_message
-                     (notice_id, channel, message_id, form, shown)
-                     SELECT ?1, ?2, ?3, ?4, CASE WHEN EXISTS (
-                         SELECT 1 FROM notice WHERE id = ?1 AND body <> '') THEN ?5 END",
-                    params![
-                        id,
-                        channel as i64,
-                        message_id as i64,
-                        took.map(|t| if t.laid { LAID } else { "plain" }),
-                        took.and_then(|t| t.shown.as_deref()),
-                    ],
-                )?;
-            }
-            append(&tx, now, kind::NOTICE_SENT, reference, detail)?;
+            mark_sent(&tx, &sent, "queued", Timestamp::now())?;
             tx.commit()?;
             Ok(())
         };
-        if let Err(e) = write() {
+        let written = write();
+        if let Err(e) = &written {
             eprintln!("kureha: could not mark notice {id} sent: {e}");
         }
+        written.is_ok()
     }
 
     /// The sent messages that still carry put-off buttons although none of the entries their
@@ -1825,6 +1871,49 @@ pub struct Took {
     pub shown: Option<String>,
 }
 
+/// A notice that Discord took: what [`EventLog::notice_sent`] writes down.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sent {
+    pub id: i64,
+    pub reference: String,
+    pub detail: String,
+    pub message: Option<(u64, u64)>,
+    pub took: Option<Took>,
+}
+
+/// Writes down that Discord took a notice whose row is `queued`, or `from`: a mark that could not
+/// be written at once is written over a stop that marked the row `dropped` since (kureha#359).
+pub(crate) fn mark_sent(
+    conn: &Connection,
+    sent: &Sent,
+    from: &str,
+    now: Timestamp,
+) -> Result<(), Error> {
+    conn.execute(
+        "UPDATE notice SET state = 'sent', sent_at = ?2 WHERE id = ?1 AND state IN ('queued', ?3)",
+        params![sent.id, now.to_string(), from],
+    )?;
+    if let Some((channel, message_id)) = sent.message {
+        // A notice sent twice (a kill before the mark) is the newer message.
+        conn.execute(
+            "INSERT OR REPLACE INTO notice_message
+             (notice_id, channel, message_id, form, shown)
+             SELECT ?1, ?2, ?3, ?4, CASE WHEN EXISTS (
+                 SELECT 1 FROM notice WHERE id = ?1 AND body <> '') THEN ?5 END",
+            params![
+                sent.id,
+                channel as i64,
+                message_id as i64,
+                sent.took
+                    .as_ref()
+                    .map(|t| if t.laid { LAID } else { "plain" }),
+                sent.took.as_ref().and_then(|t| t.shown.as_deref()),
+            ],
+        )?;
+    }
+    append(conn, now, kind::NOTICE_SENT, &sent.reference, &sent.detail)
+}
+
 /// A stored text, of whatever type its value turns out to be: one that is no text must not fail
 /// the read of the others.
 pub(crate) fn lossy(r: &rusqlite::Row, at: usize) -> Result<Option<String>, rusqlite::Error> {
@@ -1912,7 +2001,8 @@ pub struct QueuedNotice {
 /// and outcome notices, and its notices of checks not in use, which the gate alone makes again at
 /// a start (`gate/gate.rs`): sent from here they would lose their buttons or go twice, and a
 /// cancel button's `sent_at` starts a window; so is the DM that the answer buttons were turned off
-/// by wrong PINs, which `Bot::pin_loop` alone sends (`bot/pin.rs`).
+/// by wrong PINs, which `Bot::pin_loop` alone sends (`bot/pin.rs`); so are the DMs of a reminder,
+/// which `Bot::promise_loop` alone sends (`bot/remind.rs`).
 pub fn queued_notices(conn: &Connection) -> Result<Vec<QueuedNotice>, Error> {
     let mut stmt = conn.prepare(
         "SELECT id, body, created_at FROM notice WHERE state = 'queued'
@@ -1926,6 +2016,7 @@ pub fn queued_notices(conn: &Connection) -> Result<Vec<QueuedNotice>, Error> {
          AND id NOT IN (SELECT CAST(substr(\"ref\", instr(\"ref\", '#') + 1) AS INTEGER) FROM event
                         WHERE kind IN ('money_cap_told', 'no_model_told'))
          AND id NOT IN (SELECT notice_id FROM answer_pin WHERE notice_id IS NOT NULL)
+         AND id NOT IN (SELECT notice_id FROM reminder_notice)
          ORDER BY id",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -2554,7 +2645,7 @@ fn observation_by_id(conn: &Connection, id: i64) -> Result<Observation, Error> {
     Ok(o)
 }
 
-fn parse_time(s: &str) -> Result<Timestamp, Error> {
+pub(crate) fn parse_time(s: &str) -> Result<Timestamp, Error> {
     s.parse()
         .map_err(|e: jiff::Error| Error::Command(format!("stored time {s:?}: {e}")))
 }

@@ -240,6 +240,11 @@ is emptied `KUREHA_BODY_DAYS` after it was read.
 - **After an approval**, a DM with `送る`. A press numbers the send and records it 5 minutes later
   (`取り消す` stops it meanwhile). It is a dry run: **nobody receives anything**, so send the reply
   yourself from your mail program. If a check doubts a draft, the button is `警告を承知で送る`.
+- **What you asked to be told of.** DM `金曜の夕方に、振り込みのこと言って` and kureha tells you then,
+  in this DM. The program reads the request itself, with no AI. When the words and the time are
+  plain it remembers at once and says so, with `取り消す`. Otherwise it asks with buttons, and
+  remembers nothing until you press a time. A request sent while kureha is stopped is not
+  remembered. A time that passes while it is stopped or not running is told late, once it runs.
 - **Pages.** DM `画面` or `screen` for a one-time link to a page of what is pending, put off and
   told today. A link to "about you" comes too once it has lines, and one to the proposed ways of
   writing while one waits. The links open only on the machine kureha runs on, unless you follow
@@ -375,7 +380,8 @@ what a draft was written from. The answer counts what stayed.
 If two of your mail folders hold different mails under one file name, kureha stores the second one
 under that name with a suffix. No command shows it, so the bare name deletes the first one.
 
-The second command deletes your DM conversation said before that time. Neither command reaches the
+The second command deletes your DM conversation said before that time, and every reminder you asked
+for before it, also one whose time has not come: it is not told any more. Neither command reaches the
 daily copies, DMs already in Discord, or what the model provider received; the answer lists what
 was handed over.
 
@@ -407,6 +413,10 @@ All are optional.
 | `KUREHA_DESK` | none | The command of the outside program that looks into questions. Leave it unset: nothing uses it yet; see "The outside program's folder" |
 | `KUREHA_DESK_DIR` | none | That program's own folder and no other, a full path; the model's process cannot read it. Needed with `KUREHA_DESK`. A folder named here once stays closed to the model, also after the setting is gone. When kureha cannot keep the folder closed it runs without a model; see "When kureha runs without a model". Put no key in it before the steps of "The outside program's folder" |
 | `KUREHA_LIST_TIMES` | `09:00` | Morning list times, `HH:MM` separated by commas |
+| `KUREHA_TIME_MORNING` | `09:00` | What `朝` means when you ask to be told of something, `HH:MM`. A change counts for what you ask from then on. Each of these four must be later than the one before |
+| `KUREHA_TIME_NOON` | `12:00` | The same for `昼` |
+| `KUREHA_TIME_EVENING` | `17:00` | The same for `夕方` |
+| `KUREHA_TIME_NIGHT` | `20:00` | The same for `夜` |
 | `KUREHA_TIME_ZONE` | the system's | IANA name, such as `Asia/Tokyo` |
 | `KUREHA_NON_URGENT_CAP` | 3 | Morning lists and returns of put-off entries a day |
 | `KUREHA_MAIL_MINUTES` | 5 | Minutes between reads of the mail folders |

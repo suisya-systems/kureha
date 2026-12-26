@@ -62,6 +62,10 @@ const TABLE: &[Entry] = &[
         "再開しました。停止で取り消した送信は{sends}件（うち判断待ち一覧のDM {notices}件）、停止を依頼したモデルのプロセスは{calls}件でした。取り消した送信は、停止のときに記録できなかったとお伝えしたものを除き、送りません。",
     ),
     e(
+        "resumed_reminders",
+        "再開しました。停止で取り消した送信は{sends}件（うち判断待ち一覧のDM {notices}件）、停止を依頼したモデルのプロセスは{calls}件でした。取り消した送信は、頼まれていたお知らせとその確認、それに停止のときに記録できなかったとお伝えしたものを除き、送りません。",
+    ),
+    e(
         "resume_failed",
         "ゲートを開いたことを記録できなかったため、ゲートは閉じたままです。詳細は kureha のログにあります。",
     ),
@@ -723,6 +727,10 @@ const TABLE: &[Entry] = &[
         "取り消した送信：**{sends}件**（うち、お知らせの DM **{notices}件**）",
     ),
     e(
+        "say_resumed_never_but",
+        "取り消した送信は、頼まれていたお知らせとその確認、それに停止のときに記録できなかったとお伝えしたものを除き、送りません。",
+    ),
+    e(
         "say_resumed_never",
         "取り消した送信は、停止のときに記録できなかったとお伝えしたものを除き、送りません。",
     ),
@@ -1210,6 +1218,104 @@ const TABLE: &[Entry] = &[
     ),
     e("sheet_answered", "🟢 記録済み"),
     e("sheet_not_answered", "🟠 記録していません"),
+    // kureha#359: what the person asked to be told of.
+    e("remind_kept", "🔵 覚えました ・ お知らせ"),
+    e("remind_kept_at", "{at} にお知らせします"),
+    e(
+        "remind_kept_where",
+        "この DM で、あなただけにお知らせします。",
+    ),
+    e("remind_cancel_label", "取り消す"),
+    e("remind_ask", "🟡 確かめてください ・ お知らせ"),
+    e("remind_ask_one", "この日時にお知らせしますか？"),
+    e("remind_ask_many", "いつお知らせしますか？"),
+    e(
+        "remind_ask_past",
+        "{at} は、もう過ぎています。次の日時にしますか？",
+    ),
+    e(
+        "remind_ask_means",
+        "まだ覚えていません。ボタンを押すと覚えて、この DM で、あなただけにお知らせします。",
+    ),
+    e("remind_maybe", "⚪ お知らせの頼みでしたか？"),
+    e("remind_maybe_title", "この日時にお知らせすることもできます"),
+    e(
+        "remind_maybe_means",
+        "まだ覚えていません。いらないときは、そのままでかまいません。",
+    ),
+    e("remind_time_label", "{at} に知らせる"),
+    e("remind_no_label", "やめる"),
+    e("remind_open", "🟡 まだ覚えていません ・ お知らせ"),
+    e("remind_no_words", "何をお知らせしますか？"),
+    e("remind_send", "内容と日時をいっしょに送ってください。"),
+    e(
+        "remind_no_date",
+        "その日付はありません。内容と日時をいっしょに送ってください。",
+    ),
+    e("remind_example", "例：金曜の夕方に、振り込みのこと言って"),
+    e("remind_unread", "⚪ 覚えていません ・ お知らせ"),
+    e(
+        "remind_unread_title",
+        "このメッセージからは、お知らせを覚えていません",
+    ),
+    e(
+        "remind_unread_how",
+        "お知らせがほしいときは、内容と日時を1行で送ってください。",
+    ),
+    e("remind_there", "🔵 覚えています ・ お知らせ"),
+    e("remind_there_at", "同じお知らせを、もう覚えています：{at}"),
+    e(
+        "remind_stopped",
+        "🔴 覚えていません。kureha は停止していました。「再開」と送ったあとで、もう一度お願いします。",
+    ),
+    e("remind_unwritten", "🔴 覚えられませんでした ・ お知らせ"),
+    e("remind_unwritten_title", "お知らせを記録できませんでした"),
+    e(
+        "remind_unwritten_how",
+        "もう一度送ってください。詳細は kureha のログにあります。",
+    ),
+    e("remind_due", "🔔 お知らせの時刻です"),
+    e("remind_due_late", "🔔 遅れてのお知らせです"),
+    e("remind_due_for", "{asked}に頼まれた、{at} のお知らせです。"),
+    e("remind_due_missed", "その時刻にお届けできませんでした。"),
+    e("remind_took", "🔵 覚えました：{at}"),
+    e("remind_took_before", "🔵 もう覚えています：{at}"),
+    e(
+        "remind_past",
+        "🟡 この時刻はもう過ぎています。覚えていません。",
+    ),
+    e(
+        "remind_old",
+        "🟡 この確認は古くなりました（24時間）。覚えていません。",
+    ),
+    e(
+        "remind_declined",
+        "⚪ 覚えていません。この確認は終わりにしました。",
+    ),
+    e(
+        "remind_cancelled",
+        "⚪ 取り消しました。{at} のお知らせはしません。",
+    ),
+    e(
+        "remind_cancelled_before",
+        "⚪ このお知らせは、もう取り消してあります。",
+    ),
+    e(
+        "remind_too_late",
+        "⚪ このお知らせは、もう時刻になりました。取り消せません。",
+    ),
+    e(
+        "remind_unknown",
+        "⚪ このボタンのお知らせは、kureha の記録にありません。",
+    ),
+    e(
+        "remind_press_unwritten",
+        "🔴 記録に書けなかったため、何も変えていません。詳細は kureha のログにあります。",
+    ),
+    e(
+        "remind_failing",
+        "🔴 頼まれていたお知らせを、いまお届けできません。kureha の記録を読み書きできないためです。直りしだいお届けします。詳細は kureha のログにあります。",
+    ),
 ];
 
 /// The table's text `name`, found while the program is built: a name that is not in the table
@@ -1349,6 +1455,13 @@ pub enum Text {
         notices: u64,
         calls: u64,
     },
+    /// [`Text::Resumed`] while a DM about something the person asked to be told of is still to come
+    /// (kureha#359): those are sent all the same.
+    ResumedReminders {
+        sends: u64,
+        notices: u64,
+        calls: u64,
+    },
     /// The reply when the open gate could not be written down: it stays closed.
     ResumeFailed,
     /// What a working note is edited to when its work ends.
@@ -1481,6 +1594,7 @@ impl Text {
             Text::StopCountUnsaved => "stop_count_unsaved",
             Text::AlreadyOpen => "already_open",
             Text::Resumed { .. } => "resumed",
+            Text::ResumedReminders { .. } => "resumed_reminders",
             Text::ResumeFailed => "resume_failed",
             Text::NoteDone => "note_done",
             Text::NoteFailed => "note_failed",
@@ -1557,6 +1671,11 @@ impl Text {
                 ),
             ],
             Text::Resumed {
+                sends,
+                notices,
+                calls,
+            }
+            | Text::ResumedReminders {
                 sends,
                 notices,
                 calls,

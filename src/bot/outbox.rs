@@ -15,7 +15,7 @@ use super::layout::{self, Dm, LaidError, Laying, said};
 use super::replies::Replies;
 use super::text::Text;
 use super::{Children, Clock, Discord, Log, Outgoing};
-use crate::store::{EventLog, Took, kind};
+use crate::store::{EventLog, Sent, Took, kind};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -227,6 +227,8 @@ pub enum NoticeKind {
     RefusedHost,
     /// That this run has no model, and why (`no_model.rs`).
     NoModel,
+    /// What the person asked to be told of: its card, its receipt, or its time (`remind.rs`).
+    Reminder,
 }
 
 /// What a restart does with a notice of a kind that an earlier run left `queued`.
@@ -243,7 +245,7 @@ pub enum AtStart {
 
 impl NoticeKind {
     /// All kinds.
-    pub const ALL: [NoticeKind; 9] = [
+    pub const ALL: [NoticeKind; 10] = [
         NoticeKind::PendingList,
         NoticeKind::MorningList,
         NoticeKind::Return,
@@ -253,6 +255,7 @@ impl NoticeKind {
         NoticeKind::DraftRefusal,
         NoticeKind::RefusedHost,
         NoticeKind::NoModel,
+        NoticeKind::Reminder,
     ];
 
     /// Whether a notice of this kind is written down as a `notice` row before it is queued.
@@ -271,7 +274,9 @@ impl NoticeKind {
     /// What a restart does with one an earlier run left `queued`.
     pub fn at_start(self) -> AtStart {
         match self {
-            NoticeKind::Partner | NoticeKind::Gate | NoticeKind::NoModel => AtStart::Dropped,
+            NoticeKind::Partner | NoticeKind::Gate | NoticeKind::NoModel | NoticeKind::Reminder => {
+                AtStart::Dropped
+            }
             NoticeKind::RefusedHost => AtStart::NoRow,
             _ => AtStart::Sent,
         }
@@ -302,6 +307,9 @@ pub struct Outbox {
     /// The rows of the notices being sent now: taken from the queue, Discord's answer not yet
     /// written. A stop leaves them as they are (see [`Outbox::in_flight`]).
     flying: Mutex<std::collections::HashSet<i64>>,
+    /// The DMs of reminders that Discord took and whose row could not be marked: the promise loop
+    /// counts each as sent and marks it later (kureha#359).
+    unmarked: Mutex<Vec<Sent>>,
     /// The turn of the newest link of each key. Taken after the queue's lock, never before.
     turns: Mutex<HashMap<&'static str, u64>>,
     /// The order of the replies sent past the queue; a queued link stands in it while it is sent.
@@ -335,6 +343,7 @@ impl Outbox {
             gate,
             generation: AtomicU64::new(0),
             flying: Mutex::new(std::collections::HashSet::new()),
+            unmarked: Mutex::default(),
             turns: Mutex::new(HashMap::new()),
             replies: Replies::default(),
             answers: AtomicBool::new(false),
@@ -361,6 +370,27 @@ impl Outbox {
     /// each `queued`, so that it goes once after a resume if Discord did not take it.
     pub(super) fn in_flight(&self) -> Vec<i64> {
         self.flying.lock().unwrap().iter().copied().collect()
+    }
+
+    /// The rows of every notice that waits here or is being sent, read under the queue's lock: a
+    /// send that failed is back in the queue before it is out of the flight, so none is missed. To
+    /// be read before [`Outbox::unmarked`] and the rows' states, which a send writes first.
+    pub(super) fn held(&self) -> std::collections::HashSet<i64> {
+        let queue = self.queue.lock().unwrap();
+        let mut held = self.flying.lock().unwrap().clone();
+        held.extend(queue.iter().filter_map(|i| i.notice.as_ref()?.id));
+        held
+    }
+
+    /// What Discord took of the reminders' DMs without a mark in the record.
+    pub(super) fn unmarked(&self) -> Vec<Sent> {
+        self.unmarked.lock().unwrap().clone()
+    }
+
+    /// `marked` are in the record now.
+    pub(super) fn marked(&self, marked: &[Sent]) {
+        let mut unmarked = self.unmarked.lock().unwrap();
+        unmarked.retain(|s| !marked.contains(s));
     }
 
     /// How many stops have cancelled the queue: a caller that waits before it queues reads it
@@ -1223,17 +1253,25 @@ pub(super) fn spawn_sender<D: Discord>(
                             Some(Notice {
                                 id: Some(id),
                                 reference,
-                                ..
+                                kind,
                             }),
                             Some(events),
                             _,
-                        ) => events.notice_sent(
-                            *id,
-                            reference,
-                            &format!("channel {channel}"),
-                            message.map(|m| (channel, m)),
-                            took.as_ref(),
-                        ),
+                        ) => {
+                            let detail = format!("channel {channel}");
+                            let message = message.map(|m| (channel, m));
+                            let marked =
+                                events.notice_sent(*id, reference, &detail, message, took.as_ref());
+                            if !marked && *kind == NoticeKind::Reminder {
+                                outbox.unmarked.lock().unwrap().push(Sent {
+                                    id: *id,
+                                    reference: reference.clone(),
+                                    detail,
+                                    message,
+                                    took,
+                                });
+                            }
+                        }
                         (Some(_), _, _) => {
                             event(kind::NOTICE_SENT, &reference, &format!("channel {channel}"))
                         }
@@ -1357,6 +1395,47 @@ mod tests {
         outbox.cancel_all_notices();
         outbox.retry(item, generation);
         assert_eq!(outbox.len(), 0);
+    }
+
+    /// A notice is held while it waits, in flight and while it waits for its retry, and no more
+    /// once a stop cancelled it and its send is over.
+    #[tokio::test(start_paused = true)]
+    async fn a_notice_is_held_until_its_end() {
+        let outbox = Outbox::new(Arc::new(Children::new()));
+        let notice = Notice {
+            kind: NoticeKind::Reminder,
+            id: Some(5),
+            reference: "reminder-dm@1#5".into(),
+        };
+        let held = std::collections::HashSet::from([5]);
+        assert!(outbox.held().is_empty());
+        assert!(outbox.enqueue_notice(1, Outgoing::fixed(Text::NoteDone), notice));
+        assert_eq!(outbox.held(), held);
+        let (item, generation) = outbox.pop().unwrap();
+        assert_eq!(outbox.held(), held, "in flight");
+        outbox.retry(item, generation);
+        assert_eq!(outbox.held(), held, "waits for its retry");
+        outbox.cancel_all_notices();
+        outbox.flying.lock().unwrap().clear();
+        assert!(outbox.held().is_empty());
+    }
+
+    /// What Discord took unmarked is kept until it is marked; one that came meanwhile stays.
+    #[test]
+    fn what_was_taken_unmarked_is_kept_until_it_is_marked() {
+        let outbox = Outbox::new(Arc::new(Children::new()));
+        let sent = |id| Sent {
+            id,
+            reference: format!("reminder-dm@1#{id}"),
+            detail: String::new(),
+            message: None,
+            took: None,
+        };
+        outbox.unmarked.lock().unwrap().push(sent(1));
+        let seen = outbox.unmarked();
+        outbox.unmarked.lock().unwrap().push(sent(2));
+        outbox.marked(&seen);
+        assert_eq!(outbox.unmarked(), [sent(2)]);
     }
 
     /// A recovery DM never goes out before the warning it follows, which waits for its retry.

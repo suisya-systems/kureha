@@ -70,6 +70,8 @@ mod outbox;
 pub mod page;
 pub mod pin;
 pub mod readiness;
+pub(crate) mod remind;
+mod remind_read;
 mod replies;
 mod resume;
 pub mod seatbelt;
@@ -299,6 +301,8 @@ struct Inner<D, M> {
     history: Mutex<history::Limits>,
     /// The times of day the morning list goes out at, in the person's zone.
     list_times: Mutex<Vec<jiff::civil::Time>>,
+    /// What 朝, 昼, 夕方 and 夜 mean in a request to be reminded (kureha#359).
+    time_words: Mutex<config::TimeWords>,
     /// How many non-urgent notices may be queued a day.
     non_urgent_cap: Mutex<u32>,
     /// The mail folder, the person's addresses and the days of the awaited replies (kureha#101).
@@ -620,6 +624,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 promise_wake: tokio::sync::Notify::new(),
                 history: Mutex::new(history::Limits::default()),
                 list_times: Mutex::new(morning::default_list_times()),
+                time_words: Mutex::default(),
                 non_urgent_cap: Mutex::new(morning::DEFAULT_NON_URGENT_CAP),
                 awaited: Mutex::new(awaited::Settings::default()),
                 mail_read: Mutex::new(awaited::MailRead::default()),
@@ -710,6 +715,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
         // after the person's act.
         let held = gate::held_at_press(&inner, &ev);
         let stops = answer::stops_at_press(&inner, &ev);
+        // The same for a request to be reminded and a press on its card (kureha#359).
+        let reminder = remind::at_arrival(&inner, &ev);
         // Whatever becomes of it (a closed gate, an old button): the person used kureha.
         if let Some(events) = &inner.events {
             let what = match &ev {
@@ -717,6 +724,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 Incoming::Button { .. } | Incoming::Form { .. } => "button",
             };
             weekly::acted(events.clone(), what, inner.now());
+        }
+        if let Some(arrived) = reminder {
+            return tokio::spawn(remind::run(inner, arrived));
         }
         if let Some(task) = notice::press(&inner, &ev)
             .or_else(|| approval::press(&inner, &ev))
@@ -770,7 +780,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             Incoming::Message { channel, text, .. } => {
                 let mut work = self.inner.work.lock().unwrap();
                 work.retain(|h| !h.is_finished());
-                let task = tokio::spawn(run_work(inner, channel, text));
+                let task = tokio::spawn(run_work(inner, channel, text, false));
                 work.push(task.abort_handle());
                 task
             }
@@ -787,7 +797,14 @@ impl<D: Discord, M: Model> Bot<D, M> {
     }
 }
 
-async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, text: String) {
+/// Answers a message with the model. `reminder`: `remind.rs` has answered it as a request to be
+/// reminded, which the model is told.
+async fn run_work<D: Discord, M: Model>(
+    inner: Arc<Inner<D, M>>,
+    channel: u64,
+    text: String,
+    reminder: bool,
+) {
     // A message at a closed gate is refused before any record: it is not part of a conversation
     // kureha takes part in.
     if tell_closed(&inner, channel).await {
@@ -807,7 +824,7 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
     // What the person said is recorded and the prompt built from the turns before it, by the
     // program; a bot with no event log has no record and asks with the message alone. The answer
     // is recorded as stopped when this task is dropped before it is given (a stop aborts it).
-    let (prompt, pending) = match &inner.events {
+    let (mut prompt, pending) = match &inner.events {
         Some(events) => {
             let limits = *inner.history.lock().unwrap();
             let model = inner.handover_model.lock().unwrap().clone();
@@ -834,6 +851,9 @@ async fn run_work<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64, t
         }
         None => (text, history::Pending::new(None, inner.log.clone())),
     };
+    if reminder {
+        prompt.push_str(remind::PROMPT_NOTE);
+    }
     let ask = inner.ask_model("dm", prompt, None);
     tokio::pin!(ask);
     let mut note = None;

@@ -1,0 +1,1263 @@
+//! Reads a request to be reminded out of the person's own words (kureha#359), by a fixed grammar and
+//! with no model: `金曜の夕方に、振り込みのこと言って`. A sentence is TIME, MATTER, ASK or MATTER, TIME,
+//! ASK, and [`read`] says which case holds. Only a plain request, one that can mean nothing but "tell
+//! me then", is [`Read::Clear`]; every doubt makes it a card, which remembers nothing by itself.
+//!
+//! What counts as the person's request is decided here alone. `Bot::handle` is the one caller, after
+//! `filter`: no mail, no text of makiba's and no answer of a model comes here.
+
+use super::config::TimeWords;
+use jiff::civil::{Date, DateTime, Time, Weekday};
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp, ToSpan};
+
+/// A longer sentence is not read as a request.
+const LONGEST: usize = 300;
+
+/// A time to tell something at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Due {
+    pub(super) at: Timestamp,
+    /// The date and clock time as the person reads them; `None` for a distance (`30分後`).
+    pub(super) local: Option<DateTime>,
+}
+
+/// What a card asks about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Proposal {
+    /// The matter, as the person wrote it.
+    pub(super) body: String,
+    /// One to four times, all to come, the earliest first.
+    pub(super) times: Vec<Due>,
+    /// The time the person named, when it is over.
+    pub(super) past: Option<DateTime>,
+}
+
+/// What a request lacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Missing {
+    /// There are no words to remind of.
+    Words,
+    /// The date does not exist.
+    Date,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Read {
+    /// To be remembered at once.
+    Clear(String, Due),
+    /// To be asked about.
+    Card(Proposal),
+    /// The same, and it can be a question to answer now.
+    Both(Proposal),
+    Ask(Missing),
+    /// It asks to be told later, in a way that is not read.
+    NotTaken,
+    Talk,
+}
+
+// ---- the asking
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verb {
+    /// It means nothing but a reminder.
+    Strong,
+    /// `知らせて`, `通知して`: they take the matter with `を`.
+    Notify,
+    /// `言って`, `教えて`, `声かけて`.
+    Say,
+}
+
+const STEMS: &[(&str, Verb)] = &[
+    ("リマインドし", Verb::Strong),
+    ("リマインダーし", Verb::Strong),
+    ("思い出させ", Verb::Strong),
+    ("通知し", Verb::Notify),
+    ("知らせ", Verb::Notify),
+    ("しらせ", Verb::Notify),
+    ("教え", Verb::Say),
+    ("おしえ", Verb::Say),
+    ("言っ", Verb::Say),
+    ("声をかけ", Verb::Say),
+    ("声かけ", Verb::Say),
+];
+
+/// What joins a stem and a tail: `言って`, `言っといて`, `言っておいて`.
+const JOINTS: &[&str] = &["て", "といて", "ておいて"];
+
+const TAILS: &[&str] = &[
+    "",
+    "ね",
+    "よ",
+    "ください",
+    "くださいね",
+    "下さい",
+    "下さいね",
+    "ほしい",
+    "ほしいです",
+    "欲しい",
+    "欲しいです",
+    "くれる",
+    "くれますか",
+    "くれませんか",
+    "もらえる",
+    "もらえますか",
+    "もらえませんか",
+];
+
+const NOUNS: &[(&str, Verb)] = &[
+    ("リマインド", Verb::Strong),
+    ("リマインダー", Verb::Strong),
+    ("通知", Verb::Notify),
+];
+
+const PLEASE: &[&str] = &[
+    "お願いします",
+    "お願い",
+    "お願いね",
+    "おねがいします",
+    "おねがい",
+];
+
+/// The asking `text` ends with, and the characters before it. `bare` takes a strong noun with
+/// nothing behind it too (`明日9:00に振込をリマインド`).
+fn asking(text: &str, bare: bool) -> Option<(usize, Verb)> {
+    let mut heads: Vec<(&str, Verb)> = Vec::new();
+    for tail in TAILS {
+        for joint in JOINTS {
+            let head = text.strip_suffix(tail).and_then(|h| h.strip_suffix(joint));
+            let stems = STEMS
+                .iter()
+                .filter_map(|(stem, verb)| Some((head?.strip_suffix(stem)?, *verb)));
+            heads.extend(stems);
+        }
+    }
+    for (noun, verb) in NOUNS {
+        let asked = PLEASE.iter().filter_map(|please| {
+            let head = text.strip_suffix(please)?;
+            head.strip_suffix('を').unwrap_or(head).strip_suffix(noun)
+        });
+        heads.extend(asked.map(|head| (head, *verb)));
+        let alone = text.strip_suffix(noun);
+        let alone = alone.filter(|_| bare && *verb == Verb::Strong);
+        heads.extend(alone.map(|head| (head, *verb)));
+    }
+    // The longest asking.
+    let (head, verb) = heads.into_iter().min_by_key(|(head, _)| head.len())?;
+    Some((head.chars().count(), verb))
+}
+
+/// `line` as it is compared, character for character: wide digits and signs as the narrow ones.
+fn narrow(line: &str) -> String {
+    line.chars()
+        .map(|c| match c {
+            '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
+            '：' => ':',
+            '／' => '/',
+            '，' => '、',
+            '\u{3000}' | '\t' => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+fn without_end(line: &str) -> &str {
+    line.trim_end_matches([
+        '。', '．', '.', '！', '!', '？', '?', '〜', '～', '…', ' ', '\u{3000}',
+    ])
+}
+
+/// Whether `text` may be a request at all, by its end alone. Asked before the clock is read.
+pub(super) fn may_be(text: &str) -> bool {
+    let last = text.trim().lines().next_back().unwrap_or_default();
+    asking(without_end(&narrow(last)), true).is_some()
+        || asking(without_end(&narrow(unquoted(last))), true).is_some()
+}
+
+/// `text` without the marks of a quotation around it.
+fn unquoted(text: &str) -> &str {
+    let text = text.trim().trim_start_matches(['>', ' ']);
+    ["「」", "『』", "\"\"", "“”", "''"]
+        .iter()
+        .find_map(|marks| {
+            let (open, close) = (marks.chars().next()?, marks.chars().next_back()?);
+            text.strip_prefix(open)?.strip_suffix(close)
+        })
+        .unwrap_or(text)
+}
+
+// ---- the time
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Morning,
+    Noon,
+    Evening,
+    Night,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Day {
+    Plus(i64),
+    Dated(i8, i8),
+    OfMonth(i8),
+    /// The next one of that name.
+    Named(Weekday),
+    ThisWeek(Weekday),
+    NextWeek(Weekday),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Clock {
+    Exact(Time),
+    /// An hour from 1 to 11 that says neither morning nor evening, and its minute.
+    Bare(i8, i8),
+    Word(Part),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum When {
+    After(SignedDuration),
+    /// `あとで`.
+    Later,
+    At(Option<Day>, Option<Clock>),
+}
+
+/// One time in a sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum What {
+    Time(When),
+    /// A date that does not exist.
+    NoDate,
+    /// A time that is said in a way that is not read (`朝2時`, `10分前`).
+    Unread,
+    /// Words of time that are not known (`週末`, `来月`), with what hangs on them. They do not make
+    /// an everyday sentence a request.
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Found {
+    start: usize,
+    end: usize,
+    what: What,
+}
+
+/// Words of time that are not known, a space between two.
+const UNKNOWN: &str = "再来週 再来月 再来年 来月 来年 今月 今年 先週 先月 昨日 きのう 一昨日 \
+    おととい 週末 月末 年末 年始 深夜 夜中 早朝 未明 明け方 今朝 翌日 翌朝 翌週 毎日 毎朝 毎晩 毎週 \
+    毎月 毎年 今日中 明日中";
+
+const DAYS: &[(&str, i64)] = &[
+    ("今日", 0),
+    ("きょう", 0),
+    ("明日", 1),
+    ("あした", 1),
+    ("明後日", 2),
+    ("あさって", 2),
+];
+
+const PARTS: &[(&str, Part)] = &[
+    ("お昼", Part::Noon),
+    ("朝", Part::Morning),
+    ("昼", Part::Noon),
+    ("夕方", Part::Evening),
+    ("夜", Part::Night),
+];
+
+/// What makes another word of `朝`, `昼` or `夜` when it follows: `朝ごはん`, `夜勤`.
+const COMPOUNDS: &str = "ご食会礼刊練市晩顔飯休寝間勤景更";
+
+struct Chars<'a>(&'a [char]);
+
+impl Chars<'_> {
+    fn starts(&self, at: usize, word: &str) -> Option<usize> {
+        let mut end = at;
+        for c in word.chars() {
+            if self.0.get(end) != Some(&c) {
+                return None;
+            }
+            end += 1;
+        }
+        Some(end)
+    }
+
+    fn first<T: Copy>(&self, at: usize, words: &[(&str, T)]) -> Option<(usize, T)> {
+        words
+            .iter()
+            .find_map(|(word, what)| Some((self.starts(at, word)?, *what)))
+    }
+
+    /// The number at `at`, at most four digits.
+    fn number(&self, at: usize) -> Option<(usize, i64)> {
+        let digits = self.0.get(at..)?.iter().take_while(|c| c.is_ascii_digit());
+        let digits: String = digits.collect();
+        let n = digits.parse().ok().filter(|_| digits.len() <= 4)?;
+        Some((at + digits.len(), n))
+    }
+
+    fn weekday(&self, at: usize) -> Option<(usize, Weekday)> {
+        let day = match self.0.get(at)? {
+            '月' => Weekday::Monday,
+            '火' => Weekday::Tuesday,
+            '水' => Weekday::Wednesday,
+            '木' => Weekday::Thursday,
+            '金' => Weekday::Friday,
+            '土' => Weekday::Saturday,
+            '日' => Weekday::Sunday,
+            _ => return None,
+        };
+        let end = self.starts(at + 1, "曜")?;
+        Some((self.starts(end, "日").unwrap_or(end), day))
+    }
+
+    /// `18:00`, `7時`, `7時半`, `7時15分`: the hour and the minute as they stand, and whether the
+    /// form says all 24 hours. The inner `None` is an hour or a minute there is not.
+    #[allow(clippy::type_complexity)]
+    fn hour(&self, at: usize) -> Option<(usize, Option<(i8, i8, bool)>)> {
+        let (end, h) = self.number(at)?;
+        if let Some(end) = self.starts(end, ":") {
+            let Some((stop, m)) = self.number(end) else {
+                return Some((end, None));
+            };
+            let ok = stop - end == 2 && h < 24 && m < 60;
+            return Some((stop, ok.then_some((h as i8, m as i8, true))));
+        }
+        let end = self.starts(end, "時")?;
+        if self.starts(end, "間").is_some() {
+            return None;
+        }
+        let (end, m) = if let Some(half) = self.starts(end, "半") {
+            (half, 30)
+        } else if let Some((digits, m)) = self.number(end)
+            && let Some(minutes) = self.starts(digits, "分")
+        {
+            (minutes, m)
+        } else {
+            (end, 0)
+        };
+        let ok = h < 24 && m < 60;
+        Some((end, ok.then_some((h as i8, m as i8, false))))
+    }
+
+    /// The clock time at `at`. The inner `None` is one that is not read.
+    fn clock(&self, at: usize) -> Option<(usize, Option<Clock>)> {
+        let exact = |h: i8, m: i8| Time::new(h, m, 0, 0).ok().map(Clock::Exact);
+        if let Some(end) = self.starts(at, "正午") {
+            return Some((end, exact(12, 0)));
+        }
+        for (word, add) in [("午前", 0), ("午後", 12)] {
+            if let Some(from) = self.starts(at, word) {
+                let Some((end, read)) = self.hour(from) else {
+                    return Some((from, None));
+                };
+                let read = read.filter(|(h, ..)| *h < 12);
+                return Some((end, read.and_then(|(h, m, _)| exact(h + add, m))));
+            }
+        }
+        if let Some((from, part)) = self.first(at, PARTS) {
+            if let Some((end, read)) = self.hour(from) {
+                let read = read.and_then(|(h, m, _)| Some((within(part, h)?, m)));
+                return Some((end, read.and_then(|(h, m)| exact(h, m))));
+            }
+            let next = self.0.get(from);
+            if part != Part::Evening && next.is_some_and(|c| COMPOUNDS.contains(*c)) {
+                return None;
+            }
+            return Some((from, Some(Clock::Word(part))));
+        }
+        let (end, read) = self.hour(at)?;
+        let clock = read.and_then(|(h, m, whole)| match h {
+            1..=11 if !whole => Some(Clock::Bare(h, m)),
+            _ => exact(h, m),
+        });
+        Some((end, clock))
+    }
+
+    /// The day at `at`; the inner `None` is a date there is not.
+    fn day(&self, at: usize) -> Option<(usize, Option<Day>)> {
+        for (word, day) in [
+            ("今週", Day::ThisWeek as fn(Weekday) -> Day),
+            ("来週", Day::NextWeek),
+        ] {
+            if let Some(end) = self.starts(at, word) {
+                let from = self.starts(end, "の").unwrap_or(end);
+                let (end, name) = self.weekday(from)?;
+                return Some((end, Some(day(name))));
+            }
+        }
+        if let Some((end, n)) = self.first(at, DAYS) {
+            return Some((end, Some(Day::Plus(n))));
+        }
+        if let Some((end, name)) = self.weekday(at) {
+            return Some((end, Some(Day::Named(name))));
+        }
+        let (end, n) = self.number(at)?;
+        if let Some(end) = self.starts(end, "日後") {
+            return Some((end, Some(Day::Plus(n))));
+        }
+        if let Some(end) = self.starts(end, "週間後") {
+            return Some((end, Some(Day::Plus(n * 7))));
+        }
+        let month_day = |month: i64, day: i64| {
+            // A leap year: whether the date is there in the year meant is asked later.
+            let (month, day) = (i8::try_from(month).ok()?, i8::try_from(day).ok()?);
+            Date::new(2028, month, day).ok()?;
+            Some(Day::Dated(month, day))
+        };
+        if let Some(from) = self.starts(end, "/") {
+            let (end, day) = self.number(from)?;
+            return Some((end, month_day(n, day)));
+        }
+        if let Some(from) = self.starts(end, "月") {
+            let (end, day) = self.number(from)?;
+            return Some((self.starts(end, "日")?, month_day(n, day)));
+        }
+        let end = self.starts(end, "日")?;
+        if self.starts(end, "間").is_some() || self.starts(end, "前").is_some() {
+            return None;
+        }
+        let day = (1..=31).contains(&n).then_some(Day::OfMonth(n as i8));
+        Some((end, day))
+    }
+
+    /// The distance at `at`, or one that is not read.
+    fn distance(&self, at: usize) -> Option<(usize, What)> {
+        let (end, n) = self.number(at)?;
+        let after = |d| What::Time(When::After(d));
+        for (word, what) in [
+            ("分後", after(SignedDuration::from_mins(n))),
+            ("時間後", after(SignedDuration::from_hours(n))),
+            ("分前", What::Unread),
+            ("時間前", What::Unread),
+            ("時間半後", What::Unread),
+            ("日前", What::Unread),
+            ("か月後", What::Unknown),
+            ("ヶ月後", What::Unknown),
+            ("カ月後", What::Unknown),
+            ("年後", What::Unknown),
+        ] {
+            if let Some(end) = self.starts(end, word) {
+                let nothing = n == 0 && matches!(what, What::Time(_));
+                return Some((end, if nothing { What::Unread } else { what }));
+            }
+        }
+        let hours = self.starts(end, "時間")?;
+        let (minutes, _) = self.number(hours)?;
+        Some((self.starts(minutes, "分後")?, What::Unread))
+    }
+
+    /// What hangs on a day: its clock time, behind `の`, a comma, a space or nothing.
+    fn clock_of_day(&self, end: usize) -> Option<(usize, Option<Clock>)> {
+        let joints = ["の", "、", " ", ""];
+        joints
+            .iter()
+            .find_map(|joint| self.clock(self.starts(end, joint)?))
+    }
+
+    fn unknown(&self, at: usize) -> Option<usize> {
+        let word = UNKNOWN.split(' ').find_map(|word| self.starts(at, word));
+        let week = || {
+            let mut weeks = ["来週", "今週"].into_iter();
+            let end = weeks.find_map(|word| self.starts(at, word))?;
+            self.day(at).is_none().then_some(end)
+        };
+        // An hour in signs is not read, and is no reason to answer that it was not.
+        let signs = || {
+            let sign = |c: &&char| "一二三四五六七八九十".contains(**c);
+            let n = self.0.get(at..)?.iter().take_while(sign).count();
+            let hour = self.starts(at + n, "時").filter(|_| n > 0)?;
+            self.starts(hour, "間").is_none().then_some(hour)
+        };
+        let mut end = word.or_else(week).or_else(signs)?;
+        // `来月の3日`, `毎週月曜 9:00`, `昨日の夕方`: the rest is of that day too.
+        loop {
+            let next = ["の", " ", ""].iter().find_map(|joint| {
+                let from = self.starts(end, joint)?;
+                let day = self.day(from).map(|(end, _)| end);
+                day.or_else(|| self.clock(from).map(|(end, _)| end))
+            });
+            match next {
+                Some(next) => end = next,
+                None => return Some(end),
+            }
+        }
+    }
+
+    /// The time that begins at `at`.
+    fn time(&self, at: usize) -> Option<(usize, What)> {
+        let before = at.checked_sub(1).map(|i| self.0[i]);
+        let here = *self.0.get(at)?;
+        if here.is_ascii_digit()
+            && before.is_some_and(|c| c.is_ascii_digit() || matches!(c, ':' | '/' | '.' | '-'))
+        {
+            return None;
+        }
+        if let Some(end) = self.unknown(at) {
+            return Some((end, What::Unknown));
+        }
+        for word in ["あとで", "後で"] {
+            if let Some(end) = self.starts(at, word) {
+                // `会議の後で`, `食べたあとで`: after something else.
+                let alone = before.is_none_or(|c| matches!(c, '、' | ' ' | 'を' | 'と' | 'て'));
+                let what = if alone {
+                    What::Time(When::Later)
+                } else {
+                    What::Unknown
+                };
+                return Some((end, what));
+            }
+        }
+        for word in ["今夜", "今晩"] {
+            if let Some(end) = self.starts(at, word) {
+                let from = self.starts(end, "の").unwrap_or(end);
+                let today = |clock| What::Time(When::At(Some(Day::Plus(0)), Some(clock)));
+                return Some(match self.hour(from) {
+                    Some((end, read)) => {
+                        let time = read
+                            .and_then(|(h, m, _)| Time::new(within(Part::Night, h)?, m, 0, 0).ok());
+                        let what = time.map_or(What::Unread, |t| today(Clock::Exact(t)));
+                        (end, what)
+                    }
+                    None => (end, today(Clock::Word(Part::Night))),
+                });
+            }
+        }
+        if let Some(found) = self.distance(at) {
+            return Some(found);
+        }
+        let (end, what) = match self.day(at) {
+            Some((end, None)) => {
+                let end = self.clock_of_day(end).map_or(end, |(end, _)| end);
+                (end, What::NoDate)
+            }
+            Some((end, Some(day))) => match self.clock_of_day(end) {
+                None => (end, What::Time(When::At(Some(day), None))),
+                Some((end, None)) => (end, What::Unread),
+                Some((end, clock)) => (end, What::Time(When::At(Some(day), clock))),
+            },
+            None => match self.clock(at)? {
+                (end, None) => (end, What::Unread),
+                (end, clock) => (end, What::Time(When::At(None, clock))),
+            },
+        };
+        // `9:00前`: another time than the one that stands there.
+        if self.starts(end, "前").is_some() {
+            return Some((end + 1, What::Unread));
+        }
+        Some((end, what))
+    }
+
+    fn times(&self) -> Vec<Found> {
+        let (mut found, mut at) = (Vec::new(), 0);
+        while at < self.0.len() {
+            match self.time(at) {
+                Some((end, what)) => {
+                    found.push(Found {
+                        start: at,
+                        end,
+                        what,
+                    });
+                    at = end;
+                }
+                None => at += 1,
+            }
+        }
+        found
+    }
+}
+
+/// The hour of the day that `h` is behind the word of `part`.
+fn within(part: Part, h: i8) -> Option<i8> {
+    match (part, h) {
+        (Part::Morning, 4..=11) | (Part::Noon, 11..=12) => Some(h),
+        (Part::Noon, 1..=3) | (Part::Evening, 3..=7) | (Part::Night, 6..=11) => Some(h + 12),
+        _ => None,
+    }
+}
+
+// ---- which times are meant
+
+struct Meant {
+    /// All to come, the earliest first.
+    times: Vec<Due>,
+    /// It can mean one time only.
+    settled: bool,
+    past: Option<DateTime>,
+}
+
+/// The dates `day` can mean, seen from `now`; `None` when there is no such date.
+fn dates(day: Day, now: DateTime) -> Option<Vec<Date>> {
+    let today = now.date();
+    let plus = |n: i64| today.checked_add(n.days()).ok();
+    let since_monday = i64::from(today.weekday().to_monday_zero_offset());
+    let of_week = |name: Weekday| i64::from(name.to_monday_zero_offset()) - since_monday;
+    let days: Vec<Option<Date>> = match day {
+        // In the small hours the day that is meant may be the one after the coming sleep.
+        Day::Plus(1) if now.hour() < 4 => vec![plus(0), plus(1)],
+        Day::Plus(n) => vec![plus(n)],
+        Day::Dated(m, d) => {
+            let of = |year| Date::new(year, m, d).ok();
+            vec![of(today.year()).or_else(|| of(today.year() + 1))]
+        }
+        Day::OfMonth(d) => vec![of_month(d, today)],
+        Day::Named(name) if name == today.weekday() => vec![plus(0), plus(7)],
+        Day::Named(name) => vec![plus(of_week(name).rem_euclid(7))],
+        Day::ThisWeek(name) => vec![plus(of_week(name))],
+        // On a Sunday the next week begins tomorrow, or today for some.
+        Day::NextWeek(name) if since_monday == 6 && name != Weekday::Sunday => {
+            vec![plus(of_week(name) + 7), plus(of_week(name) + 14)]
+        }
+        Day::NextWeek(name) => vec![plus(of_week(name) + 7)],
+    };
+    days.into_iter().collect()
+}
+
+/// The first date from `from` on that is the `d`th of its month.
+fn of_month(d: i8, from: Date) -> Option<Date> {
+    (0..3).find_map(|n| {
+        let month = from.first_of_month().checked_add(n.months()).ok()?;
+        let date = Date::new(month.year(), month.month(), d).ok()?;
+        (date >= from).then_some(date)
+    })
+}
+
+/// The date that is meant when `date` is over.
+fn next(day: Option<Day>, date: Date) -> Option<Date> {
+    match day {
+        Some(Day::Dated(m, d)) => Date::new(date.year() + 1, m, d).ok(),
+        Some(Day::OfMonth(d)) => of_month(d, date.tomorrow().ok()?),
+        Some(Day::Named(_) | Day::ThisWeek(_) | Day::NextWeek(_)) => {
+            date.checked_add(7.days()).ok()
+        }
+        _ => date.tomorrow().ok(),
+    }
+}
+
+/// `None` when there is no such date.
+fn meant(when: When, now: Timestamp, zone: &TimeZone, words: &TimeWords) -> Option<Meant> {
+    let here = zone.to_datetime(now);
+    let due = |local: DateTime| {
+        // A time that daylight saving skips or repeats is read as `later.rs` reads 9:00.
+        let at = zone.to_timestamp(local).ok()?;
+        Some(Due {
+            at,
+            local: Some(local),
+        })
+    };
+    let after = |d: SignedDuration| {
+        let at = now.checked_add(d).ok()?;
+        Some(Due { at, local: None })
+    };
+    let (day, clock) = match when {
+        When::After(d) => {
+            return Some(Meant {
+                times: vec![after(d)?],
+                settled: true,
+                past: None,
+            });
+        }
+        When::Later => {
+            let morning = here.date().tomorrow().ok()?.to_datetime(words.morning);
+            let mut times = vec![after(SignedDuration::from_hours(1))?, due(morning)?];
+            times.sort_by_key(|d| d.at);
+            return Some(Meant {
+                times,
+                settled: false,
+                past: None,
+            });
+        }
+        When::At(day, clock) => (day, clock),
+    };
+    let dates = match day {
+        Some(day) => dates(day, here)?,
+        None => vec![here.date()],
+    };
+    let clocks = match clock {
+        None => vec![words.morning, words.evening],
+        Some(Clock::Exact(t)) => vec![t],
+        Some(Clock::Bare(h, m)) => vec![
+            Time::new(h, m, 0, 0).ok()?,
+            Time::new(h + 12, m, 0, 0).ok()?,
+        ],
+        Some(Clock::Word(part)) => vec![match part {
+            Part::Morning => words.morning,
+            Part::Noon => words.noon,
+            Part::Evening => words.evening,
+            Part::Night => words.night,
+        }],
+    };
+    let pairs = |dates: &[Date]| {
+        let of = |d: &Date| clocks.iter().map(|t| d.to_datetime(*t)).collect::<Vec<_>>();
+        let mut all: Vec<Due> = dates.iter().flat_map(of).filter_map(due).collect();
+        all.sort_by_key(|d| d.at);
+        all
+    };
+    let all = pairs(&dates);
+    let to_come =
+        |all: &[Due]| -> Vec<Due> { all.iter().filter(|d| d.at > now).copied().collect() };
+    let times = to_come(&all);
+    // `夕方に` alone means the next one, today's or tomorrow's.
+    let any_day = day.is_none() && matches!(clock, Some(Clock::Word(_)));
+    if !times.is_empty() {
+        return Some(Meant {
+            settled: all.len() == 1 && !any_day,
+            times,
+            past: None,
+        });
+    }
+    let nexts: Vec<Date> = dates.iter().filter_map(|d| next(day, *d)).collect();
+    let past = all.first().filter(|_| all.len() == 1 && !any_day);
+    Some(Meant {
+        times: to_come(&pairs(&nexts)),
+        settled: false,
+        past: past.and_then(|d| d.local),
+    })
+}
+
+// ---- the matter
+
+/// How the matter is marked as something to be told of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    /// `のこと`, `の件`.
+    Topic,
+    /// `って`, `と`.
+    Said,
+    /// `を`.
+    Object,
+    None,
+}
+
+const MARKS: &[(&str, Mark)] = &[
+    ("のことを", Mark::Topic),
+    ("のこと", Mark::Topic),
+    ("の件を", Mark::Topic),
+    ("の件", Mark::Topic),
+    ("って", Mark::Said),
+    ("と", Mark::Said),
+    ("を", Mark::Object),
+];
+
+const GAPS: [char; 3] = ['、', ' ', '\u{3000}'];
+
+/// The words of `raw` without their mark.
+fn matter(raw: &str) -> (&str, Mark) {
+    let raw = raw.trim_matches(GAPS);
+    let marked = MARKS
+        .iter()
+        .find_map(|(mark, what)| Some((raw.strip_suffix(mark)?, *what)));
+    let (body, mark) = marked.unwrap_or((raw, Mark::None));
+    (body.trim_matches(GAPS), mark)
+}
+
+fn is_word(c: char) -> bool {
+    let kanji = matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '々');
+    kanji || matches!(c, '\u{30a1}'..='\u{30fa}')
+}
+
+/// Whether `body` holds a verb or a noun that a time before it may belong to: `始まる会議`, `締切`.
+fn takes_a_time(body: &str) -> bool {
+    let nouns = ["開始", "開催", "締切", "到着", "出発", "予定", "集合"];
+    let chars: Vec<char> = body.chars().collect();
+    nouns.iter().any(|n| body.starts_with(n))
+        || chars
+            .windows(2)
+            .any(|w| "うくぐすつぬぶむるただい".contains(w[0]) && is_word(w[1]))
+}
+
+/// Whether `body` can be a question.
+fn asks(body: &str) -> bool {
+    let words = ["何", "いつ", "どこ", "誰", "どう", "なぜ", "いくら"];
+    words.iter().any(|w| body.contains(w)) || body.ends_with('か')
+}
+
+/// Words behind a time that make it less than exact, a longer one before the one it begins with.
+const LOOSE: &str = "までに まで ごろに ごろ 頃に 頃 ころ から 以降に 以降 過ぎに 過ぎ くらいに くらい ぐらいに ぐらい";
+
+/// What stands behind a time that opens the sentence or stands within it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Behind {
+    /// `に` alone.
+    At,
+    /// A comma or a space, also behind `に`.
+    Gap,
+    /// `の`: the time is the matter's own.
+    Of,
+    Nothing,
+}
+
+fn behind(rest: &str) -> (Behind, bool, &str) {
+    let loose = LOOSE.split(' ').find_map(|word| rest.strip_prefix(word));
+    let (rest, loose) = (loose.unwrap_or(rest), loose.is_some());
+    if let Some(rest) = rest.strip_prefix('の') {
+        return (Behind::Of, loose, rest);
+    }
+    let (at, rest) = match rest.strip_prefix('に') {
+        Some(rest) => (Behind::At, rest),
+        None => (Behind::Nothing, rest),
+    };
+    if rest.starts_with(GAPS) {
+        return (Behind::Gap, loose, rest);
+    }
+    (at, loose, rest)
+}
+
+/// Which case `text`, a whole message of the person's, is.
+pub(super) fn read(text: &str, now: Timestamp, zone: &TimeZone, words: &TimeWords) -> Read {
+    let text = text.trim();
+    let last = text.lines().next_back().unwrap_or_default();
+    if text.lines().count() > 1 {
+        // A pasted mail can end in any everyday word.
+        let strong = asking(without_end(&narrow(last)), false).is_some_and(|a| a.1 == Verb::Strong);
+        return if strong { Read::NotTaken } else { Read::Talk };
+    }
+    let line = unquoted(text);
+    let whole = line.len() == text.len() && text.chars().count() <= LONGEST;
+    let narrowed = narrow(line);
+    let Some((ask, verb)) = asking(without_end(&narrowed), true) else {
+        return Read::Talk;
+    };
+    let strong = verb == Verb::Strong;
+    let chars: Vec<char> = narrowed.chars().take(ask).collect();
+    let sentence = Chars(&chars);
+    let found = sentence.times();
+    let times: Vec<Found> = found
+        .iter()
+        .filter(|f| f.what != What::Unknown)
+        .copied()
+        .collect();
+    // The words as they were written: `narrow` keeps each character's place.
+    let written: Vec<char> = line.chars().take(ask).collect();
+    let part = |from: usize, to: usize| written[from..to].iter().collect::<String>();
+
+    let Some(time) = times.last().copied() else {
+        // `リマインド` alone at the end of a sentence with no time is a word, not a request.
+        if !strong || asking(without_end(&narrowed), false).is_none() {
+            return Read::Talk;
+        }
+        if !whole || !found.is_empty() {
+            return Read::NotTaken;
+        }
+        let before = part(0, ask);
+        let (body, _) = matter(&before);
+        if !body.chars().any(char::is_alphanumeric) {
+            return Read::Ask(Missing::Words);
+        }
+        return match meant(When::Later, now, zone, words) {
+            Some(meant) => Read::Card(proposal(body, meant)),
+            None => Read::NotTaken,
+        };
+    };
+    let rest = part(time.end, ask);
+    let direct = matches!(rest.trim_matches(GAPS), "" | "に");
+    let day_alone = |f: &Found| matches!(f.what, What::Time(When::At(Some(_), None)));
+    if !strong && times.iter().all(day_alone) && rest.starts_with('の') {
+        // `明日の天気を教えて`: or every question about a day would get a card.
+        return Read::Talk;
+    }
+    let unread = times.iter().any(|f| f.what == What::Unread);
+    if !whole || unread || (times.len() > 1 && !direct) {
+        return Read::NotTaken;
+    }
+
+    let (behind, loose, after) = behind(&rest);
+    let opens = time.start == 0;
+    let raw = if direct {
+        part(0, time.start)
+    } else if opens {
+        after.to_string()
+    } else {
+        part(0, ask)
+    };
+    let (body, mark) = matter(&raw);
+    let own = !direct && behind == Behind::Of;
+    let marked = matches!(mark, Mark::Topic | Mark::Said);
+    // With `に` the time can belong to a verb of the matter; a marked matter is still to be told.
+    let taken = !direct && opens && behind == Behind::At && takes_a_time(body);
+    let question = !strong && (asks(body) || own || (taken && !marked));
+    let when = match time.what {
+        What::Time(when) => when,
+        _ if question => return Read::NotTaken,
+        _ => return Read::Ask(Missing::Date),
+    };
+    if !body.chars().any(char::is_alphanumeric) {
+        return Read::Ask(Missing::Words);
+    }
+    let Some(meant) = meant(when, now, zone, words) else {
+        return if question {
+            Read::NotTaken
+        } else {
+            Read::Ask(Missing::Date)
+        };
+    };
+    if meant.times.is_empty() {
+        return Read::NotTaken;
+    }
+    let belongs =
+        direct || (opens && !loose && !taken && matches!(behind, Behind::At | Behind::Gap));
+    let to_tell = match mark {
+        Mark::Topic => true,
+        // `田中さんに遅れるって言って` can mean telling somebody else.
+        Mark::Said => !body.contains('に'),
+        Mark::Object => verb != Verb::Say,
+        Mark::None => strong,
+    };
+    if question {
+        Read::Both(proposal(body, meant))
+    } else if belongs && to_tell && meant.settled && times.len() == 1 {
+        Read::Clear(body.to_string(), meant.times[0])
+    } else {
+        Read::Card(proposal(body, meant))
+    }
+}
+
+fn proposal(body: &str, meant: Meant) -> Proposal {
+    Proposal {
+        body: body.to_string(),
+        times: meant.times,
+        past: meant.past,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jiff::tz;
+
+    /// Saturday 2026-12-26, 10:00.
+    const NOW: &str = "2026-12-26T10:00";
+
+    fn read_at(now: &str, text: &str) -> Read {
+        let zone = TimeZone::fixed(tz::offset(9));
+        let now = zone.to_timestamp(now.parse().unwrap()).unwrap();
+        assert!(may_be(text) || read(text, now, &zone, &TimeWords::default()) == Read::Talk);
+        read(text, now, &zone, &TimeWords::default())
+    }
+
+    /// The case, the words and the times, a distance as its minutes.
+    fn said(now: &str, text: &str) -> String {
+        let zone = TimeZone::fixed(tz::offset(9));
+        let start = zone.to_timestamp(now.parse().unwrap()).unwrap();
+        let time = |d: &Due| match d.local {
+            Some(local) => local.strftime("%m-%d %H:%M").to_string(),
+            None => format!("+{}m", d.at.duration_since(start).as_mins()),
+        };
+        let card = |name: &str, p: &Proposal| {
+            let times: Vec<String> = p.times.iter().map(time).collect();
+            let past = if p.past.is_some() { " past" } else { "" };
+            format!("{name}{past} [{}] {}", p.body, times.join(", "))
+        };
+        match read_at(now, text) {
+            Read::Clear(body, due) => format!("clear [{body}] {}", time(&due)),
+            Read::Card(p) => card("card", &p),
+            Read::Both(p) => card("both", &p),
+            Read::Ask(Missing::Words) => "no words".into(),
+            Read::Ask(Missing::Date) => "no date".into(),
+            Read::NotTaken => "not taken".into(),
+            Read::Talk => "talk".into(),
+        }
+    }
+
+    fn check(now: &str, table: &[(&str, &str)]) {
+        for (text, expected) in table {
+            assert_eq!(said(now, text), *expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_owners_example_and_its_variants() {
+        let friday = "clear [振り込み] 01-01 17:00";
+        check(
+            NOW,
+            &[
+                ("金曜の夕方に、振り込みのこと言って", friday),
+                ("金曜の夕方に振り込みのこと言って", friday),
+                ("金曜の夕方、振り込みのこと言って", friday),
+                ("金曜の夕方 振り込みのこと言って", friday),
+                ("金曜の夕方　振り込みのこと言って", friday),
+                ("金曜の夕方に、振り込みの件言って", friday),
+                ("金曜の夕方に、振り込みの件を言って", friday),
+                ("金曜の夕方に、振り込みのことを教えて", friday),
+                ("金曜の夕方に、振り込みのこと知らせて", friday),
+                ("金曜日の夕方に、振り込みのこと言ってください。", friday),
+                ("金曜の夕方に、振り込みのこと言ってくれる？", friday),
+                ("金曜の夕方に、振り込みのこと言っといてね", friday),
+                ("振り込みのこと、金曜の夕方に言って", friday),
+                ("金曜の夕方に振り込みを知らせて", friday),
+                (
+                    "金曜の夕方に薬飲んでって言って",
+                    "clear [薬飲んで] 01-01 17:00",
+                ),
+                (
+                    "金曜の夕方振り込みのこと言って",
+                    "card [振り込み] 01-01 17:00",
+                ),
+                (
+                    "金曜の夕方に振り込みを教えて",
+                    "card [振り込み] 01-01 17:00",
+                ),
+                (
+                    "金曜の夕方に振り込みを言って",
+                    "card [振り込み] 01-01 17:00",
+                ),
+                (
+                    "金曜の夕方に田中さんに遅れるって言って",
+                    "card [田中さんに遅れる] 01-01 17:00",
+                ),
+                (
+                    "金曜に、振り込みのこと言って",
+                    "card [振り込み] 01-01 09:00, 01-01 17:00",
+                ),
+                (
+                    "夕方に、振り込みのこと言って",
+                    "card [振り込み] 12-26 17:00",
+                ),
+                (
+                    "金曜の夕方の振り込みのこと教えて",
+                    "both [振り込み] 01-01 17:00",
+                ),
+                (
+                    "明日9:00の会議の場所を教えて",
+                    "both [会議の場所] 12-27 09:00",
+                ),
+                ("金曜の夕方に言って", "no words"),
+            ],
+        );
+    }
+
+    #[test]
+    fn what_shows_nothing() {
+        for text in [
+            "明日の天気を教えて",
+            "明日の会議のこと教えて",
+            "金曜の夕方に、振り込みのことよろしく",
+            "金曜の夕方に、振り込みのこと教えてもらえると助かる",
+            "金曜の夕方に振り込みしなきゃ",
+            "振り込みのこと言って",
+            "週末に、振り込みのこと言って",
+            "来月の頭に、振り込みのこと言って",
+            "来月の3日に、振り込みのこと言って",
+            "昨日の夕方の振り込みのこと言って",
+            "言って、金曜の夕方に振り込みのこと",
+            "お世話になります。\n明日9:00に振り込みのこと言って",
+            "明日9:00に振り込みのこと教えてくれた？",
+            "明日9:00に振り込みのこと言わないで",
+            "リマインドって何？",
+            "昨日のリマインド",
+            "",
+            "言って",
+        ] {
+            assert_eq!(said(NOW, text), "talk", "{text}");
+        }
+    }
+
+    #[test]
+    fn a_strong_word_and_what_the_time_belongs_to() {
+        check(
+            NOW,
+            &[
+                ("明日9:00に振込をリマインドして", "clear [振込] 12-27 09:00"),
+                (
+                    "明日9:00に振込リマインドお願いします",
+                    "clear [振込] 12-27 09:00",
+                ),
+                ("明日9:00に振込をリマインド", "clear [振込] 12-27 09:00"),
+                (
+                    "明日９：００に振込を思い出させて",
+                    "clear [振込] 12-27 09:00",
+                ),
+                (
+                    "明日9:00に始まる会議をリマインドして",
+                    "card [始まる会議] 12-27 09:00",
+                ),
+                (
+                    "明日9:00に締切の書類をリマインドして",
+                    "card [締切の書類] 12-27 09:00",
+                ),
+                (
+                    "明日9:00に始まる会議の場所を教えて",
+                    "both [始まる会議の場所] 12-27 09:00",
+                ),
+                ("明日9:00に買い物のこと言って", "card [買い物] 12-27 09:00"),
+                (
+                    "明日10:00の会議を今日18:00にリマインドして",
+                    "card [明日10:00の会議] 12-26 18:00",
+                ),
+                ("明日10:00の会議と18:00の会議をリマインドして", "not taken"),
+                (
+                    "明日9:00に何をするか教えて",
+                    "both [何をするか] 12-27 09:00",
+                ),
+                ("明日9:00までに振込のこと言って", "card [振込] 12-27 09:00"),
+                ("明日9:00前に振込をリマインドして", "not taken"),
+                ("会議の10分前にリマインドして", "not taken"),
+                ("振込をリマインドして", "card [振込] +60m, 12-27 09:00"),
+                ("あとで振込のこと言って", "card [振込] +60m, 12-27 09:00"),
+                ("リマインドして", "no words"),
+                ("週末に振込をリマインドして", "not taken"),
+                ("毎朝9:00に薬をリマインドして", "not taken"),
+                ("「明日9:00に振込をリマインドして」", "not taken"),
+                ("> 明日9:00に振込をリマインドして", "not taken"),
+                (
+                    "お世話になります。\n明日9:00に振込をリマインドして",
+                    "not taken",
+                ),
+            ],
+        );
+        let long = format!("明日9:00に、{}のこと言って", "あ".repeat(300));
+        assert_eq!(said(NOW, &long), "not taken");
+    }
+
+    #[test]
+    fn clock_times() {
+        let of = |time: &str| said(NOW, &format!("明日{time}に、振込のこと言って"));
+        for (time, at) in [
+            ("18:00", "18:00"),
+            ("の12時", "12:00"),
+            ("23時15分", "23:15"),
+            ("0時", "00:00"),
+            ("正午", "12:00"),
+            ("午前0時", "00:00"),
+            ("午前11時半", "11:30"),
+            ("午後0時", "12:00"),
+            ("午後11時", "23:00"),
+            ("の朝4時", "04:00"),
+            ("の朝11時", "11:00"),
+            ("の昼11時", "11:00"),
+            ("の昼12時半", "12:30"),
+            ("の昼3時", "15:00"),
+            ("の夕方3時", "15:00"),
+            ("の夕方7時", "19:00"),
+            ("の夜6時", "18:00"),
+            ("の夜11時", "23:00"),
+            ("の朝", "09:00"),
+            ("のお昼", "12:00"),
+            ("の夕方", "17:00"),
+            ("の夜", "20:00"),
+        ] {
+            assert_eq!(of(time), format!("clear [振込] 12-27 {at}"), "{time}");
+        }
+        for time in ["の朝2時", "の夜3時", "25:00", "18:75", "午後13時", "24時"] {
+            assert_eq!(of(time), "not taken", "{time}");
+        }
+        assert_eq!(of("7時"), "card [振込] 12-27 07:00, 12-27 19:00");
+        assert_eq!(of("の7時半"), "card [振込] 12-27 07:30, 12-27 19:30");
+        check(
+            NOW,
+            &[
+                ("30分後に振込のこと言って", "clear [振込] +30m"),
+                ("2時間後に、振込のこと言って", "clear [振込] +120m"),
+                ("18:00に振込のこと言って", "clear [振込] 12-26 18:00"),
+                ("今夜、振込のこと言って", "clear [振込] 12-26 20:00"),
+                ("今夜8時半に振込のこと言って", "clear [振込] 12-26 20:30"),
+                ("今日7時に振込のこと言って", "card [振込] 12-26 19:00"),
+                ("明日の朝ごはんのこと言って", "talk"),
+            ],
+        );
+    }
+
+    #[test]
+    fn days() {
+        let of = |now: &str, day: &str| said(now, &format!("{day}9:00に、振込のこと言って"));
+        for (day, at) in [
+            ("あさって", "12-28"),
+            ("3日後の", "12-29"),
+            ("2週間後の", "01-09"),
+            ("12月28日", "12-28"),
+            ("12/28 ", "12-28"),
+            ("28日の", "12-28"),
+            ("5日の", "01-05"),
+            ("31日の", "12-31"),
+            ("月曜の", "12-28"),
+            ("来週の月曜", "12-28"),
+            ("来週日曜日の", "01-03"),
+            ("今週の日曜", "12-27"),
+        ] {
+            assert_eq!(of(NOW, day), format!("clear [振込] {at} 09:00"), "{day}");
+        }
+        // Days that people mean differently.
+        let morning = "2026-12-26T08:00";
+        assert_eq!(of(morning, "土曜"), "card [振込] 12-26 09:00, 01-02 09:00");
+        let night = "2026-12-27T01:00";
+        assert_eq!(of(night, "明日"), "card [振込] 12-27 09:00, 12-28 09:00");
+        let sunday = "2026-12-27T10:00";
+        assert_eq!(
+            of(sunday, "来週の月曜"),
+            "card [振込] 12-28 09:00, 01-04 09:00"
+        );
+        assert_eq!(of(sunday, "来週の日曜"), "clear [振込] 01-03 09:00");
+        assert_eq!(of(NOW, "2月30日"), "no date");
+        assert_eq!(of(NOW, "2月29日"), "no date");
+        assert_eq!(of(NOW, "32日"), "no date");
+        assert_eq!(said(NOW, "2月30日9:00の会議の場所を教えて"), "not taken");
+        // Four times at the most.
+        assert_eq!(
+            said("2026-12-26T06:00", "土曜7時に、振込のこと言って"),
+            "card [振込] 12-26 07:00, 12-26 19:00, 01-02 07:00, 01-02 19:00"
+        );
+    }
+
+    #[test]
+    fn a_time_that_is_over_is_proposed_for_the_next_day_or_year() {
+        check(
+            NOW,
+            &[
+                (
+                    "今日9:00に振込をリマインドして",
+                    "card past [振込] 12-27 09:00",
+                ),
+                (
+                    "10:00に振込をリマインドして",
+                    "card past [振込] 12-27 10:00",
+                ),
+                (
+                    "12月20日9:00に振込のこと言って",
+                    "card past [振込] 12-20 09:00",
+                ),
+                ("朝に、振込のこと言って", "card [振込] 12-27 09:00"),
+            ],
+        );
+        let Read::Card(p) = read_at(NOW, "12月20日9:00に振込のこと言って") else {
+            panic!("no card");
+        };
+        assert_eq!(p.times[0].local.unwrap().year(), 2027);
+        let late = "2026-12-26T21:00";
+        check(
+            late,
+            &[
+                ("今夜、振込のこと言って", "card past [振込] 12-27 20:00"),
+                (
+                    "今日、振込のこと言って",
+                    "card [振込] 12-27 09:00, 12-27 17:00",
+                ),
+                (
+                    "7時に、振込のこと言って",
+                    "card [振込] 12-27 07:00, 12-27 19:00",
+                ),
+            ],
+        );
+    }
+
+    /// Nothing but the person's own message is ever read as a request.
+    #[test]
+    fn the_reader_has_one_caller() {
+        fn count(dir: &std::path::Path, into: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    count(&path, into);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let calls = text.matches(concat!("remind_read::", "read(")).count();
+                    into.extend(vec![path.display().to_string(); calls]);
+                }
+            }
+        }
+        let mut calls = Vec::new();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        count(&src, &mut calls);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].ends_with("bot/remind.rs"), "{calls:?}");
+    }
+}

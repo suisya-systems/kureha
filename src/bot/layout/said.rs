@@ -281,6 +281,11 @@ fn of(text: &Text) -> Option<Said> {
             sends,
             notices,
             calls,
+        }
+        | Text::ResumedReminders {
+            sends,
+            notices,
+            calls,
         } => Said::new(Tone::Good, Md::word("say_open"))
             .title(Md::word("say_resumed"))
             .word("say_resumed_head")
@@ -289,7 +294,10 @@ fn of(text: &Text) -> Option<Said> {
                 vec![("sends", n(sends)), ("notices", n(notices))],
             ))
             .item(Md::fixed("say_stop_asked", vec![("n", n(calls))]))
-            .small(Md::word("say_resumed_never")),
+            .small(Md::word(match text {
+                Text::ResumedReminders { .. } => "say_resumed_never_but",
+                _ => "say_resumed_never",
+            })),
         Text::ResumeFailed => Said::new(Tone::Trouble, Md::word("say_stopped"))
             .title(Md::word("say_resume_failed"))
             .word("resume_failed"),
@@ -492,6 +500,143 @@ pub(in crate::bot) fn no_model_answer(why: Why) -> Dm {
     repair(said, why, "no_model_answer_again")
         .word("no_model_answer_unrecorded")
         .alone()
+}
+
+/// The most units of the person's own words in a DM of a reminder (kureha#359). The reader takes
+/// 300 characters at most.
+const REMINDED: usize = 1200;
+
+/// How a card asks whether to remember a reminder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::bot) enum Asks<'a> {
+    One,
+    /// One of several times.
+    Many,
+    /// The time the person named is over.
+    Past(&'a str),
+    /// It can also have been a question, which is answered on its own.
+    Maybe,
+}
+
+impl Said {
+    /// The message with `buttons`, whose plain text is the same lines.
+    fn with(self, buttons: Vec<Button>) -> Dm {
+        let plain = self.stand_in(buttons);
+        self.dm(plain)
+    }
+
+    /// The person's own words, quoted.
+    fn reminded(self, body: &str) -> Said {
+        self.line(quoted(&Part::of(Some(body), REMINDED), REMINDED))
+    }
+}
+
+/// What the person asked for was remembered; `at` here and below is a time as they read it.
+pub(in crate::bot) fn remembered(at: &str, body: &str, buttons: Vec<Button>) -> Dm {
+    Said::new(Tone::Now, Md::word("remind_kept"))
+        .title(Md::fixed("remind_kept_at", vec![("at", n(at))]))
+        .reminded(body)
+        .word("remind_kept_where")
+        .with(buttons)
+}
+
+/// The card that asks; nothing is remembered before one of its buttons is pressed.
+pub(in crate::bot) fn reminder_card(asks: Asks, body: &str, buttons: Vec<Button>) -> Dm {
+    let ask = |title| Said::new(Tone::Caution, Md::word("remind_ask")).title(title);
+    let (said, means) = match asks {
+        Asks::One => (ask(Md::word("remind_ask_one")), "remind_ask_means"),
+        Asks::Many => (ask(Md::word("remind_ask_many")), "remind_ask_means"),
+        Asks::Past(at) => (
+            ask(Md::fixed("remind_ask_past", vec![("at", n(at))])),
+            "remind_ask_means",
+        ),
+        Asks::Maybe => (
+            Said::new(Tone::Over, Md::word("remind_maybe")).title(Md::word("remind_maybe_title")),
+            "remind_maybe_means",
+        ),
+    };
+    said.reminded(body).word(means).with(buttons)
+}
+
+/// The time of a reminder, asked for on the day `asked`, has come.
+pub(in crate::bot) fn reminder_due(body: &str, asked: &str, at: &str, late: bool) -> Dm {
+    let state = if late {
+        "remind_due_late"
+    } else {
+        "remind_due"
+    };
+    let title = Md(fitted(
+        &Part::of(Some(&super::clean_heading(body)), REMINDED),
+        "",
+        REMINDED,
+    )
+    .text
+    .0);
+    let said = Said::new(Tone::Now, Md::word(state))
+        .title(title)
+        .line(Md::fixed(
+            "remind_due_for",
+            vec![("asked", n(asked)), ("at", n(at))],
+        ));
+    match late {
+        true => said.word("remind_due_missed"),
+        false => said,
+    }
+    .alone()
+}
+
+/// A request that lacks its words, or whose date does not exist (`no_date`).
+pub(in crate::bot) fn reminder_lacks(no_date: bool) -> Dm {
+    let (title, line) = if no_date {
+        ("remind_ask_many", "remind_no_date")
+    } else {
+        ("remind_no_words", "remind_send")
+    };
+    Said::new(Tone::Caution, Md::word("remind_open"))
+        .title(Md::word(title))
+        .word(line)
+        .word("remind_example")
+        .alone()
+}
+
+/// A request in a way that is not read.
+pub(in crate::bot) fn reminder_unread() -> Dm {
+    Said::new(Tone::Over, Md::word("remind_unread"))
+        .title(Md::word("remind_unread_title"))
+        .word("remind_unread_how")
+        .word("remind_example")
+        .alone()
+}
+
+/// The same reminder waits already.
+pub(in crate::bot) fn reminder_there(at: &str) -> Dm {
+    Said::new(Tone::Now, Md::word("remind_there"))
+        .title(Md::fixed("remind_there_at", vec![("at", n(at))]))
+        .alone()
+}
+
+pub(in crate::bot) fn reminder_unwritten() -> Dm {
+    Said::new(Tone::Trouble, Md::word("remind_unwritten"))
+        .title(Md::word("remind_unwritten_title"))
+        .word("remind_unwritten_how")
+        .alone()
+}
+
+/// An answer about a reminder that is one line, its state in it: the entry `name`, with a time when
+/// it names one.
+pub(in crate::bot) fn reminder_line(name: &str, at: Option<&str>) -> Dm {
+    let tone = match name {
+        "remind_stopped" | "remind_press_unwritten" | "remind_failing" => Tone::Trouble,
+        "remind_past" | "remind_old" => Tone::Caution,
+        "remind_took" | "remind_took_before" => Tone::Now,
+        _ => Tone::Over,
+    };
+    let at = at.map(|at| ("at", n(at)));
+    Said {
+        tone,
+        lines: vec![Md::fixed(name, at.into_iter().collect())],
+    }
+    .alone()
 }
 
 /// A check that is not in use, or is again (`in_use`); the row's text names it and says why.
