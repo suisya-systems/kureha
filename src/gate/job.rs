@@ -1024,7 +1024,15 @@ impl Jobs {
                     row.asked_at = None;
                     row.go(tx, now, Stage::Unknown, "no_word")?;
                 }
-                _ => row.wait_from = Some(now),
+                _ => {
+                    row.wait_from = Some(now);
+                    // A question from before began by the other time, so its `none` would seem to
+                    // come after the 60 s. Only what an `ask` brings is still wanted.
+                    if row.state != Stage::Calling {
+                        row.asked_no += 1;
+                        row.asked_at = None;
+                    }
+                }
             }
             row.save(tx, None)?;
             Ok(Some(row))
@@ -1209,6 +1217,45 @@ mod tests {
         assert!(jobs.claim_due(1, false).unwrap().is_none());
         let question = jobs.claim_due(1, true).unwrap().unwrap();
         assert_eq!(question.verb, Verb::Show);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_question_from_before_the_clock_was_set_back_does_not_end_the_wait() {
+        let (made, _, dir) = jobs("set-back");
+        let clock = Arc::new(Mutex::new(
+            store::parse_time("2026-03-15T12:00:10Z").unwrap(),
+        ));
+        let its = clock.clone();
+        let made = Arc::try_unwrap(made).ok().unwrap();
+        let jobs = Arc::new(made.with_clock(move || *lock(&its)));
+        sql(
+            &jobs,
+            "UPDATE job SET state = 'unknown', taken = 0, forgotten_at = NULL;",
+        );
+        // Ten seconds after the hand-over a `show` begins, and the clock goes back an hour under it.
+        let question = jobs.claim_due(1, false).unwrap().unwrap();
+        *lock(&clock) = store::parse_time("2026-03-15T11:00:00Z").unwrap();
+        assert!(jobs.waited(1).unwrap().is_some());
+        let none = desk::Job {
+            state: State::None,
+            taken: false,
+            answered: None,
+            worked_seconds: 0,
+            cost_micros: 0,
+            cost_final: false,
+            runner_seen_at: None,
+            question: None,
+            page: None,
+            reason: None,
+        };
+        let word = Word::Job(&none, &question.command);
+        jobs.settle(1, question.no, question.began, word, true)
+            .unwrap();
+        let row = Row::one(&lock(&jobs.conn), 1).unwrap().unwrap();
+        assert_eq!(row.cancel_asked_at, None);
+        // The row is free for the next question at once.
+        assert!(jobs.claim_due(1, false).unwrap().is_some());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -539,7 +539,8 @@ kureha's local one.
   hand-over takes the row as well; a `calling` that becomes `unknown` after 60 s raises the number, so a
   later answer to its `ask` changes nothing and `show` tells what became of the job.
 - The two waits of 60 s run from `wait_from`: the time of the hand-over, or the moment kureha finds that the
-  clock was set back behind it. The second is counted to the begin of the question that said `none`.
+  clock was set back behind it. The second is counted to the begin of the question that said `none`. When
+  the waits start anew, `asked_no` is raised too, except in `calling`: an answer from before is dropped.
 - A `cancel` answered by a job that has not ended writes the numbers and is asked again.
 - `withheld_at` is written once, in `done` with no `told_at`. A page is due when the row is `done` and
   has none of `told_at`, `withheld_at`, `forgotten_at`.
