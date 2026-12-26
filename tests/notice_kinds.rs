@@ -237,7 +237,11 @@ fn owner_of(kind: NoticeKind, bot: &Bot<StandIn, Mixed>, path: &Path) -> Owners 
             let db = path.to_path_buf();
             tokio::spawn(async move { b.money_loop(db).await })
         }
-        NoticeKind::Partner | NoticeKind::Gate | NoticeKind::RefusedHost | NoticeKind::NoModel => {
+        NoticeKind::Partner
+        | NoticeKind::Gate
+        | NoticeKind::RefusedHost
+        | NoticeKind::NoModel
+        | NoticeKind::Reminder => {
             unreachable!("{kind:?} is not sent at a start")
         }
     };
@@ -375,6 +379,26 @@ fn seed_refusal(c: &Connection, body: &str) -> Option<String> {
 fn seed_no_model(c: &Connection, body: &str) -> Option<String> {
     let id = notice_row(c, body);
     event(c, no_model::TOLD, &format!("unset#{id}"), "");
+    Some(body.to_string())
+}
+
+/// The receipt of a reminder that waits for the next day.
+fn seed_reminder(c: &Connection, body: &str) -> Option<String> {
+    let due = "2026-12-20T08:00:00Z";
+    c.execute(
+        "INSERT INTO reminder (account, name, body, state, choices, due_at, late, made_at)
+         VALUES (1, ?1, ?1, 'waiting', '', ?2, 0, ?3)",
+        params![body, due, EIGHT],
+    )
+    .unwrap();
+    let reminder = c.last_insert_rowid();
+    let id = notice_row(c, body);
+    c.execute(
+        "INSERT INTO reminder_notice (notice_id, account, reminder_id, what, due_at)
+         VALUES (?1, 1, ?2, 'receipt', ?3)",
+        params![id, reminder, due],
+    )
+    .unwrap();
     Some(body.to_string())
 }
 
@@ -548,6 +572,26 @@ fn live_no_model<'a>(
     })
 }
 
+fn live_reminder<'a>(
+    bot: &'a Bot<StandIn, Mixed>,
+    path: &'a Path,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = &'static str> + 'a>> {
+    Box::pin(async move {
+        let _loops = owners(bot, path);
+        settle(5).await;
+        let ask = dm("明日の夕方に、振り込みのこと言って");
+        bot.handle(ask).await.unwrap();
+        settle(130).await;
+        "振り込み"
+    })
+}
+
+/// Whether the owner of `kind` makes a notice again that a stop or a restart dropped. Only what the
+/// person asked for themself is (kureha#359): the reminder still waits, so its DM is still owed.
+fn comes_again(kind: NoticeKind) -> bool {
+    kind == NoticeKind::Reminder
+}
+
 /// The one place each kind is matched: no default arm, so a new kind stops the build here.
 fn scenario(kind: NoticeKind) -> Scenario {
     match kind {
@@ -586,6 +630,10 @@ fn scenario(kind: NoticeKind) -> Scenario {
         NoticeKind::NoModel => Scenario {
             seed: seed_no_model,
             live: live_no_model,
+        },
+        NoticeKind::Reminder => Scenario {
+            seed: seed_reminder,
+            live: live_reminder,
         },
     }
 }
@@ -670,7 +718,8 @@ fn each_kind_is_delivered_live_once() {
     }
 }
 
-/// A stop cancels what the outbox holds: it is not sent, and its row is `dropped`.
+/// A stop cancels what the outbox holds: it is not sent, and its row is `dropped`. Of a kind that
+/// comes again, its owner sends one new notice after the resume.
 #[test]
 fn a_stop_cancels_each_kind_the_outbox_holds() {
     for kind in NoticeKind::ALL {
@@ -686,21 +735,31 @@ fn a_stop_cancels_each_kind_the_outbox_holds() {
             expect_sends(&discord, kind, marker, 0);
             bot.handle(dm("stop")).await.unwrap();
             settle(10).await;
+            let again = usize::from(comes_again(kind));
+            if comes_again(kind) {
+                expect_rows(&path, kind, "dropped", 1);
+            }
+            let _loops = comes_again(kind).then(|| owners(&bot, &path));
             // The held send returns and the person resumes: what the stop cancelled is not sent.
             bot.handle(dm("resume")).await.unwrap();
             discord.release.notify_waiters();
             settle(200).await;
-            expect_sends(&discord, kind, marker, 0);
+            expect_sends(&discord, kind, marker, again);
             expect_rows(&path, kind, "queued", 0);
+            if comes_again(kind) {
+                expect_rows(&path, kind, "dropped", 1);
+                expect_rows(&path, kind, "sent", 1);
+            }
         });
     }
 }
 
 /// A stop also cancels a row the outbox never held: after it, neither a restart nor a resume
-/// sends it.
+/// sends it. Of a kind that comes again, its owner sends one new notice.
 #[test]
 fn a_stop_cancels_each_kinds_queued_row_in_the_record() {
     for kind in NoticeKind::ALL {
+        let again = usize::from(comes_again(kind));
         let path = fresh_db(&format!("record-{kind:?}"));
         let body = format!("RECORD-{kind:?}-166");
         let seeded = (scenario(kind).seed)(&store::open(&path).unwrap(), &body);
@@ -723,10 +782,11 @@ fn a_stop_cancels_each_kinds_queued_row_in_the_record() {
             settle(1).await;
             let _loops = owners(&bot, &path);
             settle(200).await;
-            expect_sends(&discord, kind, &body, 0);
+            expect_sends(&discord, kind, &body, again);
         });
         if seeded.is_some() {
-            expect_rows(&path, kind, "sent", 0);
+            expect_rows(&path, kind, "sent", again);
+            expect_rows(&path, kind, "dropped", 1);
         }
     }
 }
@@ -751,7 +811,9 @@ fn a_restart_replays_each_kind_as_its_kind_says() {
                 expect_rows(&path, kind, "sent", 1);
             }
             (AtStart::Dropped, Some(_)) => {
-                expect_sends(&discord, kind, &body, 0);
+                let again = usize::from(comes_again(kind));
+                expect_sends(&discord, kind, &body, again);
+                expect_rows(&path, kind, "sent", again);
                 expect_rows(&path, kind, "dropped", 1);
             }
             (AtStart::NoRow, None) => expect_sends(&discord, kind, &body, 0),
