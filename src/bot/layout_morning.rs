@@ -390,6 +390,15 @@ impl Layout {
         }
     }
 
+    /// Takes out the section that says the day's calls for mail are used up, which is not why a run
+    /// with no model judges none (kureha#335).
+    pub(in crate::bot) fn without_unjudged(mut self) -> Layout {
+        if let Some(Own::List(list)) = &mut self.own {
+            list.sections.retain(|s| s.kind != Kind::Unjudged);
+        }
+        self
+    }
+
     pub(super) fn is_returned(&self) -> bool {
         matches!(self.own, Some(Own::Returned(_)))
     }

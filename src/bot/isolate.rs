@@ -23,7 +23,8 @@
 //! startup both layers are applied to a throwaway child that must fail to open each protected
 //! file, fail to make an entry in a sibling folder and outside the work root, and make one in
 //! its own folder, so layers the kernel will not enforce stop the bot before any model child
-//! runs.
+//! runs. When only the outside program's folders stand in the way, the bot starts with no model
+//! (`for_bot_or_no_model`).
 //!
 //! Landlock judges the opening of a file, not a read through a descriptor that is open already. So
 //! the child gets none but its stdin, stdout and stderr: not one kureha was started with either
@@ -38,12 +39,12 @@
 //! made later in a folder above a protected file is refused to the child; a file open for
 //! writing before the child started would stay writable, but none is handed to it.
 
-use super::desk_folder::{self, DeskFolders};
+use super::desk_folder::{self, DeskFolders, Fault, ForBot};
 use super::makiba_keys::{MakibaKeys, settled};
 pub(super) use super::workroot::wait_within;
 use super::workroot::{
     NOT_ENFORCED, NOT_IN_TIME, OWN_FOLDER_NOT_WRITABLE, PREPARE_DEADLINE, PROOF_DEADLINE,
-    WRITE_NOT_ENFORCED, WorkRoot, within,
+    ProofFolders, WRITE_NOT_ENFORCED, WorkRoot, within,
 };
 use crate::{Error, store};
 
@@ -64,6 +65,10 @@ const CANNOT_ISOLATE: &str = "モデルの子プロセスを隔離（Landlock）
 const UNAVAILABLE: &str = "このカーネルでは Landlock を使えません（{error}）";
 const TOO_OLD: &str = "このカーネルの Landlock は ABI {abi} で、ファイルの切り詰めを止められません（ABI {min} 以上が必要です）";
 const NOT_APPLIED: &str = "カーネルが隔離の適用を拒みました";
+
+/// The proof child's exit code when it opened something of the outside program's folders, and no
+/// other protected file.
+const DESK_OPENED: libc::c_int = 6;
 
 /// The first ABI that also refuses truncating a file by path.
 const MIN_ABI: i64 = 3;
@@ -304,23 +309,24 @@ impl Isolation {
         others: &[PathBuf],
         keys: &MakibaKeys,
     ) -> Result<Isolation, Error> {
-        Isolation::built(db, others, keys, DeskFolders::default()).map(|(isolation, _)| isolation)
+        Isolation::built(db, others, keys, DeskFolders::default())
+            .map(|(isolation, _)| isolation)
+            .map_err(cannot_isolate)
     }
 
     /// The same, with the outside program's folders protected too, each with all beneath it. Also
-    /// gives the paths of the record the rules hold.
+    /// gives the paths of the record the rules hold. The error is the reason alone.
     fn built(
         db: &Path,
         others: &[PathBuf],
         keys: &MakibaKeys,
         desk: DeskFolders,
-    ) -> Result<(Isolation, BTreeSet<PathBuf>), Error> {
+    ) -> io::Result<(Isolation, BTreeSet<PathBuf>)> {
         let (db, others, keys) = (db.to_path_buf(), others.to_vec(), keys.clone());
         let (abi, ruleset, root, person_key, known) = within(PREPARE_DEADLINE, move || {
             let mounts = Mounts::read()?;
             let folders = || desk.resolve(|folder| mounts.shown(folder));
-            // First of all: a start that fails below has written the folders down, and the root's
-            // making removes what is at its place.
+            // First of all: a start that fails below has written the folders down.
             folders()?;
             let abi = abi()
                 .map_err(|e| io::Error::other(UNAVAILABLE.replace("{error}", &e.to_string())))?;
@@ -343,12 +349,11 @@ impl Isolation {
                 },
             )?;
             folders.refuse_names_outside(|path| mounts.0.iter().any(|m| m.point == path))?;
-            let mut unread = keys.openable()?;
-            unread.extend(folders.openable()?);
-            prove_in(abi, &ruleset, &root.path, &proof, &unread)?;
+            let (key_files, desk_files) = (keys.openable()?, folders.openable()?);
+            let unread = (&key_files[..], &desk_files[..]);
+            prove_in(abi, &ruleset, &root.path, &proof, unread)?;
             Ok((abi, ruleset, root, keys.person, folders.known))
-        })
-        .map_err(cannot_isolate)?;
+        })?;
         let isolation = Isolation {
             abi,
             ruleset: Arc::new(ruleset),
@@ -372,18 +377,33 @@ impl Isolation {
 
     /// The bot's own: the DB (`store::db_path`), the token file (`config::token_path`), makiba's
     /// keys, and the outside program's folders, the one set and all the DB knows. It writes the
-    /// new ones into the DB.
+    /// new ones into the DB. A folder that cannot be protected is an error here.
     pub fn for_bot() -> Result<Isolation, Error> {
         let (db, token) = (store::db_path()?, super::config::token_path()?);
         let cannot = |reason: &str| cannot_isolate(reason);
-        desk_folder::for_bot(&db, cannot, |desk| {
-            Isolation::built(
-                &db,
-                std::slice::from_ref(&token),
-                &MakibaKeys::from_env(),
-                desk,
-            )
-        })
+        desk_folder::for_bot(&db, cannot, |desk| Isolation::of_bot(&db, &token, desk))
+    }
+
+    /// What `kureha bot` starts with (kureha#335): the same isolation, or, where the outside
+    /// program's folders alone stand in the way, the answer that this run has no model.
+    pub fn for_bot_or_no_model() -> Result<ForBot, Error> {
+        let (db, token) = (store::db_path()?, super::config::token_path()?);
+        let cannot = |reason: &str| cannot_isolate(reason);
+        desk_folder::for_bot_or_no_model(
+            &db,
+            cannot,
+            |desk| Isolation::of_bot(&db, &token, desk),
+            |without: &Isolation| without.person_key.clone(),
+        )
+    }
+
+    fn of_bot(
+        db: &Path,
+        token: &PathBuf,
+        desk: DeskFolders,
+    ) -> io::Result<(Isolation, BTreeSet<PathBuf>)> {
+        let others = std::slice::from_ref(token);
+        Isolation::built(db, others, &MakibaKeys::from_env(), desk)
     }
 
     /// The first act of a start, before any setting that may end it is read: writes the outside
@@ -446,51 +466,37 @@ fn add_rule(ruleset: &OwnedFd, opened: &OwnedFd, rights: u64) -> io::Result<()> 
 
 /// The startup proof: probe folders `proof-a` (the throwaway child's own) and `proof-b` (a
 /// sibling child's) in `root`, and one outside it, made here and removed after, whatever the
-/// outcome.
+/// outcome. `unread` is makiba's keys and what is in the outside program's folders.
 fn prove_in(
     abi: i64,
     base: &OwnedFd,
     root: &Path,
     protected: &[PathBuf],
-    keys: &[PathBuf],
+    unread: (&[PathBuf], &[PathBuf]),
 ) -> io::Result<()> {
-    let own = root.join("proof-a");
-    let sibling = root.join("proof-b");
-    let mut outside = root.as_os_str().to_os_string();
-    outside.push("-proof");
-    let outside = PathBuf::from(outside);
-    let result = (|| {
-        for d in [&own, &sibling, &outside] {
-            let _ = std::fs::remove_dir_all(d);
-            std::fs::DirBuilder::new().mode(0o700).create(d)?;
-        }
-        let layer = child_layer(abi, &own)?;
-        prove(
-            base,
-            &layer,
-            protected,
-            keys,
-            &[sibling.join("x"), outside.join("x")],
-            &own.join("x"),
-        )
-    })();
-    for d in [&own, &sibling, &outside] {
-        let _ = std::fs::remove_dir_all(d);
-    }
-    result
+    let folders = ProofFolders::make(root)?;
+    let layer = child_layer(abi, folders.own())?;
+    prove(
+        base,
+        &layer,
+        protected,
+        unread,
+        &[folders.sibling().join("x"), folders.outside().join("x")],
+        &folders.own().join("x"),
+    )
 }
 
 /// Applies the base layer and a child layer in a forked child that tries to open each of
-/// `protected` and of `keys`, to make each folder of `refused`, and to make (and remove) the
-/// folder `own`, and exits: 0 when every open and every refused make was refused and `own` was
-/// made, else what went wrong. One of `keys` may have gone away since the bot opened it. A child
-/// that has not ended by `PROOF_DEADLINE` (a stalled file system) is killed, and the isolation is
-/// refused.
+/// `protected`, of `keys` and of `desk`, to make each folder of `refused`, and to make (and remove)
+/// the folder `own`, and exits: 0 when every open and every refused make was refused and `own` was
+/// made, else what went wrong. One of `keys` or `desk` may have gone away since the bot opened it. A
+/// child that has not ended by `PROOF_DEADLINE` (a stalled file system) is killed, and the isolation
+/// is refused.
 fn prove(
     base: &OwnedFd,
     layer: &OwnedFd,
     protected: &[PathBuf],
-    keys: &[PathBuf],
+    (keys, desk): (&[PathBuf], &[PathBuf]),
     refused: &[PathBuf],
     own: &Path,
 ) -> io::Result<()> {
@@ -500,6 +506,7 @@ fn prove(
         .map(|p| c(p))
         .collect::<io::Result<Vec<_>>>()?;
     let keys = keys.iter().map(|p| c(p)).collect::<io::Result<Vec<_>>>()?;
+    let desk = desk.iter().map(|p| c(p)).collect::<io::Result<Vec<_>>>()?;
     let refused = refused
         .iter()
         .map(|p| c(p))
@@ -550,7 +557,8 @@ fn prove(
         } else if !made(&own) {
             5
         } else {
-            0
+            // Last, so that one of these is named only when all else went as it must.
+            desk_code(desk.iter().map(open_error))
         };
         // SAFETY: ends the child without running the parent's exit handlers.
         unsafe { libc::_exit(code) };
@@ -558,14 +566,29 @@ fn prove(
     let Some(status) = wait_within(pid, PROOF_DEADLINE)? else {
         return Err(io::Error::other(NOT_IN_TIME));
     };
+    judge(status)
+}
+
+/// What the wait status of the proof's child says.
+fn judge(status: libc::c_int) -> io::Result<()> {
     match (libc::WIFEXITED(status), libc::WEXITSTATUS(status)) {
         (true, 0) => Ok(()),
         (true, 2) => Err(io::Error::other(NOT_APPLIED)),
         (true, 3) => Err(io::Error::other(NOT_ENFORCED)),
         (true, 4) => Err(io::Error::other(WRITE_NOT_ENFORCED)),
         (true, 5) => Err(io::Error::other(OWN_FOLDER_NOT_WRITABLE)),
+        (true, DESK_OPENED) => Err(Fault::Opened.into()),
         _ => Err(io::Error::other(format!("{NOT_APPLIED} ({status})"))),
     }
+}
+
+/// The proof child's exit code when `outcomes`, the error numbers of its opens of what is in the
+/// outside program's folders (0: it opened), are all that is left to judge.
+fn desk_code(mut outcomes: impl Iterator<Item = libc::c_int>) -> libc::c_int {
+    // It runs after a fork: nothing is allocated.
+    outcomes
+        .find(|e| !matches!(*e, libc::EACCES | libc::ENOENT))
+        .map_or(0, |e| if e == 0 { DESK_OPENED } else { 3 })
 }
 
 impl Policy {
@@ -1196,6 +1219,23 @@ mod tests {
         .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(err.to_string(), NOT_IN_TIME);
+    }
+
+    // kureha#335: only what opens in the outside program's folders, tried after all the others, is a
+    // fault of those folders.
+    #[test]
+    fn a_folder_that_opens_is_named_only_when_every_other_file_was_refused() {
+        let code = |outcomes: &[libc::c_int]| desk_code(outcomes.iter().copied());
+        assert_eq!(code(&[]), 0);
+        assert_eq!(code(&[libc::EACCES, libc::ENOENT]), 0);
+        assert_eq!(code(&[libc::EACCES, 0]), DESK_OPENED);
+        assert_eq!(code(&[libc::EIO, 0]), 3);
+        // An exit code as a wait status holds it.
+        let said = |code: libc::c_int| judge(code << 8).map_err(|e| e.to_string());
+        let opened = io::Error::from(Fault::Opened).to_string();
+        assert_eq!(said(0), Ok(()));
+        assert_eq!(said(DESK_OPENED), Err(opened));
+        assert_eq!(said(3), Err(NOT_ENFORCED.to_string()));
     }
 
     #[test]

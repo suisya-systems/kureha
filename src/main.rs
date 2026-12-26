@@ -16,7 +16,8 @@
 //!
 //! `kureha bot`: run the Discord bot (the person's DM only, with stop). Its first act, before any
 //! setting that may end the start, is to write the outside program's folder (`KUREHA_DESK_DIR`)
-//! into the record, so that no model child ever reads it (kureha#341).
+//! into the record, so that no model child ever reads it (kureha#341). When that folder alone cannot
+//! be kept from the model, the bot runs without a model (kureha#335).
 //!
 //! `kureha doctor`: check, in one run, everything the bot needs to start; one line per check.
 //!
@@ -63,7 +64,7 @@
 //! has a draft written for each matter that has none (`bot::draft`) and offers it for approval.
 
 use jiff::Timestamp;
-use kureha::bot::{self, Bot, ChildModel, StderrLog};
+use kureha::bot::{self, ChildModel, StderrLog};
 use kureha::{Error, doctor, launchd, order, screen, store};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -397,21 +398,15 @@ fn run_bot() -> Result<(), Error> {
             stop_limit: Duration::from_secs(5),
         };
         let discord = Arc::new(bot::discord::SerenityDiscord::new(&token));
-        let isolation = bot::isolate::Isolation::for_bot()?;
-        let person_key = isolation.protected_person_key().map(Path::to_path_buf);
-        let bot = Bot::with_events(
-            config,
-            discord,
-            bot::money::Priced::from_env(
-                ChildModel::isolated(argv, isolation)
-                    .with_bound(bot::netns::Bound::for_bot(api_hosts.clone())?)
-                    .with_env(model_env),
-                &db,
-            )?,
-            Arc::new(StderrLog),
-            events,
-        );
-        bot.set_protected_person_key(person_key);
+        let isolated = bot::isolate::Isolation::for_bot_or_no_model()?;
+        let child = |isolation| {
+            let bound = bot::netns::Bound::for_bot(api_hosts.clone())?;
+            Ok(ChildModel::isolated(argv, isolation)
+                .with_bound(bound)
+                .with_env(model_env))
+        };
+        let log = Arc::new(StderrLog);
+        let bot = bot::start(isolated, child, config, discord, &db, log, events)?;
         match bot::config::answer_buttons() {
             Ok(true) => {
                 bot.set_answer_buttons(Some(Arc::new(bot::answer::MakibaCommand::new())));
@@ -467,6 +462,8 @@ fn run_bot() -> Result<(), Error> {
         let money_bot = bot.clone();
         let money_db = db.clone();
         let money = tokio::spawn(async move { money_bot.money_loop(money_db).await });
+        let teller = bot.clone();
+        let no_model = tokio::spawn(async move { teller.no_model_loop().await });
         let pin_bot = bot.clone();
         let pin = tokio::spawn(async move { pin_bot.pin_loop().await });
         let backup = tokio::spawn(kureha::backup::daily_loop(
@@ -481,6 +478,7 @@ fn run_bot() -> Result<(), Error> {
         mail.abort();
         notices.abort();
         money.abort();
+        no_model.abort();
         pin.abort();
         backup.abort();
         egress.abort();

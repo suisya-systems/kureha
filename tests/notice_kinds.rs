@@ -12,6 +12,7 @@ use jiff::tz::{self, TimeZone};
 use kureha::Error;
 use kureha::bot::checks::Checks;
 use kureha::bot::gate::{self, OFFERED_EVENT};
+use kureha::bot::no_model::{self, Why};
 use kureha::bot::{
     AtStart, Bot, Children, Clock, Config, Discord, Incoming, InteractionRef, Log, Model,
     ModelError, NoticeKind, Outgoing, Source, draft, money,
@@ -213,6 +214,8 @@ fn owners(bot: &Bot<StandIn, Mixed>, path: &Path) -> Owners {
     let (b, db) = (bot.clone(), path.to_path_buf());
     tasks.push(tokio::spawn(async move { b.money_loop(db).await }));
     let b = bot.clone();
+    tasks.push(tokio::spawn(async move { b.no_model_loop().await }));
+    let b = bot.clone();
     tasks.push(tokio::spawn(async move { gate::run(b).await }));
     Owners(tasks)
 }
@@ -234,7 +237,7 @@ fn owner_of(kind: NoticeKind, bot: &Bot<StandIn, Mixed>, path: &Path) -> Owners 
             let db = path.to_path_buf();
             tokio::spawn(async move { b.money_loop(db).await })
         }
-        NoticeKind::Partner | NoticeKind::Gate | NoticeKind::RefusedHost => {
+        NoticeKind::Partner | NoticeKind::Gate | NoticeKind::RefusedHost | NoticeKind::NoModel => {
             unreachable!("{kind:?} is not sent at a start")
         }
     };
@@ -366,6 +369,12 @@ fn seed_refusal(c: &Connection, body: &str) -> Option<String> {
         "matter@1",
         &format!("outcome=x notice={id}"),
     );
+    Some(body.to_string())
+}
+
+fn seed_no_model(c: &Connection, body: &str) -> Option<String> {
+    let id = notice_row(c, body);
+    event(c, no_model::TOLD, &format!("unset#{id}"), "");
     Some(body.to_string())
 }
 
@@ -527,6 +536,18 @@ fn live_refused_host<'a>(
     })
 }
 
+fn live_no_model<'a>(
+    bot: &'a Bot<StandIn, Mixed>,
+    path: &'a Path,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = &'static str> + 'a>> {
+    Box::pin(async move {
+        bot.children().set_no_model(Why::Unset);
+        let _loops = owners(bot, path);
+        settle(130).await;
+        "KUREHA_DESK_DIR"
+    })
+}
+
 /// The one place each kind is matched: no default arm, so a new kind stops the build here.
 fn scenario(kind: NoticeKind) -> Scenario {
     match kind {
@@ -561,6 +582,10 @@ fn scenario(kind: NoticeKind) -> Scenario {
         NoticeKind::RefusedHost => Scenario {
             seed: seed_none,
             live: live_refused_host,
+        },
+        NoticeKind::NoModel => Scenario {
+            seed: seed_no_model,
+            live: live_no_model,
         },
     }
 }

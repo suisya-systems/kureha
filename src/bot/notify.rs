@@ -713,8 +713,14 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     .line(&format!("why now: model failed: {reason}"));
                 return BTreeMap::new();
             }
-            // Past the day's cap the "why now" is left out without a word to the person.
-            Err(ModelError::GateClosed | ModelError::Stopped | ModelError::CapReached(_)) => {
+            // Past the day's cap, or with no model, the "why now" is left out without a word to the
+            // person.
+            Err(
+                ModelError::GateClosed
+                | ModelError::Stopped
+                | ModelError::CapReached(_)
+                | ModelError::NoModel,
+            ) => {
                 return BTreeMap::new();
             }
             Err(ModelError::TimedOut) => {

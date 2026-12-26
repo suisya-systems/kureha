@@ -719,6 +719,8 @@ where
                     ModelError::TimedOut => "timed_out".to_string(),
                     ModelError::CapReached(n) => format!("call_cap={n}"),
                     ModelError::Failed(why) => format!("failed: {why}"),
+                    // No failure of the thread's: a start with a model judges it.
+                    ModelError::NoModel => break,
                 };
                 log.with_conn(|conn| store::append(conn, now, FAILED, &row_ref(c.newest), &why))?;
                 break;

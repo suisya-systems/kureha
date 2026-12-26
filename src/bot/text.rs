@@ -839,6 +839,158 @@ const TABLE: &[Entry] = &[
         "say_link_new",
         "新しいリンクが要るときは{page_words}と送ってください。",
     ),
+    // A run with no model (`no_model.rs`, kureha#335).
+    e("no_model_state", "🔴 モデルを動かしていません"),
+    e("no_model_title", "モデルなしで動いています"),
+    e(
+        "no_model_run",
+        "調べもの係のフォルダをモデルに読ませないため、この起動ではモデルを動かしません。",
+    ),
+    e("no_model_repair", "直し方"),
+    e("no_model_restart", "直したら kureha を再起動してください。"),
+    e("no_model_stops", "止まるもの"),
+    e("no_model_stops_answers", "質問への回答"),
+    e("no_model_stops_mail", "新しいメールに返信が必要かの判断"),
+    e("no_model_stops_drafts", "下書き"),
+    e("no_model_goes_on", "続くもの"),
+    e("no_model_on_mail", "メールの読み込み"),
+    e("no_model_on_pending", "判断待ち"),
+    e("no_model_on_list", "朝の一覧"),
+    e("no_model_on_put_off", "後回しにしたもの"),
+    e("no_model_on_sends", "承認した送信"),
+    e("no_model_on_buttons", "回答ボタン"),
+    e("no_model_on_pages", "画面"),
+    e("no_model_on_backups", "バックアップ"),
+    e("no_model_on_stop", "停止と再開"),
+    e("no_model_meanwhile", "その間に届いたメール"),
+    e(
+        "no_model_mail_later",
+        "再起動のあと、判断の対象になるものを順に判断します。",
+    ),
+    e(
+        "no_model_mail_old",
+        "そのときに日付が 7 日より古いメールは対象になりません。",
+    ),
+    e("no_model_log", "くわしい理由は kureha のログにあります。"),
+    e("no_model_answer_title", "回答できません"),
+    e(
+        "no_model_answer",
+        "いまはモデルを動かしていないため、回答できません。",
+    ),
+    e(
+        "no_model_answer_again",
+        "直して kureha を再起動したら、もう一度送ってください。",
+    ),
+    e(
+        "no_model_answer_unrecorded",
+        "このメッセージは記録していません。",
+    ),
+    e(
+        "no_model_key",
+        "先に、フォルダに鍵があれば、そのファイルを消してください（直したあとで、README の「The outside program's folder」の手順で新しい鍵を入れます）。",
+    ),
+    // For each reason (`no_model::Why`) what was found and what to do, both without a full stop.
+    e(
+        "no_model_found_unset",
+        "KUREHA_DESK が設定されていますが、KUREHA_DESK_DIR がありません",
+    ),
+    e(
+        "no_model_todo_unset",
+        "調べもの係のフォルダを、/ から始まるパスで KUREHA_DESK_DIR に書いてください",
+    ),
+    e(
+        "no_model_found_not_a_path",
+        "KUREHA_DESK_DIR をフォルダのパスとして使えません",
+    ),
+    e(
+        "no_model_todo_not_a_path",
+        "/ から始まるパスを、改行などの制御文字を入れずに書いてください",
+    ),
+    e(
+        "no_model_found_not_there",
+        "KUREHA_DESK_DIR に書いた場所に、フォルダがありません",
+    ),
+    e(
+        "no_model_todo_not_there",
+        "そこに調べもの係のフォルダを作るか、KUREHA_DESK_DIR を正しいパスに直してください",
+    ),
+    e(
+        "no_model_found_too_wide",
+        "KUREHA_DESK_DIR に書いたフォルダが、ホームフォルダやモデルのコマンドなど、守るとモデルが動けなくなるものを含んでいます",
+    ),
+    e(
+        "no_model_todo_too_wide",
+        "KUREHA_DESK_DIR を、調べもの係だけのフォルダに直してください",
+    ),
+    e(
+        "no_model_found_too_wide_recorded",
+        "KUREHA_DESK_DIR に今か前に書いたフォルダが、ホームフォルダやモデルのコマンドなど、守るとモデルが動けなくなるものを含んでいます",
+    ),
+    e(
+        "no_model_todo_too_wide_recorded",
+        "このフォルダは kureha の記録にあるので、KUREHA_DESK_DIR を変えても直りません。含まれているものを外へ移すか、パスの途中のリンクやマウントを元に戻すか外してください。どのフォルダかは kureha のログにあります",
+    ),
+    e(
+        "no_model_found_within",
+        "KUREHA_DESK_DIR に書いたフォルダが、システムのフォルダか、モデルの子プロセスの作業フォルダの中にあります",
+    ),
+    e(
+        "no_model_todo_within",
+        "ほかの場所に作った、調べもの係だけのフォルダを KUREHA_DESK_DIR に書いてください",
+    ),
+    e(
+        "no_model_found_within_recorded",
+        "KUREHA_DESK_DIR に今か前に書いたフォルダが、システムのフォルダか、モデルの子プロセスの作業フォルダの中にあります",
+    ),
+    e(
+        "no_model_todo_within_recorded",
+        "このフォルダは kureha の記録にあるので、KUREHA_DESK_DIR を変えても直りません。パスの途中のリンクやマウントを元に戻すか外してください。どのフォルダかは kureha のログにあります",
+    ),
+    e(
+        "no_model_found_name",
+        "KUREHA_DESK_DIR に書いたフォルダの名前に、確かに守れない文字（日本語など英数字でない文字か、\" \\ [ ] ^ のどれか）があります",
+    ),
+    e(
+        "no_model_todo_name",
+        "フォルダの名前を英数字に変え、KUREHA_DESK_DIR も直してください",
+    ),
+    e(
+        "no_model_found_name_recorded",
+        "KUREHA_DESK_DIR に今か前に書いたフォルダの名前に、確かに守れない文字（日本語など英数字でない文字か、\" \\ [ ] ^ のどれか）があります",
+    ),
+    e(
+        "no_model_todo_name_recorded",
+        "このフォルダは kureha の記録にあるので、KUREHA_DESK_DIR を変えても直りません。パスの途中のリンクを元に戻すか外してください。どのフォルダかは kureha のログにあります",
+    ),
+    e(
+        "no_model_found_unlisted",
+        "KUREHA_DESK_DIR に今か前に書いたフォルダの中を確かめられません",
+    ),
+    e(
+        "no_model_todo_unlisted",
+        "フォルダとその中を、kureha を動かしているユーザーが開けるようにしてください",
+    ),
+    e(
+        "no_model_found_second_name",
+        "KUREHA_DESK_DIR に今か前に書いたフォルダのファイルに、フォルダの外にも名前（ハードリンク）があり、そこから読めてしまいます",
+    ),
+    e("no_model_todo_second_name", "外の名前を消してください"),
+    e(
+        "no_model_found_opened",
+        "KUREHA_DESK_DIR に今か前に書いたフォルダを、隔離した試しの子プロセスが開けました",
+    ),
+    e(
+        "no_model_todo_opened",
+        "フォルダが別の場所からも見えていないか（マウントや共有）を確かめてください",
+    ),
+    e(
+        "no_model_found_unproven",
+        "KUREHA_DESK_DIR に今か前に書いたフォルダをモデルから守れるか、確かめられませんでした",
+    ),
+    e(
+        "no_model_todo_unproven",
+        "kureha のログにある理由を見て、フォルダのあるディスクが応答するか確かめてください",
+    ),
     // The DMs of drafts and approvals (`approval.rs`), and the answers to their presses.
     e(
         "approval_head",
@@ -1441,6 +1593,11 @@ impl Text {
     /// The text in the person's language.
     pub fn render(&self) -> String {
         fill(self.name(), &self.holes())
+    }
+
+    /// Whether `line` is a rendering of [`Text::MailUnjudged`].
+    pub(super) fn is_mail_unjudged(line: &str) -> bool {
+        matches(template("mail_unjudged"), line)
     }
 }
 
