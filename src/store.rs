@@ -382,6 +382,34 @@ const MIGRATIONS: &[&str] = &[
         asked_no          INTEGER NOT NULL,
         asked_at          TEXT
     );",
+    // kureha#353: the new work the person asks for in the DM (`gate/request.rs`, which alone writes
+    // it). `receiver`: the name of who is to take it. `key`: random, what the text is handed over
+    // under; in no DM, log line or event. `text`: what the card shows and what is handed over.
+    // `taken_out`: how many hidden characters it had. `state`: offered (a card waits for a press),
+    // calling (handed over, its end not known yet), held, refused, unknown, dismissed; `why`: of the
+    // last. `run`: the run of kureha that made it calling. `name`: random, of the newest card's
+    // buttons. `message_id`: the card, NULL while none is known. `form`: how it is made. `drawn`:
+    // the state it shows. `told_at`: when the DM of an unknown end went. As above, `account` is in no
+    // key and a database put back to an older version may have the table.
+    "CREATE TABLE IF NOT EXISTS request (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        account    INTEGER NOT NULL,
+        receiver   TEXT NOT NULL,
+        key        TEXT NOT NULL UNIQUE,
+        text       TEXT NOT NULL,
+        taken_out  INTEGER NOT NULL,
+        state      TEXT NOT NULL,
+        why        TEXT NOT NULL,
+        state_at   TEXT NOT NULL,
+        run        TEXT NOT NULL,
+        made_at    TEXT NOT NULL,
+        name       TEXT NOT NULL,
+        channel    INTEGER NOT NULL,
+        message_id INTEGER,
+        form       TEXT NOT NULL,
+        drawn      TEXT NOT NULL,
+        told_at    TEXT
+    );",
 ];
 
 /// The version whose migration adds `answer_card.yes_no`.
@@ -1194,7 +1222,8 @@ impl EventLog {
     /// its undo window is cancelled (kureha#105, `bot::gate::cancel_waiting`) and counted in
     /// `dropped_sends`, so that no send waits behind a closed gate, whatever happens before the
     /// stop is done; returns how many were cancelled. A press on an answer button that has not
-    /// reached makiba's command yet ends in it too (kureha#9).
+    /// reached makiba's command yet ends in it too (kureha#9), and so does every card of a request
+    /// that waits for a press (kureha#353).
     pub fn gate_closed(&self) -> Result<usize, Error> {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn.transaction()?;
@@ -1204,6 +1233,7 @@ impl EventLog {
         }
         let cancelled = crate::bot::gate::cancel_waiting(&tx, Timestamp::now())?;
         crate::bot::answer::end_pressed(&tx, Timestamp::now())?;
+        crate::bot::request::end_offered(&tx, Timestamp::now())?;
         tx.execute(
             "UPDATE gate SET dropped_sends = dropped_sends + ?1 WHERE id = 1",
             params![cancelled as i64],
@@ -1226,10 +1256,12 @@ impl EventLog {
     }
 
     /// Writes the gate open, with its `resume` event, in one transaction; returns what the stops
-    /// had dropped and sets those counters back to 0.
+    /// had dropped and sets those counters back to 0. A card of a request that still waits is one a
+    /// stop could not end, and ends here (kureha#353).
     pub fn gate_opened(&self) -> Result<Dropped, Error> {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn.transaction()?;
+        crate::bot::request::end_offered(&tx, Timestamp::now())?;
         let d = tx.query_row(
             "SELECT dropped_sends, dropped_notices, stopped_calls FROM gate WHERE id = 1",
             [],
