@@ -787,7 +787,17 @@ corrects its line there too.
   (`drawn`), sends nothing at a closed gate, and edits there too. A card can come twice; only the newest
   one's name works.
 - The text is in `request.text` alone, the key in `request.key` alone: in no event, log line, `utterance`
-  or prompt. `kureha forget` does not reach them yet, and must before a receiver is set.
+  or prompt.
+- `kureha forget --before` empties the texts of the requests made before the time
+  (`request::forget_before`, in a transaction of its own after `store::forget_all_before`), and the
+  hourly expiry those `KUREHA_BODY_DAYS` after `state_at` (`request::expire`) (kureha#374). `text = ''` is
+  the one sign of it. Row, key and events stay; the event is `request_emptied`, not a new state. An
+  `offered` row becomes `dismissed erased` in the same transaction. A `calling` row is left: the erasure
+  and the press each take the write lock first, so one is wholly before the other, also across processes.
+  Only `request_loop` turns a `calling` row of an earlier run into `unknown` and takes an erased text off
+  its card, so it must run at every start once there can be a row, also with no receiver.
+- That an erased text leaves its card holds for one bot on a record. It never leaves a card whose
+  `message_id` was not learned, nor the DM of an unknown end; the answer of the forget names both.
 
 ## What was said in the DM
 

@@ -57,6 +57,7 @@ impl View<'_> {
                     Why::Stop => "request_stopped",
                     Why::NotStarted => "request_not_started",
                     Why::Off => "request_off",
+                    Why::Erased => "request_ended_erased",
                 },
             ),
         };
@@ -68,23 +69,29 @@ impl View<'_> {
     }
 }
 
-/// The card, with the text whole.
+/// The card, with the text whole; or, once that was erased, with the words that say so in its place
+/// and nothing about a press.
 pub(in crate::bot) fn card(view: &View, buttons: Vec<Button>) -> Laid {
     let (colour, state) = view.state_line();
     let mut lines = vec![state, view.title()];
-    if !view.text.is_empty() {
+    if view.text.is_empty() {
+        lines.push(view.md(match view.state {
+            State::Held | State::Unknown => "request_erased_handed",
+            _ => "request_erased",
+        }));
+    } else {
         lines.push(Md(format!("**{}**", view.md("request_whole").0)));
         lines.push(Md(format!("```\n{}\n```", view.text)));
         if view.taken_out > 0 {
             let n = vec![("n", Hole::N(view.taken_out))];
             lines.push(Md::fixed("request_taken_out", n));
         }
-    }
-    if let Some(words) = view.words {
-        let then = vec![("then", own(&words.then))];
-        lines.push(Md::fixed("request_for_good", then).after("- "));
-        lines.push(Md(words.care.clone()).after("- "));
-        lines.push(view.md("request_no_approval").after("- "));
+        if let Some(words) = view.words {
+            let then = vec![("then", own(&words.then))];
+            lines.push(Md::fixed("request_for_good", then).after("- "));
+            lines.push(Md(words.care.clone()).after("- "));
+            lines.push(view.md("request_no_approval").after("- "));
+        }
     }
     let mut parts = vec![frame(colour, vec![text_display(Md::lines(lines))])];
     parts.extend(button_rows(&buttons));

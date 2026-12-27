@@ -50,7 +50,8 @@
 //! is told to check the program that fetches it, default 24),
 //! `KUREHA_MAIL_SELF` (the person's own addresses, separated by commas; with none, no reply is
 //! awaited and no thread is judged as needing a reply), `KUREHA_AWAITED_DAYS` (default 3: days without an answer before a thread is listed
-//! as awaited), `KUREHA_BODY_DAYS` (default 30: days after which a mail body is emptied), `KUREHA_PERSON_ID`,
+//! as awaited), `KUREHA_BODY_DAYS` (default 30: days after which a mail body is emptied,
+//! and the text of a request that came to its state then), `KUREHA_PERSON_ID`,
 //! `KUREHA_MODEL` (a JSON array; the bot does not start unless it turns the CLI's tools off),
 //! `KUREHA_MODEL_NO_TOOLS` (program names, separated by commas, that the person declares as models without
 //! tools of their own; never for `claude`), `KUREHA_MODEL_API_HOSTS` (the hosts the model child may
@@ -245,7 +246,8 @@ fn run_week(args: &[String]) -> Result<(), Error> {
 }
 
 /// Deletes the recorded utterances said before `<time>` (RFC 3339) and the reminders asked for
-/// before it, and writes one `forget` event with the count.
+/// before it, and writes one `forget` event with the count. Then it empties the text of the requests
+/// made before it.
 fn run_forget(before: &str) -> Result<(), Error> {
     let before: Timestamp = before
         .parse()
@@ -274,6 +276,14 @@ fn run_forget(before: &str) -> Result<(), Error> {
     println!(
         "この記録ができる前に渡した分は、記録がないため、ここには出ません。モデル提供元に渡した会話は、これより前のものも含め、kureha からは削除できません。"
     );
+    // In a transaction of its own (kureha#374): what is above is done, whatever becomes of it.
+    match bot::request::forget_before(&conn, before, Timestamp::now()) {
+        Ok(erased) => print!("{}", bot::forget::request_words(&erased)),
+        Err(e) => {
+            println!("{}", bot::forget::REQUESTS_FAILED);
+            return Err(e);
+        }
+    }
     Ok(())
 }
 
