@@ -108,7 +108,11 @@ corrects its line there too.
     calls `weekly::page_answered` too. A day before the acts were recorded (`person_act_recorded`,
     written once at a start) is not counted; that day itself and a day still running count only
     once something was done.
-  - `KUREHA_MAIL_SELF` and `KUREHA_TIME_ZONE`, where the shell does not set them, are read from
+  - With makiba not connected its lines are left out, unless the week holds something of it. With
+    mail not connected the lines of drafts and missed mail are left out, unless a draft was shown in
+    the week or the record holds a mail. The JSON keeps every key (kureha#413).
+  - `KUREHA_MAIL_SELF`, `KUREHA_TIME_ZONE`, `KUREHA_MAKIBA` and `KUREHA_MAIL_DIR`, where the shell
+    does not set them, are read from
     the settings file of the service. One set to nothing in the shell stays so.
 
 ## How a DM is laid out

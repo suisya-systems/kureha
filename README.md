@@ -423,7 +423,8 @@ was handed over.
 ## The week's numbers and other commands
 
 Commands you run by hand use your shell's environment, not the settings file (`kureha week` is the
-exception for `KUREHA_MAIL_SELF` and `KUREHA_TIME_ZONE`). If you set `KUREHA_DB` or anything else
+exception for `KUREHA_MAIL_SELF`, `KUREHA_TIME_ZONE`, `KUREHA_MAKIBA` and `KUREHA_MAIL_DIR`, and
+leaves out the lines of what is not connected unless the week holds something of it). If you set `KUREHA_DB` or anything else
 there that a command needs, load the file first, as in
 `(set -a; . "${XDG_CONFIG_HOME:-$HOME/.config}/kureha/env"; set +a; kureha spend)`.
 
@@ -570,6 +571,7 @@ has the line `FAIL last start`. None of these names the folder's path; kureha's 
 - What stops: answers to your messages, judging whether new mail needs a reply, and drafts.
 - What goes on: reading mail, pending entries, the morning list, what you put off, approved sends, the
   answer buttons, the pages, backups, stop and resume. A resume word does not bring the model back.
+  The DM names only what is connected.
 - Mail that comes meanwhile is judged after a start with a model, but not a mail whose date is more than 7
   days back by then.
 

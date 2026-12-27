@@ -65,6 +65,15 @@ const TABLE: &[Entry] = &[
         "resumed_reminders",
         "再開しました。停止で取り消した送信は{sends}件（うち判断待ち一覧のDM {notices}件）、停止を依頼したモデルのプロセスは{calls}件でした。取り消した送信は、頼まれていたお知らせとその確認、それに停止のときに記録できなかったとお伝えしたものを除き、送りません。",
     ),
+    // In place of the two above, with makiba not connected (kureha#413).
+    e(
+        "resumed_alone",
+        "再開しました。停止で取り消した送信は{sends}件、停止を依頼したモデルのプロセスは{calls}件でした。取り消した送信は、停止のときに記録できなかったとお伝えしたものを除き、送りません。",
+    ),
+    e(
+        "resumed_reminders_alone",
+        "再開しました。停止で取り消した送信は{sends}件、停止を依頼したモデルのプロセスは{calls}件でした。取り消した送信は、頼まれていたお知らせとその確認、それに停止のときに記録できなかったとお伝えしたものを除き、送りません。",
+    ),
     e(
         "resume_failed",
         "ゲートを開いたことを記録できなかったため、ゲートは閉じたままです。詳細は kureha のログにあります。",
@@ -380,6 +389,11 @@ const TABLE: &[Entry] = &[
         "laid_list_unreadable",
         "朝の一覧の内容をここに出せません。判断待ちは makiba の画面で見てください。",
     ),
+    // In place of `laid_list_unreadable`, with makiba not connected (kureha#413).
+    e(
+        "laid_list_unreadable_alone",
+        "朝の一覧の内容をここに出せません。",
+    ),
     e("laid_mail_replies", "✉️ 返信が必要なメール {n}件"),
     e(
         "laid_mail_unread",
@@ -496,6 +510,11 @@ const TABLE: &[Entry] = &[
     e(
         "answer_off",
         "回答は送っていません。ボタンでの回答は、いま使えない設定です。あなた自身のシェルでの `makiba answer` で回答してください。",
+    ),
+    // In place of `answer_off`, with makiba not connected (kureha#413).
+    e(
+        "answer_off_alone",
+        "回答は送っていません。ボタンでの回答は、いま使えない設定です。",
     ),
     e(
         "answer_gate_closed",
@@ -620,6 +639,11 @@ const TABLE: &[Entry] = &[
     e(
         "explain_off",
         "説明は頼んでいません。ボタンは、いま使えない設定です。あなた自身のシェルでの `makiba answer` で頼めます。",
+    ),
+    // In place of `explain_off`, with makiba not connected (kureha#413).
+    e(
+        "explain_off_alone",
+        "説明は頼んでいません。ボタンは、いま使えない設定です。",
     ),
     e(
         "explain_gate_closed",

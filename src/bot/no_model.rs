@@ -302,7 +302,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
             if self.inner.children.is_open()
                 && let Some(channel) = self.dm_channel().await
             {
-                let dm = said::no_model(why);
+                let mail = self.inner.awaited.lock().unwrap().mail_dir.is_some();
+                let dm = said::no_model(why, self.has_makiba(), mail);
                 let (ev, body, now) = (events.clone(), dm.plain.text.clone(), self.inner.now());
                 let queued = tokio::task::spawn_blocking(move || {
                     ev.with_conn(|c| queue(c, why, &body, now))

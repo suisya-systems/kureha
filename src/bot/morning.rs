@@ -330,7 +330,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
             } else {
                 super::Outgoing::composed(row.body)
             };
-            let msg = from_row(msg, row.layout.as_deref(), Reminder::List);
+            let which = Reminder::List {
+                makiba: self.has_makiba(),
+            };
+            let msg = from_row(msg, row.layout.as_deref(), which);
             // A gate closed since the check refuses it; the row is dropped.
             if !self.enqueue_or_drop(channel, msg, notice).await {
                 return;
