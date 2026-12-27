@@ -23,7 +23,7 @@
 
 use crate::Error;
 use crate::store::{self, Event, kind};
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -138,9 +138,9 @@ pub fn count(events: &[Event], until: Timestamp) -> Numbers {
         gone: bool,
         /// The age its entry had already, where the first read after the source was turned off
         /// recorded it anew.
-        before: i64,
+        before: SignedDuration,
         /// Its age when it went, where it went while the source was turned off.
-        off_age: Option<i64>,
+        off_age: Option<SignedDuration>,
     }
     /// The times the source was turned off, oldest first; the last can have no end yet.
     #[derive(Default)]
@@ -149,13 +149,14 @@ pub fn count(events: &[Event], until: Timestamp) -> Numbers {
         fn is_now(&self) -> bool {
             self.0.last().is_some_and(|(_, end)| end.is_none())
         }
-        /// The seconds from `asked` to `at`, without those the source was turned off for.
-        fn age(&self, asked: Timestamp, at: Timestamp) -> i64 {
+        /// The time from `asked` to `at`, without that the source was turned off for. Whole seconds
+        /// are made of it only once it is added up: cut before, they could let an entry age.
+        fn age(&self, asked: Timestamp, at: Timestamp) -> SignedDuration {
             let off = self.0.iter().map(|(from, end)| {
                 let (from, end) = ((*from).max(asked), end.unwrap_or(at).min(at));
-                end.duration_since(from).as_secs().max(0)
+                end.duration_since(from).max(SignedDuration::ZERO)
             });
-            at.duration_since(asked).as_secs() - off.sum::<i64>()
+            off.fold(at.duration_since(asked), |age, off| age - off)
         }
     }
     let mut off = Off::default();
@@ -171,7 +172,7 @@ pub fn count(events: &[Event], until: Timestamp) -> Numbers {
                     .insert(&e.reference, obs.len())
                     .map(|i| &obs[i])
                     .filter(|o| off.is_now() && !o.gone)
-                    .map_or(0, |o| o.before + off.age(o.asked, e.at));
+                    .map_or(SignedDuration::ZERO, |o| o.before + off.age(o.asked, e.at));
                 obs.push(Obs {
                     reference: &e.reference,
                     asked: asked_at(e),
@@ -201,7 +202,7 @@ pub fn count(events: &[Event], until: Timestamp) -> Numbers {
     }
     let mut ask_told = Vec::new();
     let (mut told, mut gone_untold) = (HashSet::new(), HashSet::new());
-    let mut gone_off: HashMap<&str, i64> = HashMap::new();
+    let mut gone_off: HashMap<&str, SignedDuration> = HashMap::new();
     for o in &obs {
         match notices.at(o.at, o.reference) {
             Some(t) => {
@@ -228,7 +229,10 @@ pub fn count(events: &[Event], until: Timestamp) -> Numbers {
             let o = &obs[**i];
             !o.gone && !told.contains(*r) && notices.at(o.at, r).is_none()
         })
-        .map(|(r, i)| (*r, obs[*i].before + off.age(obs[*i].asked, until)))
+        .map(|(r, i)| {
+            let age = obs[*i].before + off.age(obs[*i].asked, until);
+            (*r, age.as_secs())
+        })
         .collect();
     // An entry that went untold and came back open is counted once, as waiting.
     let closed = |r: &str| !told.contains(r) && !open.iter().any(|(o, _)| *o == r);
@@ -236,7 +240,7 @@ pub fn count(events: &[Event], until: Timestamp) -> Numbers {
     let off_ages_s = gone_off
         .iter()
         .filter(|(r, _)| closed(r) && !gone_untold.contains(*r))
-        .map(|(_, age)| *age)
+        .map(|(_, age)| age.as_secs())
         .collect();
     let waiting_ages_s: Vec<i64> = open.iter().map(|(_, a)| *a).collect();
     Numbers {

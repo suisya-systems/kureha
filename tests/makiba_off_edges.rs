@@ -143,6 +143,24 @@ fn an_entry_too_late_before_the_time_off_stays_lost_until_it_is_told() {
 }
 
 #[test]
+fn an_entry_does_not_age_by_parts_of_a_second_while_it_is_off() {
+    let event = |ms: i64, kind: &str, reference: &str| Event {
+        id: 0,
+        at: t(0) + jiff::SignedDuration::from_millis(ms),
+        kind: kind.to_string(),
+        reference: reference.to_string(),
+        detail: String::new(),
+    };
+    // 120.5 seconds old at the start with `off`, which is not past 120, and 0.6 seconds of it.
+    let events = [
+        event(0, kind::OBSERVATION_RECORDED, "answers:1"),
+        event(120_500, OFF, "bot"),
+    ];
+    let until = t(0) + jiff::SignedDuration::from_millis(121_100);
+    assert_eq!(judged(&events, until), (0, 1));
+}
+
+#[test]
 fn the_record_of_a_late_entry_that_comes_back_says_the_same() {
     let path = fresh("record");
     let mut conn = store::open(&path).unwrap();

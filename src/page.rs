@@ -585,7 +585,8 @@ pub(super) async fn send_link<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, cha
 /// The DM with the link `url`, saying how many entries the page shows as pending, or, without
 /// `makiba` or while the entries of the record are old ones (`store::away`), what it shows.
 fn link_dm(events: Option<&EventLog>, makiba: bool, forwarded: bool, url: String) -> Dm {
-    let old = events.is_some_and(|e| e.with_conn(|c| store::away(c).unwrap_or(false)));
+    // What cannot be read is taken for old, as an answer button takes it (`bot/answer.rs`).
+    let old = events.is_some_and(|e| e.with_conn(|c| store::away(c).unwrap_or(true)));
     let waits = if makiba && !old {
         let pending = events.and_then(|e| e.with_conn(|c| pending(c).ok()));
         Waits::Pending(pending.map(|p| p.len()))
