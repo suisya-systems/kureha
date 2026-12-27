@@ -1,5 +1,5 @@
-//! kureha#319, beside `job_card.rs`: a card whose message is to be given up and is not yet, and what a
-//! press says when a stop holds as well. Stand-ins only; every text is made up; no case needs a port.
+//! kureha#319, beside `job_card.rs`: a card whose message is to be given up and is not yet, what a press
+//! says when a stop holds as well or its task breaks off, and a desk that was never set. Stand-ins only; every text is made up; no case needs a port.
 
 use jiff::Timestamp;
 use jiff::tz::{self, TimeZone};
@@ -26,6 +26,7 @@ const F: &str = "/home/example/.local/share/shirabe";
 const DM: u64 = 1001;
 const TAKE: &str = "kureha:lookup:take:";
 const NO: &str = "kureha:lookup:no:";
+const ALREADY: &str = "この調べものは、もう押されています。いまの状態はカードにあります。";
 const OLD: &str = "このボタンはもう使えません。いちばん新しいカードのボタンを押してください。";
 
 /// Longer than the loop sleeps.
@@ -136,7 +137,8 @@ fn rig(name: &str) -> Rig {
     // Notes each verb and prints the answer it has for it. Written under another name: no other
     // test's child holds the command open for writing.
     let text = format!(
-        "#!/bin/sh\ncd '{}' || exit 9\necho \"$1\" >> runs\ncat > /dev/null\ncat \"$1\"\n",
+        "#!/bin/sh\ncd '{}' || exit 9\necho \"$1\" >> runs\ncat > /dev/null\n\
+         [ \"$1\" = ask ] && : > asked\ncat \"$1\"\n",
         root.display()
     );
     std::fs::write(root.join("new"), text).unwrap();
@@ -165,7 +167,14 @@ fn start(root: PathBuf, discord: Arc<StandIn>, settings: Settings) -> Rig {
     // The deadline of a call: only a hang reaches it.
     let caller = Caller::within(log.clone(), Duration::from_secs(120));
     let jobs = Jobs::new(&path, settings, zone.clone(), caller, log.clone()).unwrap();
-    let jobs = Arc::new(jobs.with_clock(|| Wall.now()));
+    // While `breaks` is there, the first look at the clock after an `ask` ran panics, once.
+    let (breaks, asked) = (root.join("breaks"), root.join("asked"));
+    let jobs = Arc::new(jobs.with_clock(move || {
+        if asked.exists() && std::fs::remove_file(&breaks).is_ok() {
+            panic!("a made-up fault");
+        }
+        Wall.now()
+    }));
     let events = Arc::new(EventLog::open(&path).unwrap());
     let bot = Bot::with_events(config, discord.clone(), Silent, log, events);
     bot.set_clock(Arc::new(Wall));
@@ -313,6 +322,32 @@ async fn an_edit_an_earlier_run_left_open_has_dead_buttons_from_the_start() {
     r.sql("UPDATE job_card SET drawn = NULL;");
     let r = r.restart(|r| on(&r.root)).await;
     r.only_a_new_card_counts(&take, &no).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_the_desk_never_set_nothing_of_a_look_up_happens() {
+    let r = rig("never");
+    let r = r.restart(|_| Settings::Unset).await;
+    r.say("調べて：灯台の高さ").await;
+    settle(WAKE).await;
+    let rows = |table: &str| -> i64 {
+        let sql = format!("SELECT count(*) FROM {table}");
+        r.db().query_row(&sql, [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!((r.cards(), rows("job"), rows("job_card")), (0, 0, 0));
+    assert!(!r.root.join("runs").exists(), "the desk was started");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_press_that_breaks_off_after_the_start_points_to_the_card() {
+    let r = rig("breaks");
+    r.say("調べて：灯台の高さ").await;
+    let take = r.id(TAKE);
+    std::fs::write(r.root.join("breaks"), "").unwrap();
+    assert_eq!(r.press(&take).await.as_deref(), Some(ALREADY));
+    assert!(!r.root.join("breaks").exists(), "it broke off");
+    assert_eq!(r.press(&take).await.as_deref(), Some(ALREADY));
+    assert_eq!(r.runs("ask"), 1);
 }
 
 #[tokio::test(start_paused = true)]
