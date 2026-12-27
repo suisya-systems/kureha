@@ -169,6 +169,7 @@ tests/screen_shape.rs
 tests/bot.rs
 tests/bot_model_tools.rs
 tests/desk_call.rs
+tests/desk_none.rs
 tests/desk_folder.rs
 tests/desk_folder_early.rs
 tests/desk_folder_service_log.rs
