@@ -34,8 +34,8 @@
 //! The database is `$KUREHA_DB` when set, else `$XDG_STATE_HOME/kureha/kureha.db`, else
 //! `$HOME/.local/state/kureha/kureha.db`.
 //!
-//! The bot reads `KUREHA_MAKIBA` (`on` connects makiba; unset, it is connected when it was read
-//! before or is on `PATH`, see `makiba`), `KUREHA_DAILY_CAP` (model calls a day, default 200),
+//! The bot reads `KUREHA_MAKIBA` (`on` connects makiba, `off` turns it off; unset, it is connected
+//! when it was read before or is on `PATH`, see `makiba`), `KUREHA_DAILY_CAP` (model calls a day, default 200),
 //! `KUREHA_MAIL_DAILY_CAP` (how many of them judging mail and writing drafts may take together,
 //! default 120, at most three fifths of the day's cap),
 //! `KUREHA_UNREADABLE_MINUTES` (how long makiba may stay unreadable before the person is told,
@@ -134,9 +134,9 @@ fn run(show_order: bool) -> Result<(), Error> {
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let text = screen::read_from_makiba()?;
+    // Opened before the read: what is turned off or back meanwhile is seen (kureha#411).
     let mut conn = store::open(&db)?;
-    let added = store::import(&mut conn, &text, Timestamp::now())?;
+    let (text, added) = store::import_read(&mut conn, screen::read_from_makiba)?;
     // A read that showed no entry leaves nothing else behind (kureha#360).
     makiba::mark_read(&conn)?;
     if show_order {

@@ -32,12 +32,18 @@ corrects its line there too.
   left out. Put new knowledge of makiba in `src/makiba/`, not in the list. When a change takes some
   out, the test fails until the list has the lower number.
 - makiba is optional, as mail is (kureha#360). `src/makiba/` decides once, at the start, whether it is
-  connected: `KUREHA_MAKIBA=on` or any other value, a record that shows a good read, or the program on
-  `PATH`. Not connected is not unreadable: nothing reads it and nothing is told of it. Connected and
+  connected: not with `KUREHA_MAKIBA=off`; with `on` or any other value, a record that shows a good
+  read, or the program on `PATH`. Not connected is not unreadable: nothing reads it and nothing is told of it. Connected and
   unreadable is told. A new reader of makiba asks `Bot::has_makiba` first and reads through
   `Bot::read_screen`, which marks the first good read in `connector_read` (a row with no time, so it
-  is never stale). There is no way to turn makiba off yet: with it not connected, the record holds no
-  entry the person was told of, and the code rests on that.
+  is never stale).
+- Turned off (kureha#411): a start with `KUREHA_MAKIBA=off` writes the event `makiba_off` and drops the
+  queued DMs about makiba's entries; the bot's first recorded read after it writes `makiba_back`, in
+  the transaction that ends the put-offs that came due and records every entry that still waits as new.
+  Between the two events `store::away` is true, also in a later run that has makiba connected but no
+  good read yet: `present` and the promises are old. Code that tells, lists, returns, puts off, shows
+  or answers an entry from the record asks `store::away` in the transaction or read it acts on.
+  Only the bot's own read ends it: a read by hand records no entry meanwhile.
 - kureha reads makiba only through `makiba screen model`, never makiba's database or files. At the
   start it opens makiba's key files for the isolation's proof, and reads nothing of them (below).
   The one other command it runs is `makiba answer`, for a press of the person ("The answer
