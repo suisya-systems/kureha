@@ -23,6 +23,25 @@ const FENCE: &str = "```";
 #[derive(Clone, PartialEq, Eq)]
 pub struct Word(String);
 
+/// `text` with everything of a word's form blotted out: for what a failed call says of itself, in the
+/// log or in a DM, where the call and its word may not be known.
+pub fn blotted(text: &str) -> String {
+    // ASCII alone changes, so the places are those of `text`.
+    let lower = text.to_ascii_lowercase();
+    let mut left = String::new();
+    let mut from = 0;
+    while let Some(at) = lower[from..].find(HEAD).map(|at| from + at + HEAD.len()) {
+        left.push_str(&text[from..at]);
+        let digits = lower[at..].bytes().take(DIGITS);
+        from = at;
+        if digits.filter(u8::is_ascii_hexdigit).count() == DIGITS {
+            left.push('…');
+            from += DIGITS;
+        }
+    }
+    left + &text[from..]
+}
+
 /// One mark that counts. Its fields are the text that stood there: a JSON object, not yet read.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Mark {
@@ -77,17 +96,6 @@ impl Word {
     fn found(&self, text: &str) -> Option<usize> {
         // ASCII alone changes, so the places are those of `text`.
         text.to_ascii_lowercase().find(&self.0)
-    }
-
-    /// `text` with the word blotted out: for the log, when a call failed and says why.
-    pub fn blotted(&self, text: &str) -> String {
-        let (mut left, mut rest) = (String::new(), text);
-        while let Some(at) = self.found(rest) {
-            left.push_str(&rest[..at]);
-            left.push_str("mark-…");
-            rest = &rest[at + self.0.len()..];
-        }
-        left + rest
     }
 
     /// Whether the line is the word's beginning, where an answer was cut off.
@@ -266,10 +274,11 @@ mod tests {
 
     #[test]
     fn a_blotted_text_holds_the_word_nowhere() {
-        let word = Word(W.to_string());
         let text = format!("失敗 {W}.example.com, {}", W.to_uppercase());
-        assert_eq!(word.blotted(&text), "失敗 mark-….example.com, mark-…");
-        assert_eq!(word.blotted("mark-3 x"), "mark-3 x");
+        assert_eq!(blotted(&text), "失敗 mark-….example.com, MARK-…");
+        for other in ["", "mark-", "mark-3 x", "mark-3f9a1c0b77d日", "a mark"] {
+            assert_eq!(blotted(other), other);
+        }
     }
 
     #[test]

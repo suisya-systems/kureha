@@ -343,7 +343,7 @@ fn read_mark(mark: &Mark) -> Option<(String, Vec<DateTime>)> {
 /// What came of writing a card for a mark.
 enum Card {
     Written,
-    /// Every time is over.
+    /// Every time is over, or skipped by the clock.
     Over,
     /// A turn that the model was handed is no longer in the record.
     Forgotten,
@@ -401,7 +401,7 @@ pub(super) async fn hear<D: Discord, M: Model>(
         Ok(Some(Card::Over)) => {
             inner
                 .log
-                .line("a reminder the model handed in was for a time that is over");
+                .line("a reminder the model handed in was for a time that is over or never comes");
             not_yet();
         }
         Ok(Some(Card::Forgotten)) => inner
@@ -438,6 +438,11 @@ fn propose_read(
         .iter()
         .filter_map(|local| {
             let at = zone.to_timestamp(*local).ok().filter(|at| *at > now)?;
+            // A time that daylight saving skips is on no clock: the card would show another one than
+            // it is told at.
+            if zone.to_datetime(at) != *local {
+                return None;
+            }
             Some(Due {
                 at,
                 local: Some(*local),

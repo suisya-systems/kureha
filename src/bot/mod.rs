@@ -683,6 +683,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 // Opened once for all of them: not one try for each target.
                 let waits = self.dm_channel().await.is_none();
                 for target in list.iter().skip(told) {
+                    // The model names the host, and may put its call's word there (kureha#373).
+                    let target = target.as_deref().map(mark::blotted);
                     let reference = format!("egress@{}", target.as_deref().unwrap_or("unreadable"));
                     let plain =
                         Outgoing::composed(egress::refused_words(target.as_deref(), &hosts));
@@ -999,10 +1001,7 @@ async fn run_work<D: Discord, M: Model>(
             // The reason is English process detail: it goes to the log, the person reads the
             // fixed Japanese text.
             pending.none();
-            let reason = match &word {
-                Some(word) => word.blotted(&reason),
-                None => reason,
-            };
+            let reason = mark::blotted(&reason);
             inner.log.line(&format!("model failed: {reason}"));
             inner
                 .outbox

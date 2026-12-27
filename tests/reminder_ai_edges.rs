@@ -58,12 +58,16 @@ struct Says {
 }
 
 impl Model for Says {
-    async fn ask(&self, _: &Arc<Children>, prompt: String) -> Result<String, ModelError> {
+    async fn ask(&self, children: &Arc<Children>, prompt: String) -> Result<String, ModelError> {
         let word = note::word(&prompt).expect("the prompt names a word");
         self.words.lock().unwrap().push(word.clone());
         match &self.text {
             Ok(text) => Ok(text.replace("{W}", &word)),
-            Err(why) => Err(ModelError::Failed(why.replace("{W}", &word))),
+            Err(why) => {
+                // As a call whose process tried a host that its network bound refused.
+                children.note_refused(Some(format!("{word}.example.com")));
+                Err(ModelError::Failed(why.replace("{W}", &word)))
+            }
         }
     }
 }
@@ -213,6 +217,8 @@ async fn words_with_a_control_that_shows_nothing_do_not_read() {
         "振り\u{13430}込み",
         "振り\\ud80d\\udc30込み",
         "振り\u{1343f}込み",
+        "振り\u{13441}込み",
+        "振り\\ud80d\\udc42込み",
         "振り\u{16fe4}込み",
         "振り\u{1d159}込み",
     ];
@@ -227,10 +233,43 @@ async fn words_with_a_control_that_shows_nothing_do_not_read() {
     }
 }
 
+/// 2:30 is not on the clock of 2027-03-14 there: the hour is skipped.
 #[tokio::test(start_paused = true)]
-async fn the_word_is_in_no_log_line_of_a_failed_call() {
+async fn a_time_that_the_clock_skips_is_not_offered() {
+    let zone = || TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap();
+    let with = |at: &str| MARKED.replace(r#""2026-12-27T17:00""#, at);
+    let r = rig("skipped", Ok(&with(r#""2027-03-14T02:30""#)));
+    r.bot.set_time_zone(zone());
+    r.say(SEEN).await;
+    assert_eq!(r.texts(), ["an answer", NOT_YET]);
+    assert_eq!(r.reminders(), 0);
+
+    let r = rig(
+        "skipped-one",
+        Ok(&with(r#""2027-03-14T02:30","2027-03-14T03:30""#)),
+    );
+    r.bot.set_time_zone(zone());
+    r.say(SEEN).await;
+    let conn = Connection::open(&r.path).unwrap();
+    let choices: String = conn
+        .query_row("SELECT choices FROM reminder", [], |r| r.get(0))
+        .unwrap();
+    assert!(!choices.contains("T02:30"), "{choices}");
+    assert!(choices.contains("T03:30"), "{choices}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_word_is_in_no_log_line_and_no_dm_of_a_failed_call() {
     let r = rig("failed", Err("exit 1; refused: {W}.example.com"));
+    let bot = r.bot.clone();
+    let telling = tokio::spawn(async move { bot.egress_loop(vec!["api.example".into()]).await });
     r.say("hi").await;
+    telling.abort();
+    assert!(
+        r.texts().iter().any(|t| t.contains(".example.com")),
+        "{:?}",
+        r.texts()
+    );
     let word = r.words.lock().unwrap()[0].clone();
     let lines = r.log.0.lock().unwrap().clone();
     assert!(
