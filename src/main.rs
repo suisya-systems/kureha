@@ -182,7 +182,7 @@ fn take_settings(names: &[&str]) {
         .copied()
         .filter(|n| std::env::var_os(n).is_none())
         .collect();
-    let Ok(path) = kureha::service::env_file() else {
+    let Ok(path) = doctor::service_env_file() else {
         return;
     };
     if missing.is_empty() || !path.exists() {
@@ -203,7 +203,12 @@ fn take_settings(names: &[&str]) {
 
 /// Prints the seven days up to now (or `--until`), from the record only; no model is called.
 fn run_week(args: &[String]) -> Result<(), Error> {
-    take_settings(&[bot::awaited::SELF_SETTING, "KUREHA_TIME_ZONE"]);
+    take_settings(&[
+        bot::awaited::SELF_SETTING,
+        "KUREHA_TIME_ZONE",
+        makiba::SETTING,
+        bot::mail::SETTING,
+    ]);
     let (mut json, mut until) = (false, Timestamp::now());
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -230,9 +235,10 @@ fn run_week(args: &[String]) -> Result<(), Error> {
             serde_json::to_string_pretty(&kureha::week::to_json(&week))?
         )
     } else {
-        kureha::week::render(&week, &zone)
+        kureha::week::render(&week, &zone, makiba::here(&conn)?)
     };
-    let text = bot::weekly::append(&numbers, json, text)?;
+    let mail = bot::weekly::shows_mail(&conn, &numbers, bot::mail::setting().is_some())?;
+    let text = bot::weekly::append(&numbers, mail, json, text)?;
     let text = bot::track::append(&conn, &week, json, text)?;
     std::io::Write::write_all(&mut std::io::stdout().lock(), text.as_bytes())?;
     Ok(())

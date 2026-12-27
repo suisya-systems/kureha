@@ -1097,7 +1097,7 @@ async fn ask<D: Discord, M: Model>(
         (may, _) => {
             // With no counts the gate was closed at the press, whatever it is now.
             let words = may.err().unwrap_or("answer_gate_closed");
-            let msg = Outgoing::composed(text::laid(words, &[]));
+            let msg = Outgoing::composed(not_taken(&inner, words));
             inner.discord.respond(&interaction, msg).await
         }
     };
@@ -1150,7 +1150,7 @@ async fn try_form<D: Discord, M: Model>(
     opened: Opened,
     typed: Typed,
 ) -> Option<String> {
-    let word = |name| Some(text::laid(name, &[]));
+    let word = |name| Some(not_taken(inner, name));
     let Opened {
         name, yes, stops, ..
     } = opened;
@@ -1191,6 +1191,17 @@ async fn try_form<D: Discord, M: Model>(
     word(why)
 }
 
+/// The words for why a press was not taken. With makiba not connected, none of them sends the
+/// person to it (kureha#413).
+fn not_taken<D: Discord, M: Model>(inner: &Inner<D, M>, why: &str) -> String {
+    let why = match why {
+        "answer_off" if !inner.health.lock().unwrap().makiba() => "answer_off_alone",
+        "explain_off" if !inner.health.lock().unwrap().makiba() => "explain_off_alone",
+        other => other,
+    };
+    text::laid(why, &[])
+}
+
 async fn reply<D: Discord, M: Model>(
     inner: &Inner<D, M>,
     interaction: &InteractionRef,
@@ -1223,7 +1234,7 @@ async fn run<D: Discord, M: Model>(
             Wish::Answer(_) => why,
             Wish::Explain => of_explain(why),
         };
-        reply(&inner, &interaction, text::laid(why, &[])).await;
+        reply(&inner, &interaction, not_taken(&inner, why)).await;
     }
 }
 

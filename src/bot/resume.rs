@@ -44,9 +44,27 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: 
             }
         }
     };
+    let makiba = inner.health.lock().unwrap().makiba();
     // Taken under the lock: the replies come in the order in which the gate moved.
     let turn = inner.outbox.replies.turn();
     // Released before the reply: a slow or hung send must not hold back a stop.
     drop(op);
-    super::send_direct(&inner, turn, channel, said::fixed(reply)).await;
+    let alone = (!makiba).then(|| without_makiba(&reply)).flatten();
+    let mut dm = said::fixed(reply);
+    if let Some(words) = alone {
+        dm.plain.text = words;
+    }
+    super::send_direct(&inner, turn, channel, dm).await;
+}
+
+/// The plain words of a resume where makiba is not connected: with no count of its list DMs
+/// (kureha#413). The framed reply names none.
+fn without_makiba(reply: &Text) -> Option<String> {
+    let (name, sends, calls) = match reply {
+        Text::Resumed { sends, calls, .. } => ("resumed_alone", sends, calls),
+        Text::ResumedReminders { sends, calls, .. } => ("resumed_reminders_alone", sends, calls),
+        _ => return None,
+    };
+    let holes = [("sends", sends.to_string()), ("calls", calls.to_string())];
+    Some(super::text::laid(name, &holes))
 }

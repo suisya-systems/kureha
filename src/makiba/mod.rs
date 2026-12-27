@@ -141,6 +141,19 @@ pub fn at_start(
     Ok((why.is_some(), lines))
 }
 
+/// Whether makiba is connected, for a command run by hand (kureha#413): by this environment's
+/// setting and `PATH` and by the record.
+pub fn here(conn: &Connection) -> Result<bool, Error> {
+    let setting = std::env::var_os(SETTING);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let on_path = doctor::find_executable(PROGRAM, &path).is_some();
+    Ok(connected(setting.as_deref(), was_read(conn)?, on_path).is_some())
+}
+
+/// What `kureha doctor` says where only the record could tell, and it does not read (kureha#413).
+pub(crate) const CANNOT_TELL: &str =
+    "サービスの記録を読めないため、makiba をつないでいるかは分かりません";
+
 /// The systems that are connected, in the person's words.
 pub(crate) fn names(makiba: bool, mail: bool) -> String {
     let names = match (makiba, mail) {
