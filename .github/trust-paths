@@ -97,6 +97,8 @@ tests/discord_reply.rs
 tests/dm_layout_answers.rs
 tests/dm_layout_drafts.rs
 tests/dm_length.rs
+tests/dm_size.rs
+tests/dm_size_replay.rs
 tests/draft.rs
 tests/draft_pass.rs
 tests/forget_answer.rs
@@ -104,6 +106,7 @@ tests/forget_meanwhile.rs
 tests/forget_offer_205.rs
 tests/gate.rs
 tests/gate_retry.rs
+tests/job_record.rs
 tests/kind.rs
 tests/mail.rs
 tests/mail_body.rs
@@ -114,6 +117,8 @@ tests/mail_subject_text.rs
 tests/needs_reply.rs
 tests/notice.rs
 tests/proposal.rs
+tests/request_card.rs
+tests/request_card_edges.rs
 tests/sender.rs
 tests/sender_placeholder.rs
 tests/why_reread.rs
