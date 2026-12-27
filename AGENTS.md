@@ -27,6 +27,10 @@ corrects its line there too.
 
 ## What kureha reads from makiba
 
+- Knowledge of makiba belongs in `src/makiba/`. Other files of `src/` still name it;
+  `tests/makiba_in_one_place.rs` holds that list, with the number of lines of each, comment lines
+  left out. Put new knowledge of makiba in `src/makiba/`, not in the list. When a change takes some
+  out, the test fails until the list has the lower number.
 - makiba is optional, as mail is (kureha#360). `src/makiba/` decides once, at the start, whether it is
   connected: `KUREHA_MAKIBA=on` or any other value, a record that shows a good read, or the program on
   `PATH`. Not connected is not unreadable: nothing reads it and nothing is told of it. Connected and
