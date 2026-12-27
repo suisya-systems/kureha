@@ -261,9 +261,9 @@ is emptied `KUREHA_BODY_DAYS` after it was read.
 
 ## What you see each day
 
-What comes from makiba or from mail is there only when that system is connected; with neither there is
-no morning list. If you take mail away after kureha has read some, the mail it recorded can still be
-listed.
+What comes from makiba or from mail is there only when that system is connected; with neither ever
+connected there is no morning list. If you take mail away after kureha has read some, the mail it
+recorded can still be listed.
 
 - **The morning list**, at `KUREHA_LIST_TIMES` in `KUREHA_TIME_ZONE`: makiba's pending entries
   (buttons `1時間後` and `明日9:00` put them off), the mail that needs a reply, the mail kureha

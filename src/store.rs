@@ -1091,9 +1091,26 @@ pub fn events(conn: &Connection, since: Option<Timestamp>) -> Result<Vec<Event>,
 }
 
 /// A second connection kept for the event writes of the bot's sender and stop, which have no
-/// connection of their own. A failed write goes to stderr: the event log never stops the work.
+/// connection of their own. A failed write goes to stderr: the event log never stops the work, but
+/// for [`EventLog::source_off`], which only a start calls.
 pub struct EventLog {
     conn: std::sync::Mutex<Connection>,
+}
+
+/// Whether the log last said that the source is unreadable.
+fn source_down(conn: &Connection) -> Result<bool, Error> {
+    let last: Option<String> = conn
+        .query_row(
+            "SELECT kind FROM event WHERE kind IN (?1, ?2, ?3) ORDER BY id DESC LIMIT 1",
+            params![
+                kind::SOURCE_UNREADABLE,
+                kind::SOURCE_READABLE,
+                kind::SOURCE_OFF
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(last.as_deref() == Some(kind::SOURCE_UNREADABLE))
 }
 
 impl EventLog {
@@ -1186,8 +1203,12 @@ impl EventLog {
     /// Records that the source could (`readable`) or could not be read, writing an event only
     /// when that differs from what the log last said, so a long outage is one interval.
     pub fn source_read(&self, readable: bool) {
-        let Some(down) = self.source_down() else {
-            return;
+        let down = match self.with_conn(source_down) {
+            Ok(down) => down,
+            Err(e) => {
+                eprintln!("kureha: could not read the source state: {e}");
+                return;
+            }
         };
         if readable && down {
             self.record(kind::SOURCE_READABLE, "makiba", "");
@@ -1197,35 +1218,15 @@ impl EventLog {
     }
 
     /// Records that a start found the source not connected (kureha#360): it ends an unreadable
-    /// spell the log still holds, and writes nothing where there is none.
-    pub fn source_off(&self) {
-        if self.source_down() == Some(true) {
-            self.record(kind::SOURCE_OFF, "makiba", "");
-        }
-    }
-
-    /// Whether the log last said that the source is unreadable; `None`, said, when the log does
-    /// not read.
-    fn source_down(&self) -> Option<bool> {
-        let last = self.with_conn(|conn| {
-            conn.query_row(
-                "SELECT kind FROM event WHERE kind IN (?1, ?2, ?3) ORDER BY id DESC LIMIT 1",
-                params![
-                    kind::SOURCE_UNREADABLE,
-                    kind::SOURCE_READABLE,
-                    kind::SOURCE_OFF
-                ],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-        });
-        match last {
-            Ok(k) => Some(k.as_deref() == Some(kind::SOURCE_UNREADABLE)),
-            Err(e) => {
-                eprintln!("kureha: could not read the source state: {e}");
-                None
+    /// spell the log still holds, and writes nothing where there is none. Nothing in that run tries
+    /// it again, so what the record refuses is an error.
+    pub fn source_off(&self) -> Result<(), Error> {
+        self.with_conn(|conn| {
+            if source_down(conn)? {
+                append(conn, Timestamp::now(), kind::SOURCE_OFF, "makiba", "")?;
             }
-        }
+            Ok(())
+        })
     }
 
     /// Whether the gate row says open. Read at start.

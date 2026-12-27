@@ -136,7 +136,7 @@ pub fn at_start(
         lines.push(WRONG.to_string());
     }
     if why.is_none() {
-        events.source_off();
+        events.source_off()?;
     }
     Ok((why.is_some(), lines))
 }
@@ -185,13 +185,36 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// The run never looks at the spell again, so a start that cannot end it does not go on as if
+    /// it had.
+    #[test]
+    fn a_start_that_cannot_end_a_spell_says_so() {
+        let path = at("refused");
+        let events = EventLog::open(&path).unwrap();
+        events.source_read(false);
+        let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON event
+                      BEGIN SELECT RAISE(ABORT, 'refused'); END";
+        events.with_conn(|c| c.execute_batch(refuse)).unwrap();
+        let start = || at_start(&events, None, OsStr::new(""), false);
+        assert!(start().is_err());
+        events
+            .with_conn(|c| c.execute_batch("DROP TRIGGER refuse"))
+            .unwrap();
+        assert!(!start().unwrap().0);
+        let kinds = |c: &Connection| store::events(c, None).unwrap();
+        let last = events.with_conn(kinds).pop().unwrap();
+        assert_eq!(last.kind, kind::SOURCE_OFF);
+        drop(events);
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// A spell that `source_off` ended is over: a good read after it is no recovery.
     #[test]
     fn a_good_read_after_the_end_of_a_spell_writes_nothing() {
         let path = at("spell");
         let events = EventLog::open(&path).unwrap();
         events.source_read(false);
-        events.source_off();
+        events.source_off().unwrap();
         events.source_read(true);
         let kinds = |c: &Connection| store::events(c, None).unwrap();
         let last = events.with_conn(kinds).pop().unwrap();
