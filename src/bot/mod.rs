@@ -728,9 +728,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
         // after the person's act.
         let held = gate::held_at_press(&inner, &ev);
         let stops = answer::stops_at_press(&inner, &ev);
-        // The same for a message, whose answer may bring a card (kureha#373).
+        // The same for a message, once: it may be a request to be reminded, or its answer may bring a
+        // card (kureha#373).
         let talk_stops = match &ev {
-            Incoming::Message { .. } if inner.events.is_some() => answer::stops_on_arrival(&inner),
+            Incoming::Message { .. } => answer::stops_on_arrival(&inner),
             _ => None,
         };
         // The same for a request for new work and a press on its card (kureha#353). It comes before
@@ -739,7 +740,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         // The same for a request to be reminded and a press on its card (kureha#359).
         let reminder = match request {
             Some(_) => None,
-            None => remind::at_arrival(&inner, &ev),
+            None => remind::at_arrival(&inner, &ev, talk_stops),
         };
         // Whatever becomes of it (a closed gate, an old button): the person used kureha.
         if let Some(events) = &inner.events {
@@ -998,6 +999,10 @@ async fn run_work<D: Discord, M: Model>(
             // The reason is English process detail: it goes to the log, the person reads the
             // fixed Japanese text.
             pending.none();
+            let reason = match &word {
+                Some(word) => word.blotted(&reason),
+                None => reason,
+            };
             inner.log.line(&format!("model failed: {reason}"));
             inner
                 .outbox

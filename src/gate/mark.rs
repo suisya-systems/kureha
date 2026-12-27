@@ -77,6 +77,17 @@ impl Word {
         text.to_ascii_lowercase().find(&self.0)
     }
 
+    /// `text` with the word blotted out: for the log, when a call failed and says why.
+    pub fn blotted(&self, text: &str) -> String {
+        let (mut left, mut rest) = (String::new(), text);
+        while let Some(at) = self.found(rest) {
+            left.push_str(&rest[..at]);
+            left.push_str("mark-…");
+            rest = &rest[at + self.0.len()..];
+        }
+        left + rest
+    }
+
     /// Whether the line is the word's beginning, where an answer was cut off.
     fn is_begun_by(&self, line: &str) -> bool {
         let line = line.trim().to_ascii_lowercase();
@@ -245,6 +256,14 @@ mod tests {
         let digits = a.as_str().strip_prefix(HEAD).unwrap();
         assert_eq!(digits.len(), DIGITS);
         assert!(digits.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn a_blotted_text_holds_the_word_nowhere() {
+        let word = Word(W.to_string());
+        let text = format!("失敗 {W}.example.com, {}", W.to_uppercase());
+        assert_eq!(word.blotted(&text), "失敗 mark-….example.com, mark-…");
+        assert_eq!(word.blotted("mark-3 x"), "mark-3 x");
     }
 
     #[test]

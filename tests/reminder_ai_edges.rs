@@ -1,0 +1,242 @@
+//! kureha#373, what the review of its change found: a stop between a message's arrival and the look
+//! whether it is a request, characters that show nothing and are on no list, and a failed call whose
+//! reason holds the call's word. The card itself is held by `tests/reminder_ai.rs`.
+//!
+//! No makiba, no network; every text is made up. It is Saturday 2026-12-26, 10:00 (UTC+9).
+
+use jiff::Timestamp;
+use jiff::tz::{self, TimeZone};
+use kureha::bot::request::{NotStarted, Receiver, Waiting, Words};
+use kureha::bot::{
+    Bot, Children, Clock, Config, Discord, Incoming, InteractionRef, Log, Model, ModelError,
+    Outgoing,
+};
+use kureha::store::{self, EventLog};
+use rusqlite::Connection;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[path = "common/note.rs"]
+mod note;
+
+const PERSON: u64 = 1;
+const DM: u64 = 1001;
+/// The program sees a request in it and cannot read it.
+const SEEN: &str = "会議の10分前にリマインドして";
+const NOT_YET: &str =
+    "⚪ お知らせは、まだ覚えていません。いつ、何をお知らせするか、そのまま話しかけてください。";
+const STOPPED: &str =
+    "🔴 覚えていません。kureha は停止していました。「再開」と送ったあとで、もう一度お願いします。";
+
+#[derive(Default)]
+struct StandIn(Mutex<Vec<String>>);
+
+impl Discord for StandIn {
+    async fn send(&self, _: u64, msg: Outgoing) -> Result<(), String> {
+        self.0.lock().unwrap().push(msg.text);
+        Ok(())
+    }
+    async fn open_dm(&self, user: u64) -> Result<u64, String> {
+        Ok(1000 + user)
+    }
+    async fn respond(&self, _: &InteractionRef, _: Outgoing) -> Result<(), String> {
+        Ok(())
+    }
+    async fn defer(&self, _: &InteractionRef) -> Result<(), String> {
+        Ok(())
+    }
+    async fn followup(&self, _: &InteractionRef, _: Outgoing) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Gives its text back, `{W}` in it as the word of the call.
+struct Says {
+    text: Result<String, String>,
+    words: Arc<Mutex<Vec<String>>>,
+}
+
+impl Model for Says {
+    async fn ask(&self, _: &Arc<Children>, prompt: String) -> Result<String, ModelError> {
+        let word = note::word(&prompt).expect("the prompt names a word");
+        self.words.lock().unwrap().push(word.clone());
+        match &self.text {
+            Ok(text) => Ok(text.replace("{W}", &word)),
+            Err(why) => Err(ModelError::Failed(why.replace("{W}", &word))),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Lines(Mutex<Vec<String>>);
+
+impl Log for Lines {
+    fn line(&self, line: &str) {
+        self.0.lock().unwrap().push(line.to_string());
+    }
+}
+
+struct Ten;
+
+impl Clock for Ten {
+    fn now(&self) -> Timestamp {
+        "2026-12-26T01:00:00Z".parse().unwrap()
+    }
+}
+
+type Act = Box<dyn FnOnce() + Send>;
+
+/// Its words are asked for between a message's arrival and the look whether it is a request to be
+/// reminded; `then` is done there, once.
+struct Between(Mutex<Option<Act>>);
+
+impl Receiver for Between {
+    fn words(&self) -> Words {
+        if let Some(act) = self.0.lock().unwrap().take() {
+            act();
+        }
+        let word = |w: &str| w.to_string();
+        Words {
+            word: word("desk"),
+            name: word("机"),
+            then: word("読みます。"),
+            care: word("見てください。"),
+        }
+    }
+    fn start(
+        &self,
+        _: &str,
+        _: &str,
+        _: &mut dyn FnMut() -> bool,
+    ) -> Result<Box<dyn Waiting>, NotStarted> {
+        unreachable!("no request for new work is made here")
+    }
+}
+
+struct Rig {
+    path: PathBuf,
+    discord: Arc<StandIn>,
+    log: Arc<Lines>,
+    words: Arc<Mutex<Vec<String>>>,
+    bot: Bot<StandIn, Says>,
+}
+
+fn rig(name: &str, text: Result<&str, &str>) -> Rig {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("reminder-ai-edges-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("kureha.db");
+    store::open(&path).unwrap();
+    let (discord, log) = (Arc::new(StandIn::default()), Arc::new(Lines::default()));
+    let words = Arc::new(Mutex::default());
+    let says = Says {
+        text: text.map(str::to_string).map_err(str::to_string),
+        words: Arc::clone(&words),
+    };
+    let config = Config {
+        person: PERSON,
+        defer_after: Duration::from_secs(300),
+        stop_limit: Duration::from_secs(5),
+    };
+    let events = Arc::new(EventLog::open(&path).unwrap());
+    let bot = Bot::with_events(config, discord.clone(), says, log.clone(), events);
+    bot.set_clock(Arc::new(Ten));
+    bot.set_time_zone(TimeZone::fixed(tz::offset(9)));
+    Rig {
+        path,
+        discord,
+        log,
+        words,
+        bot,
+    }
+}
+
+impl Rig {
+    async fn say(&self, text: &str) {
+        let message = Incoming::Message {
+            channel: DM,
+            guild: None,
+            author: PERSON,
+            text: text.into(),
+        };
+        self.bot.handle(message).await.unwrap();
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let wait = || std::thread::sleep(Duration::from_millis(2));
+            let _ = tokio::task::spawn_blocking(wait).await;
+        }
+    }
+
+    fn texts(&self) -> Vec<String> {
+        self.discord.0.lock().unwrap().clone()
+    }
+
+    fn reminders(&self) -> i64 {
+        let conn = Connection::open(&self.path).unwrap();
+        conn.query_row("SELECT count(*) FROM reminder", [], |r| r.get(0))
+            .unwrap()
+    }
+}
+
+const MARKED: &str = r#"an answer
+{W} remind {"at":["2026-12-27T17:00"],"what":"振り込み"}"#;
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_right_after_the_arrival_holds_the_request_also_with_a_resume() {
+    for (n, text) in [SEEN, "金曜の夕方に、振り込みのこと言って"]
+        .into_iter()
+        .enumerate()
+    {
+        let r = rig(&format!("stop-{n}"), Ok(MARKED));
+        let children = r.bot.children().clone();
+        r.bot
+            .set_receiver(Some(Arc::new(Between(Mutex::new(Some(Box::new(
+                move || {
+                    children.set_open(false);
+                    children.set_open(true);
+                },
+            )))))));
+        r.say(text).await;
+        assert_eq!(r.texts(), [STOPPED], "{text}");
+        assert_eq!(r.reminders(), 0, "{text}");
+        // The next one is taken.
+        r.say(text).await;
+        assert_eq!(r.reminders(), 1, "{text}");
+    }
+}
+
+/// They show nothing, and stand beside words that do.
+#[tokio::test(start_paused = true)]
+async fn words_with_a_control_that_shows_nothing_do_not_read() {
+    let hidden = [
+        "振り\u{13430}込み",
+        "振り\\ud80d\\udc30込み",
+        "振り\u{1343f}込み",
+        "振り\u{16fe4}込み",
+        "振り\u{1d159}込み",
+    ];
+    for (n, what) in hidden.into_iter().enumerate() {
+        let r = rig(
+            &format!("hidden-{n}"),
+            Ok(&MARKED.replace("振り込み", what)),
+        );
+        r.say(SEEN).await;
+        assert_eq!(r.texts(), ["an answer", NOT_YET], "{what:?}");
+        assert_eq!(r.reminders(), 0, "{what:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_word_is_in_no_log_line_of_a_failed_call() {
+    let r = rig("failed", Err("exit 1; refused: {W}.example.com"));
+    r.say("hi").await;
+    let word = r.words.lock().unwrap()[0].clone();
+    let lines = r.log.0.lock().unwrap().clone();
+    assert!(
+        lines.iter().any(|l| l.contains("model failed: exit 1")),
+        "{lines:?}"
+    );
+    assert!(lines.iter().all(|l| !l.contains(&word)), "{lines:?}");
+    assert!(r.texts().iter().all(|t| !t.contains(&word)));
+}

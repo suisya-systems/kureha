@@ -103,18 +103,18 @@ pub(super) enum Arrived {
     },
 }
 
-/// What of a reminder's `ev` is; `None` for any other event. The stops are read before the clock or
-/// anything else that can wait.
+/// What of a reminder's `ev` is; `None` for any other event. `stops` are those of a message, counted
+/// as it arrived; those of a press are read here, before the clock or anything else that can wait.
 pub(super) fn at_arrival<D: Discord, M: Model>(
     inner: &Inner<D, M>,
     ev: &Incoming,
+    stops: Option<StopCount>,
 ) -> Option<Arrived> {
     match ev {
         Incoming::Message { channel, text, .. } => {
             if !remind_read::may_be(text) {
                 return None;
             }
-            let stops = answer::stops_on_arrival(inner);
             let words = *inner.time_words.lock().unwrap();
             match remind_read::read(text, inner.now(), &inner.zone(), &words) {
                 Read::Talk => None,
