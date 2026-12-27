@@ -748,9 +748,10 @@ impl Outbox {
     pub(super) fn enqueue_answer(
         &self,
         channel: u64,
-        msg: Outgoing,
+        msg: impl Into<Dm>,
         answer: Arc<Delivery>,
     ) -> bool {
+        let Dm { plain: msg, laying } = msg.into();
         let mut queue = self.queue.lock().unwrap();
         if !self.gate.is_open() {
             return false;
@@ -760,7 +761,7 @@ impl Outbox {
             turn: None,
             channel,
             msg,
-            laying: Laying::Plain,
+            laying,
             note: None,
             notice: None,
             health: None,
@@ -1323,6 +1324,7 @@ pub(super) fn spawn_sender<D: Discord>(
                     log.line(&format!("a layout was refused, sent as plain text: {e}"));
                     again.msg = stand_in;
                     again.laying = next;
+                    again.answer = answer.clone();
                     if let Some(events) = &events {
                         let detail = match &notice {
                             Some(Notice { id: Some(id), .. }) => crate::store::refused_detail(*id),

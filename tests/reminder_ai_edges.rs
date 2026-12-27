@@ -14,8 +14,11 @@ use kureha::bot::{
 use kureha::store::{self, EventLog};
 use rusqlite::Connection;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
 #[path = "common/note.rs"]
 mod note;
@@ -30,11 +33,19 @@ const STOPPED: &str =
     "🔴 覚えていません。kureha は停止していました。「再開」と送ったあとで、もう一度お願いします。";
 
 #[derive(Default)]
-struct StandIn(Mutex<Vec<String>>);
+struct StandIn {
+    sent: Mutex<Vec<String>>,
+    /// The send of the model's answer waits for `release`.
+    holds: AtomicBool,
+    release: Notify,
+}
 
 impl Discord for StandIn {
     async fn send(&self, _: u64, msg: Outgoing) -> Result<(), String> {
-        self.0.lock().unwrap().push(msg.text);
+        if msg.text == "an answer" && self.holds.load(Ordering::SeqCst) {
+            self.release.notified().await;
+        }
+        self.sent.lock().unwrap().push(msg.text);
         Ok(())
     }
     async fn open_dm(&self, user: u64) -> Result<u64, String> {
@@ -157,14 +168,21 @@ fn rig(name: &str, text: Result<&str, &str>) -> Rig {
 }
 
 impl Rig {
-    async fn say(&self, text: &str) {
-        let message = Incoming::Message {
+    fn arrives(&self, text: &str) -> JoinHandle<()> {
+        self.bot.handle(Incoming::Message {
             channel: DM,
             guild: None,
             author: PERSON,
             text: text.into(),
-        };
-        self.bot.handle(message).await.unwrap();
+        })
+    }
+
+    async fn say(&self, text: &str) {
+        self.arrives(text).await.unwrap();
+        self.settle().await;
+    }
+
+    async fn settle(&self) {
         for _ in 0..5 {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let wait = || std::thread::sleep(Duration::from_millis(2));
@@ -173,7 +191,7 @@ impl Rig {
     }
 
     fn texts(&self) -> Vec<String> {
-        self.discord.0.lock().unwrap().clone()
+        self.discord.sent.lock().unwrap().clone()
     }
 
     fn reminders(&self) -> i64 {
@@ -208,6 +226,24 @@ async fn a_stop_right_after_the_arrival_holds_the_request_also_with_a_resume() {
         r.say(text).await;
         assert_eq!(r.reminders(), 1, "{text}");
     }
+}
+
+/// The line that nothing is remembered yet waits behind the answer when the stop drops it.
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_drops_the_line_behind_the_answer_is_said_instead() {
+    let r = rig("dropped-line", Ok("an answer"));
+    r.discord.holds.store(true, Ordering::SeqCst);
+    let request = r.arrives(SEEN);
+    r.settle().await;
+    r.say("stop").await;
+    r.discord.release.notify_one();
+    request.await.unwrap();
+    r.say("resume").await;
+    let texts = r.texts();
+    let count = |words: &str| texts.iter().filter(|t| *t == words).count();
+    assert_eq!(count("an answer"), 1, "{texts:#?}");
+    assert_eq!(count(STOPPED), 1, "{texts:#?}");
+    assert_eq!(count(NOT_YET), 0, "{texts:#?}");
 }
 
 /// They show nothing, and stand beside words that do.

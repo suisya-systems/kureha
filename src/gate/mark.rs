@@ -175,7 +175,7 @@ impl Word {
         });
         let mut kinds: Vec<(&str, Option<&str>)> = Vec::new();
         for (n, line) in lines.iter().enumerate() {
-            let ends = run.contains(&n);
+            let ends = run.binary_search(&n).is_ok();
             if !self.begins(line) {
                 if ends && self.is_in(line) {
                     taken.dropped.push("not at the start of its line");

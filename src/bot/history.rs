@@ -5,6 +5,7 @@
 use crate::store::{EventLog, Utterance, Who, utterance_add};
 use jiff::Timestamp;
 use std::sync::Arc;
+use tokio::sync::oneshot;
 
 /// How many turns a prompt may carry, and how many characters of them.
 pub const DEFAULT_TURNS: usize = 10;
@@ -313,6 +314,8 @@ pub struct Delivery {
     pending: std::sync::Mutex<Option<Pending>>,
     body: String,
     left: std::sync::atomic::AtomicUsize,
+    /// Told once Discord accepted or refused it; dropped untold when a stop cancelled it.
+    over: std::sync::Mutex<Option<oneshot::Sender<()>>>,
 }
 
 impl Delivery {
@@ -321,6 +324,24 @@ impl Delivery {
             pending: std::sync::Mutex::new(Some(pending)),
             body: body.to_string(),
             left: std::sync::atomic::AtomicUsize::new(parts),
+            over: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// One line of the program's own behind an answer, which no record keeps: `over` is told when it
+    /// was sent, and dropped when a stop cancelled it (kureha#373).
+    pub fn line(over: oneshot::Sender<()>) -> Self {
+        Delivery {
+            pending: std::sync::Mutex::new(None),
+            body: String::new(),
+            left: std::sync::atomic::AtomicUsize::new(1),
+            over: std::sync::Mutex::new(Some(over)),
+        }
+    }
+
+    fn settled(&self) {
+        if let Some(over) = self.over.lock().unwrap().take() {
+            let _ = over.send(());
         }
     }
 
@@ -332,6 +353,7 @@ impl Delivery {
             if let Some(pending) = pending {
                 pending.given(&self.body, log);
             }
+            self.settled();
         }
     }
 
@@ -342,6 +364,7 @@ impl Delivery {
         if let Some(pending) = pending {
             pending.none();
         }
+        self.settled();
     }
 }
 

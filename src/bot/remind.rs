@@ -378,14 +378,20 @@ pub(super) async fn hear<D: Discord, M: Model>(
             .log
             .line("a reminder the model handed in does not read");
     }
-    // Behind the answer, in the outbox.
-    let not_yet = || {
-        let dm = said::reminder_line("remind_not_yet", None);
-        inner.outbox.enqueue_dm(channel, dm);
+    // Behind the answer, in the outbox. A stop can drop it there: whoever's request was seen is then
+    // told past the outbox.
+    let not_yet = async || {
+        let (told, over) = oneshot::channel();
+        let line = said::reminder_line("remind_not_yet", None);
+        let delivery = Arc::new(history::Delivery::line(told));
+        inner.outbox.enqueue_answer(channel, line, delivery);
+        if seen && over.await.is_err() {
+            say(&inner, channel, stopped()).await;
+        }
     };
     let Some((what, times)) = read else {
         if seen || mark.is_some() || !taken.dropped.is_empty() {
-            not_yet();
+            not_yet().await;
         }
         return;
     };
@@ -402,7 +408,7 @@ pub(super) async fn hear<D: Discord, M: Model>(
             inner
                 .log
                 .line("a reminder the model handed in was for a time that is over or never comes");
-            not_yet();
+            not_yet().await;
         }
         Ok(Some(Card::Forgotten)) => inner
             .log

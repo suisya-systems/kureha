@@ -732,9 +732,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let stops = answer::stops_at_press(&inner, &ev);
         // The same for a message, once: it may be a request to be reminded, or its answer may bring a
         // card (kureha#373).
-        let talk_stops = match &ev {
-            Incoming::Message { .. } => answer::stops_on_arrival(&inner),
-            _ => None,
+        let talk_stops = match held_to_stops(&ev) {
+            true => answer::stops_on_arrival(&inner),
+            false => None,
         };
         // The same for a request for new work and a press on its card (kureha#353). It comes before
         // the reminders: what follows its word is for its receiver, whatever it says.
@@ -839,6 +839,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
             .stop_all(self.inner.config.stop_limit)
             .await
     }
+}
+
+/// Whether the stops are counted as `ev` arrives, for a card it may bring. Never for a stop itself: that
+/// look can wait for a model process that is starting, and a stop is counted before anything waits.
+fn held_to_stops(ev: &Incoming) -> bool {
+    matches!(ev, Incoming::Message { text, .. } if !is_stop_word(text))
 }
 
 /// Answers a message with the model. `offer` is what the model is told of reminders; what it hands in
@@ -1162,6 +1168,23 @@ async fn send_direct<D: Discord, M: Model>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// kureha#373.
+    #[test]
+    fn a_stop_waits_for_no_look_at_the_stops() {
+        let held = |text: &str| {
+            held_to_stops(&Incoming::Message {
+                channel: 1,
+                guild: None,
+                author: 1,
+                text: text.into(),
+            })
+        };
+        for stop in ["stop", " STOP ", "停止"] {
+            assert!(is_stop_word(stop) && !held(stop), "{stop}");
+        }
+        assert!(held("週末に、振り込みのこと言って"));
+    }
 
     #[test]
     fn a_long_answer_is_split_with_no_button_on_any_part() {
