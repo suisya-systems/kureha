@@ -15,12 +15,15 @@
 //!   lost answer and a failed write need no case of their own. A card can come twice; only the newest
 //!   one's button works, as its name is new for each send.
 //!
-//! The text is in `request.text` alone: in no event, log line, `utterance` or prompt.
+//! The text is in `request.text` alone: in no event, log line, `utterance` or prompt. A forget and the
+//! expiry empty it ([`forget_before`], [`expire`]; kureha#374), and an empty text is the one sign of
+//! that. The row stays. A card that waits ends in the same transaction; one that is being handed over
+//! is left, so an erasure is wholly before a press or after it.
 
 use super::answer::{self, StopCount};
 use super::approval::random_hex;
 use super::layout::request::{self as drawn, View};
-use super::layout::{Laid, LaidError, Place, hidden_in};
+use super::layout::{LaidError, Place, hidden_in};
 use super::outbox::EDIT_WAIT;
 use super::stop::Origin;
 use super::text::laid;
@@ -37,6 +40,9 @@ use tokio::time::Instant;
 /// The event of every step of a request; its ref is `request@<id>`, its detail the new state and
 /// why, never the text or the key.
 pub const REQUEST: &str = "request";
+/// The event of a text that was emptied, with the same ref; its detail is `forget` or `expiry`. It is
+/// no step of the request, so it has a kind of its own.
+pub const EMPTIED: &str = "request_emptied";
 
 /// The one account there is.
 const ACCOUNT: i64 = 1;
@@ -159,11 +165,13 @@ pub(super) enum Why {
     Layout,
     /// No receiver is set any more, or another one.
     Off,
+    /// A forget or the expiry emptied the text.
+    Erased,
 }
 
 impl State {
     /// Every state a card can come to.
-    pub(super) const ALL: [State; 10] = [
+    pub(super) const ALL: [State; 11] = [
         State::Offered,
         State::Calling,
         State::Held,
@@ -174,6 +182,7 @@ impl State {
         State::Dismissed(Why::NotStarted),
         State::Dismissed(Why::Layout),
         State::Dismissed(Why::Off),
+        State::Dismissed(Why::Erased),
     ];
 
     /// As the columns `state` and `why` hold it.
@@ -192,6 +201,7 @@ impl State {
                     Why::NotStarted => "not_started",
                     Why::Layout => "layout",
                     Why::Off => "off",
+                    Why::Erased => "erased",
                 },
             ),
         }
@@ -321,6 +331,114 @@ pub(crate) fn end_offered(conn: &Connection, now: Timestamp) -> Result<(), Error
         go(conn, id, &[State::Offered], to, now)?;
     }
     Ok(())
+}
+
+/// What [`forget_before`] did with the requests made before its time.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Erased {
+    /// How many texts it emptied.
+    pub emptied: usize,
+    /// How many of these still waited for a press, and ended.
+    pub ended: usize,
+    /// Those of them that were handed over, or may have been.
+    pub handed: Vec<HandedOver>,
+    /// How many had their text emptied before, by a forget or the expiry.
+    pub emptied_before: usize,
+    /// How many of these were handed over, or may have been.
+    pub handed_before: usize,
+    /// Those that are being handed over: left as they are.
+    pub calling: Vec<i64>,
+}
+
+/// A request whose text the receiver has, or may have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandedOver {
+    pub id: i64,
+    pub receiver: String,
+    /// When it came to its state, as the record holds it.
+    pub at: String,
+    /// The receiver said that it has the text; else that is not known.
+    pub held: bool,
+}
+
+/// Empties the text of request `id`, which is not being handed over, in the caller's transaction, and
+/// ends its card when it still waited; whether it did. `by` is `forget` or `expiry`.
+fn empty(conn: &Connection, id: i64, by: &str, now: Timestamp) -> Result<bool, Error> {
+    let to = State::Dismissed(Why::Erased);
+    let ended = go(conn, id, &[State::Offered], to, now)?;
+    conn.execute("UPDATE request SET text = '' WHERE id = ?1", [id])?;
+    store::append(conn, now, EMPTIED, &format!("request@{id}"), by)?;
+    Ok(ended)
+}
+
+/// Empties the text of every request made before `before`, in one transaction, except those that are
+/// being handed over.
+pub fn forget_before(
+    conn: &Connection,
+    before: Timestamp,
+    now: Timestamp,
+) -> Result<Erased, Error> {
+    let tx = begin(conn)?;
+    let made: Vec<(HandedOver, String, String, bool)> = tx
+        .prepare(
+            "SELECT id, receiver, state_at, state, made_at, text = '' FROM request ORDER BY id",
+        )?
+        .query_map([], |r| {
+            let state: String = r.get(3)?;
+            let request = HandedOver {
+                id: r.get(0)?,
+                receiver: r.get(1)?,
+                at: r.get(2)?,
+                held: state == State::Held.names().0,
+            };
+            Ok((request, state, r.get(4)?, r.get(5)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut erased = Erased::default();
+    for (request, state, made_at, empty_already) in made {
+        if parse_time(&made_at)? >= before {
+            continue;
+        }
+        if state == State::Calling.names().0 {
+            erased.calling.push(request.id);
+            continue;
+        }
+        let there = request.held || state == State::Unknown.names().0;
+        if empty_already {
+            erased.emptied_before += 1;
+            erased.handed_before += usize::from(there);
+            continue;
+        }
+        erased.emptied += 1;
+        erased.ended += usize::from(empty(&tx, request.id, "forget", now)?);
+        if there {
+            erased.handed.push(request);
+        }
+    }
+    tx.commit()?;
+    Ok(erased)
+}
+
+/// Empties the text of every request that came to its state at `cutoff` or before, in one transaction,
+/// except those that are being handed over; returns how many.
+pub(super) fn expire(conn: &Connection, cutoff: Timestamp, now: Timestamp) -> Result<usize, Error> {
+    let tx = begin(conn)?;
+    let kept: Vec<(i64, String)> = tx
+        .prepare(
+            "SELECT id, state_at FROM request WHERE text <> '' AND state <> 'calling' ORDER BY id",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut emptied = 0;
+    for (id, at) in kept {
+        // A time that does not read is never judged old.
+        if parse_time(&at).is_ok_and(|at| at <= cutoff) {
+            empty(&tx, id, "expiry", now)?;
+            emptied += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(emptied)
 }
 
 /// Ends what cannot go on: a hand-over of an earlier run, whose end nobody waits for, and a card whose
@@ -636,7 +754,9 @@ fn may_press(
     Ok(match row.state {
         State::Offered if receiver == Some(&row.receiver) => Ok(row),
         // Ended with no press; one that a stop ended after the press was pressed all the same.
-        State::Offered | State::Dismissed(Why::Stop | Why::Layout | Why::Off) if !row.pressed => {
+        State::Offered | State::Dismissed(Why::Stop | Why::Layout | Why::Off | Why::Erased)
+            if !row.pressed =>
+        {
             Err(old())
         }
         _ => Err(already()),
@@ -947,7 +1067,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         // Also when the card cannot be edited, for one because the person deleted it.
         if row.state == State::Unknown {
-            self.tell_unknown(&row).await?;
+            self.tell_unknown(id).await?;
         }
         drawn
     }
@@ -1030,21 +1150,29 @@ impl<D: Discord, M: Model> Bot<D, M> {
         Ok(())
     }
 
-    /// The one DM that says that it is not known whether the text arrived.
-    async fn tell_unknown(&self, row: &Row) -> Result<(), String> {
+    /// Request `id` as it is now, while nobody was told that its end is not known.
+    async fn untold(&self, id: i64) -> Result<Option<Row>, String> {
+        blocking(&self.inner, move |c| {
+            match ids(c, "id = ?1 AND told_at IS NULL", [id])?.is_empty() {
+                true => Ok(None),
+                false => row(c, id),
+            }
+        })
+        .await
+    }
+
+    /// The one DM that says that it is not known whether the text arrived. It shows the text's
+    /// beginning and is never edited, so the row is read right before each send: a text erased while
+    /// the one before was under way does not go out again.
+    async fn tell_unknown(&self, id: i64) -> Result<(), String> {
         let inner = &self.inner;
-        let id = row.id;
-        let untold = blocking(inner, move |c| {
-            Ok(!ids(c, "id = ?1 AND told_at IS NULL", [id])?.is_empty())
-        });
-        if !untold.await? || !inner.may_send() {
+        let Some(row) = self.untold(id).await? else {
+            return Ok(());
+        };
+        if !inner.may_send() {
             return Ok(());
         }
-        let Laid { components, plain } = drawn::unknown(&inner.view(row, None));
-        let dm = Laid {
-            components,
-            plain: plain.clone(),
-        };
+        let dm = drawn::unknown(&inner.view(&row, None));
         match in_time(inner.discord.send_laid(row.channel, dm)).await {
             Ok(()) => {}
             Err(LaidError::Failed(e)) => return Err(e),
@@ -1052,9 +1180,13 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 inner
                     .log
                     .line(&format!("a layout was refused, sent as plain text: {e}"));
+                let Some(row) = self.untold(id).await? else {
+                    return Ok(());
+                };
                 if !inner.may_send() {
                     return Ok(());
                 }
+                let plain = drawn::unknown(&inner.view(&row, None)).plain;
                 let sent = inner.discord.send(row.channel, plain);
                 in_time(async { sent.await.map_err(LaidError::Failed) })
                     .await

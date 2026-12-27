@@ -517,6 +517,56 @@ pub fn handed_lines(handed: &[Handed]) -> String {
     text
 }
 
+/// What `forget --before` says when the requests' texts could not be emptied, after the rest was done.
+pub const REQUESTS_FAILED: &str = "頼みごとの文は、消せませんでした。上に書いた分は削除してあります。もう一度このコマンドを実行してください。";
+
+/// What `forget --before` says of the requests (kureha#374), a line each; nothing when there was none
+/// to say anything of.
+pub fn request_words(e: &super::request::Erased) -> String {
+    let mut text = String::new();
+    if e.emptied > 0 {
+        text.push_str(&format!("頼みごと {}件の文も消しました。", e.emptied));
+        if e.ended > 0 {
+            text.push_str(&format!(
+                "このうち {}件は、まだ渡していなかったので、やめたことにしました。もう渡せません。",
+                e.ended
+            ));
+        }
+        text.push('\n');
+    }
+    if !e.handed.is_empty() {
+        text.push_str("文を消した頼みごとのうち、次のものは、もう渡してあるか、届いたか分からないものです。届いた文は、kureha からは消すことも、取り消すこともできません：\n");
+    }
+    for h in &e.handed {
+        let what = match h.held {
+            true => "が預かりました",
+            false => "に届いたか分かりません",
+        };
+        text.push_str(&format!(
+            "- 頼みごと {}：{} {what}（{}）\n",
+            h.id, h.receiver, h.at
+        ));
+    }
+    if e.handed_before > 0 {
+        text.push_str(&format!(
+            "前に文を消した頼みごと {}件も、もう渡してあるか、届いたか分からないものです。届いた文は、kureha からは消すことも、取り消すこともできません。\n",
+            e.handed_before
+        ));
+    }
+    if !e.calling.is_empty() {
+        let ids: Vec<String> = e.calling.iter().map(i64::to_string).collect();
+        text.push_str(&format!(
+            "頼みごと {} は、いま渡しているところなので、文を消していません。1分ほどおいて、もう一度このコマンドを実行してください。kureha が止まっているときは、動かしてから実行してください。\n",
+            ids.join("、")
+        ));
+    }
+    // Also when all of it was emptied before: the expiry says nothing to the person.
+    if e.emptied > 0 || e.emptied_before > 0 {
+        text.push_str("頼みごとの文は、次のところに残っていることがあります：これまでに取ったバックアップ、Discord にあるあなたのメッセージ、「届いたか分かりません」とお知らせした DM（文のはじめの部分）、kureha が書き換えられない頼みごとのカード（送ったときに Discord の返事が途切れたもの）。ほかのカードの文は、kureha が動いているときに消します。Discord が受け付けないあいだは、残ります。\n");
+    }
+    text
+}
+
 /// The answer to a forget that did nothing, for the person.
 pub fn refused_words(r: &Refused) -> String {
     match r {
