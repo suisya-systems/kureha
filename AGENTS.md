@@ -20,6 +20,11 @@ such a guard to another file, adds that file to the list, and one that removes o
 file corrects its line. A file under `.github/` lands by the person's own hand, in a change of its
 own when the work is test-first.
 
+`.github/design-hold` is a shorter list in the same form: the core of these guards. makiba is to hold
+a task that changes a file it names until the person has approved the task's design; a project with no
+such list is held by its whole trust list. A change that moves, renames or removes a file named there
+corrects its line there too.
+
 ## What kureha reads from makiba
 
 - kureha reads makiba only through `makiba screen model`, never makiba's database or files. At the
