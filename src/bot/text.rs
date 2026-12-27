@@ -1344,6 +1344,15 @@ const TABLE: &[Entry] = &[
         "request_not_started",
         "↩️ 渡せませんでした ・ {who} を動かせませんでした。文はどこにも渡っていません。頼むときは、もう一度書いてください。",
     ),
+    e(
+        "request_ended_erased",
+        "⚪ 文を消したので、やめました ・ 何も渡していません。頼むときは、もう一度書いてください。",
+    ),
+    e("request_erased", "この文は、kureha の記録から消しました。"),
+    e(
+        "request_erased_handed",
+        "この文は、kureha の記録から消しました。{who} に届いた分は、kureha からは消せません。",
+    ),
     e("request_whole", "{who} に渡す文（これがすべてです）"),
     e(
         "request_taken_out",

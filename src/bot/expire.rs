@@ -7,7 +7,8 @@
 //! such a row says so ([`matter_basis`], [`draft_basis`]) instead of showing an empty text.
 //!
 //! The age is the setting [`SETTING`] (days, default [`DEFAULT_DAYS`]). It is read when the pass
-//! runs, so a changed setting applies to rows already in the record.
+//! runs, so a changed setting applies to rows already in the record. The same pass empties the text of
+//! a request that has been in its state for as long (`gate/request.rs`, which does it).
 
 use crate::Error;
 use jiff::{SignedDuration, Timestamp};
@@ -36,6 +37,12 @@ pub fn days() -> Result<i64, Error> {
     }
 }
 
+/// What is from this time or before is `days` old at `now`.
+fn cutoff(now: Timestamp, days: i64) -> Result<Timestamp, Error> {
+    now.checked_sub(SignedDuration::from_hours(days.saturating_mul(24)))
+        .map_err(|e| Error::Config(format!("設定 {SETTING} が大きすぎます: {e}")))
+}
+
 /// Empties the body of each row of `account` observed `days` or more before `now` whose body is
 /// still kept, and returns how many it emptied. A row whose body is empty already is left alone.
 pub fn expire_bodies(
@@ -44,9 +51,7 @@ pub fn expire_bodies(
     now: Timestamp,
     days: i64,
 ) -> Result<usize, Error> {
-    let cutoff = now
-        .checked_sub(SignedDuration::from_hours(days.saturating_mul(24)))
-        .map_err(|e| Error::Config(format!("設定 {SETTING} が大きすぎます: {e}")))?;
+    let cutoff = cutoff(now, days)?;
     let tx = conn.unchecked_transaction()?;
     let due: Vec<i64> = {
         let mut stmt = tx.prepare(
@@ -125,15 +130,26 @@ pub fn draft_basis(
     }
 }
 
-/// Runs [`expire_bodies`] once now and then every hour, on a thread of its own with its own
-/// connection to the database at `db`. A failed run is a line on stderr; the next run tries again.
+/// Runs [`expire_bodies`] once now and then every hour, and with it the expiry of the requests' texts
+/// (kureha#374), on a thread of its own with its own connection to the database at `db`. A failed run
+/// of either is a line on stderr and holds up no other; the next run tries again.
 pub fn spawn(db: PathBuf, days: i64) {
     std::thread::spawn(move || {
         loop {
-            match crate::store::open(&db).and_then(|c| expire_bodies(&c, 1, Timestamp::now(), days))
-            {
-                Ok(0) => {}
-                Ok(n) => eprintln!("kureha: emptied the body of {n} observation(s)"),
+            let now = Timestamp::now();
+            match crate::store::open(&db) {
+                Ok(c) => {
+                    match expire_bodies(&c, 1, now, days) {
+                        Ok(0) => {}
+                        Ok(n) => eprintln!("kureha: emptied the body of {n} observation(s)"),
+                        Err(e) => eprintln!("kureha: could not expire bodies: {e}"),
+                    }
+                    match cutoff(now, days).and_then(|at| super::request::expire(&c, at, now)) {
+                        Ok(0) => {}
+                        Ok(n) => eprintln!("kureha: emptied the text of {n} request(s)"),
+                        Err(e) => eprintln!("kureha: could not expire the requests: {e}"),
+                    }
+                }
                 Err(e) => eprintln!("kureha: could not expire bodies: {e}"),
             }
             std::thread::sleep(EVERY);
