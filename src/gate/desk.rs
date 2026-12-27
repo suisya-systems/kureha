@@ -494,6 +494,12 @@ fn job(of: &Map<String, Value>) -> Option<Job> {
         "none" => State::None,
         _ => return None,
     };
+    // A `none` says that nothing is known of the key: with one of these it says otherwise. `Job`
+    // keeps none of them for it, so [`fits`] cannot see them.
+    let given = |name| of.get(name).is_some_and(|v| !v.is_null());
+    if state == State::None && ["question", "page", "reason"].into_iter().any(given) {
+        return None;
+    }
     let reason = match of.get("reason").filter(|r| !r.is_null()) {
         None => None,
         Some(r) => Some(match r.as_str()? {
