@@ -15,6 +15,8 @@ use serde_json::{Map, Value};
 const HEAD: &str = "mark-";
 /// How many hex digits follow it.
 const DIGITS: usize = 12;
+/// How many of them tell the word's beginning in an answer that has it nowhere else.
+const SURE: usize = 4;
 const FENCE: &str = "```";
 
 /// The word of one call.
@@ -129,8 +131,12 @@ impl Word {
         let lines: Vec<&str> = answer.lines().collect();
         let blank = |l: &str| l.trim().is_empty();
         let last = lines.iter().rposition(|l| !blank(l));
-        let cut_within = last.is_some_and(|n| self.is_begun_by(lines[n]));
-        if !cut_within && !lines.iter().any(|l| self.is_in(l)) {
+        let named = lines.iter().any(|l| self.is_in(l));
+        // Alone, a short beginning is more likely the answer's own words, such as `mark-3`.
+        let cut_within = last.is_some_and(|n| {
+            self.is_begun_by(lines[n]) && (named || lines[n].trim().len() >= HEAD.len() + SURE)
+        });
+        if !cut_within && !named {
             return Taken {
                 answer: answer.to_string(),
                 ..Taken::default()
@@ -275,6 +281,9 @@ mod tests {
             "a\nmark",
             "a\nmark-",
             "x\nmark-4",
+            // The word begins so too.
+            "x\nmark-3",
+            "x\nmark-3f9\n",
             "```\na\n```",
         ] {
             assert_eq!(take(answer), (answer.to_string(), vec![], 0), "{answer:?}");
@@ -345,6 +354,11 @@ mod tests {
             let (left, marks, dropped) = take(&answer);
             assert_eq!((left.as_str(), marks), ("yes", vec![]), "{answer}");
             assert!(dropped > 0, "{answer}");
+        }
+        // With no other line of the word, from the fourth digit on.
+        for cut in HEAD.len() + SURE..W.len() {
+            let answer = format!("yes\n{}", &W[..cut]);
+            assert_eq!(take(&answer), ("yes".to_string(), vec![], 1), "{answer}");
         }
         let open = format!("yes\n```\n{ONE}\n{W} rem");
         assert_eq!(take(&open).0, "yes");
