@@ -7,7 +7,7 @@
 //! Its other buttons put the entries it announces off (kureha#44, `later.rs`), and only a bot
 //! with an event log, which can keep that promise, shows them.
 
-use super::health::HealthDm;
+use super::health::{Health, HealthDm};
 use super::layout::{self, Dm, LaidError, Laying, Layout, said};
 use super::outbox::{Notice, NoticeKind};
 use super::text::{Text, pending_line, with_why};
@@ -17,7 +17,7 @@ use crate::{Error, order, screen, store};
 use jiff::Timestamp;
 use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Where the bot reads makiba's pending entries: the text of one `makiba screen model` output.
 pub trait Source: Send + Sync + 'static {
@@ -258,24 +258,65 @@ fn list_text(
     text
 }
 
+/// Reads the screen and marks a good read in the record. A mark the record refused is tried again
+/// at each later read, a failed one too: that good read may have been the only one.
+fn read_and_mark(
+    source: &impl Source,
+    events: Option<&store::EventLog>,
+    health: &Mutex<Health>,
+) -> Result<screen::View, Error> {
+    let view = source.read().and_then(|text| screen::read(&text));
+    if view.is_ok() {
+        health.lock().unwrap().set_unmarked(true);
+    }
+    let unmarked = health.lock().unwrap().unmarked();
+    if let Some(events) = events.filter(|_| unmarked) {
+        match events.with_conn(crate::makiba::mark_read) {
+            Ok(()) => health.lock().unwrap().set_unmarked(false),
+            Err(e) => eprintln!("kureha: could not write that makiba was read: {e}"),
+        }
+    }
+    view
+}
+
 impl<D: Discord, M: Model> Bot<D, M> {
+    /// Sets, before the loops start, whether makiba is connected in this run (kureha#360,
+    /// `crate::makiba`). While it is not, nothing reads it and nothing is told about it.
+    pub fn set_makiba_connected(&self, connected: bool) {
+        self.inner.health.lock().unwrap().set_makiba(connected);
+    }
+
+    /// Whether makiba is connected in this run. The page asks it too, whose file may not hold that
+    /// word (`tests/sender.rs`: it only listens).
+    pub(crate) fn has_makiba(&self) -> bool {
+        self.inner.health.lock().unwrap().makiba()
+    }
+
+    /// Reads makiba's screen. A good read is marked in the record in the same step, which a stop of
+    /// this run's loops does not cut in two, whatever becomes of the DM after it (kureha#360).
+    pub(super) async fn read_screen<S: Source>(
+        &self,
+        source: &Arc<S>,
+    ) -> Result<screen::View, Error> {
+        let (src, events) = (source.clone(), self.inner.events.clone());
+        let health = self.inner.health.clone();
+        tokio::task::spawn_blocking(move || read_and_mark(&*src, events.as_deref(), &health))
+            .await
+            .map_err(|e| Error::Command(e.to_string()))?
+    }
+
     /// Reads the source once, records the observations, and when any is new queues one DM to the
     /// person with the ordered list. Returns how many observations were new. Nothing is read or
-    /// recorded while the gate is closed.
+    /// recorded while the gate is closed, or with makiba not connected.
     pub async fn announce_pending<S: Source>(
         &self,
         source: &Arc<S>,
         conn: &mut Connection,
     ) -> Result<usize, Error> {
-        if !self.inner.children.is_open() {
+        if !self.inner.children.is_open() || !self.has_makiba() {
             return Ok(0);
         }
-        let src = source.clone();
-        let read = tokio::task::spawn_blocking(move || src.read())
-            .await
-            .map_err(|e| Error::Command(e.to_string()))
-            .and_then(|r| r)
-            .and_then(|text| screen::read(&text));
+        let read = self.read_screen(source).await;
         // What `kureha week` counts as the time the source was unreadable: a durable event on
         // each change, beside (not instead of) the in-memory health marks below, which decide
         // when the person is told.
@@ -790,5 +831,49 @@ mod tests {
         assert_eq!(cut.chars().count(), ERROR_LIMIT + 1);
         assert!(cut.ends_with('…'));
         assert_eq!(excerpt("short"), "short");
+    }
+
+    /// Gives its texts one after the other, then fails.
+    struct Texts(Mutex<Vec<&'static str>>);
+    impl Source for Texts {
+        fn read(&self) -> Result<String, Error> {
+            let text = self.0.lock().unwrap().pop();
+            text.map(str::to_string)
+                .ok_or_else(|| Error::Command("gone".to_string()))
+        }
+    }
+
+    /// kureha#360: the only good read, whose mark the record refused, is marked at the next try,
+    /// though makiba is gone by then.
+    #[test]
+    fn a_mark_the_record_refused_is_written_at_the_next_read() {
+        let name = format!("kureha-mark-{}.db", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&path);
+        let events = store::EventLog::open(&path).unwrap();
+        let other = Connection::open(&path).unwrap();
+        let was_read = || events.with_conn(crate::makiba::was_read).unwrap();
+        let source = Texts(Mutex::new(vec![r#"{"interface": 3, "model": {}}"#]));
+        let health = Mutex::new(Health::new());
+        other
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON connector_read
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            )
+            .unwrap();
+        assert!(read_and_mark(&source, Some(&events), &health).is_ok());
+        assert!(!was_read());
+        other.execute_batch("DROP TRIGGER refuse").unwrap();
+        assert!(read_and_mark(&source, Some(&events), &health).is_err());
+        assert!(was_read());
+        // One that never read well leaves no mark.
+        events
+            .with_conn(|c| c.execute("DELETE FROM connector_read", []))
+            .unwrap();
+        let health = Mutex::new(Health::new());
+        assert!(read_and_mark(&source, Some(&events), &health).is_err());
+        assert!(!was_read());
+        drop((events, other));
+        let _ = std::fs::remove_file(&path);
     }
 }

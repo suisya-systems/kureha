@@ -215,6 +215,20 @@ pub fn respond_session(
     now: Timestamp,
     zone: &TimeZone,
 ) -> (Response, Option<String>) {
+    respond_showing(db, tokens, peer, request, now, zone, true)
+}
+
+/// As [`respond_session`]; `makiba` is whether kureha has makiba (`Bot::has_makiba`), without which
+/// the page leaves out the sections of its entries (kureha#360).
+fn respond_showing(
+    db: &Path,
+    tokens: &Tokens,
+    peer: IpAddr,
+    request: &str,
+    now: Timestamp,
+    zone: &TimeZone,
+    makiba: bool,
+) -> (Response, Option<String>) {
     let refused = |status, text| (Response::refused(status, text), None);
     if !peer.to_canonical().is_loopback() {
         return refused(403, REFUSED);
@@ -242,11 +256,11 @@ pub fn respond_session(
     // (a reload) falls back to the session.
     let Some(token) = token.filter(|t| tokens.holds(t)) else {
         if session_cookie(request).is_some_and(|s| tokens.in_session(s, now)) {
-            return (page(read_page(db, now, zone)), None);
+            return (page(read_page(db, now, zone, makiba)), None);
         }
         return refused(403, REFUSED);
     };
-    let body = read_page(db, now, zone);
+    let body = read_page(db, now, zone, makiba);
     if body.is_err() {
         return (page(body), None);
     }
@@ -284,8 +298,9 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<(String, Option<String>)>>
     .collect()
 }
 
-/// The three sections, read from the record through a read-only handle.
-fn read_page(db: &Path, now: Timestamp, zone: &TimeZone) -> Result<String, Error> {
+/// The three sections, read from the record through a read-only handle; what was told alone, without
+/// `makiba`.
+fn read_page(db: &Path, now: Timestamp, zone: &TimeZone, makiba: bool) -> Result<String, Error> {
     let conn = Connection::open_with_flags(
         db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -341,25 +356,27 @@ fn read_page(db: &Path, now: Timestamp, zone: &TimeZone) -> Result<String, Error
         Some(r) => format!("{} — {}", escape(label), escape(r)),
         None => escape(label),
     };
-    list(
-        &mut out,
-        H_PENDING,
-        pending.iter().map(|(l, r)| with_rec(l, r)).collect(),
-    );
-    list(
-        &mut out,
-        H_LATER,
-        later
-            .iter()
-            .map(|(l, r, at)| {
-                let when = at
-                    .parse::<Timestamp>()
-                    .map(|t| zone.to_datetime(t).strftime("%Y-%m-%d %H:%M").to_string())
-                    .unwrap_or_else(|_| at.clone());
-                format!("{} （{BACK_AT}: {}）", with_rec(l, r), escape(&when))
-            })
-            .collect(),
-    );
+    if makiba {
+        list(
+            &mut out,
+            H_PENDING,
+            pending.iter().map(|(l, r)| with_rec(l, r)).collect(),
+        );
+        list(
+            &mut out,
+            H_LATER,
+            later
+                .iter()
+                .map(|(l, r, at)| {
+                    let when = at
+                        .parse::<Timestamp>()
+                        .map(|t| zone.to_datetime(t).strftime("%Y-%m-%d %H:%M").to_string())
+                        .unwrap_or_else(|_| at.clone());
+                    format!("{} （{BACK_AT}: {}）", with_rec(l, r), escape(&when))
+                })
+                .collect(),
+        );
+    }
     list(&mut out, H_TOLD, told.iter().map(|b| escape(b)).collect());
     Ok(out)
 }
@@ -478,6 +495,17 @@ fn tell<D: Discord, M: Model>(bot: &Bot<D, M>, text: Text) {
 
 /// Serves requests from `listener` until the task is dropped.
 pub async fn serve(listener: TcpListener, db: PathBuf, tokens: Arc<Tokens>, zone: TimeZone) {
+    serve_showing(listener, db, tokens, zone, true).await
+}
+
+/// As [`serve`]; `makiba` as in [`respond_showing`].
+async fn serve_showing(
+    listener: TcpListener,
+    db: PathBuf,
+    tokens: Arc<Tokens>,
+    zone: TimeZone,
+    makiba: bool,
+) {
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
             continue;
@@ -486,7 +514,7 @@ pub async fn serve(listener: TcpListener, db: PathBuf, tokens: Arc<Tokens>, zone
         tokio::spawn(async move {
             let _ = tokio::time::timeout(
                 Duration::from_secs(10),
-                answer(stream, peer.ip(), &db, &tokens, &zone),
+                answer(stream, peer.ip(), &db, &tokens, &zone, makiba),
             )
             .await;
         });
@@ -499,6 +527,7 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
     db: &Path,
     tokens: &Tokens,
     zone: &TimeZone,
+    makiba: bool,
 ) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
@@ -509,7 +538,8 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     let request = String::from_utf8_lossy(&buf);
-    let (response, session) = respond_session(db, tokens, peer, &request, Timestamp::now(), zone);
+    let now = Timestamp::now();
+    let (response, session) = respond_showing(db, tokens, peer, &request, now, zone, makiba);
     super::weekly::page_answered(db, response.status, Timestamp::now());
     let _ = stream
         .write_all(&response.to_bytes(session.as_deref()))
@@ -541,16 +571,24 @@ pub(super) async fn send_link<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, cha
         return;
     };
     let dm = match url {
-        Some(url) => link_dm(inner.events.as_deref(), forwarded(&inner), url),
+        Some(url) => {
+            let makiba = inner.health.lock().unwrap().makiba();
+            link_dm(inner.events.as_deref(), makiba, forwarded(&inner), url)
+        }
         None => said::fixed(Text::PageUnavailable),
     };
     send_direct(&inner, turn, channel, dm).await;
 }
 
-/// The DM with the link `url`, saying how many entries the page shows as pending.
-fn link_dm(events: Option<&EventLog>, forwarded: bool, url: String) -> Dm {
-    let pending = events.and_then(|e| e.with_conn(|c| pending(c).ok()));
-    let waits = Waits::Pending(pending.map(|p| p.len()));
+/// The DM with the link `url`, saying how many entries the page shows as pending, or, without
+/// `makiba`, what it shows.
+fn link_dm(events: Option<&EventLog>, makiba: bool, forwarded: bool, url: String) -> Dm {
+    let waits = if makiba {
+        let pending = events.and_then(|e| e.with_conn(|c| pending(c).ok()));
+        Waits::Pending(pending.map(|p| p.len()))
+    } else {
+        Waits::Told
+    };
     let text = if forwarded {
         Text::PageLinkForwarded { url: url.clone() }
     } else {
@@ -579,13 +617,14 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
     });
     let zone = bot.inner.zone();
     let forwarded = forwarded(&bot.inner);
+    let makiba = bot.has_makiba();
     let (link_tokens, events) = (tokens.clone(), bot.inner.events.clone());
     // Issued when it is sent: a link asked for in the meantime replaces an earlier token.
     let made = Made::dm(move || {
         let url = format!("http://{addr}/?t={}", link_tokens.issue());
-        Some(link_dm(events.as_deref(), forwarded, url))
+        Some(link_dm(events.as_deref(), makiba, forwarded, url))
     });
     let hand = bot.send_once(Some(turn), made);
     // Served while the link is handed over, so that a request is answered from the bind on.
-    tokio::join!(serve(listener, db, tokens, zone), hand);
+    tokio::join!(serve_showing(listener, db, tokens, zone, makiba), hand);
 }

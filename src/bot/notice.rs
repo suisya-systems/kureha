@@ -677,9 +677,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
             let times = self.inner.list_times.lock().unwrap().clone();
             let local = zone.to_datetime(now);
             let date = local.date();
-            // With no model in this run the slot stays open for a start with one (kureha#335).
+            // With no model in this run the slot stays open for a start with one (kureha#335), and so
+            // it does with makiba not connected, whose entries are all a notice rests on
+            // (kureha#360).
             if self.inner.children.is_open()
                 && self.inner.children.no_model().is_none()
+                && self.has_makiba()
                 && let Some(t) = times.iter().filter(|t| **t <= local.time()).max()
             {
                 let slot = format!("notice {date} {}", t.strftime("%H:%M"));
@@ -886,12 +889,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
     }
 
     async fn read_view<S: Source>(&self, source: &Arc<S>) -> Result<screen::View, String> {
-        let src = source.clone();
-        tokio::task::spawn_blocking(move || src.read())
+        self.read_screen(source)
             .await
             .map_err(|e| e.to_string())
-            .and_then(|r| r.map_err(|e| e.to_string()))
-            .and_then(|text| screen::read(&text).map_err(|e| e.to_string()))
             .inspect(|view| self.saw(view))
     }
 

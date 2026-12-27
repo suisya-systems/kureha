@@ -13,8 +13,8 @@ use super::layout::reminders::{Reminder, from_row};
 use super::notify::{AwaitedPart, Source, morning_message};
 use super::outbox::{Notice, NoticeKind};
 use super::{Bot, Discord, Model, awaited, later, needs_reply};
+use crate::Error;
 use crate::store::{DayCap, MailLines, Morning};
-use crate::{Error, screen};
 use jiff::Timestamp;
 use jiff::civil::Time;
 use jiff::tz::TimeZone;
@@ -209,20 +209,20 @@ impl<D: Discord, M: Model> Bot<D, M> {
             unread: &unread,
             unjudged,
         };
-        let src = source.clone();
-        let read = tokio::task::spawn_blocking(move || src.read())
-            .await
-            .map_err(|e| Error::Command(e.to_string()))
-            .and_then(|r| r)
-            .and_then(|text| screen::read(&text));
-        let view = match read {
-            Ok(view) => Some(view),
-            // The mail sections are still listed (alone); with neither, the slot stays open.
-            Err(e) if !part.is_empty() => {
-                self.log_morning("read makiba", &e.to_string());
-                None
+        // Not connected is no failed read: the list is the mail's alone, and with nothing to list
+        // the slot is dealt with (kureha#360).
+        let view = if !self.has_makiba() {
+            None
+        } else {
+            match self.read_screen(source).await {
+                Ok(view) => Some(view),
+                // The mail sections are still listed (alone); with neither, the slot stays open.
+                Err(e) if !part.is_empty() => {
+                    self.log_morning("read makiba", &e.to_string());
+                    None
+                }
+                Err(e) => return self.log_morning("read makiba", &e.to_string()),
             }
-            Err(e) => return self.log_morning("read makiba", &e.to_string()),
         };
         let mut left_out = HashSet::new();
         let mut marks = BTreeMap::new();

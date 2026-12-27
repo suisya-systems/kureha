@@ -192,7 +192,7 @@ fn a_mail_setting_under_which_nothing_is_read_or_judged_is_named() {
     let w = World::new("mail");
     let (out, _) = w.doctor(&[("KUREHA_MAIL_DIR", None)]);
     let mail = line(&out, "mail");
-    assert!(mail.starts_with("WARN "), "{out}");
+    assert!(mail.starts_with("ok "), "{out}");
     assert!(mail.contains("KUREHA_MAIL_DIR"), "{out}");
 
     let gone = w.path("no-such-folder").display().to_string();
@@ -248,7 +248,7 @@ fn the_service_line_checks_the_same_names_in_the_settings_file() {
     let got = w.service(&[]);
     assert!(got.starts_with("ok   service:"), "{got}");
     let got = w.service(&[("KUREHA_MAIL_DIR", None)]);
-    assert!(got.starts_with("WARN service:"), "{got}");
+    assert!(got.starts_with("ok   service:"), "{got}");
     assert!(got.contains("KUREHA_MAIL_DIR"), "{got}");
     let got = w.service(&[
         ("KUREHA_MONEY_CAP_MONTH", None),

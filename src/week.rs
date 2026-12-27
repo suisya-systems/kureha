@@ -32,7 +32,7 @@ pub struct Week {
     pub stops: usize,
     pub restarts: usize,
     /// Seconds the source could not be read, from `source_unreadable` to the next
-    /// `source_readable`.
+    /// `source_readable`, or to the start that found it not connected (`source_off`).
     pub unreadable_s: i64,
 }
 
@@ -112,7 +112,7 @@ pub fn compute(events: &[Event], until: Timestamp) -> Week {
             kind::SOURCE_UNREADABLE => {
                 down_since.get_or_insert(e.at);
             }
-            kind::SOURCE_READABLE => {
+            kind::SOURCE_READABLE | kind::SOURCE_OFF => {
                 if let Some(s) = down_since.take() {
                     unreadable_s += clipped(s, e.at);
                 }

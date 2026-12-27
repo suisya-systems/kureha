@@ -775,6 +775,8 @@ pub mod kind {
     pub const SOURCE_UNREADABLE: &str = "source_unreadable";
     /// The source was read again after a `source_unreadable`.
     pub const SOURCE_READABLE: &str = "source_readable";
+    /// A start found the source not connected after a `source_unreadable`: that spell ends here.
+    pub const SOURCE_OFF: &str = "source_off";
     pub const BACKUP_WRITTEN: &str = "backup_written";
     pub const BACKUP_FAILED: &str = "backup_failed";
     /// One model call; its detail is `duration_ms=<n> outcome=<what>`, its ref what it was for.
@@ -1089,9 +1091,26 @@ pub fn events(conn: &Connection, since: Option<Timestamp>) -> Result<Vec<Event>,
 }
 
 /// A second connection kept for the event writes of the bot's sender and stop, which have no
-/// connection of their own. A failed write goes to stderr: the event log never stops the work.
+/// connection of their own. A failed write goes to stderr: the event log never stops the work, but
+/// for [`EventLog::source_off`], which only a start calls.
 pub struct EventLog {
     conn: std::sync::Mutex<Connection>,
+}
+
+/// Whether the log last said that the source is unreadable.
+fn source_down(conn: &Connection) -> Result<bool, Error> {
+    let last: Option<String> = conn
+        .query_row(
+            "SELECT kind FROM event WHERE kind IN (?1, ?2, ?3) ORDER BY id DESC LIMIT 1",
+            params![
+                kind::SOURCE_UNREADABLE,
+                kind::SOURCE_READABLE,
+                kind::SOURCE_OFF
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(last.as_deref() == Some(kind::SOURCE_UNREADABLE))
 }
 
 impl EventLog {
@@ -1184,21 +1203,8 @@ impl EventLog {
     /// Records that the source could (`readable`) or could not be read, writing an event only
     /// when that differs from what the log last said, so a long outage is one interval.
     pub fn source_read(&self, readable: bool) {
-        let last: rusqlite::Result<Option<String>> = {
-            let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-            conn.query_row(
-                "SELECT kind FROM event WHERE kind IN (?1, ?2) ORDER BY id DESC LIMIT 1",
-                params![kind::SOURCE_UNREADABLE, kind::SOURCE_READABLE],
-                |r| r.get(0),
-            )
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                e => Err(e),
-            })
-        };
-        let down = match last {
-            Ok(k) => k.as_deref() == Some(kind::SOURCE_UNREADABLE),
+        let down = match self.with_conn(source_down) {
+            Ok(down) => down,
             Err(e) => {
                 eprintln!("kureha: could not read the source state: {e}");
                 return;
@@ -1209,6 +1215,18 @@ impl EventLog {
         } else if !readable && !down {
             self.record(kind::SOURCE_UNREADABLE, "makiba", "");
         }
+    }
+
+    /// Records that a start found the source not connected (kureha#360): it ends an unreadable
+    /// spell the log still holds, and writes nothing where there is none. Nothing in that run tries
+    /// it again, so what the record refuses is an error.
+    pub fn source_off(&self) -> Result<(), Error> {
+        self.with_conn(|conn| {
+            if source_down(conn)? {
+                append(conn, Timestamp::now(), kind::SOURCE_OFF, "makiba", "")?;
+            }
+            Ok(())
+        })
     }
 
     /// Whether the gate row says open. Read at start.

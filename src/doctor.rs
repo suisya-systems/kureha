@@ -8,14 +8,16 @@
 //! are listed. One more line, `service`, checks what the service would have, which is not what
 //! the shell has: on macOS the LaunchAgent (kureha#222), elsewhere the systemd user unit
 //! (kureha#248). Where that line judged the settings, a line above it that lacks only what the
-//! shell was not given warns and does not fail (kureha#251). After it, where `KUREHA_DESK_DIR` is
+//! shell was not given warns and does not fail (kureha#251). makiba and mail are optional
+//! (kureha#360): one that is not connected is `ok`, and the `makiba`, `mail` and `service` lines say
+//! which are. After it, where `KUREHA_DESK_DIR` is
 //! set, `desk folder` says whether the record knows that folder (kureha#341): `ok` is what the
 //! person waits for before a key goes in, so it is a warning wherever that cannot be told. The last,
 //! `last start`, is there only while the bot's last start ran no model (kureha#335), and fails.
 
 use crate::model_tools::{self, Verdict};
 use crate::port_probe::{self, Held};
-use crate::{Error, bot, launchd, screen, service as systemd, store};
+use crate::{Error, bot, launchd, makiba, screen, service as systemd, store};
 use bot::config::{self, PagePort};
 use bot::desk_folder::Fault;
 use bot::page::Page;
@@ -94,12 +96,14 @@ struct Service {
     judged: bool,
     /// The settings file's `KUREHA_MODEL_API_HOSTS`.
     hosts: Option<OsString>,
+    /// The lines (`makiba`, `mail`) of the systems the service is connected to.
+    connected: Vec<&'static str>,
 }
 
 /// Runs every check, in a fixed order, whatever fails before.
 pub fn run() -> Vec<Check> {
-    let mut checks = vec![person(), model(), token(), makiba(), database()];
     let shell = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    let mut checks = vec![person(), model(), token(), makiba(&shell), database()];
     checks.extend(week(&shell, Path::new(""), false));
     checks.extend(shell(config::PAGE_PORT).map(|raw| page_ports(&raw)));
     checks.extend(desk_folder(
@@ -114,7 +118,7 @@ pub fn run() -> Vec<Check> {
     };
     if let Some(service) = service {
         if service.judged {
-            yield_to_service(&mut checks, service.hosts);
+            yield_to_service(&mut checks, service.hosts, &service.connected);
         }
         checks.push(service.check);
     }
@@ -124,10 +128,14 @@ pub fn run() -> Vec<Check> {
 }
 
 /// Where the `service` line decides, a shell line that lacks only what the shell was not given
-/// becomes a warning that says so (kureha#251).
-fn yield_to_service(checks: &mut [Check], hosts: Option<OsString>) {
+/// becomes a warning that says so (kureha#251). A system not connected here is one only where the
+/// service is `connected` to it (kureha#360).
+fn yield_to_service(checks: &mut [Check], hosts: Option<OsString>, connected: &[&str]) {
     const SHELL: &str = "このシェルでの話で、サービスのことではありません（判定は service の行）：";
     for check in checks.iter_mut().filter(|c| c.shell_lacks) {
+        if check.passed() && !connected.contains(&check.what) {
+            continue;
+        }
         // With no model command in the shell, its line never came to the network bound, which
         // the `service` line does not try (it reads only the form of the file's hosts).
         if check.what == "KUREHA_MODEL"
@@ -203,6 +211,7 @@ fn installed_service() -> Service {
             check: fail("service", e.to_string(), "HOME を設定してください"),
             judged: true,
             hosts: None,
+            connected: Vec::new(),
         },
     }
 }
@@ -254,6 +263,7 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
                 },
                 judged: false,
                 hosts: None,
+                connected: Vec::new(),
             };
         }
         Err(e) => {
@@ -261,6 +271,7 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
                 check: fail(WHAT, e.to_string(), "設定ファイルを直してください"),
                 judged: true,
                 hosts: None,
+                connected: Vec::new(),
             };
         }
     };
@@ -292,15 +303,24 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
             std::env::split_paths(&path).any(|dir| at(root.join(dir).join(word)))
         }
     };
-    if !found("makiba") {
+    let mut warnings = Vec::new();
+    // Decided as the bot does at its start (kureha#360), with the service's record; one that does
+    // not read may show that makiba was read, so that a missing program is named.
+    let on_path = found(makiba::PROGRAM);
+    let was_read =
+        store::db_path_by(&get).is_ok_and(|db| makiba::was_read_at(&root.join(db)).unwrap_or(true));
+    let why = makiba::connected(get(makiba::SETTING).as_deref(), was_read, on_path);
+    if why.is_some() && !on_path {
         lacks.push("サービスの PATH にある makiba".to_string());
+    }
+    if why == Some(makiba::Why::Wrong) {
+        warnings.push(makiba::WRONG.to_string());
     }
     let argv = get("KUREHA_MODEL")
         .and_then(|v| serde_json::from_str::<Vec<String>>(&v.to_string_lossy()).ok())
         .filter(|argv| !argv.is_empty());
     // The bot's own refusal of a model command not read as tools-off (kureha#161). One read as
     // "cannot tell" is a warning, as on the `KUREHA_MODEL` line.
-    let mut warnings = Vec::new();
     match argv {
         None => lacks.push("KUREHA_MODEL（文字列の JSON 配列）".to_string()),
         Some(argv) => {
@@ -452,10 +472,29 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
             });
         }
     }
+    // Which systems are connected, whatever else is found (kureha#360).
+    let (makiba, mail) = (why.is_some(), get(mail::SETTING).is_some());
+    let systems = [
+        (makiba, "makiba", makiba::SETTING),
+        (mail, "メール", mail::SETTING),
+    ];
+    let off: Vec<String> = systems
+        .iter()
+        .filter(|(on, ..)| !on)
+        .map(|(_, name, setting)| format!("{name}（{setting}）"))
+        .collect();
+    let mut ending = format!("。{}", makiba::names(makiba, mail));
+    if !off.is_empty() {
+        ending.push_str(&format!("。つないでいないもの：{}", off.join("、")));
+    }
+    let connected = [(makiba, "makiba"), (mail, "mail")]
+        .into_iter()
+        .filter_map(|(on, line)| on.then_some(line))
+        .collect();
     let check = if lacks.is_empty() && !warnings.is_empty() {
         Check {
             what: WHAT,
-            found: warnings.join("、"),
+            found: format!("{}{ending}", warnings.join("、")),
             todo: None,
             warn: true,
             shell_lacks: false,
@@ -464,7 +503,7 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
         pass(
             WHAT,
             format!(
-                "{} の設定で、必要なものはそろっています",
+                "{} の設定で、必要なものはそろっています{ending}",
                 env_file.display()
             ),
         )
@@ -472,7 +511,7 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
         lacks.extend(warnings);
         fail(
             WHAT,
-            format!("サービスに足りないもの：{}", lacks.join("、")),
+            format!("サービスに足りないもの：{}{ending}", lacks.join("、")),
             format!(
                 "{} に書いてください（サービスはシェルの PATH を引き継ぎません）",
                 env_file.display()
@@ -483,6 +522,7 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
         check,
         judged: true,
         hosts,
+        connected,
     }
 }
 
@@ -915,27 +955,50 @@ fn token() -> Check {
     }
 }
 
-fn makiba() -> Check {
-    const WHAT: &str = "makiba on PATH";
-    let text = match screen::read_from_makiba() {
-        Ok(t) => t,
-        Err(e) => return fail(WHAT, e.to_string(), "install makiba and put it on PATH"),
+/// Whether makiba is connected, as the bot decides it with this shell's settings and record, and
+/// then whether it can be read (kureha#360).
+fn makiba(get: &dyn Fn(&str) -> Option<OsString>) -> Check {
+    const WHAT: &str = "makiba";
+    // A record that does not read says nothing of makiba here: the `database` line fails for it.
+    let was_read = store::db_path_by(get)
+        .and_then(|db| makiba::was_read_at(&db))
+        .unwrap_or(false);
+    let on_path = find_executable(makiba::PROGRAM, &get("PATH").unwrap_or_default()).is_some();
+    let Some(why) = makiba::connected(get(makiba::SETTING).as_deref(), was_read, on_path) else {
+        let found = format!(
+            "つないでいません。つなぐには、makiba を PATH に置き、{}=on と書いてください",
+            makiba::SETTING
+        );
+        return mark(pass(WHAT, found), true);
     };
-    match screen::read(&text) {
-        Ok(_) => pass(
+    let unreadable = |e: Error, todo: String| {
+        let why = why.words();
+        fail(
             WHAT,
+            format!("つないでいますが、読めません（{why}）：{e}"),
+            todo,
+        )
+    };
+    let read = format!("読めました（interface {}）", screen::INTERFACE);
+    match screen::read_from_makiba().map(|text| screen::read(&text)) {
+        Err(e) => unreadable(e, "makiba を入れて PATH に置いてください".to_string()),
+        Ok(Err(e)) => unreadable(
+            e,
             format!(
-                "`makiba screen model` gives an interface kureha reads ({})",
+                "interface {} の画面を出す makiba を使ってください",
                 screen::INTERFACE
             ),
         ),
-        Err(e) => fail(
+        Ok(Ok(_)) if why == makiba::Why::Wrong => Check {
+            what: WHAT,
+            found: format!("{}。画面は{read}", makiba::WRONG),
+            todo: None,
+            warn: true,
+            shell_lacks: false,
+        },
+        Ok(Ok(_)) => pass(
             WHAT,
-            e.to_string(),
-            format!(
-                "use a makiba whose screen is interface {}",
-                screen::INTERFACE
-            ),
+            format!("つないでいます（{}）。画面を{read}", why.words()),
         ),
     }
 }
@@ -1057,17 +1120,13 @@ fn model_env(get: &dyn Fn(&str) -> Option<OsString>, bare: bool) -> Check {
 fn mail_settings(get: &dyn Fn(&str) -> Option<OsString>, root: &Path, bare: bool) -> Check {
     const WHAT: &str = "mail";
     let Some(setting) = get(mail::SETTING) else {
-        return Check {
-            what: WHAT,
-            found: format!(
-                "メールは読みません。読むには {} に Maildir のフォルダを、{} にご自分のアドレスを書いてください",
-                mail::SETTING,
-                awaited::SELF_SETTING
-            ),
-            todo: None,
-            warn: true,
-            shell_lacks: true,
-        };
+        // Not connected is no fault (kureha#360).
+        let found = format!(
+            "つないでいません。つなぐには、{} に Maildir のフォルダを、{} にご自分のアドレスを書いてください",
+            mail::SETTING,
+            awaited::SELF_SETTING
+        );
+        return mark(pass(WHAT, found), true);
     };
     let mut wrong = Vec::new();
     let mut todo = Vec::new();
@@ -1101,7 +1160,10 @@ fn mail_settings(get: &dyn Fn(&str) -> Option<OsString>, root: &Path, bare: bool
         ));
     }
     if wrong.is_empty() {
-        return pass(WHAT, "the mail folders are readable, your address is set");
+        return pass(
+            WHAT,
+            "つないでいます。メールフォルダを読めて、ご自分のアドレスもあります",
+        );
     }
     mark(
         fail(WHAT, wrong.join("、"), todo.join("、")),

@@ -96,7 +96,11 @@ fn the_shells_token_and_folder_count_for_nothing() {
         );
 
         // A service runs in `/`, so `bin` is `/bin`, not the folder beside this process.
-        std::fs::write(&env, format!("KUREHA_PERSON_ID=1\n{model}\nPATH=bin\n")).unwrap();
+        std::fs::write(
+            &env,
+            format!("KUREHA_PERSON_ID=1\n{model}\nPATH=bin\nKUREHA_MAKIBA=on\n"),
+        )
+        .unwrap();
         let got = line();
         assert!(got.contains("PATH にある makiba"), "{got}");
         return;
