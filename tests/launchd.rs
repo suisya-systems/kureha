@@ -197,13 +197,13 @@ fn doctor_says_what_the_service_would_be_missing() {
     // launchd's own PATH holds neither program.
     std::fs::write(
         &env,
-        "KUREHA_PERSON_ID=1\nKUREHA_MODEL=[\"model-of-kureha-222\"]\n",
+        "KUREHA_PERSON_ID=1\nKUREHA_MODEL=[\"model-of-kureha-222\"]\nKUREHA_MAKIBA=on\n",
     )
     .unwrap();
     let line = check().line();
     assert!(line.starts_with("FAIL service:"), "{line}");
     assert!(
-        line.contains("model-of-kureha-222") && line.contains("makiba"),
+        line.contains("model-of-kureha-222") && line.contains("PATH にある makiba"),
         "{line}"
     );
 

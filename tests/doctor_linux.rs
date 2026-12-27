@@ -85,7 +85,8 @@ fn the_line_names_what_the_file_lacks_and_prints_no_value() {
         &d,
         &format!(
             "KUREHA_MODEL=[\"model-value248\"]\nKUREHA_DISCORD_TOKEN_FILE=/nowhere/token-value248\n\
-             CLAUDE_CODE_OAUTH_TOKEN=secret-value248\nPATH=/nowhere/path-value248\n{}",
+             CLAUDE_CODE_OAUTH_TOKEN=secret-value248\nPATH=/nowhere/path-value248\n\
+             KUREHA_MAKIBA=on\n{}",
             week(&d)
         ),
     );
@@ -94,7 +95,7 @@ fn the_line_names_what_the_file_lacks_and_prints_no_value() {
         "KUREHA_PERSON_ID",
         "KUREHA_MODEL",
         "KUREHA_DISCORD_TOKEN_FILE",
-        "makiba",
+        "PATH にある makiba",
     ] {
         assert!(line.contains(name), "{name}: {line}");
     }
