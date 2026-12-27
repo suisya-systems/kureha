@@ -446,15 +446,18 @@ fn repair(said: Said, why: Why, last: &str) -> Said {
         .line(Md::default())
 }
 
-/// This run has no model, and what that means (kureha#335). Its plain text is its stand-in.
-pub(in crate::bot) fn no_model(why: Why) -> Dm {
+/// This run has no model, and what that means (kureha#335). Its plain text is its stand-in. What
+/// is of a system that is not connected is left out (kureha#413); the sends and the morning list
+/// go on from the record whatever is connected.
+pub(in crate::bot) fn no_model(why: Why, makiba: bool, mail: bool) -> Dm {
     let said = Said::new(Tone::Trouble, Md::word("no_model_state"))
         .title(Md::word("no_model_title"))
         .line(found(why))
         .word("no_model_run");
-    let list = |said: Said, head: &str, items: &[&str]| {
+    let list = |said: Said, head: &str, items: &[(&str, bool)]| {
         let said = said.head(head);
-        let said = items.iter().fold(said, |said, i| said.item(Md::word(i)));
+        let there = items.iter().filter(|(_, there)| *there);
+        let said = there.fold(said, |said, (i, _)| said.item(Md::word(i)));
         said.line(Md::default())
     };
     let said = repair(said, why, "no_model_restart");
@@ -462,33 +465,36 @@ pub(in crate::bot) fn no_model(why: Why) -> Dm {
         said,
         "no_model_stops",
         &[
-            "no_model_stops_answers",
-            "no_model_stops_mail",
-            "no_model_stops_drafts",
+            ("no_model_stops_answers", true),
+            ("no_model_stops_mail", mail),
+            ("no_model_stops_drafts", mail),
         ],
     );
     let said = list(
         said,
         "no_model_goes_on",
         &[
-            "no_model_on_mail",
-            "no_model_on_pending",
-            "no_model_on_list",
-            "no_model_on_put_off",
-            "no_model_on_sends",
-            "no_model_on_buttons",
-            "no_model_on_pages",
-            "no_model_on_backups",
-            "no_model_on_stop",
+            ("no_model_on_mail", mail),
+            ("no_model_on_pending", makiba),
+            ("no_model_on_list", true),
+            ("no_model_on_put_off", makiba),
+            ("no_model_on_sends", true),
+            ("no_model_on_buttons", makiba),
+            ("no_model_on_pages", true),
+            ("no_model_on_backups", true),
+            ("no_model_on_stop", true),
         ],
     );
-    list(
-        said,
-        "no_model_meanwhile",
-        &["no_model_mail_later", "no_model_mail_old"],
-    )
-    .word("no_model_log")
-    .alone()
+    let said = if mail {
+        list(
+            said,
+            "no_model_meanwhile",
+            &[("no_model_mail_later", true), ("no_model_mail_old", true)],
+        )
+    } else {
+        said
+    };
+    said.word("no_model_log").alone()
 }
 
 /// The answer to a message in such a run.
@@ -843,7 +849,7 @@ mod tests {
         out.push(money_cap(plain()));
         out.push(check(true, plain()));
         out.push(check(false, plain()));
-        out.extend(Why::ALL.map(no_model));
+        out.extend(Why::ALL.map(|w| no_model(w, true, true)));
         out.extend(Why::ALL.map(no_model_answer));
         for waits in [
             Waits::Pending(Some(left)),

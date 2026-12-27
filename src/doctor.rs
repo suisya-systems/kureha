@@ -216,6 +216,16 @@ fn installed_service() -> Service {
     }
 }
 
+/// The settings file of the service that runs: on macOS the one the installed LaunchAgent was
+/// started with, elsewhere the one of the systemd unit.
+pub fn service_env_file() -> Result<PathBuf, Error> {
+    if cfg!(target_os = "macos") {
+        launch_agent_env_file()
+    } else {
+        systemd::env_file()
+    }
+}
+
 /// The settings file the installed LaunchAgent names, else the one `kureha service install` would
 /// name.
 fn launch_agent_env_file() -> Result<PathBuf, Error> {
@@ -304,12 +314,16 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
         }
     };
     let mut warnings = Vec::new();
-    // Decided as the bot does at its start (kureha#360), with the service's record; one that does
-    // not read may show that makiba was read, so that a missing program is named.
+    // Decided as the bot does at its start (kureha#360), with the service's record. Where only
+    // that record could tell and it does not read, the line says that it cannot (kureha#413).
     let on_path = found(makiba::PROGRAM);
-    let was_read =
-        store::db_path_by(&get).is_ok_and(|db| makiba::was_read_at(&root.join(db)).unwrap_or(true));
+    let record = store::db_path_by(&get).map(|db| makiba::was_read_at(&root.join(db)));
+    let was_read = matches!(record, Ok(Ok(true)));
     let why = makiba::connected(get(makiba::SETTING).as_deref(), was_read, on_path);
+    let untold = why.is_none() && matches!(record, Ok(Err(_)));
+    if untold {
+        warnings.push(makiba::CANNOT_TELL.to_string());
+    }
     if why.is_some() && !on_path {
         lacks.push("サービスの PATH にある makiba".to_string());
     }
@@ -478,16 +492,21 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
         (makiba, "makiba", makiba::SETTING),
         (mail, "メール", mail::SETTING),
     ];
+    // What cannot be told stands in neither list.
     let off: Vec<String> = systems
         .iter()
-        .filter(|(on, ..)| !on)
+        .filter(|(on, _, setting)| !(*on || untold && *setting == makiba::SETTING))
         .map(|(_, name, setting)| format!("{name}（{setting}）"))
         .collect();
-    let mut ending = format!("。{}", makiba::names(makiba, mail));
+    let mut ending = String::new();
+    if !untold || mail {
+        ending = format!("。{}", makiba::names(makiba, mail));
+    }
     if !off.is_empty() {
         ending.push_str(&format!("。つないでいないもの：{}", off.join("、")));
     }
-    let connected = [(makiba, "makiba"), (mail, "mail")]
+    // The shell's line of a system that may be connected is still a matter of the shell.
+    let connected = [(makiba || untold, "makiba"), (mail, "mail")]
         .into_iter()
         .filter_map(|(on, line)| on.then_some(line))
         .collect();
@@ -742,12 +761,7 @@ fn last_start(shell: &dyn Fn(&str) -> Option<OsString>) -> Vec<Check> {
 /// The lines of the settings file the `service` line judges: the one the service that runs was
 /// started with.
 fn service_lines() -> Option<Vec<launchd::Line>> {
-    let env_file = if cfg!(target_os = "macos") {
-        launch_agent_env_file()
-    } else {
-        systemd::env_file()
-    };
-    launchd::read_env_lines(&env_file.ok()?).ok()
+    launchd::read_env_lines(&service_env_file().ok()?).ok()
 }
 
 /// Why the last start on the record `db` ran no model. A record that does not read is the

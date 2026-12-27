@@ -169,24 +169,32 @@ fn dur(s: Option<i64>) -> String {
 }
 
 /// The numbers as lines, `name<TAB>value`, in the person's conversation language (Japanese) and
-/// their time zone.
-pub fn render(w: &Week, zone: &TimeZone) -> String {
+/// their time zone. With `makiba` not connected its lines are left out, unless the week holds
+/// something of it (kureha#413).
+pub fn render(w: &Week, zone: &TimeZone, makiba: bool) -> String {
     let at = |t: Timestamp| zone.to_datetime(t).strftime("%Y-%m-%d %H:%M").to_string();
+    let makiba = makiba || w.told > 0 || w.gone_before_told > 0 || w.unreadable_s > 0;
+    let theirs = |lines: String| if makiba { lines } else { String::new() };
     format!(
-        "期間\t{} から {} まで\nお知らせした makiba の判断待ち\t{}件\n\
-         依頼からお知らせまで（中央値）\t{}\n依頼からお知らせまで（最長）\t{}\n\
-         お知らせから片付くまで（中央値）\t{}\nお知らせの前に片付いた判断待ち\t{}件\n\
-         停止した回数\t{}回\n再起動した回数\t{}回\nmakiba を読めなかった時間\t{}\n",
+        "期間\t{} から {} まで\n{}停止した回数\t{}回\n再起動した回数\t{}回\n{}",
         at(w.from),
         at(w.until),
-        w.told,
-        dur(w.asked_to_told_median_s),
-        dur(w.asked_to_told_worst_s),
-        dur(w.told_to_gone_median_s),
-        w.gone_before_told,
+        theirs(format!(
+            "お知らせした makiba の判断待ち\t{}件\n\
+             依頼からお知らせまで（中央値）\t{}\n依頼からお知らせまで（最長）\t{}\n\
+             お知らせから片付くまで（中央値）\t{}\nお知らせの前に片付いた判断待ち\t{}件\n",
+            w.told,
+            dur(w.asked_to_told_median_s),
+            dur(w.asked_to_told_worst_s),
+            dur(w.told_to_gone_median_s),
+            w.gone_before_told,
+        )),
         w.stops,
         w.restarts,
-        dur(Some(w.unreadable_s))
+        theirs(format!(
+            "makiba を読めなかった時間\t{}\n",
+            dur(Some(w.unreadable_s))
+        ))
     )
 }
 
