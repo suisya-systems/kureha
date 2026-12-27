@@ -682,7 +682,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             // (kureha#360).
             if self.inner.children.is_open()
                 && self.inner.children.no_model().is_none()
-                && self.makiba_connected()
+                && self.has_makiba()
                 && let Some(t) = times.iter().filter(|t| **t <= local.time()).max()
             {
                 let slot = format!("notice {date} {}", t.strftime("%H:%M"));

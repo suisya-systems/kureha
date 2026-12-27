@@ -30,7 +30,7 @@ corrects its line there too.
 - makiba is optional, as mail is (kureha#360). `src/makiba/` decides once, at the start, whether it is
   connected: `KUREHA_MAKIBA=on` or any other value, a record that shows a good read, or the program on
   `PATH`. Not connected is not unreadable: nothing reads it and nothing is told of it. Connected and
-  unreadable is told. A new reader of makiba asks `Bot::makiba_connected` first and reads through
+  unreadable is told. A new reader of makiba asks `Bot::has_makiba` first and reads through
   `Bot::read_screen`, which marks the first good read in `connector_read` (a row with no time, so it
   is never stale). There is no way to turn makiba off yet: with it not connected, the record holds no
   entry the person was told of, and the code rests on that.

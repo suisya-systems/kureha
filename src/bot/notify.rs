@@ -286,7 +286,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
         self.inner.health.lock().unwrap().set_makiba(connected);
     }
 
-    pub(super) fn makiba_connected(&self) -> bool {
+    /// Whether makiba is connected in this run. The page asks it too, whose file may not hold that
+    /// word (`tests/sender.rs`: it only listens).
+    pub(crate) fn has_makiba(&self) -> bool {
         self.inner.health.lock().unwrap().makiba()
     }
 
@@ -311,7 +313,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         source: &Arc<S>,
         conn: &mut Connection,
     ) -> Result<usize, Error> {
-        if !self.inner.children.is_open() || !self.makiba_connected() {
+        if !self.inner.children.is_open() || !self.has_makiba() {
             return Ok(0);
         }
         let read = self.read_screen(source).await;

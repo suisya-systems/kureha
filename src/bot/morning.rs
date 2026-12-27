@@ -211,7 +211,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         // Not connected is no failed read: the list is the mail's alone, and with nothing to list
         // the slot is dealt with (kureha#360).
-        let view = if !self.makiba_connected() {
+        let view = if !self.has_makiba() {
             None
         } else {
             match self.read_screen(source).await {

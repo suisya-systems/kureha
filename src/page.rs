@@ -218,8 +218,8 @@ pub fn respond_session(
     respond_showing(db, tokens, peer, request, now, zone, true)
 }
 
-/// As [`respond_session`]; `makiba` is whether makiba is connected, without which the page leaves
-/// out the sections of its entries (kureha#360).
+/// As [`respond_session`]; `makiba` is whether kureha has makiba (`Bot::has_makiba`), without which
+/// the page leaves out the sections of its entries (kureha#360).
 fn respond_showing(
     db: &Path,
     tokens: &Tokens,
@@ -298,8 +298,8 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<(String, Option<String>)>>
     .collect()
 }
 
-/// The three sections, read from the record through a read-only handle; what was told alone, with
-/// `makiba` not connected.
+/// The three sections, read from the record through a read-only handle; what was told alone, without
+/// `makiba`.
 fn read_page(db: &Path, now: Timestamp, zone: &TimeZone, makiba: bool) -> Result<String, Error> {
     let conn = Connection::open_with_flags(
         db,
@@ -580,8 +580,8 @@ pub(super) async fn send_link<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, cha
     send_direct(&inner, turn, channel, dm).await;
 }
 
-/// The DM with the link `url`, saying how many entries the page shows as pending, or, with
-/// `makiba` not connected, what it shows.
+/// The DM with the link `url`, saying how many entries the page shows as pending, or, without
+/// `makiba`, what it shows.
 fn link_dm(events: Option<&EventLog>, makiba: bool, forwarded: bool, url: String) -> Dm {
     let waits = if makiba {
         let pending = events.and_then(|e| e.with_conn(|c| pending(c).ok()));
@@ -617,7 +617,7 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
     });
     let zone = bot.inner.zone();
     let forwarded = forwarded(&bot.inner);
-    let makiba = bot.makiba_connected();
+    let makiba = bot.has_makiba();
     let (link_tokens, events) = (tokens.clone(), bot.inner.events.clone());
     // Issued when it is sent: a link asked for in the meantime replaces an earlier token.
     let made = Made::dm(move || {
