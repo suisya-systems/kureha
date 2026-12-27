@@ -672,6 +672,24 @@ async fn hidden_characters_are_taken_out_and_counted_also_after_a_restart() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn characters_that_show_nothing_are_taken_out_of_a_request() {
+    // kureha#426: each of these, between the two halves of a text.
+    let unseen: String = ['\u{1107f}', '\u{16fe4}', '\u{1d159}']
+        .into_iter()
+        .chain('\u{13430}'..='\u{13440}')
+        .collect();
+    let r = rig("unseen");
+    r.say(&format!("Desk：朝の{unseen}一覧を短く")).await;
+    let expected = card(1, OPEN, "朝の一覧を短く").replace(
+        "\n```\n-",
+        "\n```\n見えない文字を20つ取り除きました。上の文が、渡すもののすべてです。\n-",
+    );
+    assert_eq!(r.last().text, expected);
+    r.press(&r.button(TAKE)).await;
+    assert_eq!(r.handed(), ["朝の一覧を短く"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_the_word_makes_a_card_and_only_with_a_receiver() {
     let r = rig("word");
     for text in ["Desk に", "機 Desk：これ", "Deskx：これ", "x\nDesk：これ"] {
