@@ -36,6 +36,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 /// The event of every step of a request; its ref is `request@<id>`, its detail the new state and
@@ -780,8 +781,8 @@ enum Begun {
     Not(String),
     /// This is its end already; `Err` holds the reason the record could not be written.
     Ends(State, Result<(), String>),
-    /// The hand-over started.
-    Started(Box<dyn Waiting>),
+    /// The hand-over started, and its end is waited for already, whatever becomes of the press's task.
+    Started(JoinHandle<Outcome>),
 }
 
 /// Request `id` as `row` has it, when nobody pressed it as far as this run and the record know; else what
@@ -930,7 +931,7 @@ fn begun<D: Discord, M: Model>(
         return Begun::Ends(State::Dismissed(Why::Stop), Ok(()));
     }
     match receiver.start(&row.key, &row.text, &mut may) {
-        Ok(waiting) => Begun::Started(waiting),
+        Ok(waiting) => Begun::Started(tokio::task::spawn_blocking(move || waiting.finish())),
         Err(NotStarted::Stopped) => Begun::Ends(State::Dismissed(Why::Stop), Ok(())),
         Err(NotStarted::Failed(e)) => {
             inner.log.line(&format!("request {id}: not started: {e}"));
@@ -969,9 +970,8 @@ async fn pressed<D: Discord, M: Model>(
             ));
             (state, true)
         }
-        Ok(Begun::Started(waiting)) => {
+        Ok(Begun::Started(end)) => {
             inner.requests.wake.notify_one();
-            let end = tokio::task::spawn_blocking(move || waiting.finish());
             let end = match tokio::time::timeout(LONGEST, end).await {
                 Ok(Ok(Outcome::Held)) => State::Held,
                 Ok(Ok(Outcome::Refused)) => State::Refused,

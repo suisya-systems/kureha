@@ -10,6 +10,7 @@ use kureha::bot::{
 use kureha::store::{self, EventLog};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -68,9 +69,15 @@ impl Model for NoModel {
     }
 }
 
-struct Quiet;
-impl Log for Quiet {
-    fn line(&self, _: &str) {}
+/// Counts the tries to write the end of a press that failed.
+#[derive(Default)]
+struct Tries(AtomicUsize);
+impl Log for Tries {
+    fn line(&self, line: &str) {
+        if line.contains("could not write that it ended") {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 /// Takes every text; a hand-over ends once `true` is put here.
@@ -128,13 +135,17 @@ fn fresh(name: &str) -> PathBuf {
 }
 
 fn bot(path: &Path, discord: &Arc<StandIn>, desk: &Desk) -> Kureha {
+    logging(path, discord, desk, &Arc::default())
+}
+
+fn logging(path: &Path, discord: &Arc<StandIn>, desk: &Desk, tries: &Arc<Tries>) -> Kureha {
     let config = Config {
         person: 1,
         defer_after: Duration::from_secs(3),
         stop_limit: Duration::from_secs(5),
     };
     let events = Arc::new(EventLog::open(path).unwrap());
-    let bot = Bot::with_events(config, discord.clone(), NoModel, Arc::new(Quiet), events);
+    let bot = Bot::with_events(config, discord.clone(), NoModel, tries.clone(), events);
     bot.set_receiver(Some(Arc::new(desk.clone())));
     bot
 }
@@ -169,6 +180,14 @@ async fn ask(bot: &Kureha, path: &Path, discord: &StandIn) -> String {
     card[from..].split('"').next().unwrap().to_string()
 }
 
+async fn until(what: &str, done: impl Fn() -> bool) {
+    let began = Instant::now();
+    while !done() {
+        assert!(began.elapsed() < WATCHDOG, "watchdog: {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 fn press(custom_id: &str) -> Incoming {
     Incoming::Button {
         author: 1,
@@ -188,7 +207,9 @@ fn press(custom_id: &str) -> Incoming {
 async fn a_press_that_could_not_be_written_does_not_end_the_hand_over_of_another_run() {
     let path = fresh("settle");
     let (discord, desk) = (Arc::new(StandIn::default()), Desk::default());
-    let (first, second) = (bot(&path, &discord, &desk), bot(&path, &discord, &desk));
+    let tries = Arc::new(Tries::default());
+    let first = logging(&path, &discord, &desk, &tries);
+    let second = bot(&path, &discord, &desk);
     let take = ask(&first, &path, &discord).await;
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch(
@@ -197,17 +218,14 @@ async fn a_press_that_could_not_be_written_does_not_end_the_hand_over_of_another
     .unwrap();
     first.handle(press(&take)).await.unwrap();
     assert_eq!(discord.replied(), [NOT_NOW]);
-    // It tries again after 0.1, 0.2, 0.4 and 0.8 seconds, and then after 1.6.
-    tokio::time::sleep(Duration::from_millis(1800)).await;
+    // It waits twice as long after each try: 3.2 seconds after the sixth, for the other press.
+    until("no sixth try", || tries.0.load(Ordering::SeqCst) == 6).await;
     conn.execute_batch("DROP TRIGGER full;").unwrap();
     let handed = second.handle(press(&take));
     let state = "SELECT trim(state || ' ' || why) FROM request WHERE id = 1";
-    let began = Instant::now();
-    while began.elapsed() < Duration::from_secs(3) {
-        let now = one(&path, state);
-        assert!(["offered", "calling"].contains(&now.as_str()), "{now}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    until("not handed over", || one(&path, state) == "calling").await;
+    // Longer than that wait. The try writes nothing now, so there is no other sign of it.
+    tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(one(&path, state), "calling");
     desk.let_through();
     handed.await.unwrap();
@@ -238,4 +256,59 @@ async fn a_press_this_run_remembers_does_not_speak_for_a_lost_request_with_its_n
     );
     next.handle(press(&new)).await.unwrap();
     assert_eq!(discord.replied(), [ALREADY]);
+}
+
+/// Its start takes until `go`, and it notes that its end was waited for.
+#[derive(Clone, Default)]
+struct Slow {
+    starting: Arc<AtomicBool>,
+    go: Arc<AtomicBool>,
+    waited: Arc<AtomicBool>,
+}
+
+impl Waiting for Slow {
+    fn finish(self: Box<Self>) -> Outcome {
+        self.waited.store(true, Ordering::SeqCst);
+        Outcome::Held
+    }
+}
+
+impl Receiver for Slow {
+    fn words(&self) -> Words {
+        Desk::default().words()
+    }
+    fn start(
+        &self,
+        _: &str,
+        _: &str,
+        _: &mut dyn FnMut() -> bool,
+    ) -> Result<Box<dyn Waiting>, NotStarted> {
+        self.starting.store(true, Ordering::SeqCst);
+        let began = Instant::now();
+        while !self.go.load(Ordering::SeqCst) {
+            assert!(began.elapsed() < WATCHDOG, "watchdog: never let through");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(Box::new(self.clone()))
+    }
+}
+
+/// Whoever waits for its end also ends it at its deadline and reaps it, so that never depends on the task
+/// of the press.
+#[tokio::test]
+async fn a_started_hand_over_is_waited_for_also_when_the_press_is_broken_off() {
+    let path = fresh("broken-off");
+    let (discord, slow) = (Arc::new(StandIn::default()), Slow::default());
+    let bot = bot(&path, &discord, &Desk::default());
+    let take = ask(&bot, &path, &discord).await;
+    bot.set_receiver(Some(Arc::new(slow.clone())));
+    let task = bot.handle(press(&take));
+    until("no start", || slow.starting.load(Ordering::SeqCst)).await;
+    task.abort();
+    let _ = task.await;
+    slow.go.store(true, Ordering::SeqCst);
+    until("nobody waits for its end", || {
+        slow.waited.load(Ordering::SeqCst)
+    })
+    .await;
 }
