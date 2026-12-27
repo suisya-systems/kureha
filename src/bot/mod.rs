@@ -56,6 +56,8 @@ mod layout;
 pub mod mail;
 pub mod mail_text;
 pub mod makiba_keys;
+#[path = "../gate/mark.rs"]
+mod mark;
 pub mod methods;
 mod model;
 pub mod money;
@@ -726,6 +728,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
         // after the person's act.
         let held = gate::held_at_press(&inner, &ev);
         let stops = answer::stops_at_press(&inner, &ev);
+        // The same for a message, whose answer may bring a card (kureha#373).
+        let talk_stops = match &ev {
+            Incoming::Message { .. } if inner.events.is_some() => answer::stops_on_arrival(&inner),
+            _ => None,
+        };
         // The same for a request for new work and a press on its card (kureha#353). It comes before
         // the reminders: what follows its word is for its receiver, whatever it says.
         let request = request::at_arrival(&inner, &ev);
@@ -798,9 +805,23 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 })
             }
             Incoming::Message { channel, text, .. } => {
+                let offer = if inner.events.is_some() {
+                    let (told, heard) = tokio::sync::oneshot::channel();
+                    // Beside the work, which a stop aborts: it writes the card, once.
+                    tokio::spawn(remind::hear(
+                        inner.clone(),
+                        channel,
+                        false,
+                        talk_stops,
+                        heard,
+                    ));
+                    remind::Offer::Mark(told)
+                } else {
+                    remind::Offer::Nothing
+                };
                 let mut work = self.inner.work.lock().unwrap();
                 work.retain(|h| !h.is_finished());
-                let task = tokio::spawn(run_work(inner, channel, text, false));
+                let task = tokio::spawn(run_work(inner, channel, text, offer));
                 work.push(task.abort_handle());
                 task
             }
@@ -817,43 +838,67 @@ impl<D: Discord, M: Model> Bot<D, M> {
     }
 }
 
-/// Answers a message with the model. `reminder`: `remind.rs` has answered it as a request to be
-/// reminded, which the model is told.
+/// Answers a message with the model. `offer` is what the model is told of reminders; what it hands in
+/// of one goes there, once the answer is queued. Ended by a stop, this task tells nothing there.
 async fn run_work<D: Discord, M: Model>(
     inner: Arc<Inner<D, M>>,
     channel: u64,
     text: String,
-    reminder: bool,
+    offer: remind::Offer,
 ) {
+    let answered = matches!(offer, remind::Offer::Answered);
+    let (word, told) = match offer {
+        remind::Offer::Mark(told) => (Some(mark::Word::new()), Some(told)),
+        remind::Offer::Nothing | remind::Offer::Answered => (None, None),
+    };
+    let tell = |heard| {
+        if let Some(told) = told {
+            let _ = told.send(heard);
+        }
+    };
     // A message at a closed gate is refused before any record: it is not part of a conversation
     // kureha takes part in.
     if tell_closed(&inner, channel).await {
-        return;
+        return tell(remind::Heard::NotAsked);
     }
     // It may be the PIN, typed in the wrong place: it is neither recorded nor handed on.
     if pin::may_be_one(&text) && pin::may_be_set(&inner).await {
         let said = Outgoing::composed(text::laid("pin_in_dm", &[]));
         inner.outbox.enqueue_dm(channel, said.into());
-        return;
+        return tell(remind::Heard::NotAsked);
     }
     // kureha#335: neither recorded nor handed on either. The answer asks for it again.
     if let Some(why) = inner.children.no_model() {
         inner.outbox.enqueue_dm(channel, said::no_model_answer(why));
-        return;
+        return tell(remind::Heard::NoAnswer);
     }
     // What the person said is recorded and the prompt built from the turns before it, by the
     // program; a bot with no event log has no record and asks with the message alone. The answer
     // is recorded as stopped when this task is dropped before it is given (a stop aborts it).
+    let mut turns = Vec::new();
     let (mut prompt, pending) = match &inner.events {
         Some(events) => {
             let limits = *inner.history.lock().unwrap();
             let model = inner.handover_model.lock().unwrap().clone();
             // None: the message was forgotten before it was handed over; nothing is asked or sent.
-            let Some((prompt, asked)) =
-                history::record_person(events, limits, model.as_deref(), &text, inner.log.as_ref())
-            else {
-                return;
+            let Some(recorded) = history::record_person(
+                events,
+                limits,
+                model.as_deref(),
+                &text,
+                &|| inner.now(),
+                inner.log.as_ref(),
+            ) else {
+                return tell(remind::Heard::NotAsked);
             };
+            turns = recorded.turns;
+            // The program's note stands before the conversation, so that the message stays last.
+            let mut prompt = recorded.prompt;
+            if let Some(word) = &word {
+                let words = *inner.time_words.lock().unwrap();
+                let about = remind::offered(word, inner.now(), &inner.zone(), &words);
+                prompt.insert_str(0, &mark::Word::note(&about));
+            }
             // kureha#142: the rows the person confirmed go first; no other row reaches it.
             (
                 about_you_ask::with_confirmed(
@@ -864,14 +909,14 @@ async fn run_work<D: Discord, M: Model>(
                     inner.log.as_ref(),
                 ),
                 history::Pending::new(
-                    asked.map(|asked| (events.clone(), asked)),
+                    recorded.asked.map(|asked| (events.clone(), asked)),
                     inner.log.clone(),
                 ),
             )
         }
         None => (text, history::Pending::new(None, inner.log.clone())),
     };
-    if reminder {
+    if answered {
         prompt.push_str(remind::PROMPT_NOTE);
     }
     let ask = inner.ask_model("dm", prompt, None);
@@ -884,20 +929,39 @@ async fn run_work<D: Discord, M: Model>(
             ask.await
         }
     };
+    // Told once what the person reads is queued.
+    let mut heard = Some(remind::Heard::NoAnswer);
     let end = match result {
         Ok(answer) => {
-            // The answer is recorded by the outbox's sender once Discord took every part; a
-            // stop that cancels a queued part, or a closed gate, records it as stopped.
-            let parts = answer_parts(&answer);
-            let delivery = Arc::new(history::Delivery::new(pending, &answer, parts.len()));
-            for part in parts {
-                inner.outbox.enqueue_answer(channel, part, delivery.clone());
+            // From here on nothing sees the lines that the model handed in (kureha#373).
+            let empty = answer.trim().is_empty();
+            let taken = match &word {
+                Some(word) => word.take(&answer, &[remind::KIND]),
+                None => mark::Taken {
+                    answer,
+                    ..Default::default()
+                },
+            };
+            if taken.answer.is_empty() && !empty {
+                // It was such lines alone: there is no answer to send or to record.
+                pending.none();
+            } else {
+                // The answer is recorded by the outbox's sender once Discord took every part; a
+                // stop that cancels a queued part, or a closed gate, records it as stopped.
+                let parts = answer_parts(&taken.answer);
+                let delivery = history::Delivery::new(pending, &taken.answer, parts.len());
+                let delivery = Arc::new(delivery);
+                for part in parts {
+                    inner.outbox.enqueue_answer(channel, part, delivery.clone());
+                }
             }
+            heard = Some(remind::Heard::Answer(taken, turns));
             Text::NoteDone
         }
         Err(ModelError::GateClosed) => {
             pending.none();
             tell_closed(&inner, channel).await;
+            heard = Some(remind::Heard::NotAsked);
             Text::NoteStopped
         }
         Err(ModelError::NoModel) => {
@@ -911,6 +975,7 @@ async fn run_work<D: Discord, M: Model>(
         Err(ModelError::Stopped) => {
             // Dropping `pending` records the answer as stopped.
             drop(pending);
+            heard = None;
             Text::NoteStopped
         }
         Err(ModelError::CapReached(cap)) => {
@@ -940,6 +1005,11 @@ async fn run_work<D: Discord, M: Model>(
             Text::NoteFailed
         }
     };
+    match heard {
+        Some(heard) => tell(heard),
+        // Unsaid, as when a stop aborts this task.
+        None => drop(tell),
+    }
     if let Some(note) = note
         && let Some(sent) = inner.outbox.end_note(note, end.clone())
     {

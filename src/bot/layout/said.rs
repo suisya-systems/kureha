@@ -8,8 +8,8 @@
 //! with a row is laid out again from the row's text.
 
 use super::{
-    Dm, Hole, Laid, Laying, Md, OVER, PLAIN_LIMIT, Part, WAITING, button_rows, clip, fitted, frame,
-    inline, quoted, text_display, units,
+    Dm, Hole, Laid, Laying, Md, OVER, PLAIN_LIMIT, Part, Place, WAITING, button_rows, clip, fitted,
+    frame, hidden_in, inline, quoted, text_display, units,
 };
 use crate::bot::connector::{Silence, Stale};
 use crate::bot::event::{Button, Outgoing};
@@ -516,6 +516,22 @@ pub(in crate::bot) enum Asks<'a> {
     Past(&'a str),
     /// It can also have been a question, which is answered on its own.
     Maybe,
+    /// The AI read it (kureha#373): one time, or one of several (`many`).
+    Ai {
+        many: bool,
+    },
+}
+
+/// `raw` as the DMs of a reminder show it, on one line. `None` when it is not one line, or when it
+/// still has a character that shows nothing or turns the order of others: what is stored must be what
+/// the person reads.
+pub(in crate::bot) fn reminder_words(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.contains(['\n', '\r']) {
+        return None;
+    }
+    let shown = super::clean_line(raw);
+    hidden_in(&shown, Place::Line).is_empty().then_some(shown)
 }
 
 impl Said {
@@ -554,6 +570,14 @@ pub(in crate::bot) fn reminder_card(asks: Asks, body: &str, buttons: Vec<Button>
             Said::new(Tone::Over, Md::word("remind_maybe")).title(Md::word("remind_maybe_title")),
             "remind_maybe_means",
         ),
+        Asks::Ai { many } => {
+            let title = if many {
+                "remind_ask_many"
+            } else {
+                "remind_ask_one"
+            };
+            (ask(Md::word(title)), "remind_ask_ai_means")
+        }
     };
     said.reminded(body).word(means).with(buttons)
 }

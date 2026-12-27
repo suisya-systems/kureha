@@ -57,10 +57,40 @@ pub struct Asked {
     at: Timestamp,
 }
 
-/// Records the person's message and returns the prompt for it, with the latest turns before it
-/// within `limits`, and the row it was recorded as (`None` when it could not be written). A
-/// record that cannot be written or read is a log line, and the prompt is the message alone: the
-/// record never stops an answer.
+/// What [`record_person`] made of a message.
+pub struct Recorded {
+    pub prompt: String,
+    /// The row it was recorded as; `None` when it could not be written.
+    pub asked: Option<Asked>,
+    /// The rows of the turns whose words the prompt carries, the message's own last.
+    pub turns: Vec<Asked>,
+}
+
+impl Asked {
+    /// The time of the row.
+    pub fn at(&self) -> Timestamp {
+        self.at
+    }
+}
+
+/// Whether every one of `turns` is still in the record.
+pub fn all_there(conn: &rusqlite::Connection, turns: &[Asked]) -> Result<bool, crate::Error> {
+    for turn in turns {
+        let there: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM utterance WHERE id = ?1 AND at = ?2)",
+            rusqlite::params![turn.id, turn.at.to_string()],
+            |r| r.get(0),
+        )?;
+        if !there {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Records the person's message, at the time `clock` says, and returns the prompt for it, with the
+/// latest turns before it within `limits`. A record that cannot be written or read is a log line, and
+/// the prompt is the message alone: the record never stops an answer.
 ///
 /// kureha#181: one `handover` row (`source_table` `utterance`) is written per turn the prompt
 /// carries, the new message included, in one transaction before the prompt is used (a stopped
@@ -72,27 +102,41 @@ pub fn record_person(
     limits: Limits,
     handover: Option<&str>,
     message: &str,
+    clock: &dyn Fn() -> Timestamp,
     log: &dyn super::Log,
-) -> Option<(String, Option<Asked>)> {
-    let at = Timestamp::now();
+) -> Option<Recorded> {
+    let at = clock();
     let said = events.with_conn(|c| utterance_add(c, at, Who::Person, message, false));
     let id = match said {
         Ok(id) => id,
         Err(e) => {
             log.line(&format!("could not record the person's message: {e}"));
-            return Some((message.to_string(), None));
+            return Some(Recorded {
+                prompt: message.to_string(),
+                asked: None,
+                turns: Vec::new(),
+            });
         }
     };
-    let asked = Some(Asked { id, at });
+    let asked = Asked { id, at };
     // Taken after the utterance was made, so a handover is never dated before the turn it names
-    // (forget lists a turn's handovers by that order; the utterance's own time is the wall clock).
-    let now = Timestamp::now();
+    // (forget lists a turn's handovers by that order; both are read from the one clock).
+    let now = clock();
     let model = handover;
     // The turns are read and their handovers written in one transaction: a `forget --before`
     // that runs meanwhile either deleted a turn first (it is not carried) or finds its row.
     let carried = events.with_conn(|c| hand_over(c, limits, model, now, id, message));
     match carried {
-        Ok(Some(earlier)) => Some((prompt(&earlier, message), asked)),
+        Ok(Some(earlier)) => {
+            let carried = earlier.iter().filter(|u| !u.stopped);
+            let mut turns: Vec<Asked> = carried.map(|u| Asked { id: u.id, at: u.at }).collect();
+            turns.push(asked);
+            Some(Recorded {
+                prompt: prompt(&earlier, message),
+                asked: Some(asked),
+                turns,
+            })
+        }
         // A `forget --before` deleted the message between its record and now: nothing of it is
         // handed over, no row is written and no model is asked.
         Ok(None) => {
@@ -112,7 +156,11 @@ pub fn record_person(
                 }
                 Err(e) => log.line(&format!("could not record the message handed over: {e}")),
             }
-            Some((message.to_string(), asked))
+            Some(Recorded {
+                prompt: message.to_string(),
+                asked: Some(asked),
+                turns: vec![asked],
+            })
         }
     }
 }

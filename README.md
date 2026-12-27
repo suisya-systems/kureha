@@ -249,7 +249,9 @@ records a send and delivers it to nobody. Two parties do receive text of your ma
 
 No header is handed, so no subject or address unless the text itself quotes it. Attachments are
 not handed. Outside mail, the provider also gets your DMs to kureha with the recent turns before
-them, the "about you" lines you confirmed, and makiba's pending entries.
+them, the "about you" lines you confirmed, and makiba's pending entries. With each DM it also gets
+the date and time where you are, and the clock times that `朝`, `昼`, `夕方` and `夜` mean to you; not
+the name of your time zone.
 
 **Discord**: the DMs to you carry subjects, senders, the draft's text and recipients, and check
 warnings that can quote a mail.
@@ -276,9 +278,12 @@ recorded can still be listed.
   (`取り消す` stops it meanwhile). It is a dry run: **nobody receives anything**, so send the reply
   yourself from your mail program. If a check doubts a draft, the button is `警告を承知で送る`.
 - **What you asked to be told of.** DM `金曜の夕方に、振り込みのこと言って` and kureha tells you then,
-  in this DM. The program reads the request itself, with no AI. When the words and the time are
+  in this DM. The program reads the request first, with no AI. When the words and the time are
   plain it remembers at once and says so, with `取り消す`. Otherwise it asks with buttons, and
-  remembers nothing until you press a time. A request sent while kureha is stopped is not
+  remembers nothing until you press a time. A request the program cannot read, such as
+  `週末に、振り込みのこと言って`, the AI reads as it answers you: a card then says so and shows what it
+  read. The AI can misread or miss a request, and it too remembers nothing: only your press does. A
+  request sent while kureha is stopped is not
   remembered. A time that passes while it is stopped or not running is told late, once it runs.
 - **Pages.** DM `画面` or `screen` for a one-time link to a page of what is pending, put off and
   told today. A link to "about you" comes too once it has lines, and one to the proposed ways of
