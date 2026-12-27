@@ -131,9 +131,9 @@ pub(super) struct Requests {
     off: Mutex<Option<String>>,
     /// The name of this run: a row that is `calling` for another one was left on its way.
     run: String,
-    /// The cards pressed in this run. It holds back a second press when the first could not be
-    /// written down.
-    pressed: Mutex<HashSet<i64>>,
+    /// The cards pressed in this run, by number and name. It holds back a second press when the first
+    /// could not be written down.
+    pressed: Mutex<HashSet<(i64, String)>>,
     wake: tokio::sync::Notify,
 }
 
@@ -152,6 +152,13 @@ impl Default for Requests {
 impl Requests {
     fn receiver(&self) -> Option<Arc<dyn Receiver>> {
         self.receiver.lock().unwrap().clone()
+    }
+
+    /// Whether this run knows of a press of request `id`, to which the button named `name` belongs.
+    fn was_pressed(&self, id: i64, name: &str) -> bool {
+        let pressed = self.pressed.lock().unwrap();
+        let mut pressed = pressed.iter();
+        pressed.any(|(at, card)| *at == id && of_same_request(card, name))
     }
 
     /// The word a message for the receiver begins with, also when it is off.
@@ -789,7 +796,7 @@ fn unpressed(row: Option<Row>, requests: &Requests, id: i64, name: &str) -> Resu
     if is(&|r| !of_same_request(&r.name, name)) {
         return Err(unread());
     }
-    if requests.pressed.lock().unwrap().contains(&id) || is(&|r| r.pressed) {
+    if requests.was_pressed(id, name) || is(&|r| r.pressed) {
         return Err(laid("request_already", &[]));
     }
     row.ok_or_else(unread)
@@ -893,7 +900,8 @@ fn begun<D: Discord, M: Model>(
             may = Err(laid("request_day_full", &holes));
         }
         if may.is_ok() {
-            inner.requests.pressed.lock().unwrap().insert(id);
+            let pressed = (id, name.to_string());
+            inner.requests.pressed.lock().unwrap().insert(pressed);
             marked = true;
             go(&tx, id, &[State::Offered], to, now)?;
             tx.execute(
@@ -988,15 +996,19 @@ async fn pressed<D: Discord, M: Model>(
 }
 
 /// Writes the end of a press until it is written. The receiver is not called again for it; after a
-/// restart a row left `calling` is not known.
+/// restart a row left `calling` is not known. One that is `calling` for another run is that run's to
+/// end: this press was not written, and the other one was.
 async fn settle<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, id: i64, end: State) {
     let mut wait = Duration::from_millis(100);
     loop {
-        let now = inner.now();
+        let (now, run) = (inner.now(), inner.requests.run.clone());
         let written = blocking(&inner, move |c| {
             let tx = begin(c)?;
-            go(&tx, id, &[State::Offered, State::Calling], end, now)?;
-            tx.commit()?;
+            let others = "id = ?1 AND state = 'calling' AND run <> ?2";
+            if ids(&tx, others, params![id, run])?.is_empty() {
+                go(&tx, id, &[State::Offered, State::Calling], end, now)?;
+                tx.commit()?;
+            }
             Ok(())
         });
         let Err(e) = written.await else { break };
