@@ -280,6 +280,12 @@ fn listed_emoji(text: &[char]) -> Option<usize> {
 /// [`takes_emoji_selector`] and in a keycap. Every other joiner or selector counts as hidden, also
 /// where it may change what is drawn (between letters, the variant of an ideograph): whether the
 /// person would see that is not known here.
+///
+/// Held against Unicode 18.0.0: every `Default_Ignorable_Code_Point` is found. Unicode names no
+/// wider property of what shows nothing, so the rest is chosen one by one: the Egyptian hieroglyph
+/// controls and their mirroring mark, the Khitan filler, the null notehead, the Brahmi number
+/// joiner. Left out on purpose: the spaces (a gap the person sees), the signs that span the digits
+/// after them (drawn), and the invisible stackers (ordinary spelling in Khmer, Burmese and others).
 pub(in crate::bot) fn hidden_in(s: &str, place: Place) -> Vec<(usize, char)> {
     let (starts, chars): (Vec<usize>, Vec<char>) = s.char_indices().unzip();
     let mut found = Vec::new();
@@ -340,7 +346,11 @@ fn unseen(chars: &[char], i: usize, place: Place) -> bool {
         | '\u{feff}'
         | '\u{ffa0}'
         | '\u{fff0}'..='\u{fffb}'
+        | '\u{1107f}'
+        | '\u{13430}'..='\u{13440}'
+        | '\u{16fe4}'
         | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d159}'
         | '\u{1d173}'..='\u{1d17a}'
         | '\u{e0000}'..='\u{e0fff}' => true,
         c => c.is_control(),
