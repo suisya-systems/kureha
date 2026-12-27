@@ -40,8 +40,9 @@ corrects its line there too.
   entry the person was told of, and the code rests on that.
 - kureha reads makiba only through `makiba screen model`, never makiba's database or files. At the
   start it opens makiba's key files for the isolation's proof, and reads nothing of them (below).
-  The one other command it runs is `makiba answer`, for a press of the person ("The answer
-  buttons").
+  The two other commands it runs are `makiba answer` ("The answer buttons") and `makiba request` ("New
+  work the person asks for"), each for a press of the person; of the second it also reads the `--help`,
+  at the start and in `kureha doctor`, once `KUREHA_MAKIBA_REQUESTS` is set.
 - The output is `{"interface": N, "model": {...}}`. kureha reads interface 3 only and refuses any other
   (interface 2 included), and an output with no `"model"` part, saying which it got and which it
   reads (`src/error.rs`).
@@ -752,8 +753,19 @@ corrects its line there too.
 
 - `src/gate/request.rs` (`bot::request`) makes a card of a DM that begins with the receiver's word and a
   colon, and hands its text over at the person's press. It alone writes the table `request`. Who takes a
-  request is a `Receiver` given to `Bot::set_receiver`; the file names no makiba. `kureha bot` sets none
-  and does not run `Bot::request_loop`: the word is ordinary talk until the way to makiba is built.
+  request is a `Receiver` given to `Bot::set_receiver`; the file names no makiba.
+- `src/gate/to_makiba.rs` (`bot::to_makiba`, kureha#378) is the one receiver, and the one file that knows
+  `KUREHA_MAKIBA_REQUESTS`, the arguments of `makiba request` and its exit codes
+  (`tests/request_makiba.rs`). Held is 0 with the promised line; refused is 2, 4 or 5; all else is not
+  known. Unset, the word is ordinary talk; set but not usable (another value, makiba not connected, no
+  protected person key, help without `Since makiba#2908`), the word is answered with "off" and neither
+  recorded nor given to the model (`Bot::set_requests_off`). The setting never connects makiba.
+- The day's limit (`Receiver::a_day`) counts the `request` events `calling` since the local day began, but
+  for requests with a `dismissed` after it, in the transaction that writes `calling`, with the time read
+  inside it. So never write `calling` elsewhere, and write `dismissed` after it only when nothing started.
+- A press asks first whether its request was pressed, then whether its button is the newest. A row that is
+  not there, does not read or is of another request says "not known", never "nothing was handed over". A
+  button's name is `<of the request>.<of the send>`: the first part shows a number used again.
 - A request is never an approval and never an answer to makiba. The text shown is the text handed over,
   byte for byte: whole in every state of the card (`layout::request::fits_whole`) or no card.
 - One press, ever: no state leads back to `offered`, whatever failed. Nothing is handed over twice by
@@ -774,9 +786,9 @@ corrects its line there too.
   `offered` row becomes `dismissed erased` in the same transaction. A `calling` row is left: the erasure
   and the press each take the write lock first, so one is wholly before the other, also across processes.
   Only `request_loop` turns a `calling` row of an earlier run into `unknown` and takes an erased text off
-  its card, so it must run at every start once there can be a row, also with no receiver.
+  its card, so `kureha bot` runs it at every start, also with no receiver.
 - That an erased text leaves its card holds for one bot on a record. It never leaves a card whose
-  `message_id` was not learned, nor the DM of an unknown end; the answer of the forget names both.
+  `message_id` was not recorded, nor the DM of an unknown end; the answer of the forget names both.
 
 ## What was said in the DM
 

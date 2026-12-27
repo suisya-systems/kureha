@@ -49,6 +49,8 @@ pub struct Running {
     child: Child,
     said: Receiver<Said>,
     end: Instant,
+    /// Takes the leader of a killed group and reaps it.
+    reap: SyncSender<Child>,
 }
 
 enum Said {
@@ -103,6 +105,7 @@ pub fn start(
     let to_stdin = writer(bytes, tx.clone()).map_err(NotStarted::Failed)?;
     let from_out = reader(most, tx.clone(), Said::Out).map_err(NotStarted::Failed)?;
     let from_err = reader(most, tx, Said::Err).map_err(NotStarted::Failed)?;
+    let reap = reaper().map_err(NotStarted::Failed)?;
     let busy_until = end.min(Instant::now() + BUSY);
     let mut child = loop {
         if !may() {
@@ -127,7 +130,23 @@ pub fn start(
     if let Some(pipe) = child.stderr.take() {
         let _ = from_err.send(pipe);
     }
-    Ok(Running { child, said, end })
+    Ok(Running {
+        child,
+        said,
+        end,
+        reap,
+    })
+}
+
+/// A thread that reaps the child it is sent; it ends when none can come any more.
+fn reaper() -> std::io::Result<SyncSender<Child>> {
+    let (give, child) = mpsc::sync_channel::<Child>(1);
+    std::thread::Builder::new().spawn(move || {
+        if let Ok(mut child) = child.recv() {
+            let _ = child.wait();
+        }
+    })?;
+    Ok(give)
 }
 
 /// A thread that writes `bytes` to the pipe it is sent and closes it.
@@ -226,14 +245,11 @@ impl Running {
         }))
     }
 
-    /// Kills the group of a leader that was not reaped. A thread of its own reaps it: a killed
-    /// process that hangs in the kernel must not hold the caller past the deadline.
+    /// Kills the group of a leader that was not reaped. The thread made before the start reaps it: a
+    /// killed process that hangs in the kernel must not hold the caller past the deadline.
     fn kill(self, came: std::io::Result<Finished>) -> std::io::Result<Finished> {
         kill_group(&self.child);
-        let mut child = self.child;
-        let _ = std::thread::Builder::new().spawn(move || {
-            let _ = child.wait();
-        });
+        let _ = self.reap.send(self.child);
         came
     }
 }

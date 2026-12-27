@@ -31,6 +31,7 @@ use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, Outgoi
 use crate::Error;
 use crate::store::{self, EventLog, parse_time};
 use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -76,6 +77,14 @@ pub struct Words {
 /// Who takes a request.
 pub trait Receiver: Send + Sync + 'static {
     fn words(&self) -> Words;
+    /// How many requests a day may be started; `None` is no limit.
+    fn a_day(&self) -> Option<u32> {
+        None
+    }
+    /// Where the person looks when it is not known whether a text arrived, a sentence.
+    fn look(&self) -> String {
+        format!("{} の画面で確かめてください。", self.words().name)
+    }
     /// Starts to hand `text` over under `key`, and does not wait for its end: a stop waits for this
     /// call. `may` is asked immediately before the start. An error means that nothing started.
     fn start(
@@ -90,8 +99,8 @@ pub trait Receiver: Send + Sync + 'static {
 pub trait Waiting: Send {
     /// Waits for its end, within [`LONGEST`] of the start: by then it has ended what it started, gives
     /// [`Outcome::Unknown`] and returns, as `answer::Running` does. It runs on a thread of the
-    /// blocking pool that nothing can take back, and the process ends only after it returned. The
-    /// press waits no longer either way.
+    /// blocking pool that nothing can take back; the press waits no longer either way. A kureha that
+    /// ends does not wait for it: what was started then ends by itself, and the row is not known.
     fn finish(self: Box<Self>) -> Outcome;
 }
 
@@ -118,6 +127,8 @@ pub enum NotStarted {
 /// What the bot keeps for requests.
 pub(super) struct Requests {
     receiver: Mutex<Option<Arc<dyn Receiver>>>,
+    /// The word of a receiver the person asked for that cannot be used in this run.
+    off: Mutex<Option<String>>,
     /// The name of this run: a row that is `calling` for another one was left on its way.
     run: String,
     /// The cards pressed in this run. It holds back a second press when the first could not be
@@ -130,6 +141,7 @@ impl Default for Requests {
     fn default() -> Self {
         Requests {
             receiver: Mutex::new(None),
+            off: Mutex::new(None),
             run: random_hex(),
             pressed: Mutex::default(),
             wake: tokio::sync::Notify::new(),
@@ -140,6 +152,35 @@ impl Default for Requests {
 impl Requests {
     fn receiver(&self) -> Option<Arc<dyn Receiver>> {
         self.receiver.lock().unwrap().clone()
+    }
+
+    /// The word a message for the receiver begins with, also when it is off.
+    fn word(&self) -> Option<String> {
+        let set = self.receiver().map(|r| r.words().word);
+        set.or_else(|| self.off.lock().unwrap().clone())
+    }
+
+    /// Where to look when it is not known whether a text arrived: what the receiver says, when it is
+    /// set and is the one named `who`, where that is known.
+    fn look(&self, who: Option<&str>) -> String {
+        self.receiver()
+            .filter(|r| who.is_none_or(|who| r.words().name == who))
+            .map_or_else(|| laid("request_look_card", &[]), |r| r.look())
+    }
+}
+
+/// A new part of a card's name. A name is `<of the request>.<of the send>`: the first part is made with
+/// the row and stays, the second is new for each send.
+fn name_part() -> String {
+    random_hex()[..16].to_string()
+}
+
+/// Whether a button named `button` belongs to the request whose card is named `card`, and not to
+/// another one that had the same number before an older copy of the record was put back.
+fn of_same_request(card: &str, button: &str) -> bool {
+    match (card.split_once('.'), button.split_once('.')) {
+        (Some((card, _)), Some((button, _))) => card == button,
+        _ => true,
     }
 }
 
@@ -519,12 +560,13 @@ pub(super) fn at_arrival<D: Discord, M: Model>(
 ) -> Option<Arrived> {
     match ev {
         Incoming::Message { channel, text, .. } => {
-            let receiver = inner.requests.receiver()?;
-            let body = after_word(text, &receiver.words().word)?;
+            // Before the receiver is asked for its word, which can wait.
+            let stops = answer::stops_on_arrival(inner);
+            let body = after_word(text, &inner.requests.word()?)?;
             Some(Arrived::Message {
                 channel: *channel,
                 body: body.to_string(),
-                stops: answer::stops_on_arrival(inner),
+                stops,
             })
         }
         Incoming::Button {
@@ -640,7 +682,7 @@ async fn message<D: Discord, M: Model>(
         return say(&inner, channel, stopped()).await;
     }
     let Some(words) = inner.requests.receiver().map(|r| r.words()) else {
-        return;
+        return say(&inner, channel, laid("request_no_receiver", &[])).await;
     };
     let (text, taken_out) = cleaned(&body);
     if text.is_empty() {
@@ -698,7 +740,7 @@ async fn offer<D: Discord, M: Model>(
                 text,
                 taken_out as i64,
                 now.to_string(),
-                random_hex(),
+                format!("{}.{}", name_part(), name_part()),
                 channel as i64
             ],
         )?;
@@ -735,6 +777,48 @@ enum Begun {
     Started(Box<dyn Waiting>),
 }
 
+/// Request `id` as `row` has it, when nobody pressed it as far as this run and the record know; else what
+/// a press by `name` is told. "Not known" is said of a row that is not there, was not read (`None` too)
+/// or is of another request.
+fn unpressed(row: Option<Row>, requests: &Requests, id: i64, name: &str) -> Result<Row, String> {
+    let unread = || {
+        let holes = [("id", id.to_string()), ("look", requests.look(None))];
+        laid("request_unread", &holes)
+    };
+    let is = |what: &dyn Fn(&Row) -> bool| row.as_ref().is_some_and(what);
+    if is(&|r| !of_same_request(&r.name, name)) {
+        return Err(unread());
+    }
+    if requests.pressed.lock().unwrap().contains(&id) || is(&|r| r.pressed) {
+        return Err(laid("request_already", &[]));
+    }
+    row.ok_or_else(unread)
+}
+
+/// How many hand-overs were started since the day of `now` began in `zone`: the requests that came to
+/// `calling`, but for those that ended `dismissed` after it, of which nothing started.
+fn started_today(conn: &Connection, zone: &TimeZone, now: Timestamp) -> Result<usize, Error> {
+    let start = zone
+        .to_timestamp(zone.to_datetime(now).date().at(0, 0, 0, 0))
+        .map_err(|e| Error::Command(format!("the start of the day: {e}")))?;
+    let mut stmt =
+        conn.prepare("SELECT at, \"ref\", detail FROM event WHERE kind = ?1 ORDER BY id")?;
+    let mut steps = stmt.query([REQUEST])?;
+    let mut started = HashSet::new();
+    while let Some(step) = steps.next()? {
+        let (at, request, detail): (String, String, String) =
+            (step.get(0)?, step.get(1)?, step.get(2)?);
+        if detail == State::Calling.names().0 {
+            if parse_time(&at)? >= start {
+                started.insert(request);
+            }
+        } else if detail.starts_with("dismissed") {
+            started.remove(&request);
+        }
+    }
+    Ok(started.len())
+}
+
 /// Whether a press by `name` may go on, read before anything is marked: else what to say.
 fn may_press(
     conn: &Connection,
@@ -743,23 +827,18 @@ fn may_press(
     id: i64,
     name: &str,
 ) -> Result<Result<Row, String>, Error> {
-    let old = || laid("request_old", &[("id", id.to_string())]);
-    let already = || laid("request_already", &[]);
-    let Some(row) = row(conn, id)?.filter(|r| r.name == name) else {
-        return Ok(Err(old()));
+    // Before the name: the newest card of a pressed request can still say that nothing was handed over.
+    let row = match unpressed(row(conn, id)?, requests, id, name) {
+        Ok(row) => row,
+        Err(words) => return Ok(Err(words)),
     };
-    if requests.pressed.lock().unwrap().contains(&id) {
-        return Ok(Err(already()));
-    }
     Ok(match row.state {
-        State::Offered if receiver == Some(&row.receiver) => Ok(row),
-        // Ended with no press; one that a stop ended after the press was pressed all the same.
-        State::Offered | State::Dismissed(Why::Stop | Why::Layout | Why::Off | Why::Erased)
-            if !row.pressed =>
-        {
-            Err(old())
+        State::Offered if row.name == name && receiver == Some(&row.receiver) => Ok(row),
+        // Ended with no press, or a newer card has the button.
+        State::Offered | State::Dismissed(Why::Stop | Why::Layout | Why::Off | Why::Erased) => {
+            Err(laid("request_old", &[("id", id.to_string())]))
         }
-        _ => Err(already()),
+        _ => Err(laid("request_already", &[])),
     })
 }
 
@@ -775,13 +854,10 @@ fn begun<D: Discord, M: Model>(
     // "Nothing was handed over" is said only of a request that nobody pressed, by whatever name; when
     // the record cannot tell, the words claim nothing of it.
     let not_now = || {
-        let row = events.with_conn(|c| row(c, id));
-        let marked = inner.requests.pressed.lock().unwrap().contains(&id);
-        Begun::Not(match row {
-            _ if marked => laid("request_already", &[]),
-            Ok(Some(row)) if row.pressed => laid("request_already", &[]),
+        let row = events.with_conn(|c| row(c, id)).ok().flatten();
+        Begun::Not(match unpressed(row, &inner.requests, id, name) {
             Ok(_) => laid("request_not_now", &[]),
-            Err(_) => laid("request_old", &[("id", id.to_string())]),
+            Err(words) => words,
         })
     };
     if answer::stopped_since(inner, stops) {
@@ -789,7 +865,10 @@ fn begun<D: Discord, M: Model>(
     }
     let receiver = inner.requests.receiver();
     let set = receiver.as_ref().map(|r| r.words().name);
-    let now = inner.now();
+    let most = receiver
+        .as_ref()
+        .filter(|_| press == Press::Take)
+        .and_then(|r| r.a_day());
     let (to, instead) = match press {
         Press::Take => (State::Calling, State::Dismissed(Why::NotStarted)),
         Press::No => (State::Dismissed(Why::Person), State::Dismissed(Why::Person)),
@@ -799,10 +878,19 @@ fn begun<D: Discord, M: Model>(
     // marked for a press that did nothing, and its good button would be dead.
     let written = events.with_conn(|c| {
         let tx = begin(c)?;
-        let may = may_press(&tx, &inner.requests, set.as_deref(), id, name)?;
-        // The transaction can have waited for another process's write.
+        // The transaction can have waited for another process's write, so the time is read inside it: a
+        // press that waited over midnight counts on the new day.
+        let now = inner.now();
+        let mut may = may_press(&tx, &inner.requests, set.as_deref(), id, name)?;
         if may.is_ok() && answer::stopped_since(inner, stops) {
             return Ok(None);
+        }
+        // The last thing that can refuse a press. The card stays as it is.
+        if let (Ok(row), Some(most)) = (&may, most)
+            && started_today(&tx, &inner.zone(), now)? >= most as usize
+        {
+            let holes = [("who", row.receiver.clone()), ("n", most.to_string())];
+            may = Err(laid("request_day_full", &holes));
         }
         if may.is_ok() {
             inner.requests.pressed.lock().unwrap().insert(id);
@@ -946,6 +1034,7 @@ impl<D: Discord, M: Model> Inner<D, M> {
                 .strftime("%H:%M")
                 .to_string(),
             words: words.filter(|w| w.name == row.receiver),
+            look: self.requests.look(Some(&row.receiver)),
         }
     }
 }
@@ -979,6 +1068,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
     /// [`Bot::request_loop`] runs, which ends the cards of any other receiver.
     pub fn set_receiver(&self, receiver: Option<Arc<dyn Receiver>>) {
         *self.inner.requests.receiver.lock().unwrap() = receiver;
+    }
+
+    /// Has a message that begins with `word` answered with "off", so that a text meant for a receiver
+    /// that cannot be used is neither recorded nor given to the model.
+    pub fn set_requests_off(&self, word: &str) {
+        *self.inner.requests.off.lock().unwrap() = Some(word.to_string());
     }
 
     /// Keeps the cards as the record says; the only sender and editor of them.
@@ -1041,13 +1136,14 @@ impl<D: Discord, M: Model> Bot<D, M> {
     /// Brings what the person sees of request `id` up to its row.
     async fn show(&self, id: i64, words: Option<&Words>) -> Result<(), String> {
         let inner = &self.inner;
-        // Asked right before Discord. A message not known yet gets a name of its own.
+        // Asked right before Discord. A message not known yet gets a name of its own, whose first part
+        // stays that of the request.
         let fresh = blocking(inner, move |c| {
             let tx = begin(c)?;
             tx.execute(
-                "UPDATE request SET name = ?2
+                "UPDATE request SET name = substr(name, 1, instr(name, '.')) || ?2
                  WHERE id = ?1 AND state = 'offered' AND message_id IS NULL",
-                params![id, random_hex()],
+                params![id, name_part()],
             )?;
             let drawn: Option<String> = tx
                 .query_row("SELECT drawn FROM request WHERE id = ?1", [id], |r| {

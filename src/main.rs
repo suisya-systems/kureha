@@ -462,6 +462,7 @@ fn run_bot() -> Result<(), Error> {
             Ok(false) => {}
             Err(v) => eprintln!("kureha bot: KUREHA_ANSWER_BUTTONS is {v:?}, not `on`: no buttons"),
         }
+        bot::to_makiba::set_on(&bot, makiba, Arc::new(StderrLog));
         bot.set_page_port(bot::config::page_port());
         bot.set_daily_cap(daily_cap);
         bot.set_mail_share(mail_daily_cap);
@@ -490,6 +491,9 @@ fn run_bot() -> Result<(), Error> {
         tokio::spawn(bot::approval::run(bot.clone(), db.clone()));
         tokio::spawn(bot::methods::run(bot.clone(), db.clone()));
         tokio::spawn(bot::gate::run(bot.clone()));
+        // With requests off as well: it ends the cards that wait and tells what was left on its way.
+        let asker = bot.clone();
+        tokio::spawn(async move { asker.request_loop().await });
         let promiser = bot.clone();
         let promises = tokio::spawn(async move { promiser.promise_loop().await });
         let lister = bot.clone();
