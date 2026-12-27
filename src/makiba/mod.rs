@@ -62,23 +62,47 @@ pub fn connected(setting: Option<&OsStr>, was_read: bool, on_path: bool) -> Opti
 
 /// Whether the record shows a good read of makiba: the mark of [`mark_read`], or, in a record from
 /// before the mark, an observation, a recovery, or a partner's notice, which names entries and
-/// leaves no observation of its own.
+/// leaves no observation of its own. `kureha doctor` asks a record whose schema nothing has brought
+/// up to date yet: a table that is not there shows no read.
 pub fn was_read(conn: &Connection) -> Result<bool, Error> {
-    Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM connector_read WHERE account = ?1 AND connector = ?2)
-             OR EXISTS (SELECT 1 FROM observation)
-             OR EXISTS (SELECT 1 FROM event WHERE kind IN (?3, ?4)
-                        OR (kind = ?5 AND substr(\"ref\", 1, length(?6)) = ?6))",
-        params![
-            ACCOUNT,
-            PROGRAM,
-            kind::OBSERVATION_RECORDED,
-            kind::SOURCE_READABLE,
-            kind::NOTICE_QUEUED,
-            store::PARTNER_NOTICE_REF
-        ],
-        |r| r.get(0),
-    )?)
+    let there = |table: &str| {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [table],
+            |r| r.get::<_, bool>(0),
+        )
+    };
+    let marked = there("connector_read")?
+        && conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM connector_read WHERE account = ?1 AND connector = ?2)",
+            params![ACCOUNT, PROGRAM],
+            |r| r.get(0),
+        )?;
+    let observed = || {
+        Ok::<bool, Error>(
+            there("observation")?
+                && conn.query_row("SELECT EXISTS (SELECT 1 FROM observation)", [], |r| {
+                    r.get(0)
+                })?,
+        )
+    };
+    let logged = || {
+        Ok::<bool, Error>(
+            there("event")?
+                && conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM event WHERE kind IN (?1, ?2)
+                         OR (kind = ?3 AND substr(\"ref\", 1, length(?4)) = ?4))",
+                    params![
+                        kind::OBSERVATION_RECORDED,
+                        kind::SOURCE_READABLE,
+                        kind::NOTICE_QUEUED,
+                        store::PARTNER_NOTICE_REF
+                    ],
+                    |r| r.get(0),
+                )?,
+        )
+    };
+    Ok(marked || observed()? || logged()?)
 }
 
 /// As [`was_read`], of the record at `db`, which is opened read-only; none there shows no read.
@@ -126,4 +150,53 @@ pub(crate) fn names(makiba: bool, mail: bool) -> String {
         (false, false) => "なし",
     };
     format!("つないでいるもの：{names}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn at(name: &str) -> PathBuf {
+        let name = format!("kureha-makiba-{name}-{}.db", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    /// `kureha doctor` reads the record before anything brings its schema up to date: a table that
+    /// is not there yet shows no read, and hides none that another table shows.
+    #[test]
+    fn a_record_of_an_older_schema_shows_the_reads_it_holds() {
+        let path = at("older");
+        let conn = Connection::open(&path).unwrap();
+        // An empty file, as one that was only created.
+        assert!(!was_read_at(&path).unwrap());
+        conn.execute_batch("CREATE TABLE observation (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        assert!(!was_read_at(&path).unwrap());
+        conn.execute_batch("INSERT INTO observation VALUES (1)")
+            .unwrap();
+        assert!(was_read_at(&path).unwrap());
+        // What is no database at all is an error, not "never read".
+        drop(conn);
+        std::fs::write(&path, "no database at all. ".repeat(30)).unwrap();
+        assert!(was_read_at(&path).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A spell that `source_off` ended is over: a good read after it is no recovery.
+    #[test]
+    fn a_good_read_after_the_end_of_a_spell_writes_nothing() {
+        let path = at("spell");
+        let events = EventLog::open(&path).unwrap();
+        events.source_read(false);
+        events.source_off();
+        events.source_read(true);
+        let kinds = |c: &Connection| store::events(c, None).unwrap();
+        let last = events.with_conn(kinds).pop().unwrap();
+        assert_eq!(last.kind, kind::SOURCE_OFF);
+        drop(events);
+        let _ = std::fs::remove_file(&path);
+    }
 }

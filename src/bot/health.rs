@@ -38,6 +38,8 @@ pub(super) struct Health {
     /// Whether makiba is connected in this run (kureha#360, `crate::makiba`): with it not
     /// connected nothing reads it, so it is never unreadable.
     makiba: bool,
+    /// makiba was read well in this run, and the record does not hold the mark of it yet.
+    unmarked: bool,
 }
 
 impl Health {
@@ -46,7 +48,16 @@ impl Health {
             limit: DEFAULT_LIMIT,
             sources: HashMap::new(),
             makiba: true,
+            unmarked: false,
         }
+    }
+
+    pub(super) fn set_unmarked(&mut self, unmarked: bool) {
+        self.unmarked = unmarked;
+    }
+
+    pub(super) fn unmarked(&self) -> bool {
+        self.unmarked
     }
 
     pub(super) fn set_makiba(&mut self, connected: bool) {

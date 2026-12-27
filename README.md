@@ -164,12 +164,14 @@ KUREHA_MAKIBA=on
 Without this line kureha decides at each start: makiba is connected when kureha has read it before, or
 when `makiba` is on that `PATH`.
 
-- There is no setting yet that turns makiba off. Any value but `on` is told in the log and by
-  `kureha doctor`, and makiba stays connected. If you uninstall a makiba that kureha has read, kureha
-  tells you that it cannot be read.
-- The record of an older kureha does not show a makiba that never had a pending entry. If that makiba
-  is not on the `PATH` when you update kureha, it counts as not connected, and an outage that was
-  already running ends. `KUREHA_MAKIBA=on` keeps it connected.
+- There is no setting yet that turns makiba off. An empty value is as no line at all. Any other value
+  but `on` is told in the log and by `kureha doctor`, and makiba stays connected. If you uninstall a
+  makiba that kureha has read, kureha tells you that it cannot be read.
+- The record of an older kureha can lack any sign that makiba was read, mostly where makiba never had
+  a pending entry. If that makiba is not on the `PATH` when you update kureha, it counts as not
+  connected, and an outage that was already running ends. `KUREHA_MAKIBA=on` keeps it connected.
+- When you connect makiba and start kureha again after a list time of the same day, the notice of that
+  time can still come, about the entries pending now.
 
 ### 6. Check
 
@@ -260,7 +262,8 @@ is emptied `KUREHA_BODY_DAYS` after it was read.
 ## What you see each day
 
 What comes from makiba or from mail is there only when that system is connected; with neither there is
-no morning list.
+no morning list. If you take mail away after kureha has read some, the mail it recorded can still be
+listed.
 
 - **The morning list**, at `KUREHA_LIST_TIMES` in `KUREHA_TIME_ZONE`: makiba's pending entries
   (buttons `1時間後` and `明日9:00` put them off), the mail that needs a reply, the mail kureha
