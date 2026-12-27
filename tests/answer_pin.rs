@@ -839,7 +839,7 @@ async fn only_the_named_stops_ask_for_the_pin_and_only_whole_and_exact() {
     }
 
     type Change = fn(&mut Value);
-    let changes: [(&str, Change); 19] = [
+    let changes: [(&str, Change); 22] = [
         ("a shell step", |e| e["shell"] = json!("makiba pass 7")),
         ("a prompt", |e| e["lines"]["explain"] = Value::Null),
         ("a new field", |e| e["grants"] = json!("a path")),
@@ -882,6 +882,16 @@ async fn only_the_named_stops_ask_for_the_pin_and_only_whole_and_exact() {
         }),
         ("a selector", |e| {
             say(e, "question", "/a\u{fe00}b を読ませますか？")
+        }),
+        // kureha#426.
+        ("a filler", |e| {
+            say(e, "question", "/a\u{16fe4}b を読ませますか？")
+        }),
+        ("a notehead that is nothing", |e| {
+            say(e, "if_yes", "/a\u{1d159}b を読みます。")
+        }),
+        ("a mirroring mark", |e| {
+            say(e, "question", "/a\u{13440}b を読ませますか？")
         }),
         ("an emoji's selector", |e| {
             say(e, "question", "/❤\u{fe0f} を読ませますか？")
