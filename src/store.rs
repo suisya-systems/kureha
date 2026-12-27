@@ -410,6 +410,23 @@ const MIGRATIONS: &[&str] = &[
         drawn      TEXT NOT NULL,
         told_at    TEXT
     );",
+    // kureha#319: the card of a look-up in the DM, one for each row of `job` that has one
+    // (`gate/job_card.rs`, which alone writes it). `name`: random, of the newest card's buttons.
+    // `message_id`: the card, NULL while none is known. `form`: laid or plain. `drawn`: what it is
+    // known to show, NULL while that is not known. `note`, `note_at`: why the last press handed
+    // nothing over, in kureha's words, and when it came. As above, `account` is in no key and a
+    // database put back to an older version may have the table.
+    "CREATE TABLE IF NOT EXISTS job_card (
+        job_id     INTEGER PRIMARY KEY,
+        account    INTEGER NOT NULL,
+        name       TEXT NOT NULL,
+        channel    INTEGER NOT NULL,
+        message_id INTEGER,
+        form       TEXT NOT NULL,
+        drawn      TEXT,
+        note       TEXT,
+        note_at    TEXT
+    );",
 ];
 
 /// The version whose migration adds `answer_card.yes_no`.

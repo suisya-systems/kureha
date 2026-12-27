@@ -398,7 +398,7 @@ fn run_bot() -> Result<(), Error> {
     let mail_window = bot::config::mail_window()?;
     let stale_limit = bot::config::stale_limit()?;
     let mail_silent_limit = bot::config::mail_silent_limit()?;
-    // A wrong one turns off look-ups alone, never the start (kureha#318). Nothing makes any yet.
+    // A wrong one turns off look-ups alone, never the start (kureha#318).
     let look_ups = bot::desk::at_start(&StderrLog);
     let db = db_path()?;
     if let Some(dir) = db.parent() {
@@ -408,7 +408,8 @@ fn run_bot() -> Result<(), Error> {
     bot::expire::spawn(db.clone(), bot::expire::days()?);
     // Follows the jobs of the record, with look-ups off as well (kureha#390).
     let caller = bot::desk::Caller::new(Arc::new(StderrLog));
-    bot::job::Jobs::new(&db, look_ups, zone.clone(), caller, Arc::new(StderrLog))?.spawn();
+    let jobs =
+        bot::job::Jobs::new(&db, look_ups, zone.clone(), caller, Arc::new(StderrLog))?.spawn();
     let events = Arc::new(store::EventLog::open(&db)?);
     events.record(store::kind::START, "bot", "");
     // Once, before any loop: what is not connected is no fault, and nothing is told of it
@@ -452,6 +453,7 @@ fn run_bot() -> Result<(), Error> {
             Ok(false) => {}
             Err(v) => eprintln!("kureha bot: KUREHA_ANSWER_BUTTONS is {v:?}, not `on`: no buttons"),
         }
+        bot.set_look_ups(jobs);
         bot.set_page_port(bot::config::page_port());
         bot.set_daily_cap(daily_cap);
         bot.set_mail_share(mail_daily_cap);
@@ -505,6 +507,8 @@ fn run_bot() -> Result<(), Error> {
         let no_model = tokio::spawn(async move { teller.no_model_loop().await });
         let pin_bot = bot.clone();
         let pin = tokio::spawn(async move { pin_bot.pin_loop().await });
+        let asker = bot.clone();
+        let look_ups = tokio::spawn(async move { asker.look_up_loop().await });
         let backup = tokio::spawn(kureha::backup::daily_loop(
             db,
             events_for_backup,
@@ -519,6 +523,7 @@ fn run_bot() -> Result<(), Error> {
         money.abort();
         no_model.abort();
         pin.abort();
+        look_ups.abort();
         backup.abort();
         egress.abort();
         result

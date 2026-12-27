@@ -1434,6 +1434,213 @@ const TABLE: &[Entry] = &[
         "request_old",
         "このボタンはもう使えません。頼みごと {id} のいまの状態は、いちばん新しいカードにあります。",
     ),
+    // The card of a look-up (`gate/job_card.rs`, `layout/look_up.rs`). Its numbers are the row's.
+    e("look_up_title", "調べもの #{id}"),
+    e("look_up_whole", "渡す文（これがすべてです）"),
+    e(
+        "look_up_limits",
+        "上限の目安：{minutes}分、{cost}（設定した値）。質問が返ることがあります。答えを待つのは{hours}時間までです。",
+    ),
+    e(
+        "look_up_for_good",
+        "渡した文は、外の調べもの係、そのモデル提供元、検索先に届き、取り戻せません。検索先のサイトに文の一部が伝わることもあります。",
+    ),
+    e(
+        "look_up_care",
+        "メールの文や人の名前が入っていないか見てください。",
+    ),
+    e(
+        "look_up_month_full",
+        "今月の残りに、この調べものの上限が入らないため、いまは渡せません。今月の合計は {sum}、設定した月の上限は {month} です（費用が決まっていない調べものは、少なくとも上限の額で数えます）。",
+    ),
+    e(
+        "look_up_month_too_large",
+        "今月の合計が大きすぎて計算できないため、いまは渡せません。",
+    ),
+    e("look_up_take_label", "この内容で渡す"),
+    e("look_up_no_label", "やめる"),
+    e("look_up_open", "🟡 まだ渡していません"),
+    e("look_up_calling", "🟠 渡しています"),
+    e("look_up_taken", "🟢 渡しました"),
+    e(
+        "look_up_missing",
+        "⚪ 中止しました ・ 届いていましたが、確かめられなかったので中止しました。文は外に渡っています。",
+    ),
+    e("look_up_unknown", "❓ 届いたか確かめています"),
+    e(
+        "look_up_not_taken",
+        "↩️ 届いていませんでした。もう一度頼むときは、同じ文を送ってください。",
+    ),
+    e("look_up_dismissed", "⚪ やめました ・ 何も渡していません。"),
+    e(
+        "look_up_refused_limit",
+        "↩️ 受け付けられませんでした ・ 上限が調べもの係の上限を超えているか、通貨が係のものと違います。{rest} もう一度頼むときは、同じ文を送ってください。",
+    ),
+    e(
+        "look_up_refused_desk",
+        "↩️ 受け付けられませんでした ・ 調べもの係が、カードを作ったときと別のものか、別の場所に移っています。{rest} もう一度頼むときは、同じ文を送ってください。",
+    ),
+    e(
+        "look_up_refused_busy",
+        "↩️ 受け付けられませんでした ・ 調べもの係が、ほかの調べものをしています。{rest} もう一度頼むときは、終わってから同じ文を送ってください。",
+    ),
+    e(
+        "look_up_refused",
+        "↩️ 受け付けられませんでした ・ {rest} もう一度頼むときは、同じ文を送ってください。",
+    ),
+    e(
+        "look_up_refused_rest",
+        "調べものは始まっていません。文は調べもの係のプログラムに届いたかもしれませんが、係は受け付けず、残していません。",
+    ),
+    // The replies to the message that asks for one.
+    e(
+        "look_up_stopped",
+        "停止したので、カードを作っていません。頼むときは、もう一度送ってください。",
+    ),
+    e(
+        "look_up_off",
+        "調べものは、いま使えません。{causes}。直して kureha を起動し直してから、もう一度送ってください。この文は、どこにも渡さず、記録もしていません。",
+    ),
+    e(
+        "look_up_no_model",
+        "調べものは、いま使えません。{found}。{todo}。直して kureha を起動し直してから、もう一度送ってください。この文は、どこにも渡さず、記録もしていません。",
+    ),
+    e(
+        "look_up_empty",
+        "調べることが書かれていません。「調べて：」のあとに書いてください。添付ファイルは読めません。",
+    ),
+    e(
+        "look_up_pin",
+        "6桁以上の数字だけの文は PIN かもしれないので、扱いません。記録もしていません。",
+    ),
+    e(
+        "look_up_hidden",
+        "見えない文字が {n} 個入っているため、カードを作っていません。見える文だけを渡すためです。その部分を打ち直して、もう一度送ってください。",
+    ),
+    e(
+        "look_up_fence",
+        "「```」が入っていると、そのままの形で見せられないため、カードを作っていません。",
+    ),
+    e(
+        "look_up_too_long",
+        "長すぎて全部を見せられないため、カードを作っていません（{n}文字）。切って渡すことはしません。短くするか、2つに分けて送ってください。",
+    ),
+    e(
+        "look_up_no_answer",
+        "調べもの係が答えないか、答えを読めないため、カードを作っていません。何も渡していません。",
+    ),
+    e(
+        "look_up_above",
+        "設定が調べもの係の上限を超えているため、カードを作っていません。何も渡していません。",
+    ),
+    e(
+        "look_up_above_one",
+        "- {what}：{setting} は {value}、係の上限は {ceiling}",
+    ),
+    e(
+        "look_up_above_currency",
+        "- 通貨：{setting} は {value}、係の通貨は {ceiling}",
+    ),
+    e("look_up_what_minutes", "時間"),
+    e("look_up_what_cost", "費用"),
+    e("look_up_what_hours", "答えを待つ時間"),
+    e("look_up_minutes", "{n}分"),
+    e("look_up_hours", "{n}時間"),
+    e(
+        "look_up_unwritten",
+        "記録に書けなかったため、カードを作れませんでした。何も渡していません。",
+    ),
+    // The line on the card after a press that handed nothing over, and its reasons.
+    e(
+        "look_up_pressed",
+        "{at} に押されましたが、渡していません：{why}",
+    ),
+    e(
+        "look_up_why_stop",
+        "停止したためです。再開したあとで押せば渡せます。",
+    ),
+    e(
+        "look_up_why_no_answer",
+        "調べもの係が答えないか、答えを読めません。",
+    ),
+    e(
+        "look_up_why_record",
+        "記録に書けませんでした。もう一度押してください。",
+    ),
+    e(
+        "look_up_why_desk",
+        "調べもの係が、カードを作ったときと別のものです。頼むときは、同じ文をもう一度送ってください。",
+    ),
+    e(
+        "look_up_why_folder",
+        "調べもの係が、カードを作ったときと別の場所にあります。頼むときは、同じ文をもう一度送ってください。",
+    ),
+    e(
+        "look_up_why_folder_not_kept",
+        "調べもの係のフォルダを、モデルから守っていません。KUREHA_DESK_DIR を直して、kureha を起動し直してください。",
+    ),
+    e(
+        "look_up_why_above",
+        "{what}の上限（{value}）が、調べもの係の上限（{ceiling}）を超えています。",
+    ),
+    e(
+        "look_up_why_desk_currency",
+        "通貨が、調べもの係の通貨（{currency}）と違います。",
+    ),
+    e(
+        "look_up_why_busy",
+        "ほかの調べものが動いています。終わってから押してください。",
+    ),
+    e(
+        "look_up_why_currency",
+        "設定した通貨が {currency} に変わっています。頼むときは、同じ文をもう一度送ってください。",
+    ),
+    e("look_up_why_month", "今月の残りに、上限が入りません。"),
+    e(
+        "look_up_why_month_too_large",
+        "今月の合計が大きすぎて計算できません。",
+    ),
+    e(
+        "look_up_why_not_started",
+        "調べもの係を起動できませんでした。",
+    ),
+    // The replies to a press.
+    e(
+        "look_up_press_off",
+        "まだ渡していません。調べものは、いま使えません。{causes}。直して kureha を起動し直せば、このカードのボタンで渡せます。",
+    ),
+    e(
+        "look_up_press_unset",
+        "まだ渡していません。調べものは切られています（KUREHA_DESK がありません）。設定して kureha を起動し直せば、このカードのボタンで渡せます。",
+    ),
+    e(
+        "look_up_press_no_model",
+        "まだ渡していません。{found}。{todo}。直して kureha を起動し直せば、このカードのボタンで渡せます。",
+    ),
+    e(
+        "look_up_press_old",
+        "このボタンはもう使えません。いちばん新しいカードのボタンを押してください。",
+    ),
+    e(
+        "look_up_press_already",
+        "この調べものは、もう押されています。いまの状態はカードにあります。",
+    ),
+    e(
+        "look_up_press_dismissed",
+        "この調べものは、もうやめてあります。何も渡していません。",
+    ),
+    e(
+        "look_up_press_unread",
+        "記録を読めないため、この調べものの状態を確かめられません。このボタンの操作はしていません。",
+    ),
+    e(
+        "look_up_press_not_dismissed",
+        "記録に書けなかったため、やめられませんでした。もう一度押してください。",
+    ),
+    e(
+        "look_up_press_no_way_back",
+        "渡していません。ただし、記録に書けなかったか、記録を読めないため、カードのボタンが戻らないことがあります。そのときは、カードが「届いていませんでした」に変わってから、同じ文をもう一度送ってください。",
+    ),
 ];
 
 /// The table's text `name`, found while the program is built: a name that is not in the table
