@@ -212,7 +212,11 @@ fn a_mail_setting_under_which_nothing_is_read_or_judged_is_named() {
 
     // The one message cannot be opened: the line is `ok`, so no message was read.
     let (out, _) = w.doctor(&[]);
-    assert!(line(&out, "mail").starts_with("ok "), "{out}");
+    let mail = line(&out, "mail");
+    assert!(
+        mail.starts_with("ok ") && mail.contains("つないでいます。"),
+        "{out}"
+    );
 }
 
 #[test]
