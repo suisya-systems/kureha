@@ -259,23 +259,46 @@ fn list_text(
 }
 
 impl<D: Discord, M: Model> Bot<D, M> {
+    /// Sets, before the loops start, whether makiba is connected in this run (kureha#360,
+    /// `crate::makiba`). While it is not, nothing reads it and nothing is told about it.
+    pub fn set_makiba_connected(&self, connected: bool) {
+        self.inner.health.lock().unwrap().set_makiba(connected);
+    }
+
+    pub(super) fn makiba_connected(&self) -> bool {
+        self.inner.health.lock().unwrap().makiba()
+    }
+
+    /// Reads makiba's screen. A good read is marked in the record in the same step, which a stop of
+    /// this run's loops does not cut in two, whatever becomes of the DM after it (kureha#360).
+    pub(super) async fn read_screen<S: Source>(
+        &self,
+        source: &Arc<S>,
+    ) -> Result<screen::View, Error> {
+        let (src, events) = (source.clone(), self.inner.events.clone());
+        tokio::task::spawn_blocking(move || {
+            let view = screen::read(&src.read()?)?;
+            if let Some(Err(e)) = events.map(|ev| ev.with_conn(crate::makiba::mark_read)) {
+                eprintln!("kureha: could not write that makiba was read: {e}");
+            }
+            Ok(view)
+        })
+        .await
+        .map_err(|e| Error::Command(e.to_string()))?
+    }
+
     /// Reads the source once, records the observations, and when any is new queues one DM to the
     /// person with the ordered list. Returns how many observations were new. Nothing is read or
-    /// recorded while the gate is closed.
+    /// recorded while the gate is closed, or with makiba not connected.
     pub async fn announce_pending<S: Source>(
         &self,
         source: &Arc<S>,
         conn: &mut Connection,
     ) -> Result<usize, Error> {
-        if !self.inner.children.is_open() {
+        if !self.inner.children.is_open() || !self.makiba_connected() {
             return Ok(0);
         }
-        let src = source.clone();
-        let read = tokio::task::spawn_blocking(move || src.read())
-            .await
-            .map_err(|e| Error::Command(e.to_string()))
-            .and_then(|r| r)
-            .and_then(|text| screen::read(&text));
+        let read = self.read_screen(source).await;
         // What `kureha week` counts as the time the source was unreadable: a durable event on
         // each change, beside (not instead of) the in-memory health marks below, which decide
         // when the person is told.

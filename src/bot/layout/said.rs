@@ -655,6 +655,9 @@ pub(in crate::bot) fn check(in_use: bool, plain: Outgoing) -> Dm {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::bot) enum Waits {
     Pending(Option<usize>),
+    /// Nothing can wait there: makiba is not connected, and the page shows what was told
+    /// (kureha#360).
+    Told,
     /// The rows of "about you" that wait for a yes; with none, the confirmed ones can be put
     /// right.
     AboutYou(Option<usize>),
@@ -664,11 +667,14 @@ pub(in crate::bot) enum Waits {
 /// A page's one-time link. `forwarded`: the ports are fixed, so it opens on a machine with an SSH
 /// forwarding too. `plain` ends in `url`.
 pub(in crate::bot) fn link(waits: Waits, forwarded: bool, url: &str, plain: String) -> Dm {
-    let count = |name, k: usize| Md::fixed(name, vec![("n", Hole::N(k))]);
+    let waiting = |what: Md| Md::fixed("say_waits", vec![("what", Hole::Md(what))]);
+    let count = |name, k: usize| waiting(Md::fixed(name, vec![("n", Hole::N(k))]));
+    let word = |name| waiting(Md::word(name));
     let (page, title, what) = match waits {
-        Waits::Pending(Some(0)) => ("say_screen", "say_link", Md::word("say_waits_none")),
+        Waits::Pending(Some(0)) => ("say_screen", "say_link", word("say_waits_none")),
         Waits::Pending(Some(k)) => ("say_screen", "say_link", count("say_waits_pending", k)),
-        Waits::Pending(None) => ("say_screen", "say_link", Md::word("say_waits_list")),
+        Waits::Pending(None) => ("say_screen", "say_link", word("say_waits_list")),
+        Waits::Told => ("say_screen", "say_link", Md::word("say_shows_told")),
         Waits::AboutYou(Some(k)) if k > 0 => (
             "say_about_you",
             "say_link_about_you",
@@ -677,12 +683,12 @@ pub(in crate::bot) fn link(waits: Waits, forwarded: bool, url: &str, plain: Stri
         Waits::AboutYou(None) => (
             "say_about_you",
             "say_link_about_you",
-            Md::word("say_waits_about_you"),
+            word("say_waits_about_you"),
         ),
         Waits::AboutYou(Some(_)) => (
             "say_about_you",
             "say_link_about_you",
-            Md::word("say_waits_confirmed"),
+            word("say_waits_confirmed"),
         ),
         Waits::Methods(k) => (
             "say_methods",
@@ -697,7 +703,7 @@ pub(in crate::bot) fn link(waits: Waits, forwarded: bool, url: &str, plain: Stri
     };
     Said::new(Tone::Now, about("say_can_open", md(page)))
         .title(Md::word(title))
-        .line(Md::fixed("say_waits", vec![("what", Hole::Md(what))]))
+        .line(what)
         .word(place)
         .word("say_link_once")
         // kureha's own address: its host is a number, its token hexadecimal digits.
@@ -851,6 +857,22 @@ mod tests {
             out.push(link(waits, true, "http://127.0.0.1:1/?t=0", long()));
         }
         out
+    }
+
+    /// kureha#360: with makiba not connected the link names what the page shows, and nothing that
+    /// waits.
+    #[test]
+    fn the_link_without_makiba_names_nothing_that_waits() {
+        let url = "http://127.0.0.1:1/?t=0";
+        let dm = link(Waits::Told, true, url, url.to_string());
+        let text = text_of(&dm);
+        assert!(
+            text.contains("**見られるもの：**今日お伝えしたこと"),
+            "{text}"
+        );
+        assert!(!text.contains("待っているもの"), "{text}");
+        assert!(!text.contains("判断待ち"), "{text}");
+        assert!(units(&text) <= PLAIN_LIMIT && !text.contains('{'), "{text}");
     }
 
     #[test]

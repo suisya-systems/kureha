@@ -74,6 +74,18 @@ pub fn record_read(
     Ok(())
 }
 
+/// Writes down that `connector` was read, with no time, so that it never counts as stale: only that
+/// it was ever read (kureha#360). A row that is there stays as it is, and nothing is written then.
+pub(crate) fn mark_read(conn: &Connection, account: i64, connector: &str) -> Result<(), Error> {
+    if read_back(conn, account, connector)?.is_none() {
+        conn.execute(
+            "INSERT OR IGNORE INTO connector_read (account, connector) VALUES (?1, ?2)",
+            params![account, connector],
+        )?;
+    }
+    Ok(())
+}
+
 /// Removes the times of `connector` and of its folders (`<connector>:<folder>`) that are not in
 /// `names`: what is no longer read is not stale.
 pub fn keep_only(

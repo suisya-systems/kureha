@@ -34,7 +34,8 @@
 //! The database is `$KUREHA_DB` when set, else `$XDG_STATE_HOME/kureha/kureha.db`, else
 //! `$HOME/.local/state/kureha/kureha.db`.
 //!
-//! The bot reads `KUREHA_DAILY_CAP` (model calls a day, default 200),
+//! The bot reads `KUREHA_MAKIBA` (`on` connects makiba; unset, it is connected when it was read
+//! before or is on `PATH`, see `makiba`), `KUREHA_DAILY_CAP` (model calls a day, default 200),
 //! `KUREHA_MAIL_DAILY_CAP` (how many of them judging mail and writing drafts may take together,
 //! default 120, at most three fifths of the day's cap),
 //! `KUREHA_UNREADABLE_MINUTES` (how long makiba may stay unreadable before the person is told,
@@ -65,7 +66,7 @@
 
 use jiff::Timestamp;
 use kureha::bot::{self, ChildModel, StderrLog};
-use kureha::{Error, doctor, launchd, order, screen, store};
+use kureha::{Error, doctor, launchd, makiba, order, screen, store};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -135,6 +136,8 @@ fn run(show_order: bool) -> Result<(), Error> {
     let text = screen::read_from_makiba()?;
     let mut conn = store::open(&db)?;
     let added = store::import(&mut conn, &text, Timestamp::now())?;
+    // A read that showed no entry leaves nothing else behind (kureha#360).
+    makiba::mark_read(&conn)?;
     if show_order {
         eprintln!("recorded {added} new observation(s)");
         // A closed stdout (`kureha order | head`) is an error, not a panic.
@@ -402,6 +405,15 @@ fn run_bot() -> Result<(), Error> {
     bot::job::Jobs::new(&db, look_ups, zone.clone(), caller, Arc::new(StderrLog))?.spawn();
     let events = Arc::new(store::EventLog::open(&db)?);
     events.record(store::kind::START, "bot", "");
+    // Once, before any loop: what is not connected is no fault, and nothing is told of it
+    // (kureha#360).
+    let (makiba, connected) = makiba::at_start(
+        &events,
+        std::env::var_os(makiba::SETTING).as_deref(),
+        &std::env::var_os("PATH").unwrap_or_default(),
+        awaited.mail_dir.is_some(),
+    )?;
+    say(&connected);
     bot::ladder::on_start(&conn, &argv, Timestamp::now())?;
     bot::weekly::on_start(&conn, Timestamp::now())?;
     let events_for_backup = Arc::clone(&events);
@@ -424,7 +436,10 @@ fn run_bot() -> Result<(), Error> {
         };
         let log = Arc::new(StderrLog);
         let bot = bot::start(isolated, child, config, discord, &db, log, events)?;
+        bot.set_makiba_connected(makiba);
         match bot::config::answer_buttons() {
+            // An answer goes to makiba: with it not connected there is none to press.
+            Ok(true) if !makiba => {}
             Ok(true) => {
                 bot.set_answer_buttons(Some(Arc::new(bot::answer::MakibaCommand::new())));
             }

@@ -265,6 +265,8 @@ Added after research:
     can pass by part of one request.
 - 2026-12-26 (kureha#359): Every notice of kureha: with nothing to say it stays silent; a failure, or
   a source that can no longer be read, is never kept silent.
+- 2026-12-27 (kureha#360): Every system kureha is connected to is optional, makiba too. One that is
+  not connected is no fault, and nothing is said of it.
 
 ## Open
 

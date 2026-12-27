@@ -27,6 +27,13 @@ corrects its line there too.
 
 ## What kureha reads from makiba
 
+- makiba is optional, as mail is (kureha#360). `src/makiba/` decides once, at the start, whether it is
+  connected: `KUREHA_MAKIBA=on` or any other value, a record that shows a good read, or the program on
+  `PATH`. Not connected is not unreadable: nothing reads it and nothing is told of it. Connected and
+  unreadable is told. A new reader of makiba asks `Bot::makiba_connected` first and reads through
+  `Bot::read_screen`, which marks the first good read in `connector_read` (a row with no time, so it
+  is never stale). There is no way to turn makiba off yet: with it not connected, the record holds no
+  entry the person was told of, and the code rests on that.
 - kureha reads makiba only through `makiba screen model`, never makiba's database or files. At the
   start it opens makiba's key files for the isolation's proof, and reads nothing of them (below).
   The one other command it runs is `makiba answer`, for a press of the person ("The answer
@@ -80,7 +87,8 @@ corrects its line there too.
   `observation_recorded` event; told is the first `notice_sent` of the notice queued at the same
   time; gone is the first `gone` after the entry's latest observation. The time the source was
   unreadable is from `source_unreadable` to the next `source_readable`, which the bot writes only
-  when the state changes.
+  when the state changes, or to `source_off`, which a start with makiba not connected writes when
+  such a time is still open.
 - The rest is `src/bot/track.rs` (approvals per kind) and `src/bot/weekly.rs` (kureha#234), counts
   only, nothing of a mail:
   - Drafts whose DM Discord first accepted in the week (`approval_offer_sent`), each in one of:

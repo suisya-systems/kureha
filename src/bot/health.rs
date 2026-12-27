@@ -35,6 +35,9 @@ struct Entry {
 pub(super) struct Health {
     limit: Duration,
     sources: HashMap<String, Entry>,
+    /// Whether makiba is connected in this run (kureha#360, `crate::makiba`): with it not
+    /// connected nothing reads it, so it is never unreadable.
+    makiba: bool,
 }
 
 impl Health {
@@ -42,7 +45,16 @@ impl Health {
         Health {
             limit: DEFAULT_LIMIT,
             sources: HashMap::new(),
+            makiba: true,
         }
+    }
+
+    pub(super) fn set_makiba(&mut self, connected: bool) {
+        self.makiba = connected;
+    }
+
+    pub(super) fn makiba(&self) -> bool {
+        self.makiba
     }
 
     pub(super) fn set_limit(&mut self, limit: Duration) {

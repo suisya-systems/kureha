@@ -775,6 +775,8 @@ pub mod kind {
     pub const SOURCE_UNREADABLE: &str = "source_unreadable";
     /// The source was read again after a `source_unreadable`.
     pub const SOURCE_READABLE: &str = "source_readable";
+    /// A start found the source not connected after a `source_unreadable`: that spell ends here.
+    pub const SOURCE_OFF: &str = "source_off";
     pub const BACKUP_WRITTEN: &str = "backup_written";
     pub const BACKUP_FAILED: &str = "backup_failed";
     /// One model call; its detail is `duration_ms=<n> outcome=<what>`, its ref what it was for.
@@ -1184,30 +1186,45 @@ impl EventLog {
     /// Records that the source could (`readable`) or could not be read, writing an event only
     /// when that differs from what the log last said, so a long outage is one interval.
     pub fn source_read(&self, readable: bool) {
-        let last: rusqlite::Result<Option<String>> = {
-            let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-            conn.query_row(
-                "SELECT kind FROM event WHERE kind IN (?1, ?2) ORDER BY id DESC LIMIT 1",
-                params![kind::SOURCE_UNREADABLE, kind::SOURCE_READABLE],
-                |r| r.get(0),
-            )
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                e => Err(e),
-            })
-        };
-        let down = match last {
-            Ok(k) => k.as_deref() == Some(kind::SOURCE_UNREADABLE),
-            Err(e) => {
-                eprintln!("kureha: could not read the source state: {e}");
-                return;
-            }
+        let Some(down) = self.source_down() else {
+            return;
         };
         if readable && down {
             self.record(kind::SOURCE_READABLE, "makiba", "");
         } else if !readable && !down {
             self.record(kind::SOURCE_UNREADABLE, "makiba", "");
+        }
+    }
+
+    /// Records that a start found the source not connected (kureha#360): it ends an unreadable
+    /// spell the log still holds, and writes nothing where there is none.
+    pub fn source_off(&self) {
+        if self.source_down() == Some(true) {
+            self.record(kind::SOURCE_OFF, "makiba", "");
+        }
+    }
+
+    /// Whether the log last said that the source is unreadable; `None`, said, when the log does
+    /// not read.
+    fn source_down(&self) -> Option<bool> {
+        let last = self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT kind FROM event WHERE kind IN (?1, ?2, ?3) ORDER BY id DESC LIMIT 1",
+                params![
+                    kind::SOURCE_UNREADABLE,
+                    kind::SOURCE_READABLE,
+                    kind::SOURCE_OFF
+                ],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        });
+        match last {
+            Ok(k) => Some(k.as_deref() == Some(kind::SOURCE_UNREADABLE)),
+            Err(e) => {
+                eprintln!("kureha: could not read the source state: {e}");
+                None
+            }
         }
     }
 

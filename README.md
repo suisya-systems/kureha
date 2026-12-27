@@ -1,13 +1,19 @@
 # kureha
 
-kureha is a resident program that talks to one person in a Discord DM. It reads the pending
-decisions of [makiba](https://github.com/suisya-systems) through `makiba screen model` and, if you
-give it a mail folder, tells you which mail needs a reply and drafts one for you to approve.
+kureha is a resident program that talks to one person in a Discord DM and tells you what you asked
+to be told of. Two systems can be connected to it, and it is of use with none of them:
+
+| Connected | What you get besides the talk and the reminders |
+| --- | --- |
+| [makiba](https://github.com/suisya-systems) | Its pending decisions, read through `makiba screen model`: at once when one is new, and in the morning list |
+| A mail folder | Which mail needs a reply, a draft of it for you to approve, and the morning list of both |
+
+Of a system that is not connected kureha says nothing. One that is connected and cannot be read is
+told to you.
 
 It reads mail and sends none. Before you give it any, read "What leaves your machine".
 
-kureha runs on Linux and on macOS. It needs `makiba` on your `PATH` and a model command, such as
-`claude -p`.
+kureha runs on Linux and on macOS. It needs a model command, such as `claude -p`.
 
 ## Setup
 
@@ -46,8 +52,8 @@ CLAUDE_CODE_OAUTH_TOKEN=<the token claude setup-token printed>
 KUREHA_MODEL_ENV=CLAUDE_CODE_OAUTH_TOKEN
 ```
 
-- `PATH` holds absolute directories with `makiba` and your model command: a service does not
-  inherit your shell's `PATH`.
+- `PATH` holds absolute directories with your model command, and with `makiba` if you use it: a
+  service does not inherit your shell's `PATH`.
 - `KUREHA_MODEL` is the command, as a JSON array. `kureha bot` does not start unless it reads the
   command as running with web fetch, web search and shell tools off. A program other than
   `claude` with no tools of its own is declared by name in `KUREHA_MODEL_NO_TOOLS` (names
@@ -147,7 +153,25 @@ Group kureha kureha-inbox kureha-sent
 Run `mkdir -p ~/Mail/kureha && mbsync kureha` once, then every few minutes from cron or your
 scheduler. kureha tells you when no new mail has arrived for `KUREHA_MAIL_SILENT_HOURS`.
 
-### 5. Check
+### 5. makiba (optional)
+
+Put `makiba` on the `PATH` of the settings file and add:
+
+```
+KUREHA_MAKIBA=on
+```
+
+Without this line kureha decides at each start: makiba is connected when kureha has read it before, or
+when `makiba` is on that `PATH`.
+
+- There is no setting yet that turns makiba off. Any value but `on` is told in the log and by
+  `kureha doctor`, and makiba stays connected. If you uninstall a makiba that kureha has read, kureha
+  tells you that it cannot be read.
+- The record of an older kureha does not show a makiba that never had a pending entry. If that makiba
+  is not on the `PATH` when you update kureha, it counts as not connected, and an outage that was
+  already running ends. `KUREHA_MAKIBA=on` keeps it connected.
+
+### 6. Check
 
 ```sh
 kureha doctor
@@ -159,10 +183,13 @@ what to do.
 - The `service` line, on Linux and on macOS, judges the settings file itself, as the service would
   read it. On Linux it prints no value of that file, and it is left out where there is neither
   that file nor an installed unit.
-- Every other line (person id, model command, token file, `makiba` on `PATH`, database, money
+- Every other line (person id, model command, token file, makiba, database, money
   settings, `KUREHA_MODEL_ENV`, mail) judges your shell's environment. Where the `service` line
   could judge the file, a setting that only your shell lacks is a `WARN` there and the `service`
   line decides.
+- The `makiba` and `mail` lines say whether each is connected (`つないでいます`) or not
+  (`つないでいません`), and the `service` line ends with the same for the service. Not connected is
+  `ok`.
 - Where `KUREHA_DESK_DIR` is set, a `desk folder` line says for the service, for your shell or for both
   whether kureha's record knows that folder; see "The outside program's folder".
 - Where `KUREHA_DESK` is set, a `look-ups` line judges that command and its seven limits in your
@@ -174,7 +201,7 @@ It also names what would leave the bot running and doing nothing: money settings
 `KUREHA_MODEL_ENV` that is not set, and the mail folders and address. It never prints the token,
 never calls Discord, runs no model and opens no mail.
 
-### 6. Start
+### 7. Start
 
 Linux (systemd):
 
@@ -231,6 +258,9 @@ beside it (7 kept). A mail older than `KUREHA_MAIL_WINDOW_DAYS` is not read in, 
 is emptied `KUREHA_BODY_DAYS` after it was read.
 
 ## What you see each day
+
+What comes from makiba or from mail is there only when that system is connected; with neither there is
+no morning list.
 
 - **The morning list**, at `KUREHA_LIST_TIMES` in `KUREHA_TIME_ZONE`: makiba's pending entries
   (buttons `1時間後` and `明日9:00` put them off), the mail that needs a reply, the mail kureha
@@ -400,7 +430,7 @@ there that a command needs, load the file first, as in
 | `kureha spend` | Today's and this month's model spend, with the caps |
 | `kureha sends` | The recorded (dry-run) sends |
 | `kureha checks` | What each draft check refused, and how often you sent it unchanged anyway |
-| `kureha ready` | Whether kureha has run long and well enough on the targets below |
+| `kureha ready` | Whether kureha has run long and well enough on the targets below. It counts makiba's entries only |
 | `kureha order` | makiba's pending entries, ranked by what they unblock |
 | `kureha events [--since <time>]` | What kureha did |
 
@@ -411,6 +441,7 @@ All are optional.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `KUREHA_PAGE_PORT` | the system picks | First of the four ports on `127.0.0.1` the pages listen at (screen, about you, approval, ways of writing), 1024 to 49148 and none a browser refuses; see "Opening the pages from another machine" |
+| `KUREHA_MAKIBA` | decided at each start | `on` connects makiba; see "makiba (optional)" |
 | `KUREHA_ANSWER_BUTTONS` | off | `on` puts yes and no buttons on the DM of a makiba entry; see "Answering makiba from the DM" |
 | `KUREHA_DESK` | none | The command of the outside program that looks into questions, as a JSON array of texts. Leave it unset: nothing makes a look-up yet; see "The outside program's folder" and "The limits of a look-up" |
 | `KUREHA_DESK_DIR` | none | That program's own folder and no other, a full path; the model's process cannot read it. Needed with `KUREHA_DESK`. A folder named here once stays closed to the model, also after the setting is gone. When kureha cannot keep the folder closed it runs without a model; see "When kureha runs without a model". Put no key in it before the steps of "The outside program's folder" |

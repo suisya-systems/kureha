@@ -831,6 +831,8 @@ const TABLE: &[Entry] = &[
     e("say_waits_pending", "判断待ち {n}件"),
     e("say_waits_none", "判断待ちはありません"),
     e("say_waits_list", "判断待ちの一覧"),
+    // In place of `say_waits`, with makiba not connected (kureha#360).
+    e("say_shows_told", "**見られるもの：**今日お伝えしたこと"),
     e("say_waits_rows", "確認待ちの項目 {n}件"),
     e("say_waits_about_you", "「あなたについて」の項目"),
     e(
