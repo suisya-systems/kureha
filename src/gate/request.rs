@@ -342,7 +342,9 @@ pub struct Erased {
     pub ended: usize,
     /// Those of them that were handed over, or may have been.
     pub handed: Vec<HandedOver>,
-    /// How many were handed over, or may have been, and had their text emptied before.
+    /// How many had their text emptied before, by a forget or the expiry.
+    pub emptied_before: usize,
+    /// How many of these were handed over, or may have been.
     pub handed_before: usize,
     /// Those that are being handed over: left as they are.
     pub calling: Vec<i64>,
@@ -403,6 +405,7 @@ pub fn forget_before(
         }
         let there = request.held || state == State::Unknown.names().0;
         if empty_already {
+            erased.emptied_before += 1;
             erased.handed_before += usize::from(there);
             continue;
         }
