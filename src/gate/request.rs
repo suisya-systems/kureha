@@ -393,11 +393,12 @@ fn after_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
     text[word.len()..].strip_prefix(['：', ':'])
 }
 
-/// What of a request's `ev` is; `None` for any other event. The stops are read before anything that
-/// can wait.
+/// What of a request's `ev` is; `None` for any other event. `stops` are a message's, counted as it
+/// arrived (kureha#373); a press's are read here, before anything that can wait.
 pub(super) fn at_arrival<D: Discord, M: Model>(
     inner: &Inner<D, M>,
     ev: &Incoming,
+    stops: Option<StopCount>,
 ) -> Option<Arrived> {
     match ev {
         Incoming::Message { channel, text, .. } => {
@@ -406,7 +407,7 @@ pub(super) fn at_arrival<D: Discord, M: Model>(
             Some(Arrived::Message {
                 channel: *channel,
                 body: body.to_string(),
-                stops: answer::stops_on_arrival(inner),
+                stops,
             })
         }
         Incoming::Button {

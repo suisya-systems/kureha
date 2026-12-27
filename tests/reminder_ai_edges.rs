@@ -8,8 +8,8 @@ use jiff::Timestamp;
 use jiff::tz::{self, TimeZone};
 use kureha::bot::request::{NotStarted, Receiver, Waiting, Words};
 use kureha::bot::{
-    Bot, Children, Clock, Config, Discord, Incoming, InteractionRef, Log, Model, ModelError,
-    Outgoing,
+    Bot, Children, Clock, Config, Discord, Incoming, InteractionRef, Laid, LaidError, Log, Model,
+    ModelError, Outgoing,
 };
 use kureha::store::{self, EventLog};
 use rusqlite::Connection;
@@ -38,9 +38,22 @@ struct StandIn {
     /// The send of the model's answer waits for `release`.
     holds: AtomicBool,
     release: Notify,
+    /// The layout of the line that nothing is remembered yet is refused: once `refuse` lets it.
+    refuses: AtomicBool,
+    refuse: Notify,
+    refused: AtomicBool,
 }
 
 impl Discord for StandIn {
+    async fn send_laid(&self, channel: u64, msg: Laid) -> Result<(), LaidError> {
+        if msg.plain.text == NOT_YET && self.refuses.load(Ordering::SeqCst) {
+            self.refuse.notified().await;
+            self.refused.store(true, Ordering::SeqCst);
+            return Err(LaidError::Refused("400".to_string()));
+        }
+        let sent = self.send(channel, msg.plain).await;
+        sent.map_err(LaidError::Failed)
+    }
     async fn send(&self, _: u64, msg: Outgoing) -> Result<(), String> {
         if msg.text == "an answer" && self.holds.load(Ordering::SeqCst) {
             self.release.notified().await;
@@ -228,6 +241,29 @@ async fn a_stop_right_after_the_arrival_holds_the_request_also_with_a_resume() {
     }
 }
 
+/// The same for new work, which the receiver's word begins.
+#[tokio::test(start_paused = true)]
+async fn a_stop_right_after_the_arrival_holds_new_work_too() {
+    let r = rig("new-work", Ok("an answer"));
+    let children = r.bot.children().clone();
+    let act = move || {
+        children.set_open(false);
+        children.set_open(true);
+    };
+    let between = Between(Mutex::new(Some(Box::new(act))));
+    r.bot.set_receiver(Some(Arc::new(between)));
+    let offered = || {
+        let conn = Connection::open(&r.path).unwrap();
+        conn.query_row("SELECT count(*) FROM request", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    r.say("desk: look into it").await;
+    assert_eq!(offered(), 0, "{:#?}", r.texts());
+    // The next one is offered.
+    r.say("desk: look into it").await;
+    assert_eq!(offered(), 1, "{:#?}", r.texts());
+}
+
 /// The line that nothing is remembered yet waits behind the answer when the stop drops it.
 #[tokio::test(start_paused = true)]
 async fn a_stop_that_drops_the_line_behind_the_answer_is_said_instead() {
@@ -244,6 +280,29 @@ async fn a_stop_that_drops_the_line_behind_the_answer_is_said_instead() {
     assert_eq!(count("an answer"), 1, "{texts:#?}");
     assert_eq!(count(STOPPED), 1, "{texts:#?}");
     assert_eq!(count(NOT_YET), 0, "{texts:#?}");
+}
+
+/// Discord refuses the line's layout: its plain text goes, or, with a stop in between, what a stop says.
+#[tokio::test(start_paused = true)]
+async fn a_refused_layout_of_the_line_is_said_once() {
+    for stopped in [false, true] {
+        let r = rig(&format!("refused-line-{stopped}"), Ok("an answer"));
+        r.discord.refuses.store(true, Ordering::SeqCst);
+        let request = r.arrives(SEEN);
+        r.settle().await;
+        assert_eq!(r.texts(), ["an answer"]);
+        if stopped {
+            r.say("stop").await;
+        }
+        r.discord.refuse.notify_one();
+        request.await.unwrap();
+        r.settle().await;
+        assert!(r.discord.refused.load(Ordering::SeqCst));
+        let texts = r.texts();
+        let count = |words: &str| texts.iter().filter(|t| *t == words).count();
+        assert_eq!(count(STOPPED), usize::from(stopped), "{texts:#?}");
+        assert_eq!(count(NOT_YET), usize::from(!stopped), "{texts:#?}");
+    }
 }
 
 /// They show nothing, and stand beside words that do.

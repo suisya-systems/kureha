@@ -738,7 +738,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         // The same for a request for new work and a press on its card (kureha#353). It comes before
         // the reminders: what follows its word is for its receiver, whatever it says.
-        let request = request::at_arrival(&inner, &ev);
+        let request = request::at_arrival(&inner, &ev, talk_stops);
         // The same for a request to be reminded and a press on its card (kureha#359).
         let reminder = match request {
             Some(_) => None,
