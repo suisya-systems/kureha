@@ -305,6 +305,8 @@ fn read_page(db: &Path, now: Timestamp, zone: &TimeZone, makiba: bool) -> Result
         db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    // One state of the record: a first read may be recorded between two of the queries (kureha#411).
+    let conn = conn.unchecked_transaction()?;
     let pending = pending(&conn)?;
     let later: Vec<(String, Option<String>, String)> = conn
         .prepare(

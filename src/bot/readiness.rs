@@ -136,6 +136,9 @@ pub fn count(events: &[Event], until: Timestamp) -> Numbers {
         asked: Timestamp,
         at: Timestamp,
         gone: bool,
+        /// The age its entry had already, where the first read after the source was turned off
+        /// recorded it anew.
+        before: i64,
         /// Its age when it went, where it went while the source was turned off.
         off_age: Option<i64>,
     }
@@ -164,19 +167,26 @@ pub fn count(events: &[Event], until: Timestamp) -> Numbers {
     for e in &events {
         match e.kind.as_str() {
             kind::OBSERVATION_RECORDED => {
-                latest.insert(&e.reference, obs.len());
+                let before = latest
+                    .insert(&e.reference, obs.len())
+                    .map(|i| &obs[i])
+                    .filter(|o| off.is_now() && !o.gone)
+                    .map_or(0, |o| o.before + off.age(o.asked, e.at));
                 obs.push(Obs {
                     reference: &e.reference,
                     asked: asked_at(e),
                     at: e.at,
                     gone: false,
+                    before,
                     off_age: None,
                 });
             }
             kind::GONE => {
                 if let Some(&i) = latest.get(e.reference.as_str()) {
                     obs[i].gone = true;
-                    obs[i].off_age = off.is_now().then(|| off.age(obs[i].asked, e.at));
+                    obs[i].off_age = off
+                        .is_now()
+                        .then(|| obs[i].before + off.age(obs[i].asked, e.at));
                 }
             }
             store::TURNED_OFF if !off.is_now() => off.0.push((e.at, None)),
@@ -218,7 +228,7 @@ pub fn count(events: &[Event], until: Timestamp) -> Numbers {
             let o = &obs[**i];
             !o.gone && !told.contains(*r) && notices.at(o.at, r).is_none()
         })
-        .map(|(r, i)| (*r, off.age(obs[*i].asked, until)))
+        .map(|(r, i)| (*r, obs[*i].before + off.age(obs[*i].asked, until)))
         .collect();
     // An entry that went untold and came back open is counted once, as waiting.
     let closed = |r: &str| !told.contains(r) && !open.iter().any(|(o, _)| *o == r);

@@ -141,11 +141,16 @@ fn turn_off(conn: &Connection, now: Timestamp) -> Result<(), Error> {
 /// Drops each queued DM about makiba's entries: one that names an entry; a morning list that was
 /// made with entries, which can name none when a read by hand came in between; and one queued as
 /// new entries or as "entries gone", which a kureha older than `notice_entry` left with no entry.
+/// That last one is known by a time alone, so the mark of every other kind goes before it.
 fn drop_queued(tx: &Connection, now: Timestamp) -> Result<(), Error> {
     type Row = (i64, String, Option<String>, Option<String>);
-    let rows: Vec<Row> = tx
+    let unmarked: Vec<i64> = store::queued_notices(tx)?.iter().map(|q| q.id).collect();
+    let rows: Vec<(Row, bool)> = tx
         .prepare(
-            "SELECT n.id, n.created_at, r.\"ref\", s.slot FROM notice n
+            "SELECT n.id, n.created_at, r.\"ref\", s.slot,
+                    s.slot IS NULL AND NOT EXISTS (
+                        SELECT 1 FROM notice_entry WHERE notice_id = n.id)
+             FROM notice n
              LEFT JOIN return_notice r ON r.notice_id = n.id
              LEFT JOIN list_slot s ON s.notice_id = n.id
              WHERE n.state = 'queued' AND (
@@ -156,14 +161,20 @@ fn drop_queued(tx: &Connection, now: Timestamp) -> Result<(), Error> {
                          AND detail LIKE 'morning list of 0 entries%'))
                  OR (s.slot IS NULL AND EXISTS (
                      SELECT 1 FROM event WHERE kind = ?1
-                         AND \"ref\" = 'pending-dm@' || n.created_at)))
+                         AND \"ref\" = 'pending-dm@' || n.created_at)
+                     AND NOT EXISTS (
+                     SELECT 1 FROM event e WHERE e.kind = ?2
+                         AND CAST(substr(e.detail, instr(e.detail, 'notice=') + 7) AS INTEGER) = n.id)))
              ORDER BY n.id",
         )?
-        .query_map([kind::NOTICE_QUEUED], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        .query_map([kind::NOTICE_QUEUED, crate::bot::draft::TOLD], |r| {
+            Ok(((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?), r.get(4)?))
         })?
         .collect::<Result<_, _>>()?;
-    for (id, created_at, returned, slot) in rows {
+    for ((id, created_at, returned, slot), by_time) in rows {
+        if by_time && !unmarked.contains(&id) {
+            continue;
+        }
         let reference = match (returned, &slot) {
             (Some(reference), _) => reference,
             (None, Some(slot)) => format!("morning-list@{slot}#{id}"),
