@@ -61,6 +61,8 @@ pub mod kind;
 pub mod ladder;
 mod later;
 mod layout;
+#[path = "../gate/life.rs"]
+pub mod life;
 pub mod mail;
 pub mod mail_fetch;
 pub mod mail_text;
@@ -289,7 +291,7 @@ impl<D: Discord, M: Model> Clone for Bot<D, M> {
 
 struct Inner<D, M> {
     config: Config,
-    discord: Arc<bound::Bounded<D>>,
+    discord: Arc<bound::Bounded<life::Lived<D>>>,
     model: M,
     log: Arc<dyn Log>,
     children: Arc<Children>,
@@ -569,7 +571,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
 
     /// Makes the bot and starts its outbox sender. Must be called inside a tokio runtime.
     pub fn new(config: Config, discord: Arc<D>, model: M, log: Arc<dyn Log>) -> Self {
-        Self::build(config, discord, model, log, None)
+        Self::build(config, discord, model, log, None, None)
     }
 
     /// As [`Bot::new`], also writing the sends, their failures and each stop to the event log.
@@ -580,15 +582,17 @@ impl<D: Discord, M: Model> Bot<D, M> {
         log: Arc<dyn Log>,
         events: Arc<EventLog>,
     ) -> Self {
-        Self::build(config, discord, model, log, Some(events))
+        Self::build(config, discord, model, log, Some(events), None)
     }
 
+    /// With `life`, each button carries it and a press is asked for it (kureha#460).
     fn build(
         config: Config,
         discord: Arc<D>,
         model: M,
         log: Arc<dyn Log>,
         events: Option<Arc<EventLog>>,
+        life: Option<life::Life>,
     ) -> Self {
         let mut daily = cap::DailyCap::new(cap::DEFAULT_DAILY_CAP);
         if let Some(events) = &events {
@@ -627,6 +631,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             }
         }
         // Every send of the bot, its outbox's too, goes through the one bound on length.
+        let discord = Arc::new(life::Lived::new(discord, life));
         let discord = Arc::new(bound::Bounded(discord));
         let outbox = Arc::new(Outbox::new(children.clone()));
         let health = Arc::new(Mutex::new(health::Health::new()));
@@ -750,6 +755,26 @@ impl<D: Discord, M: Model> Bot<D, M> {
             return tokio::spawn(async {});
         }
         let inner = self.inner.clone();
+        // Before any module sees it: a button from before an older record was put back does nothing
+        // (kureha#460).
+        let ev = match inner.discord.0.life().map(|life| life.admit(ev.clone())) {
+            None => ev,
+            Some(Ok(ev)) => ev,
+            Some(Err(interaction)) => {
+                inner
+                    .log
+                    .line("a button from before an older record was put back was refused");
+                if let Some(events) = &inner.events {
+                    weekly::acted(events.clone(), "button", inner.now());
+                }
+                return tokio::spawn(async move {
+                    let said = inner.discord.respond(&interaction, life::refused()).await;
+                    if let Err(e) = said {
+                        inner.log.line(&format!("respond failed: {e}"));
+                    }
+                });
+            }
+        };
         // What a stop holds a send or an answer press by is read as the press arrives, before
         // anything that can wait: a resume there would pass a press made while stopped
         // (kureha#330). At most one of the two reads anything. The presses' tasks start below,
@@ -1169,7 +1194,17 @@ pub fn start<D: Discord>(
         }
     };
     let priced = money::Priced::from_env(model, db)?;
-    let bot = Bot::with_events(config, discord, priced, log, events.clone());
+    // Before the bot, and so before the connection to Discord: whether an older record was put back
+    // (kureha#460).
+    let life = events.with_conn(|c| life::settle(c, db, jiff::Timestamp::now(), remind::renew))?;
+    let bot = Bot::build(
+        config,
+        discord,
+        priced,
+        log,
+        Some(events.clone()),
+        Some(life),
+    );
     if let Some(why) = why {
         bot.children().set_no_model(why);
     }

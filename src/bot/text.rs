@@ -31,6 +31,10 @@ const TABLE: &[Entry] = &[
         "ゲートが閉じています：kureha は停止しました。再び開くには{resume_words}と送ってください。",
     ),
     e("unknown_button", "不明なボタンです"),
+    e(
+        "old_button",
+        "このボタンは、古い記録を戻す前か、kureha を更新する前のものなので、もう使えません。何もしていません。いまの状態を見るには{page_words}と送ってください。",
+    ),
     e("stop_label", "停止"),
     e("already_stopped", "すでに停止しています。"),
     e(
@@ -396,6 +400,15 @@ const TABLE: &[Entry] = &[
         "laid_list_unreadable_alone",
         "朝の一覧の内容をここに出せません。",
     ),
+    // The reminders that are told and not done (kureha#375).
+    e("laid_count_open", "済んでいないお知らせ **{n}件**"),
+    e("laid_open", "🔔 済んでいないお知らせ {n}件"),
+    e(
+        "laid_open_about",
+        "済んだら、そのお知らせの DM で「済んだ」を押してください。",
+    ),
+    e("laid_open_told", "{at} のお知らせ"),
+    e("laid_open_again", "{at} に、もう一度お知らせします"),
     e("laid_mail_replies", "✉️ 返信が必要なメール {n}件"),
     e(
         "laid_mail_unread",
@@ -1426,6 +1439,25 @@ const TABLE: &[Entry] = &[
         "remind_press_unwritten",
         "🔴 記録に書けなかったため、何も変えていません。詳細は kureha のログにあります。",
     ),
+    // kureha#375: a told one is marked done or put off.
+    e("remind_done_label", "済んだ"),
+    e("remind_later_hour_label", "あとで：1時間後"),
+    e("remind_later_evening_label", "あとで：今日の夕方 {at}"),
+    e("remind_later_morning_label", "あとで：明日の朝 {at}"),
+    e(
+        "remind_done",
+        "⚪ 済みにしました。朝の一覧にも、もう出しません。",
+    ),
+    e("remind_done_before", "⚪ もう済みにしてあります。"),
+    e("remind_later", "🔵 {at} に、もう一度お知らせします。"),
+    e(
+        "remind_evening_over",
+        "🟡 今日の夕方（{at}）は、もう過ぎています。何も変えていません。ほかの時間を選んでください。",
+    ),
+    e(
+        "remind_taken_before",
+        "⚪ この操作は、もう受け取っています。",
+    ),
     e(
         "remind_failing",
         "🔴 頼まれていたお知らせを、いまお届けできません。kureha の記録を読み書きできないためです。直りしだいお届けします。詳細は kureha のログにあります。",
@@ -1968,6 +2000,8 @@ pub enum Text {
     /// The reply to work asked for while the gate is closed.
     Closed,
     UnknownButton,
+    /// The answer to a button from before an older record was put back (kureha#460).
+    OldButton,
     /// The label of the stop button.
     StopLabel,
     AlreadyStopped,
@@ -2134,6 +2168,7 @@ impl Text {
             Text::Working => "working",
             Text::Closed => "closed",
             Text::UnknownButton => "unknown_button",
+            Text::OldButton => "old_button",
             Text::StopLabel => "stop_label",
             Text::AlreadyStopped => "already_stopped",
             Text::AlreadyStoppedLeft { .. } => "already_stopped_left",
@@ -2186,6 +2221,7 @@ impl Text {
     fn holes(&self) -> Vec<(&'static str, String)> {
         match self {
             Text::Closed => vec![("resume_words", resume_words_quoted())],
+            Text::OldButton => vec![("page_words", page_words_quoted())],
             Text::PageLink { url } | Text::PageLinkForwarded { url } => {
                 vec![("page_words", page_words_quoted()), ("url", url.clone())]
             }

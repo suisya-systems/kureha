@@ -190,9 +190,10 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 - The answer to a deferred press goes through `Inner::answer`: an edit of the deferred answer
   (`Discord::answer_deferred`), and once more as plain text when Discord refuses its layout.
 - The morning list and the return of a put-off entry are laid out too (`src/bot/layout_morning.rs`,
-  kureha#273), by the same way out. The list has a frame for the pending entries, with what yes and
-  no lead to in a closed fold each, and one for the mail sections; the heading, the first row and
-  the "more" line of every mail section are set aside before the entries get their room. A returned
+  kureha#273), by the same way out. The list has a frame for the open reminders (kureha#375), one for
+  the pending entries, with what yes and no lead to in a closed fold each, and one for the mail
+  sections; the heading, the first row and the "more" line of the reminders and of every mail section
+  are set aside before the entries get their room. A returned
   entry stands in the frame of a new one, in makiba's words from the last screen read in this run.
   Its stored layout says which version it shows and whether the words are makiba's
   (`own.Returned`); with no such words the frame says why and shows the record alone.
@@ -811,8 +812,18 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   words still hold (`remind::in_time`): one that became late while it waited for a retry does not go.
 - `due_local` is the clock time the person read: it holds when `KUREHA_TIME_ZONE` changes. A distance
   (`10時間後`) has none and keeps its instant.
+- A told one is open until the person marks it done (kureha#375). `later`: told, and put off to
+  `due_at`; it owes nothing until `look` makes it `told` again, and counts as waiting wherever `waiting`
+  does. `done` owes nothing and keeps its words until a forget. `remind::settle` alone writes both, for
+  the buttons of the DM that tells; a time there can bring back a done one. It writes at a closed gate.
+- The last press holds, by Discord's interaction ids: `reminder_press` keeps the greatest per reminder,
+  of a refused press too, and one that is not greater changes nothing. A put-off turns the `due` rows of
+  `reminder_notice` into `past`, so that an earlier telling is never taken for that of the new time.
+- A button's id holds the clock time it shows, so that it does that also after the settings changed.
+- After a change of the zone `due_at` is put right only at the next wake with the gate open. Whatever
+  reads it before that goes through `remind::instant`, or compares `due_local`.
 - `kureha forget --before` deletes the reminders made before the time, in any state
-  (`store::forget_all_before`).
+  (`store::forget_all_before`), and empties each morning list that names one, by `reminder_listed`.
 
 ### What the model may hand in with its answer (kureha#373)
 
@@ -913,6 +924,32 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   forget that would reach other confirmed decisions through such answers deletes nothing until the person
   chose `--and-those` or `--keep-those` with the code (`decision::reached`).
 
+## A record that was put back (kureha#460)
+
+- An older copy of the record gives numbers out again and has forgotten what was pressed since. So the
+  record has a life, a random name in its newest `record_put_back` event (`src/gate/life.rs`, `bot::life`).
+  `Lived`, below `Bounded`, puts it on every button but stop as `~<life>`, and `Bot::handle` refuses every
+  other press with `Text::OldButton` before a module sees it. A new kind of button needs nothing for this.
+  A new call of `Discord` that carries a button does: `Lived` must write it out, since a default of the
+  trait would go round it.
+- `<record>.mark` tells a restart from an older record. To mark is an event `record_marked` with a random
+  name, then the file with that name and the record's inode and birth time. Only the bot marks: at its
+  start, and in each daily copy before the copy has its name. Any other copy that kureha comes to make of
+  its record while it runs marks as well, at the same point. The start compares with the NEWEST such event:
+  an older one can stand in a record that was used at another path.
+- What cannot be told counts as put back: no mark, one that does not read as expected, a kill between the
+  two writes. A mark that cannot be read or written at all ends the start, and so does anything in its
+  place that is no mark of kureha: it is never replaced.
+- An edit of a message from before (its id is not above the one in the event) gets `~before`, which no
+  press passes with. A table with a new `message_id` column is added to `life::highest_message`.
+- That start also takes the receipts and cards of the waiting reminders as not sent (`remind::renew`), so
+  each comes once more with a button that works. Nothing else an older record does by itself is held here:
+  it offers a live approval again and sends what waited.
+- A custom id has 100 characters with these 21; `fits_sent` counts them in a list's bytes. No id of a
+  button holds a `~` of its own.
+- `tests/put_back.rs` presses a button of every kind after each way of putting a copy back. A new kind
+  goes into its `every_kind`.
+
 ## What was said in the DM
 
 - A bot with an event log writes each DM it answers to the `utterance` table (`id`, `at`, `who`
@@ -973,6 +1010,11 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   `promise-dm@<time>`); a capped return's promise is still `returned`, so the entry is in the
   next morning list. The count is read in the same transaction that queues the notice
   (`store.rs`: `queue_morning`, `return_due`).
+- The list names the open reminders first (kureha#375, `remind::listed`), whatever is connected or can
+  be read. One whose DM goes out at the list time itself stands in the next list, whichever loop is
+  first. A list that names a reminder is queued past the cap, whole; one of reminders alone
+  (`reminder_listed.alone`) is not counted. `store::queue_list` looks at them again in its transaction:
+  when anything changed it writes nothing (`Morning::Forgotten`), and the next wake makes the list again.
 
 ## "About you" rows
 

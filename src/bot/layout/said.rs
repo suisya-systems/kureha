@@ -787,8 +787,8 @@ fn named(said: Said, d: &Found, zone: &TimeZone) -> Said {
 pub(in crate::bot) fn reminder_line(name: &str, at: Option<&str>) -> Dm {
     let tone = match name {
         "remind_stopped" | "remind_press_unwritten" | "remind_failing" => Tone::Trouble,
-        "remind_past" | "remind_old" => Tone::Caution,
-        "remind_took" | "remind_took_before" => Tone::Now,
+        "remind_past" | "remind_old" | "remind_evening_over" => Tone::Caution,
+        "remind_took" | "remind_took_before" | "remind_later" => Tone::Now,
         _ => Tone::Over,
     };
     let at = at.map(|at| ("at", n(at)));
