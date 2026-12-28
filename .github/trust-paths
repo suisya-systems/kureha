@@ -184,6 +184,7 @@ tests/doctor_no_tools.rs
 tests/doctor_service_settings.rs
 tests/doctor_shell_lacks.rs
 tests/doctor_week.rs
+tests/week_connected.rs
 tests/egress.rs
 tests/egress_ok_call_172.rs
 tests/handed_down.rs
