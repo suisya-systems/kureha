@@ -14,7 +14,8 @@
 //! fresh link to the page; otherwise nothing is sent.
 //!
 //! Proposals are stored only while every utterance handed is still in the record: a forget during
-//! the call discards all of them ([`DISCARDED`]), and the cursor stays.
+//! the call discards all of them ([`DISCARDED`]), and the cursor stays. A forget after that empties
+//! those that still wait ([`forget_waiting`], kureha#383).
 //!
 //! The DM answer's prompt carries the confirmed rows ([`with_confirmed`]); rows waiting for the
 //! person's confirmation reach no prompt.
@@ -40,6 +41,8 @@ pub const ASKED: &str = "about_you_asked";
 pub const FAILED: &str = "about_you_failed";
 /// Proposals not stored, since an utterance handed was forgotten meanwhile; the cursor stays.
 pub const DISCARDED: &str = "about_you_discarded";
+/// A waiting row a forget emptied; ref `about_you@<id>`.
+pub const EMPTIED: &str = "about_you_emptied";
 
 /// No pass asks while this many rows wait for the person's confirmation.
 pub const WAITING_MAX: i64 = 10;
@@ -99,17 +102,16 @@ fn cursor(conn: &Connection) -> Result<Option<(Timestamp, i64)>, Error> {
             |r| r.get(0),
         )
         .optional()?;
-    Ok(detail.and_then(|d| {
-        let field = |k: &str| {
-            d.split(' ')
-                .find_map(|kv| kv.strip_prefix(k).and_then(|v| v.strip_prefix('=')))
-                .map(str::to_string)
-        };
-        Some((
-            field("upto_at")?.parse().ok()?,
-            field("upto_id")?.parse().ok()?,
-        ))
-    }))
+    Ok(detail.and_then(|d| Some((field(&d, "upto_at")?, field(&d, "upto_id")?))))
+}
+
+/// The value of `<key>=<value>` in an event's detail.
+fn field<T: std::str::FromStr>(detail: &str, key: &str) -> Option<T> {
+    detail
+        .split(' ')
+        .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))?
+        .parse()
+        .ok()
 }
 
 /// Whether the day's slot of `now` (in `zone`) is taken.
@@ -307,6 +309,78 @@ fn store_answer(
     )?;
     tx.commit()?;
     Ok(Some(stored))
+}
+
+/// Empties every waiting row that was made from a message no longer in the record, in the forget's
+/// transaction and after its deletes; returns how many. Each gets an [`EMPTIED`] event.
+///
+/// What a row was made from is told by the `handover` rows of its call: [`hand_over`] and
+/// [`store_answer`] write the pass's one time, as `handover.at`, as `proposed_at` and as the time of
+/// the [`ASKED`] event. A row stays only while each of those messages is there; one whose call is
+/// not in the record goes too.
+///
+/// An utterance's id is used again after a delete, so an id alone does not say that the message is
+/// there. A new row takes the highest id plus one: while the call's last message (`upto_id`) was
+/// never deleted, no id up to it was given again. A forget written after the call deleted that
+/// message when it reached past its time (`upto_at`). An id above it proves nothing, so it counts
+/// as gone.
+///
+/// The emptied row stays, `rejected`: its id is given to no later row, so a form the page drew for
+/// it can never confirm another. The page reads `proposed` and `confirmed` rows only.
+pub(crate) fn forget_waiting(conn: &Connection, now: Timestamp) -> Result<usize, Error> {
+    let waiting: Vec<(i64, String)> = conn
+        .prepare(
+            "SELECT id, proposed_at FROM about_you
+             WHERE account = ?1 AND state = 'proposed' ORDER BY id",
+        )?
+        .query_map([ACCOUNT], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut all_there = conn.prepare(
+        "SELECT count(*) > 0 AND min(h.source_id <= ?3 AND EXISTS
+                    (SELECT 1 FROM utterance u WHERE u.id = h.source_id))
+         FROM handover h
+         WHERE h.account = ?1 AND h.source_table = 'utterance' AND h.at = ?2",
+    )?;
+    let mut call = conn.prepare("SELECT id, detail FROM event WHERE kind = ?1 AND at = ?2")?;
+    let mut forgets = conn.prepare("SELECT detail FROM event WHERE kind = ?1 AND id > ?2")?;
+    let mut emptied = 0;
+    for (id, proposed_at) in waiting {
+        let call: Option<(i64, String)> = call
+            .query_row(params![ASKED, proposed_at], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((event, detail)) = call
+            && let Some(upto_at) = field::<Timestamp>(&detail, "upto_at")
+            && let Some(upto_id) = field::<i64>(&detail, "upto_id")
+        {
+            let reached = forgets
+                .query_map(params![store::kind::FORGET, event], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+                .iter()
+                // One that does not read counts as reaching all.
+                .any(|d| field::<Timestamp>(d, "before").is_none_or(|b| b > upto_at));
+            if !reached
+                && all_there.query_row(params![ACCOUNT, proposed_at, upto_id], |r| r.get(0))?
+            {
+                continue;
+            }
+        }
+        conn.execute(
+            "UPDATE about_you SET body = '', state = 'rejected' WHERE id = ?1",
+            [id],
+        )?;
+        store::append(conn, now, EMPTIED, &format!("about_you@{id}"), "")?;
+        emptied += 1;
+    }
+    Ok(emptied)
+}
+
+/// What `forget --before` says of the `n` waiting rows it emptied.
+pub fn emptied_words(n: usize) -> String {
+    format!(
+        "「あなたについて」の確認待ちの項目 {n}件の文も消しました。もとになったメッセージが記録に残っていないか、残っていると確かめられないためです。確認済みの項目は消していません。消した文は、これまでに取ったバックアップと、いま開いている「あなたについて」のページには、残っていることがあります。"
+    )
 }
 
 /// The DM answer's prompt with the confirmed rows first, when there are any: their text and ids

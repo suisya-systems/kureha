@@ -451,8 +451,12 @@ If two of your mail folders hold different mails under one file name, kureha sto
 under that name with a suffix. No command shows it, so the bare name deletes the first one.
 
 The second command deletes your DM conversation said before that time, and every reminder you asked
-for before it, also one whose time has not come: it is not told any more. Neither command reaches the
-daily copies, DMs already in Discord, or what the model provider received; the answer lists what
+for before it, also one whose time has not come: it is not told any more. It also empties the "about
+you" proposals that wait for your confirmation when a message they were made from is deleted, or when
+kureha cannot tell that it is still there, so a proposal can go early; what you confirmed stays. If
+you ran it with an older kureha, run it once more: proposals left from then go too.
+
+Neither command reaches the daily copies, DMs already in Discord, or what the model provider received; the answer lists what
 was handed over.
 
 ## The week's numbers and other commands
