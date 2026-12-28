@@ -55,6 +55,7 @@ src/launchd.rs
 src/service.rs
 src/doctor.rs
 src/main.rs
+src/makiba/
 #
 # What shuts in the model's child process, and its network limits
 src/bot/model.rs
@@ -141,7 +142,11 @@ tests/approval_retry_open.rs
 tests/approval_shown.rs
 tests/approval_take_out.rs
 tests/approval_take_out_label.rs
+tests/decision_card.rs
+tests/decision_edges.rs
+tests/decision_forget.rs
 tests/forget_about_you.rs
+tests/forget_waiting_about_you.rs
 tests/forget_shown.rs
 tests/ladder.rs
 tests/ladder_hold.rs
@@ -155,6 +160,8 @@ tests/page_policy.rs
 tests/page_session.rs
 tests/page_session_link.rs
 tests/reminder.rs
+tests/reminder_ai.rs
+tests/reminder_ai_edges.rs
 tests/textarea_line_breaks.rs
 tests/track.rs
 #
@@ -170,6 +177,7 @@ tests/dm_layout_morning.rs
 tests/dm_layout_morning_delivery.rs
 tests/explain.rs
 tests/makiba_off_and_on.rs
+tests/makiba_off_edges.rs
 tests/press_at_arrival.rs
 tests/screen_interface3.rs
 tests/screen_shape.rs
@@ -183,6 +191,7 @@ tests/desk_folder.rs
 tests/desk_folder_early.rs
 tests/desk_folder_service_log.rs
 tests/desk_folder_signs.rs
+tests/fetched_folder.rs
 tests/clippy_unbounded_child.rs
 tests/doctor.rs
 tests/doctor_last_start.rs
@@ -194,6 +203,7 @@ tests/doctor_service_settings.rs
 tests/doctor_shell_lacks.rs
 tests/doctor_week.rs
 tests/week_connected.rs
+tests/optional_systems.rs
 tests/egress.rs
 tests/egress_ok_call_172.rs
 tests/handed_down.rs
@@ -202,6 +212,7 @@ tests/launchd.rs
 tests/launchd_doctor.rs
 tests/service.rs
 tests/service_drop_in.rs
+tests/one_bot.rs
 tests/makiba_keys.rs
 tests/makiba_keys_made_later.rs
 tests/model_deadline.rs
