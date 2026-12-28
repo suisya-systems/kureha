@@ -58,10 +58,10 @@ pub struct Taken {
     pub marks: Vec<Mark>,
     /// The lines meant as marks that were dropped.
     pub dropped: Vec<Dropped>,
-    /// One for each line with the word, wherever it stands, that is no whole mark at the end of the
-    /// answer: the offered kind it names, wherever in the line; when it names none, the kind that stands
-    /// in a kind's place; none with neither, or when it names more than one. It may be a mark written
-    /// another way, or talk of one: a kind's owner decides. To compare alone: it can be the model's text.
+    /// One for each line with the word, wherever it stands, that is no whole mark of an offered kind at
+    /// the end of the answer. Its kind only when it is a whole mark but for that: the word once, nothing
+    /// but signs before it, and a kind and its fields behind. None for any other line, which may be a mark
+    /// of any kind, written another way. To compare alone: it can be the model's text.
     pub strays: Vec<Option<String>>,
 }
 
@@ -141,6 +141,18 @@ impl Word {
         }
     }
 
+    /// The kind of a line that is a whole mark, also behind a list's sign; see [`Taken::strays`].
+    fn known_kind<'a>(&self, line: &'a str) -> Option<&'a str> {
+        let at = self.found(line)?;
+        let once = !self.is_in(&line[at + self.0.len()..]);
+        match self.behind(line) {
+            Behind::Whole(kind, _) if once && !line[..at].contains(char::is_alphanumeric) => {
+                Some(kind)
+            }
+            _ => None,
+        }
+    }
+
     /// Whether the line was meant as a mark.
     fn begins(&self, line: &str) -> bool {
         self.found(line.trim_start()) == Some(0)
@@ -205,14 +217,7 @@ impl Word {
                 && self.begins(line)
                 && matches!(self.behind(line), Behind::Whole(kind, _) if offered.contains(&kind));
             if self.is_in(line) && !whole {
-                let lower = line.to_ascii_lowercase();
-                let mut named = offered.iter().filter(|k| lower.contains(**k));
-                let kind = match (named.next(), named.next()) {
-                    (None, _) => kind_of(line),
-                    (one, None) => one.copied(),
-                    _ => None,
-                };
-                taken.strays.push(kind.map(str::to_string));
+                taken.strays.push(self.known_kind(line).map(str::to_string));
             }
             if !self.begins(line) {
                 if ends && self.is_in(line) {
@@ -464,25 +469,25 @@ mod tests {
     }
 
     #[test]
-    fn each_other_line_with_the_word_is_a_stray_with_the_one_kind_it_names() {
+    fn each_other_line_with_the_word_is_a_stray_with_its_kind_when_it_is_whole() {
         let strays = |line: &str| {
             let answer = format!("yes\n{line}\nc\n{ONE}");
             let taken = Word(W.to_string()).take(&answer, &["remind", "request"]);
             assert_eq!((taken.marks.len(), taken.answer.as_str()), (1, "yes\nc"));
             taken.strays
         };
-        for line in [
-            ONE.to_string(),
-            format!("- {ONE}"),
-            format!("{W}: {ONE}"),
-            format!("I end with `{W}:REMIND`"),
-        ] {
+        for line in [ONE.to_string(), format!("- {ONE}")] {
             assert_eq!(strays(&line), [Some("remind".to_string())], "{line}");
         }
         for line in [
             format!("the word is {W}, I think"),
             W.to_string(),
             format!("{ONE} {W} request {{}}"),
+            format!("{ONE} request {{}}"),
+            format!("request {{}} {ONE}"),
+            format!("{W}: {ONE}"),
+            format!("{W} remind []"),
+            format!("I end with `{W}:REMIND`"),
         ] {
             assert_eq!(strays(&line), [None], "{line}");
         }

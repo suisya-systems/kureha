@@ -914,7 +914,8 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   character pairs; the end day is judged first, and each decision found is handed over whole. The model
   proposes one line, `<word> decision {"used":…}`; the program alone writes the frame beneath the answer
   (`layout::said::decisions`), out of the rows. Never let the model write a source or a state, and never
-  make a line that is missing or wrong into "not found": all that was handed is listed instead.
+  make a line that is missing or wrong into "not found": all that was handed is listed instead. Any other
+  line with the word makes it unsure too, but for a whole one of `remind`: never a list of misspellings.
 - `decision_handed` holds, for each recorded answer, the numbers of the decisions whose words may be in it:
   those handed over, and those that the answers in its conversation name. It is written in the answer's own
   transaction (`history::record_answer`), which looks once more that each is still kept; otherwise the
@@ -923,6 +924,8 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 - Emptying a decision (`decision::empty`), by a forget or by `残さない`, deletes every answer that names it. A
   forget that would reach other confirmed decisions through such answers deletes nothing until the person
   chose `--and-those` or `--keep-those` with the code (`decision::reached`).
+- Whatever deletes an answer first writes the calls that were handed it down for the other decisions it
+  names (`carry_calls`), or a later forget of one of these counts too few.
 
 ## A record that was put back (kureha#460)
 

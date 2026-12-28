@@ -5,7 +5,6 @@
 //! No makiba, no network, a scripted model; the decision is made up.
 
 #[path = "common/decisions.rs"]
-#[allow(dead_code)]
 mod decisions;
 
 use decisions::*;

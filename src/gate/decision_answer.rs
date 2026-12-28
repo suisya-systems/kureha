@@ -383,13 +383,59 @@ pub(super) fn naming(conn: &Connection, gone: &BTreeSet<i64>) -> Result<Vec<Answ
 
 /// Deletes every answer whose list names decision `id`, which loses its text in this transaction.
 pub(super) fn delete_naming(tx: &Connection, id: i64) -> Result<(), Error> {
-    for answer in naming(tx, &BTreeSet::from([id]))? {
+    let answers = naming(tx, &BTreeSet::from([id]))?;
+    carry_calls(tx, &answers.iter().map(|a| a.id).collect::<Vec<_>>())?;
+    for answer in answers {
         tx.execute(
             "DELETE FROM utterance WHERE id = ?1 AND at = ?2 AND who = 'kureha'",
             params![answer.id, answer.at],
         )?;
     }
     drop_left(tx)
+}
+
+/// Writes the calls that were handed one of the answers `going` down for each decision that it names and
+/// that still has its text: a later forget of that one counts them, and nothing else will tell of them.
+/// To be called before the answers are deleted.
+pub(crate) fn carry_calls(tx: &Connection, going: &[i64]) -> Result<(), Error> {
+    let mut lists = tx.prepare("SELECT at, decisions FROM decision_handed WHERE ref = ?1")?;
+    let mut calls = tx.prepare(
+        "SELECT at, provider, model FROM handover
+         WHERE account = ?1 AND source_table = 'utterance' AND source_id = ?2",
+    )?;
+    let mut carry = tx.prepare(
+        "INSERT INTO handover (account, at, provider, model, source_table, source_id)
+         SELECT ?1, ?2, ?3, ?4, 'decision', ?5 WHERE NOT EXISTS
+             (SELECT 1 FROM handover WHERE account = ?1 AND at = ?2 AND provider = ?3
+                AND model IS ?4 AND source_table = 'decision' AND source_id = ?5)",
+    )?;
+    for id in going {
+        let list = lists.query_row([id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        });
+        let Some((said, names)) = list.optional()? else {
+            continue;
+        };
+        let (said, mut kept) = (parse_time(&said)?, Vec::new());
+        for name in serde_json::from_str::<Vec<i64>>(&names)? {
+            if all_kept(tx, &[name])? {
+                kept.push(name);
+            }
+        }
+        let mut rows = calls.query(params![ACCOUNT, id])?;
+        while let Some(r) = rows.next()? {
+            let (at, provider): (String, String) = (r.get(0)?, r.get(1)?);
+            let model: Option<String> = r.get(2)?;
+            // An older one is of another row, whose id was used again.
+            if parse_time(&at)? < said {
+                continue;
+            }
+            for name in &kept {
+                carry.execute(params![ACCOUNT, at, provider, model, name])?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Deletes the lists whose answer is no longer in the record.
@@ -493,9 +539,10 @@ fn is_ours(dropped: &Dropped) -> bool {
 }
 
 fn says(taken: &Taken, found: &[Found]) -> Says {
-    // Any other line with the word may be a second one, but for those of another kind alone.
-    let stray = |k: &Option<String>| k.as_deref().is_none_or(|k| k == KIND);
-    let another = taken.dropped.iter().any(is_ours) || taken.strays.iter().any(stray);
+    // Any other line with the word may be a second one, whatever stands there: all but a whole one for a
+    // reminder, which is there also when none was offered.
+    let other = |k: &Option<String>| k.as_deref() != Some(super::remind::KIND);
+    let another = taken.dropped.iter().any(is_ours) || taken.strays.iter().any(other);
     let mark = taken.marks.iter().find(|m| m.kind() == KIND);
     let Some(fields) = mark.filter(|_| !another).and_then(|m| m.read::<Fields>()) else {
         return Says::LeftOut;
@@ -597,6 +644,14 @@ mod tests {
             nine.replace(KIND, "decisions"),
             nine.replace(' ', ""),
             format!("- {w}\n{KIND} {{\"used\":[9]}}"),
+            nine.replace(KIND, "decison"),
+            nine.replace(KIND, "deciding"),
+            nine.replace(KIND, "決めごと"),
+            nine.replace(KIND, "remind decison"),
+            nine.replace(KIND, "reminder"),
+            nine.replace(KIND, ""),
+            format!("{w} remind {{}} decison {{\"used\":[9]}}"),
+            format!("decison {{\"used\":[9]}} {w} remind {{}}"),
         ] {
             for between in ["\nb\n", "\n"] {
                 let answer = format!("a\n{first}{between}{}", line(1));
