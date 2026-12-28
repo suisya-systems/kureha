@@ -909,7 +909,8 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   its record while it runs marks as well, at the same point. The start compares with the NEWEST such event:
   an older one can stand in a record that was used at another path.
 - What cannot be told counts as put back: no mark, one that does not read as expected, a kill between the
-  two writes. A mark that cannot be read or written at all ends the start.
+  two writes. A mark that cannot be read or written at all ends the start, and so does anything in its
+  place that is no mark of kureha: it is never replaced.
 - An edit of a message from before (its id is not above the one in the event) gets `~before`, which no
   press passes with. A table with a new `message_id` column is added to `life::highest_message`.
 - That start also takes the receipts and cards of the waiting reminders as not sent (`remind::renew`), so

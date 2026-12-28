@@ -115,7 +115,30 @@ fn words(record: &Path, name: &str) -> io::Result<String> {
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or("-".to_string(), |t| t.as_nanos().to_string());
-    Ok(format!("{name} {} {made}\n", file.ino()))
+    Ok(format!("{HEAD}{name} {} {made}\n", file.ino()))
+}
+
+/// What a mark begins with, and more bytes than one has.
+const HEAD: &str = "kureha-mark ";
+const MOST: u64 = 200;
+
+/// What stands at `path`, a mark's place; `None`: nothing. An error when it is no mark, be it whole or cut
+/// off by a kill: a link (it may be the very name the record is opened by), a pipe, another file.
+fn read_mark(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let there = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        there => there?,
+    };
+    if there.is_file() && there.len() <= MOST {
+        let found = std::fs::read(path)?;
+        if found.starts_with(HEAD.as_bytes()) || HEAD.as_bytes().starts_with(&found) {
+            return Ok(Some(found));
+        }
+    }
+    Err(io::Error::other(format!(
+        "{} は kureha のしるしではありません。別の場所へ動かしてください",
+        path.display()
+    )))
 }
 
 /// Marks the record at `db`, whose connection `conn` is: the event, then the file, each synced.
@@ -130,17 +153,9 @@ fn write_mark(db: &Path, name: &str) -> io::Result<()> {
     let mut tmp = mark.clone().into_os_string();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    // Only a file is replaced or removed: a link there may be the very name the record is opened by.
-    for path in [&mark, &tmp] {
-        match std::fs::symlink_metadata(path) {
-            Ok(there) if !there.is_file() => {
-                let said = format!("{} is no plain file", path.display());
-                return Err(io::Error::other(said));
-            }
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-    }
+    // Nothing of anyone else is replaced or removed.
+    read_mark(&mark)?;
+    read_mark(&tmp)?;
     // Only the bot that holds the record marks, one at a time: a file there was left by a kill.
     match std::fs::remove_file(&tmp) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -192,10 +207,8 @@ fn current(conn: &Connection) -> Result<Option<Life>, Error> {
 /// Whether the record is the one that was marked last, in the same file.
 fn goes_on(conn: &Connection, db: &Path) -> Result<bool, Error> {
     let (record, mark) = paths(db).map_err(|e| unusable(db, &e))?;
-    let found = match std::fs::read(&mark) {
-        Ok(found) => found,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(unusable(db, &e)),
+    let Some(found) = read_mark(&mark).map_err(|e| unusable(db, &e))? else {
+        return Ok(false);
     };
     let Some((name, _)) = newest(conn, MARKED)? else {
         return Ok(false);
@@ -725,18 +738,19 @@ mod tests {
         type Bad = fn(&str, &str, &str) -> String;
         let bad: [(&str, Bad); 6] = [
             ("empty", |_, _, _| String::new()),
-            ("cut", |n, i, t| format!("{n} {i} {t}")),
-            ("more", |n, i, t| format!("{n} {i} {t}\nx")),
+            ("cut", |n, i, t| format!("{HEAD}{n} {i} {t}")),
+            ("more", |n, i, t| format!("{HEAD}{n} {i} {t}\nx")),
             ("another name", |n, i, t| {
-                format!("{} {i} {t}\n", "0".repeat(n.len()))
+                format!("{HEAD}{} {i} {t}\n", "0".repeat(n.len()))
             }),
-            ("another inode", |n, i, t| format!("{n} {i}0 {t}\n")),
-            ("another time", |n, i, t| format!("{n} {i} {t}0\n")),
+            ("another inode", |n, i, t| format!("{HEAD}{n} {i}0 {t}\n")),
+            ("another time", |n, i, t| format!("{HEAD}{n} {i} {t}0\n")),
         ];
         for (what, bad) in bad {
             let good = std::fs::read_to_string(&mark).unwrap();
-            let parts: Vec<&str> = good.trim_end().split(' ').collect();
-            assert_eq!(good, format!("{} {} {}\n", parts[0], parts[1], parts[2]));
+            let own = good.strip_prefix(HEAD).unwrap();
+            let parts: Vec<&str> = own.trim_end().split(' ').collect();
+            assert_eq!(own, format!("{} {} {}\n", parts[0], parts[1], parts[2]));
             std::fs::write(&mark, bad(parts[0], parts[1], parts[2])).unwrap();
             let next = start(&db).unwrap();
             assert_ne!(next, life, "{what}");
@@ -796,6 +810,48 @@ mod tests {
                 assert_eq!(std::fs::read_link(&link).unwrap(), db, "{name}");
             }
             store::open(&db).unwrap();
+        }
+    }
+
+    /// Neither replaced, removed nor waited for, at a first start and at a later one.
+    #[test]
+    fn what_is_no_mark_in_its_place_ends_the_start_and_stays() {
+        for name in ["kureha.db.mark", "kureha.db.mark.tmp"] {
+            for later in [false, true] {
+                for (what, words) in [
+                    ("a database", "SQLite format 3\0".repeat(400)),
+                    ("a small file", "a note\n".to_string()),
+                    ("a long file that begins as a mark", HEAD.repeat(100)),
+                ] {
+                    let d = dir("no-mark");
+                    let (db, there) = (d.join("kureha.db"), d.join(name));
+                    if later {
+                        start(&db).unwrap();
+                    }
+                    std::fs::write(&there, &words).unwrap();
+                    assert!(start(&db).is_err(), "{name}: {what}, {later}");
+                    assert_eq!(std::fs::read_to_string(&there).unwrap(), words);
+                }
+                // A pipe, whose reader would wait for ever.
+                let d = dir("pipe");
+                let (db, there) = (d.join("kureha.db"), d.join(name));
+                if later {
+                    start(&db).unwrap();
+                    let _ = std::fs::remove_file(&there);
+                }
+                let c = std::ffi::CString::new(there.as_os_str().as_bytes()).unwrap();
+                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+                assert!(start(&db).is_err(), "{name}: a pipe, {later}");
+                assert!(there.symlink_metadata().is_ok());
+            }
+        }
+        // What a kill left of a marking is taken away.
+        let d = dir("left");
+        let db = d.join("kureha.db");
+        let life = start(&db).unwrap();
+        for left in ["", "kure", "kureha-mark 0123"] {
+            std::fs::write(d.join("kureha.db.mark.tmp"), left).unwrap();
+            assert_eq!(start(&db).unwrap(), life, "{left}");
         }
     }
 
