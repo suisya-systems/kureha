@@ -19,6 +19,7 @@ use serde_json::Value;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 /// The connector's name in `connector_read`, and the source's in the health marks.
 pub const CONNECTOR: &str = "mail-fetch";
@@ -181,7 +182,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 Err(_) => None,
             };
             let word = failing.map_or("", Failing::word);
-            events.with_conn(|conn| {
+            let kept = events.with_conn(|conn| {
                 let at = match &found {
                     Ok(fetched) => Some(fetched.last_good),
                     Err(_) => {
@@ -192,24 +193,38 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     Some(at) => connector::record_read(conn, 1, CONNECTOR, Some(word), at),
                     None => Ok(()),
                 }
-            })?;
-            Ok::<_, crate::Error>(found)
+            });
+            (found, kept)
         })
         .await;
+        // What the row says is told only while it is what the file said last.
+        let written = matches!(&found, Ok((_, Ok(()))));
+        let mark = self.inner.mail_read.lock().unwrap().fetch_written.clone();
+        mark.store(written, Ordering::SeqCst);
+        let found = match found {
+            Ok((found, kept)) => {
+                if let Err(e) = kept {
+                    self.inner.log.line(&format!(
+                        "could not write down when mail was last fetched: {e}"
+                    ));
+                }
+                found
+            }
+            Err(e) => {
+                self.inner.log.line(&format!(
+                    "could not read the mail program's status file: {e}"
+                ));
+                return;
+            }
+        };
         match found {
-            Ok(Ok(Ok(fetched))) => self.fetch_known(fetched.last_good).await,
-            Ok(Ok(Err((why, detail)))) => {
+            Ok(fetched) => self.fetch_known(fetched.last_good).await,
+            Err((why, detail)) => {
                 self.inner.log.line(&format!(
                     "the mail program's status file gives no good fetch: {detail}"
                 ));
                 self.fetch_unknown(why).await;
             }
-            Ok(Err(e)) => self.inner.log.line(&format!(
-                "could not write down when mail was last fetched: {e}"
-            )),
-            Err(e) => self.inner.log.line(&format!(
-                "could not read the mail program's status file: {e}"
-            )),
         }
     }
 }

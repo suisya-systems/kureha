@@ -21,6 +21,7 @@ use rusqlite::{Connection, params};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// The setting that names the person's own addresses.
@@ -337,6 +338,9 @@ pub(super) struct MailRead {
     silent_limit: Duration,
     /// The file the fetching program writes (kureha#361, `mail_fetch.rs`).
     pub(super) status: Option<PathBuf>,
+    /// The record holds what the last read of that file said. False with no such file and after a
+    /// write that failed: the row can be an old one then, and nothing is told by it.
+    pub(super) fetch_written: Arc<AtomicBool>,
 }
 
 impl MailRead {
@@ -355,6 +359,7 @@ impl Default for MailRead {
             window: mail::DEFAULT_WINDOW_DAYS,
             silent_limit: connector::DEFAULT_SILENT_LIMIT,
             status: None,
+            fetch_written: Arc::default(),
         }
     }
 }
@@ -373,7 +378,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let Some(events) = self.inner.events.clone() else {
             return;
         };
-        let limit = self.inner.mail_read.lock().unwrap().stale_limit;
+        let (limit, written) = {
+            let mark = self.inner.mail_read.lock().unwrap();
+            (mark.stale_limit, mark.fetch_written.clone())
+        };
         let now = self.inner.now();
         let due = tokio::task::spawn_blocking(move || {
             events.with_conn(|conn| {
@@ -410,9 +418,13 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         for (stale, word) in due {
             if let Some(word) = word {
-                let why = mail_fetch::Failing::of(&word);
-                let msg = said::fetch_stale(stale.last_read_at, why, &self.inner.zone());
-                self.inner.outbox.enqueue_fetch(channel, msg, stale, word);
+                if written.load(Ordering::SeqCst) {
+                    let why = mail_fetch::Failing::of(&word);
+                    let msg = said::fetch_stale(stale.last_read_at, why, &self.inner.zone());
+                    let written = written.clone();
+                    let outbox = &self.inner.outbox;
+                    outbox.enqueue_fetch(channel, msg, stale, word, written);
+                }
                 continue;
             }
             let plain = super::Outgoing::composed(connector::words(&stale));

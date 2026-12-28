@@ -303,6 +303,71 @@ fn a_reason_that_cannot_be_checked_is_not_sent() {
     });
 }
 
+/// Refuses each `write` to the row of the status file, while it still reads.
+fn refuse(conn: &rusqlite::Connection, write: &str) {
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER refuse BEFORE {write} ON connector_read
+         WHEN OLD.connector = '{}' BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        mail_fetch::CONNECTOR
+    ))
+    .unwrap();
+}
+
+/// What the file says now could not be written down: the row's old reason is not told, neither by a
+/// DM that waits nor by a new one, until the row holds what the file says.
+#[test]
+fn a_reason_that_could_not_be_written_down_is_not_replaced_by_the_old_one() {
+    for waits in [true, false] {
+        let world = World::new(&format!("unwritten-{waits}"));
+        block_on(async {
+            world.says_unreachable();
+            let bot = world.start(Yes::default(), true);
+            bot.look_at(t0()).await;
+            if waits {
+                bot.waiting().await;
+            }
+            let conn = store::open(&world.db).unwrap();
+            refuse(&conn, "UPDATE");
+            let signed_out =
+                r#"{"interface":1,"last_good":"2026-12-20T13:00:00Z","failing":"signed_out"}"#;
+            std::fs::write(&world.status, signed_out).unwrap();
+            bot.look_at(after(70)).await;
+            bot.discord.refuse.store(false, Ordering::SeqCst);
+            tokio::time::sleep(HOUR).await;
+            let told = bot.discord.stale();
+            assert!(told.is_empty(), "{waits}: {told:?}");
+
+            conn.execute_batch("DROP TRIGGER refuse").unwrap();
+            until("the DM", || !bot.discord.stale().is_empty()).await;
+            tokio::time::sleep(HOUR).await;
+            let told = bot.discord.stale();
+            assert_eq!(told.len(), 1, "{waits}: {told:?}");
+            assert!(told[0].contains(SIGNED_OUT), "{waits}: {told:?}");
+        });
+    }
+}
+
+/// The setting is gone and its row could not be taken away: nothing is told of it all the same.
+#[test]
+fn a_row_that_could_not_be_removed_is_not_told_without_the_setting() {
+    let world = World::new("unremoved");
+    block_on(async {
+        world.says_unreachable();
+        let bot = world.start(Yes::default(), true);
+        bot.look_at(t0()).await;
+    });
+    let conn = store::open(&world.db).unwrap();
+    refuse(&conn, "DELETE");
+    block_on(async {
+        let bot = world.start(Yes::default(), false);
+        bot.look_at(after(61)).await;
+        let read = connector::read_back(&conn, 1, mail_fetch::CONNECTOR).unwrap();
+        assert!(read.is_some(), "the row was to stay");
+        let told = bot.discord.sent.lock().unwrap().clone();
+        assert!(told.is_empty(), "{told:?}");
+    });
+}
+
 /// One message as the outside program writes it: Gmail's ids stand in for the sender's own.
 fn put(folder: &Path, id: &str, thread: &str, from: &str, to: &str, date: &str) {
     let text = format!(

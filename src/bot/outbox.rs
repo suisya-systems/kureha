@@ -44,8 +44,9 @@ enum Watch {
     /// the limit and clock it was queued with.
     Mail(Silence, Duration, Arc<dyn Clock>),
     /// The last good fetch of the mail stands still, with the word the mail program gave for it
-    /// (kureha#361): due only while the record holds both as they were.
-    Fetch(Stale, String),
+    /// (kureha#361): due only while the record holds both as they were, and holds what the file
+    /// said last (`MailRead::fetch_written`).
+    Fetch(Stale, String, Arc<AtomicBool>),
 }
 
 /// The same DM, whenever it was queued.
@@ -54,7 +55,7 @@ impl PartialEq for Watch {
         match (self, other) {
             (Watch::Unread(a), Watch::Unread(b)) => a == b,
             (Watch::Mail(a, ..), Watch::Mail(b, ..)) => a == b,
-            (Watch::Fetch(a, why), Watch::Fetch(b, other)) => a == b && why == other,
+            (Watch::Fetch(a, why, _), Watch::Fetch(b, other, _)) => a == b && why == other,
             _ => false,
         }
     }
@@ -69,12 +70,12 @@ impl Watch {
             }
             // One whose reason cannot be checked is dropped, not sent: nothing marks it told, so a
             // later look queues it again with the reason of then.
-            Watch::Fetch(stale, word) => {
+            Watch::Fetch(stale, word, written) => {
                 let due = connector::still_due(conn, STALE_ACCOUNT, stale).and_then(|due| {
                     let now = connector::position(conn, STALE_ACCOUNT, &stale.connector)?;
                     Ok(due && now == *word)
                 });
-                return due.unwrap_or(false);
+                return written.load(Ordering::SeqCst) && due.unwrap_or(false);
             }
         }
         .unwrap_or(true)
@@ -83,7 +84,7 @@ impl Watch {
     fn told(&self, conn: &rusqlite::Connection) -> Result<(), crate::Error> {
         let now = jiff::Timestamp::now();
         match self {
-            Watch::Unread(stale) | Watch::Fetch(stale, _) => {
+            Watch::Unread(stale) | Watch::Fetch(stale, ..) => {
                 connector::told(conn, STALE_ACCOUNT, stale, now)
             }
             Watch::Mail(dm, ..) => connector::silence_told(conn, STALE_ACCOUNT, *dm, now),
@@ -576,9 +577,16 @@ impl Outbox {
     }
 
     /// As [`Outbox::enqueue_stale`], for the mail program's last good fetch and the `word` the DM
-    /// says why by.
-    pub(super) fn enqueue_fetch(&self, channel: u64, msg: Dm, stale: Stale, word: String) -> bool {
-        self.enqueue_watch(channel, msg, Watch::Fetch(stale, word))
+    /// says why by. It goes only while `written` holds.
+    pub(super) fn enqueue_fetch(
+        &self,
+        channel: u64,
+        msg: Dm,
+        stale: Stale,
+        word: String,
+        written: Arc<AtomicBool>,
+    ) -> bool {
+        self.enqueue_watch(channel, msg, Watch::Fetch(stale, word, written))
     }
 
     /// Queues a DM about arriving mail, as [`Outbox::enqueue_stale`] does; the sender calls

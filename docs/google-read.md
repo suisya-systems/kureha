@@ -99,7 +99,8 @@ Built for mail (slice A):
   in `outbox.rs`) holds time and word; just before the send both are compared with the row. Changed, or
   when the row cannot be read, it is dropped and the next look queues one with the word of now. The
   told mark goes by the time alone: one DM a spell. A file that no longer gives a good fetch leaves the
-  time in the row and replaces the word, by its own or by none.
+  time in the row and replaces the word, by its own or by none. While the row could not be brought to
+  what the file says, or the setting is gone and the row is still there, nothing is told by it.
 - A file that is missing, does not read, is of another interface, never had a good fetch, or is over
   5 minutes ahead is a failed read: a log line, one DM past `KUREHA_UNREADABLE_MINUTES`, one when it
   reads again. The warning says which of these it is, and for a file that never had a good fetch, its
