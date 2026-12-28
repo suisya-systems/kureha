@@ -1,8 +1,9 @@
 # Gmail and Google Calendar, read only, from what a program outside has put down
 
-Status: the design of kureha#361. NOT a description of what is built. Built with this document is
-slice A alone: the person is told when the program that fetches the mail stopped or fails
-(section 3, `KUREHA_MAIL_STATUS`). The rest says how the later slices would work:
+Status: the design of kureha#361. NOT a description of what is built. Built are slice A, the person is
+told when the program that fetches the mail stopped or fails (section 3, `KUREHA_MAIL_STATUS`), and
+slice F for the mail folders (section 7); the folder of the events comes with slice B. The rest says how
+the later slices would work:
 
 | Slice | Issue |
 | --- | --- |

@@ -111,10 +111,18 @@ hands your own mail back to you, name the sent folder first. `KUREHA_MAIL_SELF` 
 addresses, separated by commas; without it no mail is judged and no reply is awaited.
 
 **The model cannot open these folders.** kureha reads them itself and hands the model only the texts it
-decides on. Every folder named here once stays closed to the model, also after the setting is gone, and
-each start tries it. A folder that is not there yet is closed from the moment it is made. When kureha
-cannot keep a folder closed, it runs **without a model** until that is put right; see "When kureha runs
-without a model". So give the mail folders:
+decides on. A start writes each folder named here into kureha's record, and a folder in the record stays
+closed to the model, also after the setting is gone; each start tries it. A folder that is not there yet
+is closed from the moment it is made. When kureha cannot keep a folder closed, it runs **without a model**
+until that is put right; see "When kureha runs without a model".
+
+**A folder that could not be written into the record is closed only while the setting names it.** Do not
+take away or change `KUREHA_MAIL_DIR` after a start whose log says
+「メールのフォルダ（KUREHA_MAIL_DIR）の全部または一部を…記録できませんでした」, or that ended before it
+could say anything, until a later start has gone through without that line. The same goes when `KUREHA_DB`
+names another record or an old copy: it does not know the folders written since, so name them again.
+
+So give the mail folders:
 
 - a last name in plain letters, digits and signs, without `"`, `\`, `[`, `]` or `^` (`sent`, not `送信済み`);
 - nothing but mail: not your home, kureha's record or token, the temp folder or the model's command;
