@@ -97,8 +97,8 @@ the text is typed by the person and seen whole, and it goes to this one system a
 The approval is bound to the bytes and to the limits of time and money its card showed. Those of money
 are estimates: what a job really costs can pass its limit.
 
-The third (kureha#353, 2026-12-26; the card and the press are built, the way to makiba is not): one
-press in the DM hands a request for new work to makiba, for good, with no undo window and no PIN. Its
+The third (kureha#353, 2026-12-26; the way to makiba kureha#378, off until the person sets at the
+machine how many a day): one press in the DM hands a request for new work to makiba, for good, with no undo window and no PIN. Its
 bounds: the text is seen whole and handed over byte for byte, to this one receiver; a card takes one
 press, ever; a stop ends every card that waits. A request is never an approval, nor an answer to one of
 makiba's questions.
@@ -267,6 +267,13 @@ Added after research:
   a source that can no longer be read, is never kept silent.
 - 2026-12-27 (kureha#360): Every system kureha is connected to is optional, makiba too. One that is
   not connected is no fault, and nothing is said of it.
+- 2026-12-26 (kureha#361): kureha is kept small, and what surrounds it is built outside. Inside:
+  notice, remember, ask, take approvals, check before a send, speak up. Outside: fetch, look into,
+  make, carry out. So a program outside holds the Google key and puts mail and events down as files,
+  which kureha reads (`docs/google-read.md`).
+- 2026-12-28 (kureha#361): That program is a small one of ours around Google's command line, in a
+  public repository of its own, and a second user account of the machine holds the key. It is built
+  only after a trial by the person has shown whether the connection lasts.
 
 ## Open
 
@@ -283,3 +290,5 @@ Later:
 - A separate path for urgent items: add it after "missed" shows up.
 - Where the executors run, how the screen authenticates, and the daily observation volume.
 - The phase of each part listed as "in no phase yet" (see "Phases").
+- Whether the key for a real send is kept inside kureha, in the gate, or outside it. Asked again in
+  the design of phase 3, which compares whether a key kept outside opens a way to send past the gate.

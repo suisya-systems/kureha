@@ -656,14 +656,15 @@ Does not fit: makiba's questions already reach the DM through `makiba screen mod
 `makiba answer`, so a second way would show one question twice. What is asked is an Issue with a
 definition of done, approved by makiba's rules, not a line. The result is a landed change after hours
 or days, not a page. kureha cannot give makiba its minutes and money. Forget does not reach an Issue in
-a public repository. And kureha runs two makiba commands and no other (`AGENTS.md`); whether makiba has
-one for new work was not checked. So nothing is generalised now.
+a public repository. And kureha ran two makiba commands then and no other (`AGENTS.md`); whether makiba
+had one for new work was not checked. So nothing is generalised now.
 
 Since then (kureha#353, 2026-12-26) new work for makiba has a form of its own, `src/gate/request.rs`: the
 card with the exact text, the one press and the key made before the call, as here; no limits of time or
 money, no page and no question. The two share how a card is sent, edited and tried again
 (`src/gate/card.rs`, since kureha#319), and neither a table nor the rules of an approval. It names no makiba: who takes a request is
-handed in, and nobody is yet.
+handed in. `src/gate/to_makiba.rs` is that one (kureha#378): it runs `makiba request`, off until the person
+sets the most a day.
 
 ## 14. Slices
 

@@ -12,7 +12,7 @@
 //! (`KUREHA_MAIL_WINDOW_DAYS`, see `mail.rs`) is not listed.
 
 use super::layout::said;
-use super::{Bot, Discord, Model, connector, mail};
+use super::{Bot, Discord, Model, connector, mail, mail_fetch};
 use crate::Error;
 use crate::store::EventLog;
 use jiff::Timestamp;
@@ -21,6 +21,7 @@ use rusqlite::{Connection, params};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// The setting that names the person's own addresses.
@@ -335,6 +336,11 @@ pub(super) struct MailRead {
     window: i64,
     /// How long no new mail may arrive before the person is told (kureha#233).
     silent_limit: Duration,
+    /// The file the fetching program writes (kureha#361, `mail_fetch.rs`).
+    pub(super) status: Option<PathBuf>,
+    /// The record holds what the last read of that file said. False with no such file and after a
+    /// write that failed: the row can be an old one then, and nothing is told by it.
+    pub(super) fetch_written: Arc<AtomicBool>,
 }
 
 impl MailRead {
@@ -352,6 +358,8 @@ impl Default for MailRead {
             stale_limit: connector::DEFAULT_LIMIT,
             window: mail::DEFAULT_WINDOW_DAYS,
             silent_limit: connector::DEFAULT_SILENT_LIMIT,
+            status: None,
+            fetch_written: Arc::default(),
         }
     }
 }
@@ -370,10 +378,26 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let Some(events) = self.inner.events.clone() else {
             return;
         };
-        let limit = self.inner.mail_read.lock().unwrap().stale_limit;
+        let (limit, written) = {
+            let mark = self.inner.mail_read.lock().unwrap();
+            (mark.stale_limit, mark.fetch_written.clone())
+        };
         let now = self.inner.now();
         let due = tokio::task::spawn_blocking(move || {
-            events.with_conn(|conn| connector::stale(conn, 1, limit, now))
+            events.with_conn(|conn| {
+                connector::stale(conn, 1, limit, now)?
+                    .into_iter()
+                    .map(|stale| {
+                        // The mail program's file has a DM of its own, which says why.
+                        let word = if stale.connector == mail_fetch::CONNECTOR {
+                            Some(connector::position(conn, 1, &stale.connector)?)
+                        } else {
+                            None
+                        };
+                        Ok((stale, word))
+                    })
+                    .collect::<Result<Vec<_>, crate::Error>>()
+            })
         })
         .await;
         let due = match due {
@@ -392,7 +416,17 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let Some(channel) = self.dm_channel().await else {
             return;
         };
-        for stale in due {
+        for (stale, word) in due {
+            if let Some(word) = word {
+                if written.load(Ordering::SeqCst) {
+                    let why = mail_fetch::Failing::of(&word);
+                    let msg = said::fetch_stale(stale.last_read_at, why, &self.inner.zone());
+                    let written = written.clone();
+                    let outbox = &self.inner.outbox;
+                    outbox.enqueue_fetch(channel, msg, stale, word, written);
+                }
+                continue;
+            }
             let plain = super::Outgoing::composed(connector::words(&stale));
             let msg = said::stale(&stale, &self.inner.zone(), plain);
             self.inner.outbox.enqueue_stale(channel, msg, stale);
@@ -405,11 +439,15 @@ impl<D: Discord, M: Model> Bot<D, M> {
     }
 
     /// One look at whether mail still arrives (kureha#233): the DM that is due, if any, is
-    /// queued. As with [`Bot::tell_stale`], the sender marks it once Discord took it.
+    /// queued. As with [`Bot::tell_stale`], the sender marks it once Discord took it. Nothing is
+    /// told where the fetching program says itself when it last fetched well (kureha#361).
     pub async fn tell_silent(&self) {
         let Some(events) = self.inner.events.clone() else {
             return;
         };
+        if self.mail_status().is_some() {
+            return;
+        }
         let limit = self.inner.mail_read.lock().unwrap().silent_limit;
         let now = self.inner.now();
         let due = tokio::task::spawn_blocking(move || {
@@ -462,7 +500,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let Some(events) = self.inner.events.clone() else {
             return;
         };
-        if self.inner.awaited.lock().unwrap().mail_dir.is_none() {
+        let connected = self.inner.awaited.lock().unwrap().mail_dir.is_some();
+        if !connected || self.mail_status().is_none() {
+            self.forget_fetch(&events).await;
+        }
+        if !connected {
             return;
         }
         if self.inner.awaited.lock().unwrap().self_addrs.is_empty() {
@@ -477,6 +519,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 self.read_mail_into(&events, self.inner.now()).await;
                 // Marked once the read is done, so a list never skips for a read in flight.
                 self.inner.mail_read.lock().unwrap().timer_last = Some(tokio::time::Instant::now());
+            }
+            // kureha#361: before the look for what is stale, which goes by the time it gives.
+            if let Some(status) = self.mail_status() {
+                self.read_fetch(&events, status).await;
             }
             // kureha#125: a connector gone unread past its limit is told once per stale spell.
             self.tell_stale().await;

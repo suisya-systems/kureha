@@ -128,6 +128,12 @@ pub fn read_back(conn: &Connection, account: i64, connector: &str) -> Result<Opt
     .transpose()
 }
 
+/// The stored position of `connector`; empty when there is none.
+pub fn position(conn: &Connection, account: i64, connector: &str) -> Result<String, Error> {
+    let read = read_back(conn, account, connector)?;
+    Ok(read.and_then(|r| r.position).unwrap_or_default())
+}
+
 fn parse(s: &str) -> Result<Timestamp, Error> {
     s.parse()
         .map_err(|e| Error::Config(format!("a connector_read time does not read: {s}: {e}")))

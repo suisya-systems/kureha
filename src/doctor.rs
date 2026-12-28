@@ -21,6 +21,7 @@ use crate::{Error, bot, launchd, makiba, screen, service as systemd, store};
 use bot::config::{self, PagePort};
 use bot::desk_folder::Fault;
 use bot::page::Page;
+use bot::to_makiba as asking;
 use bot::{awaited, desk, mail, money};
 use jiff::Timestamp;
 use std::borrow::Cow;
@@ -113,6 +114,7 @@ pub fn run() -> Vec<Check> {
         &std::env::current_dir().unwrap_or_default(),
     ));
     checks.extend(look_ups(&shell));
+    checks.extend(requests(&shell));
     let service = if cfg!(target_os = "macos") {
         Some(installed_service())
     } else {
@@ -496,6 +498,14 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
             });
         }
     }
+    // Requests for new work (kureha#378), as the bot judges them at its start.
+    let asked = get(asking::SETTING);
+    let judged = asking::judge(asked.as_deref(), why.is_some(), || {
+        asking::waits_for_the_person(&[asking::WORD.into()], Some(&path))
+    });
+    if let Some(Err(off)) = judged {
+        lacks.push(off.lacks().to_string());
+    }
     // Which systems are connected, whatever else is found (kureha#360).
     let (makiba, mail) = (why.is_some(), get(mail::SETTING).is_some());
     let systems = [
@@ -671,6 +681,23 @@ fn look_ups(get: &dyn Fn(&str) -> Option<OsString>) -> Option<Check> {
             ))
         }
     }
+}
+
+/// The `requests` line, where `get` gives the setting that turns them on (kureha#378). It runs the
+/// receiver's help, never the command itself.
+fn requests(get: &dyn Fn(&str) -> Option<OsString>) -> Option<Check> {
+    const WHAT: &str = "requests";
+    let value = get(asking::SETTING);
+    let judged = asking::judge(value.as_deref(), connects(get).is_some(), || {
+        asking::waits_for_the_person(&[asking::WORD.into()], None)
+    })?;
+    Some(match judged {
+        Ok(most) => pass(WHAT, asking::on_words(most)),
+        Err(off) => {
+            let (found, todo) = off.told();
+            fail(WHAT, found, todo)
+        }
+    })
 }
 
 // The `desk folder` lines (kureha#341), in the person's language. They hold no path and no other
@@ -980,16 +1007,21 @@ fn token() -> Check {
     }
 }
 
-/// Whether makiba is connected, as the bot decides it with this shell's settings and record, and
-/// then whether it can be read (kureha#360).
-fn makiba(get: &dyn Fn(&str) -> Option<OsString>) -> Check {
-    const WHAT: &str = "makiba";
+/// Why makiba is connected, as the bot decides it with the settings and the record of `get`.
+fn connects(get: &dyn Fn(&str) -> Option<OsString>) -> Option<makiba::Why> {
     // A record that does not read says nothing of makiba here: the `database` line fails for it.
     let was_read = store::db_path_by(get)
         .and_then(|db| makiba::was_read_at(&db))
         .unwrap_or(false);
     let on_path = find_executable(makiba::PROGRAM, &get("PATH").unwrap_or_default()).is_some();
-    let Some(why) = makiba::connected(get(makiba::SETTING).as_deref(), was_read, on_path) else {
+    makiba::connected(get(makiba::SETTING).as_deref(), was_read, on_path)
+}
+
+/// Whether makiba is connected, as the bot decides it with this shell's settings and record, and
+/// then whether it can be read (kureha#360).
+fn makiba(get: &dyn Fn(&str) -> Option<OsString>) -> Check {
+    const WHAT: &str = "makiba";
+    let Some(why) = connects(get) else {
         let found = makiba::not_connected(get(makiba::SETTING).as_deref());
         return mark(pass(WHAT, found), true);
     };
