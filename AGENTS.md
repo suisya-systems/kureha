@@ -613,6 +613,13 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 - kureha never empties a folder to make one of its own there (`workroot::first_free`): the outside
   program's may stand at that name.
 - What stays open is at the head of `src/bot/desk_folder.rs`.
+- **The folders things are fetched into go the same way (kureha#441):** `config::fetched_into` names them,
+  today those of `KUREHA_MAIL_DIR`, each with its `cur`, `new` and `tmp`, since any of these may be a link. They
+  are written into the same table, refused, proved and, where they cannot be, handled as above. None has to be
+  there, and the start's "known" line and the check code stay the desk's alone. Each path is written by itself:
+  of a Maildir whose own name cannot be held, the three inside are. A setting that names another place where a
+  program outside puts mail, events or the like adds that folder to `fetched_into` in the same change. The words
+  for the person name both settings, since a row does not say which one gave it. `tests/fetched_folder.rs`.
 
 ## The outside program's command (kureha#318)
 
@@ -680,7 +687,8 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 - On macOS the child's command line starts with `/usr/bin/sandbox-exec` and a profile
   (`src/bot/seatbelt.rs`, built on every system so that Linux CI holds its text). It reads
   everything but the DB, the files whose names begin with the DB's, the token, makiba's keys and the
-  outside program's folders; it writes its own folder and `/dev/null`; of the network it has one port (below).
+  folders of the table `desk_folder`; it writes its own folder and `/dev/null`; of the network it has one port
+  (below).
 - The deny of the protected files names the same operations as the allows (`file-read*`,
   `file-write*`) and stands last. `(deny file* ...)` beside `(allow file-read*)` refused nothing
   (macOS 26.7.5, Intel, 2026-12-22). `job-creation` is not granted: with it, launchd copied the DB for

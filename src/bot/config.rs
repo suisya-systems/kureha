@@ -5,6 +5,7 @@
 //! which never prints it.
 
 use super::desk_folder::Fault;
+use super::mail;
 use crate::Error;
 use std::fmt;
 use std::os::unix::fs::PermissionsExt;
@@ -517,6 +518,26 @@ pub(crate) fn desk(var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Result<D
         }),
         _ => Err(Fault::NotAPath),
     }
+}
+
+/// The folders that programs outside put what they fetched in, from the settings `var` gives
+/// (kureha#441): no model child reads them (`desk_folder.rs`). Today those of `KUREHA_MAIL_DIR`, a
+/// relative one read from `root`, each with its `cur`, `new` and `tmp`: any of these may be a link,
+/// and then what is in it lies outside the folder. They are named whether they are there or not.
+pub(crate) fn fetched_into(
+    var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    root: &Path,
+) -> Vec<PathBuf> {
+    let mail = var(mail::SETTING).filter(|v| !v.is_empty());
+    let folders = mail.map(|v| mail::folders(Path::new(&v)));
+    let mut out = Vec::new();
+    for folder in folders.unwrap_or_default() {
+        let folder = root.join(folder);
+        let parts = ["cur", "new", "tmp"].map(|part| folder.join(part));
+        out.push(folder);
+        out.extend(parts);
+    }
+    out
 }
 
 fn var(k: &str) -> Option<std::ffi::OsString> {

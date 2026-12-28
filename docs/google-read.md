@@ -157,9 +157,15 @@ guide for the Workspace command line).
   writable by no one else. The system's scheduler runs it. This takes administrator rights once. The
   trial shows whether `gwscli` works for such a user.
 - None of `gwscli`'s output reaches a log. Its usage reports are turned off.
-- **`<out>` itself is kept from the model child** (slice F): through the refusal kureha has for
-  folders (`desk_folder.rs`, both isolations), proved at each start. The mail folder is not kept from
-  the child today either; F covers it too. No event is read by kureha before F is in.
+- **The folders things are put in are kept from the model child** (slice F, kureha#441): through the
+  refusal kureha has for folders (`desk_folder.rs`, both isolations), proved at each start.
+  - Built: the folders of `KUREHA_MAIL_DIR`, so `<out>/mail`, with its `cur`, `new` and `tmp` also where these
+    are links.
+  - Not yet: `<out>` itself. No setting names it before the calendar's, so a `calendar.json` put there until
+    then is open to the child. The slice that adds `KUREHA_CALENDAR` adds the folder of that file, which is
+    `<out>`, to `config::fetched_into` in the same change; then `<out>` is closed whole.
+  - kureha's user must be able to list every folder in them, `tmp` too: with one it cannot list, kureha
+    runs without a model.
 
 ## 8. What the MCP servers give
 
