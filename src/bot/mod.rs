@@ -891,9 +891,18 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 } else {
                     remind::Offer::Nothing
                 };
+                // Compared under the lock that a stop aborts the work under, after it was counted, as
+                // `remind::message` does. What a stop ended before it began says nothing, but that
+                // kureha is stopped while it is.
                 let mut work = self.inner.work.lock().unwrap();
                 work.retain(|h| !h.is_finished());
-                let task = tokio::spawn(run_work(inner, channel, text, offer));
+                let task = if answer::stopped_since(&inner, talk_stops) {
+                    tokio::spawn(async move {
+                        tell_closed(&inner, channel).await;
+                    })
+                } else {
+                    tokio::spawn(run_work(inner, channel, text, offer))
+                };
                 work.push(task.abort_handle());
                 task
             }
@@ -910,7 +919,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
     }
 }
 
-/// Whether the stops are counted as `ev` arrives, for a card it may bring. Never for a stop itself: that
+/// Whether the stops are counted as `ev` arrives, for its work and a card it may bring. Never for a stop itself: that
 /// look can wait for a model process that is starting, and a stop is counted before anything waits.
 fn held_to_stops(ev: &Incoming) -> bool {
     matches!(ev, Incoming::Message { text, .. } if !is_stop_word(text))
