@@ -78,6 +78,45 @@ async fn a_call_is_counted_also_when_its_answer_went_before_the_decision() {
     }
 }
 
+/// Decision 2 was drafted from an answer that rests on 1, and a call was handed 2 alone.
+#[tokio::test(start_paused = true)]
+async fn a_call_is_counted_also_when_the_words_came_through_a_later_decision() {
+    for keep in [false, true] {
+        let r = rig(&format!("through-{keep}"));
+        r.wall.set(&(Timestamp::now() + 48.hours()).to_string());
+        r.bot.set_history(0, 0);
+        r.decide(BIN, "決めた：それで").await;
+        assert_eq!(r.press(&r.button(KEEP)).await, None);
+        r.decide("火曜の朝\n{W} decision {\"used\":[1]}", "ごみ出しの日は?")
+            .await;
+        r.bot.set_history(1, 4000);
+        r.decide(BAG, "決めた：それで").await;
+        let press = r.button(if keep { KEEP } else { DROP });
+        r.bot.set_history(0, 0);
+        r.wall.set(&(Timestamp::now() + 49.hours()).to_string());
+        r.decide("棚です\n{W} decision {\"used\":[2]}", "棚に置く袋は?")
+            .await;
+        let lists = r.rows("SELECT decisions FROM decision_handed ORDER BY id");
+        assert_eq!(lists, ["[1]", "[1,2]"]);
+        assert!(!r.prompts().last().unwrap().contains("火曜の朝"));
+        assert_eq!(r.press(&press).await, None);
+
+        let forget = ["forget", "--decision", "1"];
+        let (ok, text) = kureha(&r.path, &forget);
+        assert_eq!(ok, !keep, "{text}");
+        let text = match keep {
+            true => {
+                let code = code(&text);
+                kureha(&r.path, &[&forget[..], &["--keep-those", &code]].concat()).1
+            }
+            false => text,
+        };
+        // The first question, the draft and the second question.
+        let calls = calls(&text);
+        assert!(calls.len() == 1 && calls[0].ends_with("、3回"), "{text}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn one_forget_of_a_decision_a_reminder_and_a_list_asks_first_and_then_takes_all() {
     let r = rig("all-three");
@@ -122,4 +161,11 @@ async fn one_forget_of_a_decision_a_reminder_and_a_list_asks_first_and_then_take
     for words in RUBBISH_WORDS.iter().chain(&["WORDS"]) {
         assert_eq!(holding(&r.path, words), Vec::<String>::new(), "{words}");
     }
+    // The list is not sent, and its time is free for one without them.
+    assert_eq!(
+        r.rows("SELECT state FROM notice WHERE id = 900"),
+        ["dropped"]
+    );
+    let slots = r.rows("SELECT slot FROM list_slot WHERE notice_id = 900");
+    assert_eq!(slots, Vec::<String>::new());
 }

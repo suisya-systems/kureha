@@ -544,8 +544,9 @@ Ask in the DM what you decided, in your own words, for example `ごみってい�
 decisions for each message, hands the AI the few that fit best, and writes beneath the answer, under
 `決めごとの記録から`, which of them it rests on: number, title, the day you decided, the DM it was made from,
 whether you confirmed it, and its last day if it has one, to come or over. It says so when the record holds none for the question.
-When the AI did not say what its answer rests on, all that it was handed is listed. Other talk gets no such
-lines. `KUREHA_DECISIONS_FOUND` and `KUREHA_DECISIONS_CHARS` set how much is handed over.
+When the AI did not say what its answer rests on, all that it was handed is listed, also beneath other talk
+if the search found something. Talk that the AI calls unrelated gets no such lines.
+`KUREHA_DECISIONS_FOUND` and `KUREHA_DECISIONS_CHARS` set how much is handed over.
 
 - These lines say what the AI named, checked against what it was handed. They do not prove that the answer
   says what the decision says: the answer's words are the AI's. The text you

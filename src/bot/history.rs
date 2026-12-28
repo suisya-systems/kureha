@@ -190,7 +190,9 @@ pub fn record_all_handed(
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let at = Timestamp::now();
     let id = utterance_add(&tx, at, Who::Person, message, false)?;
-    let mut turns = turns_handed(&tx, limits, model, Timestamp::now(), id)?;
+    let now = Timestamp::now();
+    let mut turns = turns_handed(&tx, limits, model, now, id)?;
+    decision_answer::handed_over(&tx, model, now, &decision_answer::named_in(&tx, &turns)?)?;
     tx.commit()?;
     turns.push(Utterance {
         id,

@@ -924,8 +924,9 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 - Emptying a decision (`decision::empty`), by a forget or by `残さない`, deletes every answer that names it. A
   forget that would reach other confirmed decisions through such answers deletes nothing until the person
   chose `--and-those` or `--keep-those` with the code (`decision::reached`).
-- Whatever deletes an answer first writes the calls that were handed it down for the other decisions it
-  names (`carry_calls`), or a later forget of one of these counts too few.
+- A call is written down as handed over for every decision whose words may be in its prompt
+  (`decision_answer::handed_over`), not only for those found: the answer or the decision that its words
+  came through can be gone before a forget counts the calls.
 
 ## A record that was put back (kureha#460)
 

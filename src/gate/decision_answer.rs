@@ -274,8 +274,8 @@ fn find(
 
 // ---- the handover
 
-/// Searches for `message`, writes a `handover` row for each decision found, dated `now` as those of the
-/// turns, and works out whose words may be in the answer: all in the caller's transaction.
+/// Searches for `message`, works out whose words may be in the prompt, and so in the answer, and writes
+/// them down as handed over: all in the caller's transaction.
 pub(super) fn hand_over(
     tx: &Connection,
     search: &Search,
@@ -287,6 +287,27 @@ pub(super) fn hand_over(
     let found = find(tx, search, earlier, message)?;
     let mut names = named_in(tx, earlier)?;
     for d in &found {
+        names.insert(d.id);
+        names.extend(decision::drafted_from(tx, d.id)?);
+    }
+    handed_over(tx, model, now, &names)?;
+    Ok(Given {
+        found,
+        names: names.into_iter().collect(),
+        today: search.today,
+    })
+}
+
+/// Writes a `handover` row for each of `names`, whose words may be in a prompt, dated `now` as those of
+/// its turns. So a later forget of one counts the call, whatever answer or decision its words came
+/// through, and also when that one is gone by then.
+pub(crate) fn handed_over(
+    tx: &Connection,
+    model: Option<&str>,
+    now: Timestamp,
+    names: &BTreeSet<i64>,
+) -> Result<(), Error> {
+    for id in names {
         tx.execute(
             "INSERT INTO handover (account, at, provider, model, source_table, source_id)
              VALUES (?1, ?2, ?3, ?4, 'decision', ?5)",
@@ -295,17 +316,11 @@ pub(super) fn hand_over(
                 now.to_string(),
                 super::needs_reply::PROVIDER,
                 model,
-                d.id
+                id
             ],
         )?;
-        names.insert(d.id);
-        names.extend(decision::drafted_from(tx, d.id)?);
     }
-    Ok(Given {
-        found,
-        names: names.into_iter().collect(),
-        today: search.today,
-    })
+    Ok(())
 }
 
 /// Every decision whose words may be in the answers among `turns`.
@@ -383,59 +398,13 @@ pub(super) fn naming(conn: &Connection, gone: &BTreeSet<i64>) -> Result<Vec<Answ
 
 /// Deletes every answer whose list names decision `id`, which loses its text in this transaction.
 pub(super) fn delete_naming(tx: &Connection, id: i64) -> Result<(), Error> {
-    let answers = naming(tx, &BTreeSet::from([id]))?;
-    carry_calls(tx, &answers.iter().map(|a| a.id).collect::<Vec<_>>())?;
-    for answer in answers {
+    for answer in naming(tx, &BTreeSet::from([id]))? {
         tx.execute(
             "DELETE FROM utterance WHERE id = ?1 AND at = ?2 AND who = 'kureha'",
             params![answer.id, answer.at],
         )?;
     }
     drop_left(tx)
-}
-
-/// Writes the calls that were handed one of the answers `going` down for each decision that it names and
-/// that still has its text: a later forget of that one counts them, and nothing else will tell of them.
-/// To be called before the answers are deleted.
-pub(crate) fn carry_calls(tx: &Connection, going: &[i64]) -> Result<(), Error> {
-    let mut lists = tx.prepare("SELECT at, decisions FROM decision_handed WHERE ref = ?1")?;
-    let mut calls = tx.prepare(
-        "SELECT at, provider, model FROM handover
-         WHERE account = ?1 AND source_table = 'utterance' AND source_id = ?2",
-    )?;
-    let mut carry = tx.prepare(
-        "INSERT INTO handover (account, at, provider, model, source_table, source_id)
-         SELECT ?1, ?2, ?3, ?4, 'decision', ?5 WHERE NOT EXISTS
-             (SELECT 1 FROM handover WHERE account = ?1 AND at = ?2 AND provider = ?3
-                AND model IS ?4 AND source_table = 'decision' AND source_id = ?5)",
-    )?;
-    for id in going {
-        let list = lists.query_row([id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        });
-        let Some((said, names)) = list.optional()? else {
-            continue;
-        };
-        let (said, mut kept) = (parse_time(&said)?, Vec::new());
-        for name in serde_json::from_str::<Vec<i64>>(&names)? {
-            if all_kept(tx, &[name])? {
-                kept.push(name);
-            }
-        }
-        let mut rows = calls.query(params![ACCOUNT, id])?;
-        while let Some(r) = rows.next()? {
-            let (at, provider): (String, String) = (r.get(0)?, r.get(1)?);
-            let model: Option<String> = r.get(2)?;
-            // An older one is of another row, whose id was used again.
-            if parse_time(&at)? < said {
-                continue;
-            }
-            for name in &kept {
-                carry.execute(params![ACCOUNT, at, provider, model, name])?;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Deletes the lists whose answer is no longer in the record.
@@ -650,6 +619,7 @@ mod tests {
             nine.replace(KIND, "remind decison"),
             nine.replace(KIND, "reminder"),
             nine.replace(KIND, ""),
+            format!("{w} remind {{\"what\":\"{w} decision\",\"used\":[9]}}"),
             format!("{w} remind {{}} decison {{\"used\":[9]}}"),
             format!("decison {{\"used\":[9]}} {w} remind {{}}"),
         ] {

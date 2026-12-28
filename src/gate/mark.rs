@@ -213,11 +213,10 @@ impl Word {
         let mut kinds: Vec<(&str, Option<&str>)> = Vec::new();
         for (n, line) in lines.iter().enumerate() {
             let ends = run.binary_search(&n).is_ok();
-            let whole = ends
-                && self.begins(line)
-                && matches!(self.behind(line), Behind::Whole(kind, _) if offered.contains(&kind));
+            let known = self.known_kind(line);
+            let whole = ends && self.begins(line) && known.is_some_and(|k| offered.contains(&k));
             if self.is_in(line) && !whole {
-                taken.strays.push(self.known_kind(line).map(str::to_string));
+                taken.strays.push(known.map(str::to_string));
             }
             if !self.begins(line) {
                 if ends && self.is_in(line) {

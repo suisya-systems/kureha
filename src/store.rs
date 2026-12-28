@@ -1083,7 +1083,6 @@ pub fn forget_talk(
         }
     }
     let gone = crate::bot::decision::forget_reached(&tx, &reached, others, &ids, now)?;
-    crate::bot::decision_answer::carry_calls(&tx, &ids)?;
     for id in &ids {
         tx.execute("DELETE FROM utterance WHERE id = ?1", params![id])?;
     }
