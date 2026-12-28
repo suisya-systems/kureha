@@ -1772,7 +1772,8 @@ mod tests {
 
     /// The DMs a look at `now` hands over: the reminder of each, and what it is.
     fn handed(conn: &Connection, now: Timestamp) -> Vec<(i64, String)> {
-        let look = look(conn, &HashSet::new(), &[], &zone(9), now, true).unwrap();
+        let words = TimeWords::default();
+        let look = look(conn, &HashSet::new(), &[], &zone(9), &words, now, true).unwrap();
         let of = |(notice, _): &(Notice, Dm)| {
             let sql = "SELECT reminder_id, what FROM reminder_notice WHERE notice_id = ?1";
             let row = conn.query_row(sql, [notice.id], |r| Ok((r.get(0)?, r.get(1)?)));
