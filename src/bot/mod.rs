@@ -1098,7 +1098,7 @@ pub fn start<D: Discord>(
         } => {
             // The one line that may name the folder.
             log.line(&format!(
-                "調べもの係のフォルダをモデルの子プロセスから守れないため、この起動ではモデルを動かしません：{said}"
+                "モデルに読ませないフォルダをモデルの子プロセスから守れないため、この起動ではモデルを動かしません：{said}"
             ));
             (None, Some(why), person_key)
         }

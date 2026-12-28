@@ -957,7 +957,7 @@ const TABLE: &[Entry] = &[
     e("no_model_title", "モデルなしで動いています"),
     e(
         "no_model_run",
-        "調べもの係のフォルダをモデルに読ませないため、この起動ではモデルを動かしません。",
+        "KUREHA_DESK_DIR や KUREHA_MAIL_DIR のフォルダをモデルに読ませないため、この起動ではモデルを動かしません。",
     ),
     e("no_model_repair", "直し方"),
     e("no_model_restart", "直したら kureha を再起動してください。"),
@@ -1000,7 +1000,7 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "no_model_key",
-        "先に、フォルダに鍵があれば、そのファイルを消してください（直したあとで、README の「The outside program's folder」の手順で新しい鍵を入れます）。",
+        "先に、調べもの係のフォルダ（KUREHA_DESK_DIR）に鍵があれば、その鍵のファイルを消してください（直したあとで、README の「The outside program's folder」の手順で新しい鍵を入れます）。メールは消さないでください。",
     ),
     // For each reason (`no_model::Why`) what was found and what to do, both without a full stop.
     e(
@@ -1029,55 +1029,55 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "no_model_found_too_wide",
-        "KUREHA_DESK_DIR に書いたフォルダが、ホームフォルダやモデルのコマンドなど、守るとモデルが動けなくなるものを含んでいます",
+        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に書いたフォルダが、ホームフォルダやモデルのコマンドなど、守るとモデルが動けなくなるものを含んでいます",
     ),
     e(
         "no_model_todo_too_wide",
-        "KUREHA_DESK_DIR を、調べもの係だけのフォルダに直してください",
+        "kureha を止め、KUREHA_MAIL_DIR はメールだけのフォルダに、KUREHA_DESK_DIR は調べもの係だけのフォルダに直してください",
     ),
     e(
         "no_model_found_too_wide_recorded",
-        "KUREHA_DESK_DIR に今か前に書いたフォルダが、ホームフォルダやモデルのコマンドなど、守るとモデルが動けなくなるものを含んでいます",
+        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に今か前に書いたフォルダが、ホームフォルダやモデルのコマンドなど、守るとモデルが動けなくなるものを含んでいます",
     ),
     e(
         "no_model_todo_too_wide_recorded",
-        "このフォルダは kureha の記録にあるので、KUREHA_DESK_DIR を変えても直りません。含まれているものを外へ移すか、パスの途中のリンクやマウントを元に戻すか外してください。どのフォルダかは kureha のログにあります",
+        "このフォルダは kureha の記録にあるので、設定を変えても直りません。含まれているものを外へ移すか、パスの途中のリンクやマウントを元に戻すか外してください。どのフォルダかは kureha のログにあります",
     ),
     e(
         "no_model_found_within",
-        "KUREHA_DESK_DIR に書いたフォルダが、システムのフォルダか、モデルの子プロセスの作業フォルダの中にあります",
+        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に書いたフォルダが、システムのフォルダか、モデルの子プロセスの作業フォルダの中にあります",
     ),
     e(
         "no_model_todo_within",
-        "ほかの場所に作った、調べもの係だけのフォルダを KUREHA_DESK_DIR に書いてください",
+        "kureha を止め、ほかの場所に作った専用のフォルダに中身を移し、その場所を設定に書いてください",
     ),
     e(
         "no_model_found_within_recorded",
-        "KUREHA_DESK_DIR に今か前に書いたフォルダが、システムのフォルダか、モデルの子プロセスの作業フォルダの中にあります",
+        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に今か前に書いたフォルダが、システムのフォルダか、モデルの子プロセスの作業フォルダの中にあります",
     ),
     e(
         "no_model_todo_within_recorded",
-        "このフォルダは kureha の記録にあるので、KUREHA_DESK_DIR を変えても直りません。パスの途中のリンクやマウントを元に戻すか外してください。どのフォルダかは kureha のログにあります",
+        "このフォルダは kureha の記録にあるので、設定を変えても直りません。パスの途中のリンクやマウントを元に戻すか外してください。どのフォルダかは kureha のログにあります",
     ),
     e(
         "no_model_found_name",
-        "KUREHA_DESK_DIR に書いたフォルダの名前に、確かに守れない文字（日本語など英数字でない文字か、\" \\ [ ] ^ のどれか）があります",
+        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に書いたフォルダの名前に、確かに守れない文字（日本語など英数字でない文字か、\" \\ [ ] ^ のどれか）があります",
     ),
     e(
         "no_model_todo_name",
-        "フォルダの名前を英数字に変え、KUREHA_DESK_DIR も直してください",
+        "kureha を止め、フォルダの名前を英数字に変え、設定のパスも直してください",
     ),
     e(
         "no_model_found_name_recorded",
-        "KUREHA_DESK_DIR に今か前に書いたフォルダの名前に、確かに守れない文字（日本語など英数字でない文字か、\" \\ [ ] ^ のどれか）があります",
+        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に今か前に書いたフォルダの名前に、確かに守れない文字（日本語など英数字でない文字か、\" \\ [ ] ^ のどれか）があります",
     ),
     e(
         "no_model_todo_name_recorded",
-        "このフォルダは kureha の記録にあるので、KUREHA_DESK_DIR を変えても直りません。パスの途中のリンクを元に戻すか外してください。どのフォルダかは kureha のログにあります",
+        "このフォルダは kureha の記録にあるので、設定を変えても直りません。パスの途中のリンクを元に戻すか外してください。どのフォルダかは kureha のログにあります",
     ),
     e(
         "no_model_found_unlisted",
-        "KUREHA_DESK_DIR に今か前に書いたフォルダの中を確かめられません",
+        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に今か前に書いたフォルダの中を確かめられません",
     ),
     e(
         "no_model_todo_unlisted",
@@ -1085,12 +1085,12 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "no_model_found_second_name",
-        "KUREHA_DESK_DIR に今か前に書いたフォルダのファイルに、フォルダの外にも名前（ハードリンク）があり、そこから読めてしまいます",
+        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に今か前に書いたフォルダのファイルに、フォルダの外にも名前（ハードリンク）があり、そこから読めてしまいます",
     ),
     e("no_model_todo_second_name", "外の名前を消してください"),
     e(
         "no_model_found_opened",
-        "KUREHA_DESK_DIR に今か前に書いたフォルダを、隔離した試しの子プロセスが開けました",
+        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に今か前に書いたフォルダを、隔離した試しの子プロセスが開けました",
     ),
     e(
         "no_model_todo_opened",
@@ -1098,7 +1098,7 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "no_model_found_unproven",
-        "KUREHA_DESK_DIR に今か前に書いたフォルダをモデルから守れるか、確かめられませんでした",
+        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に今か前に書いたフォルダをモデルから守れるか、確かめられませんでした",
     ),
     e(
         "no_model_todo_unproven",
