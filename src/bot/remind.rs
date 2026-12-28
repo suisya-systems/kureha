@@ -295,7 +295,9 @@ async fn message<D: Discord, M: Model>(
     let written = match read {
         Read::NotTaken if seen => Ok(Some(None)),
         Read::Clear(body, due) => {
-            write(&inner, stops, move |c, now| remember(c, &body, due, now)).await
+            let zone = inner.zone();
+            let act = move |c: &Connection, now| remember_once(c, &body, due, &zone, now);
+            write(&inner, stops, act).await
         }
         Read::Card(p) => write(&inner, stops, move |c, now| propose(c, &p, false, now)).await,
         Read::Both(p) => write(&inner, stops, move |c, now| propose(c, &p, true, now)).await,
@@ -845,25 +847,41 @@ fn insert(
 }
 
 /// Whether a reminder of the same words waits for the same time, one that was put off too. Of two
-/// that hold to a clock time it is that time which counts: after a change of the zone the stored
-/// instant is put right only at the next wake.
-fn waits(conn: &Connection, body: &str, (at, local): At) -> Result<bool, Error> {
-    Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM reminder
-                        WHERE state IN ('waiting', 'later') AND body = ?1
-                          AND CASE WHEN due_local IS NULL OR ?3 IS NULL THEN due_at = ?2
-                              ELSE due_local = ?3 END)",
-        params![body, at.to_string(), local.map(|l| l.to_string())],
-        |r| r.get(0),
-    )?)
+/// that hold to a clock time it is that time which counts, else the instants in `zone`: after a change
+/// of the zone the stored one is put right only at the next wake.
+fn waits(conn: &Connection, body: &str, at: At, zone: &TimeZone) -> Result<bool, Error> {
+    let which = "r.state IN ('waiting', 'later') AND r.body = ?1";
+    for row in rows(conn, which, [body])? {
+        let there = row.time()?;
+        let same = match (there.1, at.1) {
+            (Some(a), Some(b)) => a == b,
+            _ => instant(there, zone)? == at.0,
+        };
+        if same {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
-/// Remembers a plain request; the time, with nothing written, when an equal one waits.
+/// Remembers a plain request; the time, with nothing written, when an equal one waits in `zone`.
+fn remember_once(
+    conn: &Connection,
+    body: &str,
+    due: Due,
+    zone: &TimeZone,
+    now: Timestamp,
+) -> Result<Option<At>, Error> {
+    let at = (due.at, due.local);
+    match waits(conn, body, at, zone)? {
+        true => Ok(Some(at)),
+        false => remember(conn, body, due, now),
+    }
+}
+
+/// Writes a plain request down, whatever else waits.
 fn remember(conn: &Connection, body: &str, due: Due, now: Timestamp) -> Result<Option<At>, Error> {
     let at = (due.at, due.local);
-    if waits(conn, body, at)? {
-        return Ok(Some(at));
-    }
     insert(conn, body, "waiting", "", Some(at), now, now)?;
     Ok(None)
 }
@@ -1050,7 +1068,9 @@ pub(super) struct Open {
 
 /// The reminders that the morning list of the time `slot` names at `now`: those put off to a time to
 /// come, and those told by a DM made before `slot`. Any other open one is told by its own DM at this
-/// very moment, whichever of the two loops comes first, and stands in the next list.
+/// very moment, whichever of the two loops comes first, and stands in the next list. (`sent_at` is of
+/// the system's clock, `created_at` of the bot's, as `slot` is. So a DM made just before `slot` that
+/// Discord takes after it can be in this list too.)
 pub(super) fn listed(
     conn: &Connection,
     slot: Timestamp,
@@ -1235,7 +1255,7 @@ fn act(
             if at.0 <= now {
                 return Ok(Held::Past);
             }
-            if waits(conn, &row.body, at)? {
+            if waits(conn, &row.body, at, zone)? {
                 end(conn, row.id, "lapsed", Some(at), now)?;
                 return Ok(Held::Before(at));
             }
@@ -1851,6 +1871,26 @@ mod tests {
             assert_eq!(taken.len(), 1, "{taken:?}");
             assert!(taken[0].contains(title), "{taken:?}");
         }
+    }
+
+    /// The zone changed and no wake has put the stored instant right: 17:00 is an hour earlier than it
+    /// says. A distance is the same as that clock time by the instant of now, not by the stored one.
+    #[test]
+    fn a_distance_and_a_clock_time_are_compared_in_the_zone_of_now() {
+        let conn = db("remind-waits");
+        let now = at("2026-12-26T10:00");
+        let (told, elsewhere) = (at("2026-12-26T16:00"), zone(10));
+        let local = "2026-12-26T17:00".parse().unwrap();
+        let clock = (at("2026-12-26T17:00"), Some(local));
+        insert(&conn, "clock", "waiting", "", Some(clock), now, now).unwrap();
+        insert(&conn, "distance", "later", "", Some((told, None)), now, now).unwrap();
+        let there = |body, at| waits(&conn, body, at, &elsewhere).unwrap();
+        assert!(there("clock", (told, None)));
+        assert!(!there("clock", (clock.0, None)), "the stored instant");
+        assert!(there("clock", (told, Some(local))));
+        assert!(there("distance", (told, Some(local))));
+        assert!(!there("distance", (clock.0, None)));
+        assert!(!there("other", (told, None)));
     }
 
     #[test]
