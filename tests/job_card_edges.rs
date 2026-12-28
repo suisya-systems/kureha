@@ -338,6 +338,53 @@ async fn with_the_desk_never_set_nothing_of_a_look_up_happens() {
     assert!(!r.root.join("runs").exists(), "the desk was started");
 }
 
+/// kureha#373: a stop and a resume between a message's arrival and the look whether it asks for a look-up.
+#[tokio::test(start_paused = true)]
+async fn a_stop_right_after_the_arrival_holds_a_look_up_also_with_a_resume() {
+    use kureha::bot::request::{NotStarted, Receiver, Waiting, Words};
+
+    /// Its words are asked for in between; the stop and the resume are done there, once.
+    struct Between(Arc<Children>, AtomicBool);
+
+    impl Receiver for Between {
+        fn words(&self) -> Words {
+            if !self.1.swap(true, Ordering::SeqCst) {
+                self.0.set_open(false);
+                self.0.set_open(true);
+            }
+            let word = |w: &str| w.to_string();
+            Words {
+                word: word("desk"),
+                name: word("机"),
+                then: word("読みます。"),
+                care: word("見てください。"),
+            }
+        }
+        fn start(
+            &self,
+            _: &str,
+            _: &str,
+            _: &mut dyn FnMut() -> bool,
+        ) -> Result<Box<dyn Waiting>, NotStarted> {
+            unreachable!("no request for new work is made here")
+        }
+    }
+
+    let r = rig("arrival");
+    let between = Between(r.bot.children().clone(), AtomicBool::new(false));
+    r.bot.set_receiver(Some(Arc::new(between)));
+    let jobs = || -> i64 {
+        let db = r.db();
+        db.query_row("SELECT count(*) FROM job", [], |r| r.get(0))
+            .unwrap()
+    };
+    r.say("調べて：灯台の高さ").await;
+    assert_eq!((r.cards(), jobs()), (0, 0));
+    // The next one gets its card.
+    r.say("調べて：灯台の高さ").await;
+    assert_eq!((r.cards(), jobs()), (1, 1));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_press_that_breaks_off_after_the_start_points_to_the_card() {
     let r = rig("breaks");
