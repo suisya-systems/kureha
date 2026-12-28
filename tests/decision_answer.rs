@@ -676,7 +676,10 @@ async fn the_calls_that_were_handed_the_words_are_counted_once_each() {
     let day = (Timestamp::now() + 48.hours()).to_string()[..10].to_string();
     let clock = |minutes: i64| r.wall.set(&format!("{day}T03:0{minutes}:00Z"));
     clock(0);
-    r.decided(RUBBISH, true).await;
+    // With no last day, which that day would reach.
+    let (what, why) = ("燃えるごみは火曜の朝に出す", "月曜の夜は猫が荒らす");
+    let kept = draft("ごみ出しの日", what, why, &["ごみ", "回収"], None);
+    r.decided(&kept, true).await;
     r.bot.set_history(0, 0);
     r.beneath(&used(&[1]), ASK).await;
     clock(1);
