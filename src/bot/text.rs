@@ -396,6 +396,15 @@ const TABLE: &[Entry] = &[
         "laid_list_unreadable_alone",
         "朝の一覧の内容をここに出せません。",
     ),
+    // The reminders that are told and not done (kureha#375).
+    e("laid_count_open", "済んでいないお知らせ **{n}件**"),
+    e("laid_open", "🔔 済んでいないお知らせ {n}件"),
+    e(
+        "laid_open_about",
+        "済んだら、そのお知らせの DM で「済んだ」を押してください。",
+    ),
+    e("laid_open_told", "{at} のお知らせ"),
+    e("laid_open_again", "{at} に、もう一度お知らせします"),
     e("laid_mail_replies", "✉️ 返信が必要なメール {n}件"),
     e(
         "laid_mail_unread",
@@ -1425,6 +1434,25 @@ const TABLE: &[Entry] = &[
     e(
         "remind_press_unwritten",
         "🔴 記録に書けなかったため、何も変えていません。詳細は kureha のログにあります。",
+    ),
+    // kureha#375: a told one is marked done or put off.
+    e("remind_done_label", "済んだ"),
+    e("remind_later_hour_label", "あとで：1時間後"),
+    e("remind_later_evening_label", "あとで：今日の夕方 {at}"),
+    e("remind_later_morning_label", "あとで：明日の朝 {at}"),
+    e(
+        "remind_done",
+        "⚪ 済みにしました。朝の一覧にも、もう出しません。",
+    ),
+    e("remind_done_before", "⚪ もう済みにしてあります。"),
+    e("remind_later", "🔵 {at} に、もう一度お知らせします。"),
+    e(
+        "remind_evening_over",
+        "🟡 今日の夕方（{at}）は、もう過ぎています。何も変えていません。ほかの時間を選んでください。",
+    ),
+    e(
+        "remind_taken_before",
+        "⚪ この操作は、もう受け取っています。",
     ),
     e(
         "remind_failing",

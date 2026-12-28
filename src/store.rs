@@ -320,12 +320,13 @@ const MIGRATIONS: &[&str] = &[
     );",
     // kureha#359: what the person asked in the DM to be told of, and when (`bot/remind.rs`, which
     // alone writes both tables, a forget apart). `name` is random and what a button names the row
-    // by. `state`: asked (a card waits for a press), waiting (for its time), told, cancelled,
-    // declined, lapsed. `choices`: of a card, its times and how it asks, as JSON; else ''. `due_at`:
-    // the instant, NULL while asked. `due_local`: the date and clock time as shown, NULL for a
-    // distance. `late`: 1 once found late, never set back. `reminder_notice`: the DMs of a
-    // reminder; `what` is card, receipt or due, `due_at` the time it speaks of, '' for a card. As
-    // above, `account` is in no key and a database put back to an older version may have the tables.
+    // by. `state`: asked (a card waits for a press), waiting (for its time), told, later (told, and put
+    // off to `due_at`), done, cancelled, declined, lapsed. `choices`: of a card, its times and how it
+    // asks, as JSON; else ''. `due_at`: the instant, NULL while asked. `due_local`: the date and clock
+    // time as shown, NULL for a distance. `late`: 1 once found late for `due_at`; a put-off sets it
+    // back. `reminder_notice`: the DMs of a reminder; `what` is card, receipt, due or past (a due one
+    // of a time put off since), `due_at` the time it speaks of, '' for a card. As above, `account` is
+    // in no key and a database put back to an older version may have the tables.
     "CREATE TABLE IF NOT EXISTS reminder (
         id        INTEGER PRIMARY KEY AUTOINCREMENT,
         account   INTEGER NOT NULL,
@@ -472,6 +473,29 @@ const MIGRATIONS: &[&str] = &[
         at          TEXT NOT NULL,
         main        INTEGER NOT NULL
     );",
+    // kureha#375: a told reminder stays open until the person marks it done. `reminder_press`: the
+    // greatest interaction id of the presses on "done" and "later" of one, so that the last holds.
+    // `reminder_listed`: the reminders a morning list names; `alone`: 1 when it holds nothing else,
+    // and so takes no place of the day's cap. Its rows are never changed or deleted. Told before this
+    // counts as done; one whose DM never went out is still to be told. As above, `account` is in no
+    // key and a database put back to an older version may have the tables.
+    "CREATE TABLE IF NOT EXISTS reminder_press (
+        reminder_id INTEGER PRIMARY KEY,
+        account     INTEGER NOT NULL,
+        newest      INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS reminder_listed (
+        id          INTEGER PRIMARY KEY,
+        account     INTEGER NOT NULL,
+        notice_id   INTEGER NOT NULL,
+        reminder_id INTEGER NOT NULL,
+        alone       INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS reminder_listed_of ON reminder_listed (reminder_id);
+    UPDATE reminder SET state = 'done' WHERE state = 'told' AND EXISTS (
+        SELECT 1 FROM reminder_notice k JOIN notice n ON n.id = k.notice_id
+        WHERE k.reminder_id = reminder.id AND k.what = 'due' AND k.due_at = reminder.due_at
+          AND n.state = 'sent');",
 ];
 
 /// The version whose migration adds `answer_card.yes_no`.
@@ -999,10 +1023,12 @@ pub struct Forgot {
     pub utterances: usize,
     /// The handovers to a model provider of those utterances.
     pub handed: Vec<crate::bot::forget::Handed>,
-    /// The reminders that waited for their time or were told (kureha#359).
+    /// The reminders that waited for their time, or were told or done (kureha#359).
     pub reminders: usize,
     /// Those of them whose time had not come.
     pub to_come: usize,
+    /// The morning lists that named one of them and were still to be sent (kureha#375).
+    pub lists: usize,
     /// The "about you" rows waiting for confirmation that it emptied (kureha#383).
     pub waiting: usize,
     /// The decisions made from them (kureha#355).
@@ -1052,13 +1078,14 @@ pub fn forget_talk(
         &format!("count={} before={before}", ids.len()),
     )?;
     let waiting = crate::bot::about_you_ask::forget_waiting(&tx, now)?;
-    let (reminders, to_come) = crate::bot::remind::forget_before(&tx, before, now)?;
+    let reminders = crate::bot::remind::forget_before(&tx, before, now)?;
     tx.commit()?;
     Ok(Before::Done(Forgot {
         utterances: ids.len(),
         handed,
-        reminders,
-        to_come,
+        reminders: reminders.count,
+        to_come: reminders.to_come,
+        lists: reminders.lists,
         waiting,
         decisions: reached.all,
     }))
@@ -1854,12 +1881,43 @@ impl EventLog {
         body: &str,
         layout: Option<&str>,
     ) -> Result<Morning, Error> {
-        let MailLines {
-            awaited,
-            replies,
-            unread,
-            unjudged,
-        } = mail;
+        let list = List {
+            sources,
+            mail,
+            forgets,
+            body,
+            layout,
+            reminders: Vec::new(),
+        };
+        self.queue_list(slot, now, cap, &list, |_| Ok(true))
+    }
+
+    /// As [`EventLog::queue_morning_with_awaited`], of a list that can name reminders (kureha#375).
+    /// One that does is queued past the cap too. `same` tells, in the transaction that writes the
+    /// list, whether it would say the same of them now; if not, nothing is written and the slot stays
+    /// open.
+    pub(crate) fn queue_list(
+        &self,
+        slot: &str,
+        now: Timestamp,
+        cap: DayCap,
+        list: &List,
+        same: impl FnOnce(&Connection) -> Result<bool, Error>,
+    ) -> Result<Morning, Error> {
+        let List {
+            sources,
+            mail:
+                MailLines {
+                    awaited,
+                    replies,
+                    unread,
+                    unjudged,
+                },
+            forgets,
+            body,
+            layout,
+            ref reminders,
+        } = *list;
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn.transaction()?;
         let done: i64 = tx.query_row(
@@ -1875,13 +1933,18 @@ impl EventLog {
         {
             return Ok(Morning::Forgotten);
         }
+        if !same(&tx)? {
+            return Ok(Morning::Forgotten);
+        }
         let reference = format!("morning-list@{slot}");
-        if sources.is_empty() && awaited == 0 && replies == 0 && unread == 0 && unjudged == 0 {
+        let alone =
+            sources.is_empty() && awaited == 0 && replies == 0 && unread == 0 && unjudged == 0;
+        if alone && reminders.is_empty() {
             tx.execute("INSERT INTO list_slot (slot) VALUES (?1)", params![slot])?;
             tx.commit()?;
             return Ok(Morning::Empty);
         }
-        if non_urgent_count(&tx, cap)? >= cap.limit {
+        if reminders.is_empty() && non_urgent_count(&tx, cap)? >= cap.limit {
             tx.execute("INSERT INTO list_slot (slot) VALUES (?1)", params![slot])?;
             append(
                 &tx,
@@ -1909,6 +1972,13 @@ impl EventLog {
                 params![id, source],
             )?;
         }
+        for reminder in reminders {
+            tx.execute(
+                "INSERT INTO reminder_listed (account, notice_id, reminder_id, alone)
+                 VALUES (1, ?1, ?2, ?3)",
+                params![id, reminder, alone],
+            )?;
+        }
         let reference = format!("{reference}#{id}");
         append(&tx, now, kind::NOTICE_QUEUED, &reference, &{
             let mut detail = if replies > 0 {
@@ -1929,6 +1999,9 @@ impl EventLog {
             }
             if unjudged > 0 {
                 detail.push_str(&format!(" and {unjudged} unjudged"));
+            }
+            if !reminders.is_empty() {
+                detail.push_str(&format!(" and {} reminders", reminders.len()));
             }
             detail
         })?;
@@ -1994,6 +2067,17 @@ pub struct MailLines {
     pub unjudged: usize,
 }
 
+/// A morning list to be queued ([`EventLog::queue_list`]).
+pub(crate) struct List<'a> {
+    pub sources: &'a [i64],
+    pub mail: MailLines,
+    pub forgets: Option<i64>,
+    pub body: &'a str,
+    pub layout: Option<&'a str>,
+    /// The reminders it names, by id.
+    pub reminders: Vec<i64>,
+}
+
 /// The day's cap of non-urgent notices: the day is `from` to `to` (the person's local day), and
 /// `limit` of them may be queued in it. New-entry DMs are not counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2008,7 +2092,8 @@ pub struct DayCap {
 pub enum Morning {
     /// The slot was dealt with before: nothing written.
     Done,
-    /// A mail was forgotten since the list's mail was read: nothing written, the slot stays open.
+    /// A mail was forgotten, or a reminder changed, since the list's were read: nothing written, the
+    /// slot stays open.
     Forgotten,
     /// Nothing was pending and not put off: nothing is sent.
     Empty,
@@ -2023,13 +2108,14 @@ pub enum Morning {
 pub const PARTNER_NOTICE_REF: &str = "partner-notice@";
 
 /// How many non-urgent notices (morning lists, returns of put-off entries and the partner's own
-/// notices) were queued in the cap's day.
+/// notices) were queued in the cap's day. A list of reminders alone is none (kureha#375).
 pub fn non_urgent_count(conn: &Connection, cap: DayCap) -> Result<u32, Error> {
     let times: Vec<String> = conn
         .prepare(
             "SELECT created_at FROM notice
              WHERE id IN (SELECT notice_id FROM return_notice)
-                OR id IN (SELECT notice_id FROM list_slot WHERE notice_id IS NOT NULL)",
+                OR (id IN (SELECT notice_id FROM list_slot WHERE notice_id IS NOT NULL)
+                    AND id NOT IN (SELECT notice_id FROM reminder_listed WHERE alone = 1))",
         )?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;

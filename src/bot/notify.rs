@@ -13,7 +13,7 @@ use super::mail_fetch::{self, Unknown};
 use super::outbox::{Notice, NoticeKind};
 use super::text::{Text, pending_line, with_why};
 use super::{Bot, Discord, Model, ModelError, Outgoing, later, why};
-use super::{awaited, needs_reply};
+use super::{awaited, needs_reply, remind};
 use crate::{Error, order, screen, store};
 use jiff::Timestamp;
 use rusqlite::Connection;
@@ -82,10 +82,12 @@ pub fn message_with(view: &screen::View, new: usize, why: &BTreeMap<i64, String>
 /// entries are cut to fit what is left, so the section always has room for its heading and a line.
 const AWAITED_RESERVE: usize = 500;
 
-/// The mail sections of the morning list: the open matters of mail that needs a reply from the
-/// person (kureha#139), the mails that could not be read (kureha#150), how many threads wait for
-/// a model call (kureha#228), and the threads awaiting a reply (kureha#101).
+/// The sections of the morning list that are not makiba's: the reminders that are told and not done
+/// (kureha#375), the open matters of mail that needs a reply from the person (kureha#139), the mails
+/// that could not be read (kureha#150), how many threads wait for a model call (kureha#228), and the
+/// threads awaiting a reply (kureha#101).
 pub(super) struct AwaitedPart<'a> {
+    pub reminders: &'a [remind::Open],
     pub list: &'a [awaited::Awaited],
     /// The days setting the list was made with.
     pub days: i64,
@@ -99,10 +101,11 @@ pub(super) struct AwaitedPart<'a> {
 
 impl AwaitedPart<'_> {
     /// How many sections [`AwaitedPart::render`] knows.
-    const SECTIONS: usize = 4;
+    const SECTIONS: usize = 5;
 
     pub(super) fn is_empty(&self) -> bool {
-        self.list.is_empty()
+        self.reminders.is_empty()
+            && self.list.is_empty()
             && self.replies.is_empty()
             && self.unread.is_empty()
             && self.unjudged == 0
@@ -111,14 +114,15 @@ impl AwaitedPart<'_> {
     /// Each non-empty section rendered within the given budget, in the order shown.
     fn render(&self, which: usize, budget: usize) -> Option<String> {
         match which {
-            0 if !self.replies.is_empty() => {
+            0 if !self.reminders.is_empty() => Some(remind::section(self.reminders, budget)),
+            1 if !self.replies.is_empty() => {
                 Some(needs_reply::section(self.replies, self.zone, budget))
             }
-            1 if !self.unread.is_empty() => {
+            2 if !self.unread.is_empty() => {
                 Some(needs_reply::unread_section(self.unread, self.zone, budget))
             }
-            2 if self.unjudged > 0 => Some(Text::MailUnjudged { n: self.unjudged }.render()),
-            3 if !self.list.is_empty() => {
+            3 if self.unjudged > 0 => Some(Text::MailUnjudged { n: self.unjudged }.render()),
+            4 if !self.list.is_empty() => {
                 Some(awaited::section(self.list, self.days, self.zone, budget))
             }
             _ => None,

@@ -6,18 +6,22 @@
 //! morning list or a return of a put-off entry that would pass it is not queued and is a
 //! `capped` event. New-entry DMs and health DMs are not counted.
 //!
+//! The list also names the reminders that were told and are not done (kureha#375). One that does goes
+//! out past the cap too, since the person asked for it, and one of reminders alone is not counted.
+//!
 //! A list time of a day is a slot (`<date> <HH:MM>` in the person's zone), written to the
 //! store when it is dealt with, so a restart does not send it twice.
 
 use super::layout::reminders::{Reminder, from_row};
 use super::notify::{AwaitedPart, Source, morning_message};
 use super::outbox::{Notice, NoticeKind};
-use super::{Bot, Discord, Model, awaited, later, needs_reply};
+use super::{Bot, Discord, Model, awaited, later, needs_reply, remind};
 use crate::Error;
-use crate::store::{DayCap, MailLines, Morning};
+use crate::store::{self, DayCap, MailLines, Morning};
 use jiff::Timestamp;
 use jiff::civil::Time;
 use jiff::tz::TimeZone;
+use rusqlite::Connection;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -76,7 +80,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 && let Some(t) = times.iter().filter(|t| **t <= local.time()).max()
             {
                 let slot = format!("{date} {}", t.strftime("%H:%M"));
-                self.deal_with_slot(&source, &events, &slot, now, &zone)
+                // Its instant; a clock without that time today counts from now.
+                let since = zone.to_timestamp(date.to_datetime(*t)).unwrap_or(now);
+                self.deal_with_slot(&source, &events, (&slot, since), now, &zone)
                     .await;
             }
             if self.inner.children.is_open() {
@@ -96,13 +102,13 @@ impl<D: Discord, M: Model> Bot<D, M> {
         }
     }
 
-    /// Lists what is pending and not put off for `slot`, once. A read that fails, or a DM that
-    /// cannot be opened, leaves the slot unwritten, so the next wake tries again.
+    /// Lists what is pending and not put off for `slot`, whose time is `since`, once. A read that
+    /// fails, or a DM that cannot be opened, leaves the slot unwritten, so the next wake tries again.
     async fn deal_with_slot<S: Source>(
         &self,
         source: &Arc<S>,
         events: &Arc<crate::store::EventLog>,
-        slot: &str,
+        (slot, since): (&str, Timestamp),
         now: Timestamp,
         zone: &TimeZone,
     ) {
@@ -201,7 +207,20 @@ impl<D: Discord, M: Model> Bot<D, M> {
         } else {
             0
         };
+        // kureha#375: never left out for a read that failed; the next wake tries again.
+        let (ev, z) = (events.clone(), zone.clone());
+        let open = tokio::task::spawn_blocking(move || {
+            ev.with_conn(|conn| remind::listed(conn, since, now, &z))
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()));
+        let reminders = match open {
+            Ok(open) => open,
+            Err(e) => return self.log_morning("read the reminders", &e),
+        };
         let part = AwaitedPart {
+            reminders: &reminders,
             list: &list,
             days,
             zone,
@@ -216,7 +235,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         } else {
             match self.read_screen(source).await {
                 Ok(view) => Some(view),
-                // The mail sections are still listed (alone); with neither, the slot stays open.
+                // The other sections are still listed (alone); with none, the slot stays open.
                 Err(e) if !part.is_empty() => {
                     self.log_morning("read makiba", &e.to_string());
                     None
@@ -271,9 +290,20 @@ impl<D: Discord, M: Model> Bot<D, M> {
             unread: unread.len(),
             unjudged,
         };
+        let (inner, z) = (self.inner.clone(), zone.clone());
         let queued = tokio::task::spawn_blocking(move || {
-            let layout = layout.as_deref();
-            ev.queue_morning_with_awaited(&s, now, cap, &ids, mail, Some(forgets), &body, layout)
+            let list = store::List {
+                sources: &ids,
+                mail,
+                forgets: Some(forgets),
+                body: &body,
+                layout: layout.as_deref(),
+                reminders: reminders.iter().map(|o| o.id).collect(),
+            };
+            // Whether the same would be said of them now.
+            let same =
+                |conn: &Connection| Ok(remind::listed(conn, since, inner.now(), &z)? == reminders);
+            ev.queue_list(&s, now, cap, &list, same)
         })
         .await
         .map_err(|e| e.to_string())
@@ -286,10 +316,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 .log
                 .line("the morning list is over the day's cap"),
             // The slot stays open: the next wake makes the list from what is left.
-            Ok(Morning::Forgotten) => self
-                .inner
-                .log
-                .line("a mail was forgotten while the morning list was made; it is made again"),
+            Ok(Morning::Forgotten) => self.inner.log.line(
+                "a mail or a reminder changed while the morning list was made; it is made again",
+            ),
             Ok(Morning::Empty | Morning::Done) => {}
             Err(e) => self.log_morning("write the morning list", &e),
         }
