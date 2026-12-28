@@ -54,6 +54,7 @@ pub mod ladder;
 mod later;
 mod layout;
 pub mod mail;
+pub mod mail_fetch;
 pub mod mail_text;
 pub mod makiba_keys;
 pub mod methods;

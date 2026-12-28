@@ -12,6 +12,7 @@ use super::connector::{self, Silence, Stale};
 use super::health::{Health, HealthDm};
 use super::history::Delivery;
 use super::layout::{self, Dm, LaidError, Laying, said};
+use super::mail_fetch::Unknown;
 use super::replies::Replies;
 use super::text::Text;
 use super::{Children, Clock, Discord, Log, Outgoing};
@@ -42,6 +43,9 @@ enum Watch {
     /// No new mail arrives, or it arrives again (kureha#233), judged again before each send by
     /// the limit and clock it was queued with.
     Mail(Silence, Duration, Arc<dyn Clock>),
+    /// The last good fetch of the mail stands still, with the word the mail program gave for it
+    /// (kureha#361): due only while the record holds both as they were.
+    Fetch(Stale, String),
 }
 
 /// The same DM, whenever it was queued.
@@ -50,6 +54,7 @@ impl PartialEq for Watch {
         match (self, other) {
             (Watch::Unread(a), Watch::Unread(b)) => a == b,
             (Watch::Mail(a, ..), Watch::Mail(b, ..)) => a == b,
+            (Watch::Fetch(a, why), Watch::Fetch(b, other)) => a == b && why == other,
             _ => false,
         }
     }
@@ -62,6 +67,12 @@ impl Watch {
             Watch::Mail(dm, limit, clock) => {
                 connector::silence_still_due(conn, STALE_ACCOUNT, *limit, clock.now(), *dm)
             }
+            Watch::Fetch(stale, word) => {
+                connector::still_due(conn, STALE_ACCOUNT, stale).and_then(|due| {
+                    let now = connector::position(conn, STALE_ACCOUNT, &stale.connector)?;
+                    Ok(due && now == *word)
+                })
+            }
         }
         .unwrap_or(true)
     }
@@ -69,7 +80,9 @@ impl Watch {
     fn told(&self, conn: &rusqlite::Connection) -> Result<(), crate::Error> {
         let now = jiff::Timestamp::now();
         match self {
-            Watch::Unread(stale) => connector::told(conn, STALE_ACCOUNT, stale, now),
+            Watch::Unread(stale) | Watch::Fetch(stale, _) => {
+                connector::told(conn, STALE_ACCOUNT, stale, now)
+            }
             Watch::Mail(dm, ..) => connector::silence_told(conn, STALE_ACCOUNT, *dm, now),
         }
     }
@@ -191,6 +204,9 @@ struct Item {
     notice: Option<Notice>,
     /// A health DM (see [`Outbox::enqueue_health`]).
     health: Option<HealthDm>,
+    /// What a health DM says is wrong with its source, where it says so by itself (see
+    /// [`Outbox::enqueue_health_for`]).
+    why: Option<Unknown>,
     /// A DM about a connector (see [`Outbox::enqueue_stale`] and [`Outbox::enqueue_silence`]).
     stale: Option<Watch>,
     /// A part of a model's answer (see [`Outbox::enqueue_answer`]).
@@ -497,7 +513,19 @@ impl Outbox {
     /// made due now, as the read that queues it again says it still is). Queueing marks nothing: the
     /// sender asks [`Health`] at hand-over and marks it once Discord took it.
     pub(super) fn enqueue_health(&self, channel: u64, msg: impl Into<Dm>, dm: HealthDm) -> bool {
-        let Dm { plain: msg, laying } = msg.into();
+        self.enqueue_health_for(channel, msg.into(), dm, None)
+    }
+
+    /// As [`Outbox::enqueue_health`], for a warning that says `why`: it goes only while its source
+    /// still fails for that reason (kureha#361).
+    pub(super) fn enqueue_health_for(
+        &self,
+        channel: u64,
+        msg: Dm,
+        dm: HealthDm,
+        why: Option<Unknown>,
+    ) -> bool {
+        let Dm { plain: msg, laying } = msg;
         let mut queue = self.queue.lock().unwrap();
         // Checked under the queue's lock, which stop's cancel takes too.
         if !self.gate.is_open() {
@@ -509,6 +537,7 @@ impl Outbox {
             waiting.due = None;
             waiting.msg = msg;
             waiting.laying = laying;
+            waiting.why = why;
             drop(queue);
             self.ready.notify_one();
             return true;
@@ -522,6 +551,7 @@ impl Outbox {
             note: None,
             notice: None,
             health: Some(dm),
+            why,
             stale: None,
             answer: None,
             offer: None,
@@ -540,6 +570,12 @@ impl Outbox {
     /// Discord took it.
     pub(super) fn enqueue_stale(&self, channel: u64, msg: impl Into<Dm>, stale: Stale) -> bool {
         self.enqueue_watch(channel, msg.into(), Watch::Unread(stale))
+    }
+
+    /// As [`Outbox::enqueue_stale`], for the mail program's last good fetch and the `word` the DM
+    /// says why by.
+    pub(super) fn enqueue_fetch(&self, channel: u64, msg: Dm, stale: Stale, word: String) -> bool {
+        self.enqueue_watch(channel, msg, Watch::Fetch(stale, word))
     }
 
     /// Queues a DM about arriving mail, as [`Outbox::enqueue_stale`] does; the sender calls
@@ -576,6 +612,7 @@ impl Outbox {
             note: None,
             notice: None,
             health: None,
+            why: None,
             stale: Some(watch),
             answer: None,
             offer: None,
@@ -612,6 +649,7 @@ impl Outbox {
             note: None,
             notice: None,
             health: None,
+            why: None,
             stale: None,
             answer: None,
             offer: Some(offer),
@@ -680,6 +718,7 @@ impl Outbox {
             note: None,
             notice,
             health: None,
+            why: None,
             stale: None,
             answer: None,
             offer: None,
@@ -730,6 +769,7 @@ impl Outbox {
             note: None,
             notice: None,
             health: None,
+            why: None,
             stale: None,
             answer: None,
             offer: None,
@@ -764,6 +804,7 @@ impl Outbox {
             note: None,
             notice: None,
             health: None,
+            why: None,
             stale: None,
             answer: Some(answer),
             offer: None,
@@ -802,6 +843,7 @@ impl Outbox {
             note: None,
             notice: Some(notice),
             health: None,
+            why: None,
             stale: None,
             answer: None,
             offer: None,
@@ -840,6 +882,7 @@ impl Outbox {
             note: Some(token),
             notice: None,
             health: None,
+            why: None,
             stale: None,
             answer: None,
             offer: None,
@@ -1043,6 +1086,7 @@ pub(super) fn spawn_sender<D: Discord>(
                 note,
                 notice,
                 health: dm,
+                why,
                 stale,
                 answer,
                 offer,
@@ -1067,6 +1111,7 @@ pub(super) fn spawn_sender<D: Discord>(
                     note,
                     notice,
                     health: dm,
+                    why,
                     stale,
                     answer,
                     offer,
@@ -1103,13 +1148,13 @@ pub(super) fn spawn_sender<D: Discord>(
             }
             // A health DM goes only while its source is still where it would put it: the owner
             // of the mark decides here, the last point before Discord.
-            if let Some(dm) = &dm
-                && !health
-                    .lock()
-                    .unwrap()
-                    .hand_over(dm, tokio::time::Instant::now())
-            {
-                continue;
+            if let Some(dm) = &dm {
+                let health = health.lock().unwrap();
+                if !health.hand_over(dm, tokio::time::Instant::now())
+                    || why.is_some_and(|why| !health.still_for(&dm.source, why))
+                {
+                    continue;
+                }
             }
             let reference = notice
                 .as_ref()
@@ -1126,6 +1171,7 @@ pub(super) fn spawn_sender<D: Discord>(
                     note: None,
                     notice: notice.clone(),
                     health: dm.clone(),
+                    why,
                     stale: stale.clone(),
                     answer: None,
                     offer,
@@ -1464,6 +1510,7 @@ pub(super) fn spawn_sender<D: Discord>(
                         note: Some(token),
                         notice: None,
                         health: None,
+                        why: None,
                         stale: None,
                         answer: None,
                         offer: None,

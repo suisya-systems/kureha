@@ -9,6 +9,7 @@
 
 use super::health::{Health, HealthDm};
 use super::layout::{self, Dm, LaidError, Laying, Layout, said};
+use super::mail_fetch::{self, Unknown};
 use super::outbox::{Notice, NoticeKind};
 use super::text::{Text, pending_line, with_why};
 use super::{Bot, Discord, Model, ModelError, Outgoing, later, why};
@@ -667,6 +668,56 @@ impl<D: Discord, M: Model> Bot<D, M> {
         self.inner
             .outbox
             .enqueue_health(channel, said::fixed(text), dm);
+    }
+
+    /// The mail program's status file gives no good fetch (kureha#361): as [`Bot::source_failed`],
+    /// with a DM that says `why` in words of its own.
+    pub(super) async fn fetch_unknown(&self, why: Unknown) {
+        let (due, limit) = {
+            let mut health = self.inner.health.lock().unwrap();
+            let now = tokio::time::Instant::now();
+            (
+                health.failed_for(mail_fetch::CONNECTOR, why, now),
+                health.limit(),
+            )
+        };
+        if !due || !self.inner.children.is_open() {
+            return;
+        }
+        let Some(channel) = self.dm_channel().await else {
+            return;
+        };
+        let msg = said::fetch_unknown(why, limit.as_secs().div_ceil(60));
+        let dm = HealthDm {
+            source: mail_fetch::CONNECTOR.to_string(),
+            warning: true,
+        };
+        self.inner
+            .outbox
+            .enqueue_health_for(channel, msg, dm, Some(why));
+    }
+
+    /// The mail program's status file gives its last good fetch, at `last_good`: said once where the
+    /// person was told that it gave none.
+    pub(super) async fn fetch_known(&self, last_good: Timestamp) {
+        let back = self
+            .inner
+            .health
+            .lock()
+            .unwrap()
+            .good(mail_fetch::CONNECTOR, tokio::time::Instant::now());
+        if !back || !self.inner.children.is_open() {
+            return;
+        }
+        let Some(channel) = self.dm_channel().await else {
+            return;
+        };
+        let msg = said::fetch_known(last_good, &self.inner.zone());
+        let dm = HealthDm {
+            source: mail_fetch::CONNECTOR.to_string(),
+            warning: false,
+        };
+        self.inner.outbox.enqueue_health(channel, msg, dm);
     }
 
     /// The person's DM channel, opened once; `None`, logged, when it cannot be opened.

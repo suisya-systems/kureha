@@ -153,6 +153,43 @@ Group kureha kureha-inbox kureha-sent
 Run `mkdir -p ~/Mail/kureha && mbsync kureha` once, then every few minutes from cron or your
 scheduler. kureha tells you when no new mail has arrived for `KUREHA_MAIL_SILENT_HOURS`.
 
+**To be told when the fetching stops or fails**, and not when simply no mail came, have the program
+say how each run went, in a small file named by `KUREHA_MAIL_STATUS` (a full path):
+
+```json
+{"interface": 1, "last_good": "2027-01-04T00:00:00Z", "failing": null}
+```
+
+- `last_good`: when the last run that fetched everything began, as a time with its zone, or `null`
+  when none ever did. A failed run leaves it as it was.
+- `failing`: `null` when the latest run went well, else why it did not, in one of these words:
+  `signed_out`, `permission`, `limit`, `unreachable`, `format`, `other`.
+- Both keys are always there, and the file is at most 64 KiB. Write it beside and rename it, so that
+  kureha never reads half of it.
+
+You are told once when `last_good` is older than `KUREHA_STALE_MINUTES`, also when the program itself
+stopped, and once when the file gives no good run for `KUREHA_UNREADABLE_MINUTES` (it is missing, does
+not read, or `last_good` is `null` or ahead of this machine's clock). While the setting is there,
+`KUREHA_MAIL_SILENT_HOURS` is not used. Without `KUREHA_MAIL_DIR` the setting has no effect.
+
+For the mbsync example, save this as a script, let your scheduler run it in place of `mbsync kureha`,
+and set `KUREHA_MAIL_STATUS=/home/you/Mail/kureha-status.json`. mbsync does not say why it failed in a
+form a script can rely on, so the word is always `other`; its own output has the reason.
+
+```sh
+#!/bin/sh
+status="$HOME/Mail/kureha-status.json"
+began=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+if mbsync kureha; then
+  last="\"$began\"" failing=null
+else
+  last=$(sed -n 's/.*"last_good": \([^,]*\),.*/\1/p' "$status")
+  last=${last:-null} failing='"other"'
+fi
+printf '{"interface": 1, "last_good": %s, "failing": %s}\n' "$last" "$failing" > "$status.new" &&
+  mv "$status.new" "$status"
+```
+
 ### 5. makiba (optional)
 
 Put `makiba` on the `PATH` of the settings file and add:
@@ -459,6 +496,7 @@ All are optional.
 | `KUREHA_MAIL_MINUTES` | 5 | Minutes between reads of the mail folders |
 | `KUREHA_MAIL_WINDOW_DAYS` | 30 | Older mail is not read in |
 | `KUREHA_MAIL_SILENT_HOURS` | 24 | Hours with no new mail before a DM asks you to check the fetching program |
+| `KUREHA_MAIL_STATUS` | none | The file in which the fetching program says how its runs went, a full path; see "Mail folder (optional)" |
 | `KUREHA_STALE_MINUTES` | 60 | Minutes a source may go unread before you are told |
 | `KUREHA_AWAITED_DAYS` | 3 | Days without an answer before a thread is listed as awaited |
 | `KUREHA_BODY_DAYS` | 30 | Days after which a mail body is emptied |
