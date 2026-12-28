@@ -97,8 +97,8 @@ the text is typed by the person and seen whole, and it goes to this one system a
 The approval is bound to the bytes and to the limits of time and money its card showed. Those of money
 are estimates: what a job really costs can pass its limit.
 
-The third (kureha#353, 2026-12-26; the card and the press are built, the way to makiba is not): one
-press in the DM hands a request for new work to makiba, for good, with no undo window and no PIN. Its
+The third (kureha#353, 2026-12-26; the way to makiba kureha#378, off until the person sets at the
+machine how many a day): one press in the DM hands a request for new work to makiba, for good, with no undo window and no PIN. Its
 bounds: the text is seen whole and handed over byte for byte, to this one receiver; a card takes one
 press, ever; a stop ends every card that waits. A request is never an approval, nor an answer to one of
 makiba's questions.

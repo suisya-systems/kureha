@@ -280,8 +280,8 @@ async fn a_press_that_cannot_look_at_the_record_claims_nothing_of_the_hand_over(
     settle(2).await;
     let replies = discord.replies.lock().unwrap();
     assert_eq!(replies.len(), 2);
-    let old = "このボタンはもう使えません。頼みごと 1 のいまの状態は、";
-    assert!(replies.iter().all(|r| r.starts_with(old)), "{replies:?}");
+    let unread = "頼みごと 1 が渡されたかどうか、いまは分かりません。";
+    assert!(replies.iter().all(|r| r.starts_with(unread)), "{replies:?}");
     assert_eq!(*desk.handed.lock().unwrap(), 1);
 }
 

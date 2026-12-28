@@ -1387,7 +1387,11 @@ const TABLE: &[Entry] = &[
     e("request_no_label", "やめる"),
     e(
         "request_unknown_means",
-        "{who} の返事が途中で切れました。届いているかもしれません。二重にしないため、kureha からは渡し直しません。{who} の画面で確かめてください。",
+        "{who} の返事が途中で切れました。届いているかもしれません。二重にしないため、kureha からは渡し直しません。{look}",
+    ),
+    e(
+        "request_look_card",
+        "カードにある渡し先で、届いているか確かめてください。",
     ),
     e(
         "request_short_layout",
@@ -1407,7 +1411,7 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "request_short_unknown",
-        "頼みごと {id}：届いたか分かりません。{who} の画面で確かめてください。",
+        "頼みごと {id}：届いたか分かりません。{look}",
     ),
     e(
         "request_short_dismissed",
@@ -1433,8 +1437,20 @@ const TABLE: &[Entry] = &[
         "request_unwritten",
         "記録に書けなかったため、カードを作れませんでした。",
     ),
+    e(
+        "request_no_receiver",
+        "DM からの頼みごとは、いま切れています。この文は、どこにも渡していません。理由は、kureha の起動時のログにあります。",
+    ),
     e("request_not_now", "いまは渡せません。何も渡していません。"),
+    e(
+        "request_day_full",
+        "{who} へ渡す操作は1日{n}回までで、きょうの分を使い切りました。この頼みごとは渡していません。あした以降に、もう一度このボタンを押してください。",
+    ),
     e("request_already", "この頼みごとは、もう押されています。"),
+    e(
+        "request_unread",
+        "頼みごと {id} が渡されたかどうか、いまは分かりません。kureha の記録で確かめられないためです。カードに「まだ渡していません」とあっても、もう届いているかもしれません。もう一度頼む前に、{look}",
+    ),
     e(
         "request_old",
         "このボタンはもう使えません。頼みごと {id} のいまの状態は、いちばん新しいカードにあります。",

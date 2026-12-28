@@ -1,0 +1,23 @@
+_captured: `makiba request --help`, makiba 0.8.1, 2026-12-27; all below this line is its output, without the blanks at the end of a line.
+Hand the secretary a request for new work, with the person's key. The text comes by standard input: UTF-8, 1 to 16384 bytes. It is a wish and no approval: the secretary files Issues for it or ends it with why there is none, and starts no task on it.
+
+Exit 0, with a line {"at", "key", "new"}: the request is held under this key; `new` says whether by this call. 2: the call is malformed. 4: the caller is not the person. 5: another text, --from or --words-by is held under this key, and stays. After 2, 4 and 5 this call wrote no request. Any other end (6 when makibad does not answer in 30 seconds) says nothing: call again with the same key and the same request. 2 and 4 speak of this call alone: after a call that ended not known, only 0 or 5 says what became of it.
+
+Since makiba#2884 makibad itself keeps an Issue filed for a request, and each follow-up of it, out of every range and lane until the person approved a range that lists it by its number. Since makiba#2919 one read of a range takes one answer from GitHub for each Issue, so no second answer hides what the first one said. Not seen for sure: a line written on GitHub itself into a closed Issue that was read before, and one taken out there again before a read has recorded it. Since makiba#2908 the secretary's own start of such an Issue waits for the person's yes to an entry about it. The secretary's rules alone hold that it files the Issue under the request's name, and a follow-up with its origin, and that it starts no such task with `dispatch` under no Issue number or another Issue's.
+
+Usage: makiba request --key <KEY> --from <FROM> --words-by <WORDS_BY>
+
+Options:
+      --key <KEY>
+          The caller's own name of the request, 32 characters 0-9a-f: the same request again takes the same key
+
+      --from <FROM>
+          The program that hands it over: 1 to 32 characters a-z, 0-9 and -, the first a letter
+
+      --words-by <WORDS_BY>
+          Who wrote the words: the person, or an AI whose draft the person pressed
+
+          [possible values: person, ai]
+
+  -h, --help
+          Print help (see a summary with '-h')

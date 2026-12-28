@@ -92,6 +92,8 @@ mod stalled;
 pub mod stdin_run;
 mod stop;
 pub mod text;
+#[path = "../gate/to_makiba.rs"]
+pub mod to_makiba;
 pub mod track;
 pub mod weekly;
 pub mod why;

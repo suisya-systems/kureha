@@ -26,6 +26,8 @@ pub(in crate::bot) struct View<'a> {
     pub(in crate::bot) at: String,
     /// The receiver's words, while it is the one that is set.
     pub(in crate::bot) words: Option<&'a Words>,
+    /// Where to look when it is not known whether the text arrived, a sentence.
+    pub(in crate::bot) look: String,
 }
 
 fn own(words: &str) -> Hole {
@@ -33,12 +35,13 @@ fn own(words: &str) -> Hole {
 }
 
 impl View<'_> {
-    /// The entry `name`, with the number, the receiver and the time in its holes.
+    /// The entry `name`, with the number, the receiver, the time and where to look in its holes.
     fn md(&self, name: &str) -> Md {
         let holes = vec![
             ("id", own(&self.id.to_string())),
             ("who", own(self.who)),
             ("at", own(&self.at)),
+            ("look", own(&self.look)),
         ];
         Md::fixed(name, holes)
     }
@@ -112,6 +115,8 @@ pub(in crate::bot) fn fits_whole(words: &Words, text: &str, taken_out: usize) ->
             state,
             at: "00:00".to_string(),
             words: Some(words),
+            // No card says it.
+            look: String::new(),
         };
         // The buttons have no text that counts, and are fewer than there is room for.
         let laid = card(&view, Vec::new());
