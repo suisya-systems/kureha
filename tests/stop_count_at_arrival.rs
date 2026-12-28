@@ -8,8 +8,14 @@
 //!   `let Incoming::Button .. else`. A press counts for itself.
 //! - [`LOOK`], the count behind it, is only compared, never kept, outside [`COUNT`].
 //! - The count of the gate's closings, [`CLOSINGS`], is read only where a count is made.
-//! - A function that is handed a [`TYPE`] uses it and binds its name to nothing else in a match
-//!   arm, a closure or a `for`, and no pattern drops one with `stops: _`.
+//! - No function is handed a [`TYPE`] under a name that starts with `_`, and no pattern drops one
+//!   with `stops: _`.
+//! - No file that takes the count lets an unused value pass ([`SILENCERS`]).
+//!
+//! **A reader that is handed the count and does not use it is held by Clippy, not by this test**:
+//! CI runs it with `-D warnings`, and the compiler's `unused_variables` knows which name is read,
+//! also where another binding takes the same name, which words alone do not tell. The last two
+//! rules above keep that warning from being switched off unseen.
 //!
 //! A new reader is covered as it is: no file and no reader is named here. It reads words and braces,
 //! not types, so it is there against a slip or a merge, not against hiding.
@@ -21,6 +27,8 @@ const COUNT: &str = "stops_on_arrival";
 const LOOK: &str = "stops_now";
 const CLOSINGS: &str = "open_since";
 const TYPE: &str = "StopCount";
+/// The lints that, allowed, would let an unused count pass.
+const SILENCERS: &[&str] = &["unused_variables", "unused", "warnings"];
 /// The one function that counts for a message, and the file it is in.
 const HANDLE: (&str, &str) = ("src/bot/mod.rs", "handle");
 
@@ -155,89 +163,22 @@ fn names(list: &[Tree], name: &str) -> bool {
     })
 }
 
-/// Whether `body` reads the value bound to `name` before the function. A field, a method or the
-/// last part of a path by that name is no read of it, and after a `let` that binds the name again only that `let`'s own value still reads it.
-fn reads(list: &[Tree], name: &str) -> bool {
-    matched(list, name) || (!binds_again(list, name) && mentions(list, name))
-}
-
-/// Whether a `match` in `list` is on the value of `name`: then the count is read, whatever its arms
-/// call what they take out of it.
-fn matched(list: &[Tree], name: &str) -> bool {
-    list.iter().enumerate().any(|(i, t)| match t {
-        Tree::Group(_, inside) => matched(inside, name),
-        Tree::Word(w, _) if w == "match" => {
-            let rest = &list[i + 1..];
-            let arms = rest.iter().position(|t| group(Some(t), '{').is_some());
-            mentions(&rest[..arms.unwrap_or(0)], name)
-        }
-        _ => false,
-    })
-}
-
-/// Whether a match arm, a closure or a `for` in `list` binds `name` to something else. What reads
-/// the name there is not told from what reads the count, so none of it may.
-fn binds_again(list: &[Tree], name: &str) -> bool {
-    list.iter().enumerate().any(|(i, t)| {
-        let before = word(i.checked_sub(1).and_then(|at| list.get(at)));
-        let after = word(list.get(i + 1));
+/// The lines of `list` where an `allow` or an `expect` names one of [`SILENCERS`].
+fn silenced(list: &[Tree], into: &mut Vec<usize>) {
+    for (i, t) in list.iter().enumerate() {
         match t {
-            Tree::Group(_, inside) => binds_again(inside, name),
-            Tree::Word(w, _) if w == "=>" => names(pattern(&list[..i]), name),
-            Tree::Word(w, _) if w == name => {
-                (before == "for" && after == "in")
-                    || (before == "|" && matches!(after, "|" | "," | ":"))
-            }
-            _ => false,
-        }
-    })
-}
-
-/// The pattern of the arm whose `=>` follows `before`, without its guard.
-fn pattern(before: &[Tree]) -> &[Tree] {
-    let mut from = before.len();
-    while from > 0 {
-        let arm_before = from >= 2
-            && group(before.get(from - 1), '{').is_some()
-            && word(before.get(from - 2)) == "=>";
-        if arm_before || matches!(word(before.get(from - 1)), "," | "=>") {
-            break;
-        }
-        from -= 1;
-    }
-    let pattern = &before[from..];
-    let guard = pattern.iter().position(|t| word(Some(t)) == "if");
-    &pattern[..guard.unwrap_or(pattern.len())]
-}
-
-fn mentions(list: &[Tree], name: &str) -> bool {
-    let mut i = 0;
-    while i < list.len() {
-        match &list[i] {
-            Tree::Group(_, inside) if mentions(inside, name) => return true,
-            Tree::Word(w, _) if w == name && word(list.get(i + 1)) != ":" => {
-                let before = |n| word(i.checked_sub(n).and_then(|at| list.get(at)));
-                // `..name` is a read: a range's end, or what a struct is made from.
-                let member = before(1) == "::" || (before(1) == "." && before(2) != ".");
-                if !member {
-                    return true;
+            Tree::Group(_, inside) => silenced(inside, into),
+            Tree::Word(w, line) if w == "allow" || w == "expect" => {
+                // `.expect(..)` is a call, not an attribute.
+                let called = i > 0 && word(list.get(i - 1)) == ".";
+                let lints = group(list.get(i + 1), '(');
+                if !called && lints.is_some_and(|l| SILENCERS.iter().any(|s| names(l, s))) {
+                    into.push(*line);
                 }
             }
-            Tree::Word(w, _) if w == "let" => {
-                let rest = &list[i + 1..];
-                if let Some(equals) = rest.iter().position(|t| word(Some(t)) == "=")
-                    && names(&rest[..equals], name)
-                {
-                    let value = &rest[equals + 1..];
-                    let end = value.iter().position(|t| word(Some(t)) == ";");
-                    return mentions(&value[..end.unwrap_or(value.len())], name);
-                }
-            }
-            _ => {}
+            Tree::Word(..) => {}
         }
-        i += 1;
     }
-    false
 }
 
 /// `list` cut at the commas that stand in no `<..>`.
@@ -334,10 +275,10 @@ fn walk(list: &[Tree], mut place: Place, found: &mut Found) {
                             }
                             let colon = p.iter().position(|t| word(Some(t)) == ":");
                             let bound = word(p[..colon.unwrap_or(0)].last());
-                            if bound.starts_with('_') || !reads(body, bound) {
+                            // Such a name keeps the compiler from saying it is not used.
+                            if bound.starts_with('_') {
                                 found.faults.push(format!(
-                                    "{}:{line}: `{name}` is handed the stop count `{bound}` and \
-                                     does not use it",
+                                    "{}:{line}: `{name}` is handed the stop count as `{bound}`",
                                     place.file
                                 ));
                             }
@@ -428,7 +369,18 @@ fn faults(files: &BTreeMap<String, String>) -> Vec<String> {
             function: "",
             button: false,
         };
-        walk(&trees(text), place, &mut found);
+        let trees = trees(text);
+        walk(&trees, place, &mut found);
+        // Where the count is taken, and the crate's root, which speaks for all of it.
+        if file == "src/lib.rs" || names(&trees, TYPE) || names(&trees, COUNT) {
+            let mut lines = Vec::new();
+            silenced(&trees, &mut lines);
+            for line in lines {
+                found.faults.push(format!(
+                    "{file}:{line}: an unused count is let pass here, which Clippy is to refuse"
+                ));
+            }
+        }
     }
     if found.in_handle != 1 {
         found.faults.push(format!(
@@ -509,8 +461,6 @@ fn a_message_that_is_counted_afresh_is_found() {
         said.contains("src/gate/new.rs:4: `at_arrival` counts"),
         "{said}"
     );
-    // The count it was handed is then left lying.
-    assert!(said.contains("does not use it"), "{said}");
 }
 
 #[test]
@@ -523,13 +473,35 @@ fn an_arm_that_a_message_shares_with_a_press_is_no_press() {
 }
 
 #[test]
-fn a_reader_that_ignores_the_count_is_found() {
-    let said = changed("Message { stops }", "Message { stops: None }");
-    assert!(said.contains("is handed the stop count `stops`"), "{said}");
-    let said = changed("stops: Option<StopCount>", "_: Option<StopCount>");
-    assert!(said.contains("is handed the stop count `_`"), "{said}");
+fn a_count_that_the_compiler_would_not_miss_is_found() {
+    for name in ["_", "_stops"] {
+        let said = changed(
+            "stops: Option<StopCount>",
+            &format!("{name}: Option<StopCount>"),
+        );
+        let says = format!("is handed the stop count as `{name}`");
+        assert!(said.contains(&says), "{said}");
+    }
     let said = found("fn run(a: Arrived) { let Arrived::Message { stops: _ } = a; }").join("\n");
     assert!(said.contains("drops the stop count"), "{said}");
+}
+
+#[test]
+fn switching_the_warning_off_is_found() {
+    for attribute in [
+        "#[allow(unused_variables)]",
+        "#[expect(unused)]",
+        "#![allow(dead_code, warnings)]",
+        "#[cfg_attr(unix, allow(unused))]",
+    ] {
+        let said = found(&format!("{attribute}{READER}")).join("\n");
+        assert!(said.contains("is let pass here"), "{attribute}: {said}");
+        let root = [("src/lib.rs", attribute), ("src/bot/mod.rs", MOD)];
+        let said = faults(&root.map(|(p, t)| (p.to_string(), t.to_string())).into());
+        assert_eq!(said.len(), 1, "{attribute}: {said:?}");
+    }
+    let other = "#[allow(dead_code)] fn f(stops: Option<StopCount>) { x.expect(warnings); }";
+    assert_eq!(found(other), Vec::<String>::new());
 }
 
 #[test]
@@ -572,29 +544,6 @@ fn only_a_let_else_and_the_arm_itself_are_a_press() {
     ] {
         assert_eq!(found(source).len(), 1, "{source}");
     }
-}
-
-#[test]
-fn another_binding_of_the_same_name_is_no_read_of_the_count() {
-    for body in [
-        "match other { Some(stops) => take(stops), None => {} }",
-        "match other { Held { stops } => take(stops) }",
-        "other.map(|stops| take(stops));",
-        "for stops in others { take(stops) }",
-    ] {
-        let source = format!("fn f(stops: Option<StopCount>) {{ {body} }}");
-        let said = found(&source).join("\n");
-        assert!(said.contains("does not use it"), "{source}: {said}");
-    }
-    let guard = "fn f(stops: Option<StopCount>) { match other { Some(n) if n == stops => {} } }";
-    assert_eq!(found(guard), Vec::<String>::new());
-}
-
-#[test]
-fn a_member_of_the_same_name_is_no_read_of_the_count() {
-    let source = "fn f(stops: Option<StopCount>) { inner.stops.asked(); other::stops(); }";
-    let said = found(source).join("\n");
-    assert!(said.contains("does not use it"), "{said}");
 }
 
 #[test]
