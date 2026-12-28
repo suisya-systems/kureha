@@ -892,13 +892,17 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     remind::Offer::Nothing
                 };
                 // Compared under the lock that a stop aborts the work under, after it was counted, as
-                // `remind::message` does. What a stop ended before it began says nothing, but that
-                // kureha is stopped while it is.
+                // `remind::message` does. What a stop ended before it began is not answered: the person
+                // is told that kureha is stopped, or, when it no longer is, to send it again. The
+                // outbox takes the latter, so none goes out after a further stop.
                 let mut work = self.inner.work.lock().unwrap();
                 work.retain(|h| !h.is_finished());
                 let task = if answer::stopped_since(&inner, talk_stops) {
                     tokio::spawn(async move {
-                        tell_closed(&inner, channel).await;
+                        if !tell_closed(&inner, channel).await {
+                            let said = Outgoing::composed(text::laid("talk_stopped", &[]));
+                            inner.outbox.enqueue(channel, said);
+                        }
                     })
                 } else {
                     tokio::spawn(run_work(inner, channel, text, offer))

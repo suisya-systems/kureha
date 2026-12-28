@@ -87,6 +87,10 @@ const TABLE: &[Entry] = &[
     e("note_failed", "失敗しました。"),
     e("note_stopped", "停止しました。"),
     e(
+        "talk_stopped",
+        "停止したので、答えていません。もう一度送ってください。",
+    ),
+    e(
         "model_failed",
         "モデルの処理に失敗しました。詳細は kureha のログにあります。",
     ),
