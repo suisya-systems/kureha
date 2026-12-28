@@ -113,19 +113,21 @@ fn asked(text: &str) -> Option<&str> {
     })
 }
 
-/// What of a look-up's `ev` is; `None` for any other event. The stops are read before anything that can
-/// wait. With `KUREHA_DESK` unset the word is ordinary talk, while the cards there are still answer.
+/// What of a look-up's `ev` is; `None` for any other event. `stops` are a message's, counted as it
+/// arrived (kureha#373); a press's are read here, before anything that can wait. With `KUREHA_DESK`
+/// unset the word is ordinary talk, while the cards there are still answer.
 pub(super) fn at_arrival<D: Discord, M: Model>(
     inner: &Inner<D, M>,
     ev: &Incoming,
+    stops: Option<StopCount>,
 ) -> Option<Arrived> {
     let jobs = inner.look_ups.jobs()?;
-    let what = match ev {
+    let (what, stops) = match ev {
         Incoming::Message { text, .. } => {
             if *jobs.settings() == Settings::Unset {
                 return None;
             }
-            What::Message(asked(text)?.to_string())
+            (What::Message(asked(text)?.to_string()), stops)
         }
         Incoming::Button {
             interaction,
@@ -136,14 +138,15 @@ pub(super) fn at_arrival<D: Discord, M: Model>(
                 Some(name) => (Press::Take, name),
                 None => (Press::No, custom_id.strip_prefix(NO_PREFIX)?),
             };
-            What::Press(interaction.clone(), press, name.to_string())
+            let what = What::Press(interaction.clone(), press, name.to_string());
+            (what, answer::stops_on_arrival(inner))
         }
         Incoming::Form { .. } => return None,
     };
     Some(Arrived {
         channel: ev.channel(),
         jobs,
-        stops: answer::stops_on_arrival(inner),
+        stops,
         what,
     })
 }

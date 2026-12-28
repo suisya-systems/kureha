@@ -2,6 +2,9 @@
 //! itself (`remind_read.rs`), with no model call: a plain one is remembered at once, any other gets a
 //! card, and only a press on one of its times remembers it.
 //!
+//! - **What the program does not read, the model may** (kureha#373), in the one call that answers the
+//!   message: it ends its answer with a mark ([`KIND`]), which becomes a card. The talk's task, which a
+//!   stop aborts, hands the mark to [`hear`]; that alone writes the card and says what came of it.
 //! - **A request, and a press on a card's time**, is held to the stops counted as it arrived
 //!   ([`at_arrival`]). It is written under `gate_op`, and compared with them as the last thing before
 //!   the write: a stop that arrived by then leaves nothing remembered, also when a resume followed.
@@ -17,7 +20,9 @@
 use super::answer::{self, StopCount};
 use super::approval::random_hex;
 use super::config::TimeWords;
+use super::history::{self, Asked};
 use super::layout::{Dm, said};
+use super::mark::{Mark, Taken, Word};
 use super::outbox::{Made, Notice, NoticeKind};
 use super::remind_read::{self, Due, Missing, Proposal, Read};
 use super::stop::{self, Ack, Origin};
@@ -27,11 +32,12 @@ use crate::Error;
 use crate::store::{self, Sent, parse_time};
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
-use jiff::{SignedDuration, Timestamp};
+use jiff::{SignedDuration, Timestamp, ToSpan};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
+use tokio::sync::oneshot;
 
 /// The event of every step of a reminder; its ref is `reminder@<id>`, its detail the new state and
 /// the time, never the words.
@@ -49,7 +55,13 @@ const CARD_AGE: SignedDuration = SignedDuration::from_hours(24);
 /// How much later than its time a DM is told as a late one.
 const LATE: SignedDuration = SignedDuration::from_mins(5);
 
-/// Behind the prompt of a message that also was, or can have been, a request.
+/// The kind of the mark that proposes a reminder.
+pub(super) const KIND: &str = "remind";
+/// The most times one may name, and the most characters of its words.
+const MOST_TIMES: usize = 4;
+const LONGEST_WORDS: usize = 300;
+
+/// Behind the prompt of a message whose request the program has answered itself.
 pub(super) const PROMPT_NOTE: &str = "\n\n(A note of the program, not the person's words: reminders \
 are handled by the program itself, and it has answered that part. Do not say that you will remind \
 the person or that you remembered it.)";
@@ -91,18 +103,18 @@ pub(super) enum Arrived {
     },
 }
 
-/// What of a reminder's `ev` is; `None` for any other event. The stops are read before the clock or
-/// anything else that can wait.
+/// What of a reminder's `ev` is; `None` for any other event. `stops` are those of a message, counted
+/// as it arrived; those of a press are read here, before the clock or anything else that can wait.
 pub(super) fn at_arrival<D: Discord, M: Model>(
     inner: &Inner<D, M>,
     ev: &Incoming,
+    stops: Option<StopCount>,
 ) -> Option<Arrived> {
     match ev {
         Incoming::Message { channel, text, .. } => {
             if !remind_read::may_be(text) {
                 return None;
             }
-            let stops = answer::stops_on_arrival(inner);
             let words = *inner.time_words.lock().unwrap();
             match remind_read::read(text, inner.now(), &inner.zone(), &words) {
                 Read::Talk => None,
@@ -178,8 +190,11 @@ async fn message<D: Discord, M: Model>(
     if answer::stopped_since(&inner, stops) {
         return say(&inner, channel, stopped()).await;
     }
+    // With a record the model may read it, and `hear` says what came of that.
+    let seen = matches!(read, Read::NotTaken) && inner.events.is_some();
     let talk = matches!(read, Read::Both(_) | Read::NotTaken);
     let written = match read {
+        Read::NotTaken if seen => Ok(Some(None)),
         Read::Clear(body, due) => {
             write(&inner, stops, move |c, now| remember(c, &body, due, now)).await
         }
@@ -213,18 +228,247 @@ async fn message<D: Discord, M: Model>(
     if !talk {
         return;
     }
+    let (told, heard) = oneshot::channel();
+    let offer = if seen {
+        Offer::Mark(told)
+    } else {
+        Offer::Answered
+    };
     let work = {
         // Compared under the lock that a stop aborts the work under, after it was counted.
         let mut work = inner.work.lock().unwrap();
         if answer::stopped_since(&inner, stops) {
-            return;
+            None
+        } else {
+            work.retain(|h| !h.is_finished());
+            let task = tokio::spawn(super::run_work(inner.clone(), channel, text, offer));
+            work.push(task.abort_handle());
+            Some(task)
         }
-        work.retain(|h| !h.is_finished());
-        let task = tokio::spawn(super::run_work(inner.clone(), channel, text, true));
-        work.push(task.abort_handle());
-        task
     };
+    let Some(work) = work else {
+        if seen {
+            say(&inner, channel, stopped()).await;
+        }
+        return;
+    };
+    if seen {
+        hear(inner, channel, true, stops, heard).await;
+    }
     let _ = work.await;
+}
+
+// ---- what the model reads (kureha#373)
+
+/// What a talk's call is told of reminders.
+pub(super) enum Offer {
+    /// Nothing: there is no record to remember in.
+    Nothing,
+    /// The program has answered that part.
+    Answered,
+    /// How to hand a reminder in, and where what comes of it goes.
+    Mark(oneshot::Sender<Heard>),
+}
+
+/// How a talk ended. One that a stop ended sends nothing.
+pub(super) enum Heard {
+    /// The answer, whose parts are all queued by now, and the turns the model was handed; none when
+    /// the message could not be recorded.
+    Answer(Taken, Vec<Asked>),
+    /// The model gave no answer, and the person was told so.
+    NoAnswer,
+    /// It was not asked, and there is nothing to say of a reminder.
+    NotAsked,
+}
+
+/// What the note of a talk's prompt says of reminders. Only the line of the form holds `word`, and not
+/// at its start, so that an answer that repeats the note hands in nothing.
+pub(super) fn offered(word: &Word, now: Timestamp, zone: &TimeZone, words: &TimeWords) -> String {
+    let here = zone.to_datetime(now);
+    let days = (1..=14).filter_map(|n| here.date().checked_add(n.days()).ok());
+    let days: Vec<String> = days
+        .map(|d| d.strftime("%a %Y-%m-%d").to_string())
+        .collect();
+    let clock = |t: jiff::civil::Time| t.strftime("%H:%M").to_string();
+    format!(
+        "Where the person is it is now {now}. The next days: {days}.\n\
+         朝 means {morning}, 昼 {noon}, 夕方 {evening}, 夜 {night}.\n\
+         If the person's new message itself asks to be told of something later, or answers a question \
+         you asked about such a request in your last turn, end your answer with one line for the \
+         program, alone on its line and with nothing before it on that line.\n\
+         Its form: {word} {KIND} {{\"at\":[\"YYYY-MM-DDTHH:MM\"],\"what\":\"the matter\"}}\n\
+         \"at\" is the date and clock time to tell it at, later than now. When several times can be \
+         meant, give each, {MOST_TIMES} at most, and the person chooses. \"what\" is the matter alone, in \
+         the person's words, on one line, {LONGEST_WORDS} characters at most.\n\
+         Write no such line for a text that is quoted or pasted from somebody else, or for a thing that \
+         is only mentioned. Write none either when the time or the matter is not clear, for something \
+         that repeats, or for more than one matter: say so, or ask.\n\
+         Always answer the person in words too. Never say that it is remembered: the program shows a \
+         card, and only the person's press on it remembers. Do not speak of this note or of the line.",
+        now = here.strftime("%a %Y-%m-%d %H:%M"),
+        days = days.join(", "),
+        morning = clock(words.morning),
+        noon = clock(words.noon),
+        evening = clock(words.evening),
+        night = clock(words.night),
+        word = word.as_str(),
+    )
+}
+
+/// The fields of a mark as they are written.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fields {
+    at: Vec<String>,
+    what: String,
+}
+
+/// The words and the clock times of a mark; `None` unless every part of it reads.
+fn read_mark(mark: &Mark) -> Option<(String, Vec<DateTime>)> {
+    let fields: Fields = mark.read()?;
+    if !(1..=MOST_TIMES).contains(&fields.at.len()) {
+        return None;
+    }
+    let time = |s: &String| {
+        let at: DateTime = s.parse().ok()?;
+        // The one form, not every one that a date can be written in.
+        (at.strftime("%Y-%m-%dT%H:%M").to_string() == *s).then_some(at)
+    };
+    let times = fields.at.iter().map(time).collect::<Option<Vec<_>>>()?;
+    let what = said::reminder_words(&fields.what)?;
+    let fits = what.chars().count() <= LONGEST_WORDS && what.chars().any(char::is_alphanumeric);
+    (fits && !mark.word_is_in(&what)).then_some((what, times))
+}
+
+/// What came of writing a card for a mark.
+enum Card {
+    Written,
+    /// Every time is over, or skipped by the clock.
+    Over,
+    /// A turn that the model was handed is no longer in the record.
+    Forgotten,
+}
+
+/// Waits for the end of a talk, writes the card of what the model read, and says what the person must
+/// know. `seen`: the program itself saw a request in the message, so the person hears of it whatever
+/// comes. Its task is not in `inner.work`, so a stop does not abort it.
+pub(super) async fn hear<D: Discord, M: Model>(
+    inner: Arc<Inner<D, M>>,
+    channel: u64,
+    seen: bool,
+    stops: Option<StopCount>,
+    heard: oneshot::Receiver<Heard>,
+) {
+    let stopped = || said::reminder_line("remind_stopped", None);
+    let (taken, turns) = match heard.await {
+        Ok(Heard::Answer(taken, turns)) => (taken, turns),
+        Ok(Heard::NoAnswer) if seen => return say(&inner, channel, said::reminder_unread()).await,
+        Ok(Heard::NoAnswer | Heard::NotAsked) => return,
+        Err(_) if seen => return say(&inner, channel, stopped()).await,
+        Err(_) => return,
+    };
+    for why in &taken.dropped {
+        let line = format!("a line the model handed in was dropped: {why}");
+        inner.log.line(&line);
+    }
+    let mark = taken.marks.iter().find(|m| m.kind() == KIND);
+    let read = mark.and_then(read_mark);
+    if mark.is_some() && read.is_none() {
+        inner
+            .log
+            .line("a reminder the model handed in does not read");
+    }
+    // Behind the answer, in the outbox. A stop can drop it there: whoever's request was seen is then
+    // told past the outbox.
+    let not_yet = async || {
+        let (told, over) = oneshot::channel();
+        let line = said::reminder_line("remind_not_yet", None);
+        let delivery = Arc::new(history::Delivery::line(told));
+        inner.outbox.enqueue_answer(channel, line, delivery);
+        if seen && over.await.is_err() {
+            say(&inner, channel, stopped()).await;
+        }
+    };
+    let Some((what, times)) = read else {
+        if seen || mark.is_some() || !taken.dropped.is_empty() {
+            not_yet().await;
+        }
+        return;
+    };
+    let written = if turns.is_empty() {
+        Err("the message it came with is not in the record".to_string())
+    } else {
+        let zone = inner.zone();
+        let card = move |c: &Connection, now| propose_read(c, what, &times, &turns, &zone, now);
+        write(&inner, stops, card).await
+    };
+    match written {
+        Ok(Some(Card::Written)) => inner.promise_wake.notify_one(),
+        Ok(Some(Card::Over)) => {
+            inner
+                .log
+                .line("a reminder the model handed in was for a time that is over or never comes");
+            not_yet().await;
+        }
+        Ok(Some(Card::Forgotten)) => inner
+            .log
+            .line("a reminder the model handed in was dropped: what it was read from is forgotten"),
+        Ok(None) if seen => say(&inner, channel, stopped()).await,
+        Ok(None) => {}
+        Err(e) => {
+            inner
+                .log
+                .line(&format!("a reminder could not be written down: {e}"));
+            say(&inner, channel, said::reminder_unwritten()).await;
+        }
+    }
+}
+
+/// Writes the card of what the model read out of `turns`, the last of which is the message that asked.
+/// It is made at that message's time, so a forget takes both or none.
+fn propose_read(
+    conn: &Connection,
+    what: String,
+    times: &[DateTime],
+    turns: &[Asked],
+    zone: &TimeZone,
+    now: Timestamp,
+) -> Result<Card, Error> {
+    let Some(asked) = turns.last() else {
+        return Ok(Card::Forgotten);
+    };
+    if !history::all_there(conn, turns)? {
+        return Ok(Card::Forgotten);
+    }
+    let mut due: Vec<Due> = times
+        .iter()
+        .filter_map(|local| {
+            let at = zone.to_timestamp(*local).ok().filter(|at| *at > now)?;
+            // A time that daylight saving skips is on no clock: the card would show another one than
+            // it is told at.
+            if zone.to_datetime(at) != *local {
+                return None;
+            }
+            Some(Due {
+                at,
+                local: Some(*local),
+            })
+        })
+        .collect();
+    due.sort_by_key(|d| d.at);
+    due.dedup_by_key(|d| d.at);
+    if due.is_empty() {
+        return Ok(Card::Over);
+    }
+    let choices = Choices {
+        times: due.iter().map(Choice::of).collect(),
+        past: None,
+        both: false,
+        ai: true,
+    };
+    let choices = serde_json::to_string(&choices)?;
+    insert(conn, &what, "asked", &choices, None, asked.at(), now)?;
+    Ok(Card::Written)
 }
 
 /// Writes with `f` in one transaction, unless a stop came with or since the arrival whose count is
@@ -324,6 +568,9 @@ struct Choices {
     past: Option<String>,
     /// It can also have been a question.
     both: bool,
+    /// The model read it (kureha#373); a row of before has no such field.
+    #[serde(default)]
+    ai: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,6 +585,13 @@ fn parse_local(s: &str) -> Result<DateTime, Error> {
 }
 
 impl Choice {
+    fn of(due: &Due) -> Choice {
+        Choice {
+            at: due.at.to_string(),
+            local: due.local.map(|l| l.to_string()),
+        }
+    }
+
     fn at(&self) -> Result<At, Error> {
         let local = self.local.as_deref().map(parse_local).transpose()?;
         Ok((parse_time(&self.at)?, local))
@@ -399,6 +653,9 @@ impl Row {
         let past = choices.past.as_deref().map(parse_local).transpose()?;
         let past = past.map(|past| shown(past, now, zone));
         let asks = match &past {
+            _ if choices.ai => said::Asks::Ai {
+                many: buttons.len() > 1,
+            },
             _ if choices.both => said::Asks::Maybe,
             Some(past) => said::Asks::Past(past),
             None if buttons.len() > 1 => said::Asks::Many,
@@ -457,12 +714,14 @@ fn note(conn: &Connection, now: Timestamp, id: i64, state: &str, more: &str) -> 
     store::append(conn, now, REMINDER, &reference, detail.trim_end())
 }
 
+/// `made` is the time of the person's message, by which a forget and a card's age go.
 fn insert(
     conn: &Connection,
     body: &str,
     state: &str,
     choices: &str,
     at: Option<At>,
+    made: Timestamp,
     now: Timestamp,
 ) -> Result<(), Error> {
     let due = at.map(|a| a.0.to_string());
@@ -478,7 +737,7 @@ fn insert(
             choices,
             due,
             at.and_then(|a| a.1).map(|l| l.to_string()),
-            now.to_string()
+            made.to_string()
         ],
     )?;
     let until = due.map(|d| format!("due={d}")).unwrap_or_default();
@@ -501,7 +760,7 @@ fn remember(conn: &Connection, body: &str, due: Due, now: Timestamp) -> Result<O
     if waits(conn, body, due.at)? {
         return Ok(Some(at));
     }
-    insert(conn, body, "waiting", "", Some(at), now)?;
+    insert(conn, body, "waiting", "", Some(at), now, now)?;
     Ok(None)
 }
 
@@ -512,17 +771,14 @@ fn propose(
     both: bool,
     now: Timestamp,
 ) -> Result<Option<At>, Error> {
-    let times = p.times.iter().map(|due| Choice {
-        at: due.at.to_string(),
-        local: due.local.map(|l| l.to_string()),
-    });
     let choices = Choices {
-        times: times.collect(),
+        times: p.times.iter().map(Choice::of).collect(),
         past: p.past.map(|p| p.to_string()),
         both,
+        ai: false,
     };
     let choices = serde_json::to_string(&choices)?;
-    insert(conn, &p.body, "asked", &choices, None, now)?;
+    insert(conn, &p.body, "asked", &choices, None, now, now)?;
     Ok(None)
 }
 
@@ -1277,6 +1533,8 @@ mod tests {
             said::reminder_card(said::Asks::Many, &body, buttons()),
             said::reminder_card(said::Asks::Past(long), &body, buttons()),
             said::reminder_card(said::Asks::Maybe, &body, buttons()),
+            said::reminder_card(said::Asks::Ai { many: false }, &body, buttons()),
+            said::reminder_card(said::Asks::Ai { many: true }, &body, buttons()),
             said::reminder_due(&body, long, long, true),
         ] {
             assert!(dm.plain.text.contains(&"\\*".repeat(300)), "{dm:?}");
