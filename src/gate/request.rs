@@ -539,7 +539,8 @@ fn parse(custom_id: &str) -> Option<(Press, i64, &str)> {
 }
 
 /// What of a request's `ev` is; `None` for any other event. `stops` are a message's, counted as it
-/// arrived (kureha#373); a press's are read here, before anything that can wait.
+/// arrived (kureha#373), before the receiver is asked for its word, which can wait; a press's are read
+/// here, before anything that can.
 pub(super) fn at_arrival<D: Discord, M: Model>(
     inner: &Inner<D, M>,
     ev: &Incoming,
@@ -547,8 +548,6 @@ pub(super) fn at_arrival<D: Discord, M: Model>(
 ) -> Option<Arrived> {
     match ev {
         Incoming::Message { channel, text, .. } => {
-            // Before the receiver is asked for its word, which can wait.
-            let stops = answer::stops_on_arrival(inner);
             let body = after_word(text, &inner.requests.word()?)?;
             Some(Arrived::Message {
                 channel: *channel,

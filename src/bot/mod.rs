@@ -1205,6 +1205,81 @@ mod tests {
         assert!(held("週末に、振り込みのこと言って"));
     }
 
+    struct Idle;
+
+    impl Discord for Idle {
+        async fn send(&self, _: u64, _: Outgoing) -> Result<(), String> {
+            Ok(())
+        }
+        async fn respond(&self, _: &InteractionRef, _: Outgoing) -> Result<(), String> {
+            Ok(())
+        }
+        async fn defer(&self, _: &InteractionRef) -> Result<(), String> {
+            Ok(())
+        }
+        async fn followup(&self, _: &InteractionRef, _: Outgoing) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl Model for Idle {
+        async fn ask(&self, _: &Arc<Children>, _: String) -> Result<String, ModelError> {
+            Ok(String::new())
+        }
+    }
+
+    impl request::Receiver for Idle {
+        fn words(&self) -> request::Words {
+            let word = |w: &str| w.to_string();
+            request::Words {
+                word: word("desk"),
+                name: word("机"),
+                then: word("読みます。"),
+                care: word("見てください。"),
+            }
+        }
+        fn start(
+            &self,
+            _: &str,
+            _: &str,
+            _: &mut dyn FnMut() -> bool,
+        ) -> Result<Box<dyn request::Waiting>, request::NotStarted> {
+            unreachable!("nothing is pressed here")
+        }
+    }
+
+    /// kureha#373: the look at the stops can wait, and a stop and a resume can pass meanwhile. The later
+    /// looks count from that one on, not afresh.
+    #[tokio::test]
+    async fn new_work_is_held_to_the_stops_that_were_counted_first() {
+        let config = Config {
+            person: 1,
+            defer_after: Duration::from_secs(3),
+            stop_limit: Duration::from_secs(5),
+        };
+        let bot = Bot::new(config, Arc::new(Idle), Idle, Arc::new(StderrLog));
+        bot.set_receiver(Some(Arc::new(Idle)));
+        let ev = Incoming::Message {
+            channel: 1,
+            guild: None,
+            author: 1,
+            text: "desk: look into it".into(),
+        };
+        let stopped = |first| {
+            let request = request::at_arrival(&bot.inner, &ev, first);
+            let Some(request::Arrived::Message { stops, .. }) = request else {
+                panic!("it asks for new work");
+            };
+            answer::stopped_since(&bot.inner, stops)
+        };
+        let first = answer::stops_on_arrival(&bot.inner);
+        assert!(!stopped(first));
+        bot.children().set_open(false);
+        bot.children().set_open(true);
+        assert!(stopped(first), "a stop came since");
+        assert!(stopped(None), "a stop was on its way");
+    }
+
     #[test]
     fn a_long_answer_is_split_with_no_button_on_any_part() {
         // Multi-byte characters: the limit counts characters, not bytes.
