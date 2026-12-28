@@ -493,7 +493,9 @@ pub(super) async fn hear<D: Discord, M: Model>(
         let (told, over) = oneshot::channel();
         let line = said::reminder_line("remind_not_yet", None);
         let delivery = Arc::new(history::Delivery::line(told));
-        inner.outbox.enqueue_answer(channel, line, delivery);
+        inner
+            .outbox
+            .enqueue_answer(channel, vec![line], Vec::new(), delivery);
         if seen && over.await.is_err() {
             say(&inner, channel, stopped()).await;
         }

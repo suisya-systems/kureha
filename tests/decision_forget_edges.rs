@@ -17,6 +17,9 @@ const BIN: &str = r#"{"title": "ごみ出しの日", "what": "燃えるごみは
 const BOTH: &str = "火曜の朝、棚です\n{W} decision {\"used\":[1,2]}";
 const UNRELATED: &str = "火曜の朝\n{W} decision {\"used\":\"unrelated\"}";
 
+/// Not every call that is counted was handed the words themselves.
+const MAY: &str = "決めごとの内容が入っていたかもしれない分も、数に入っています。";
+
 fn code(text: &str) -> String {
     let (_, rest) = text.split_once("--and-those ").expect(text);
     rest.split_whitespace().next().unwrap().to_string()
@@ -114,6 +117,7 @@ async fn a_call_is_counted_also_when_the_words_came_through_a_later_decision() {
         // The first question, the draft and the second question.
         let calls = calls(&text);
         assert!(calls.len() == 1 && calls[0].ends_with("、3回"), "{text}");
+        assert!(text.contains(&format!("{}\n{MAY}\n", calls[0])), "{text}");
     }
 }
 
@@ -154,6 +158,7 @@ async fn one_forget_of_a_decision_a_reminder_and_a_list_asks_first_and_then_take
     for said in [
         "お知らせ 1件も削除しました。",
         "送信中の朝の一覧があれば、それだけは届くことがあります。",
+        MAY,
         "- 決めごと 1（確認済み）：ごみ出しの日",
     ] {
         assert!(text.lines().any(|l| l == said), "{said}\n{text}");

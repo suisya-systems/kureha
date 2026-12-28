@@ -916,6 +916,8 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   (`layout::said::decisions`), out of the rows. Never let the model write a source or a state, and never
   make a line that is missing or wrong into "not found": all that was handed is listed instead. Any other
   line with the word makes it unsure too, but for a whole one of `remind`: never a list of misspellings.
+- An answer and the frames beneath it are queued in one step (`Outbox::enqueue_answer`), and no frame is
+  sent once a part of its answer failed: a frame alone would speak of the answer above it.
 - `decision_handed` holds, for each recorded answer, the numbers of the decisions whose words may be in it:
   those handed over, and those that the answers in its conversation name. It is written in the answer's own
   transaction (`history::record_answer`), which looks once more that each is still kept; otherwise the

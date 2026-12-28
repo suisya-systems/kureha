@@ -688,6 +688,10 @@ pub fn decisions_ask_words(reached: &Reached, asking: Asking, again: bool) -> St
     text
 }
 
+/// Behind the calls of forgotten decisions: one counts too that was handed only a later answer or
+/// decision, which may hold their words.
+pub const MAY_HOLD: &str = "決めごとの内容が入っていたかもしれない分も、数に入っています。\n";
+
 /// Which provider was handed forgotten decisions or answers, from which day to which, and how often; one
 /// line for each provider and model. Nothing when the record knows of no such call.
 fn calls_words(handed: &[Handed], zone: &TimeZone) -> Result<String, Error> {
@@ -713,6 +717,7 @@ fn calls_words(handed: &[Handed], zone: &TimeZone) -> Result<String, Error> {
             "- {provider}{model}、{from} から {to} まで、{count}回\n"
         ));
     }
+    text.push_str(MAY_HOLD);
     Ok(text)
 }
 

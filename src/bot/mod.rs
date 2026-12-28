@@ -1077,9 +1077,10 @@ async fn run_work<D: Discord, M: Model>(
                 let parts = answer_parts(&taken.answer);
                 let count = parts.len() + beneath.len();
                 let delivery = Arc::new(history::Delivery::new(pending, &taken.answer, count));
-                for part in parts.into_iter().map(layout::Dm::from).chain(beneath) {
-                    inner.outbox.enqueue_answer(channel, part, delivery.clone());
-                }
+                let parts = parts.into_iter().map(layout::Dm::from).collect();
+                inner
+                    .outbox
+                    .enqueue_answer(channel, parts, beneath, delivery);
                 heard = Some(remind::Heard::Answer(taken, turns, names(&given)));
                 Text::NoteDone
             } else if decision_answer::is_all(&taken) {

@@ -545,7 +545,9 @@ decisions for each message, hands the AI the few that fit best, and writes benea
 `決めごとの記録から`, which of them it rests on: number, title, the day you decided, the DM it was made from,
 whether you confirmed it, and its last day if it has one, to come or over. It says so when the record holds none for the question.
 When the AI did not say what its answer rests on, all that it was handed is listed, also beneath other talk
-if the search found something. Talk that the AI calls unrelated gets no such lines.
+if the search found something. Talk that the AI calls unrelated gets no such lines. When a decision that may
+be in the answer was forgotten while the AI wrote it, the lines say so, beneath unrelated talk too, and that
+decision is not listed.
 `KUREHA_DECISIONS_FOUND` and `KUREHA_DECISIONS_CHARS` set how much is handed over.
 
 - These lines say what the AI named, checked against what it was handed. They do not prove that the answer
@@ -555,7 +557,8 @@ if the search found something. Talk that the AI calls unrelated gets no such lin
 - An answer without these lines names no decision; that does not show that none is in it. The AI can call an
   answer unrelated that repeats one, or repeat one from an earlier answer in the conversation when this
   search found nothing. And when nothing was found and the AI does not say what its answer rests
-  on, kureha does not say "not found" by itself.
+  on, kureha does not say "not found" by itself. When a part of an answer could not be sent, the lines are
+  left out.
 - When Discord refuses the layout of these lines, they come as plain text. The AI's own words can be made to
   look like that, so check a plain one with `kureha decisions`: it shows whether there is a decision with
   that number, title, state and dates, not whether the answer rests on it.

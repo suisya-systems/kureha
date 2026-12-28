@@ -214,7 +214,7 @@ struct Item {
     /// A DM about a connector (see [`Outbox::enqueue_stale`] and [`Outbox::enqueue_silence`]).
     stale: Option<Watch>,
     /// A part of a model's answer (see [`Outbox::enqueue_answer`]).
-    answer: Option<Arc<Delivery>>,
+    answer: Option<Part>,
     /// A draft's approval DM (see [`Outbox::enqueue_offer`]).
     offer: Option<Offer>,
     /// The refusal of this item's layout is still to be written to the record: it is not sent
@@ -224,6 +224,14 @@ struct Item {
     attempts: u32,
     /// Not to be sent before this: a failed send waits here for its retry.
     due: Option<Instant>,
+}
+
+/// A part of a model's answer.
+#[derive(Clone)]
+struct Part {
+    of: Arc<Delivery>,
+    /// It is the program's own word on the answer, which says nothing without it.
+    beneath: bool,
 }
 
 /// Every kind of notice kureha sends to the person by itself: the one list (kureha#166). Each
@@ -793,37 +801,46 @@ impl Outbox {
         true
     }
 
-    /// Queues one part of a model's answer; false, dropping it, when the gate is closed. The
-    /// answer's row is written by the sender once every part was accepted (see [`Delivery`]); a
-    /// part dropped from the queue by a stop's cancel records it as stopped.
+    /// Queues the parts of a model's answer, and `beneath` them the program's own word on it, in one
+    /// step, so that no part of another answer comes between them (kureha#453); false, dropping them
+    /// all, when the gate is closed. The answer's row is written by the sender once every part was
+    /// accepted (see [`Delivery`]); a part dropped from the queue by a stop's cancel records it as
+    /// stopped. What is `beneath` is not sent once a part of its answer failed.
     pub(super) fn enqueue_answer(
         &self,
         channel: u64,
-        msg: impl Into<Dm>,
+        parts: Vec<Dm>,
+        beneath: Vec<Dm>,
         answer: Arc<Delivery>,
     ) -> bool {
-        let Dm { plain: msg, laying } = msg.into();
+        let parts = parts.into_iter().map(|dm| (dm, false));
+        let beneath = beneath.into_iter().map(|dm| (dm, true));
         let mut queue = self.queue.lock().unwrap();
         if !self.gate.is_open() {
             return false;
         }
-        queue.push_back(Item {
-            late: None,
-            turn: None,
-            channel,
-            msg,
-            laying,
-            note: None,
-            notice: None,
-            health: None,
-            why: None,
-            stale: None,
-            answer: Some(answer),
-            offer: None,
-            unwritten: false,
-            attempts: 0,
-            due: None,
-        });
+        for (Dm { plain: msg, laying }, beneath) in parts.chain(beneath) {
+            queue.push_back(Item {
+                late: None,
+                turn: None,
+                channel,
+                msg,
+                laying,
+                note: None,
+                notice: None,
+                health: None,
+                why: None,
+                stale: None,
+                answer: Some(Part {
+                    of: answer.clone(),
+                    beneath,
+                }),
+                offer: None,
+                unwritten: false,
+                attempts: 0,
+                due: None,
+            });
+        }
         drop(queue);
         self.ready.notify_one();
         true
@@ -1151,6 +1168,10 @@ pub(super) fn spawn_sender<D: Discord>(
             if outbox.superseded(turn) {
                 continue;
             }
+            // It would stand beneath another answer, as if it spoke of that one.
+            if answer.as_ref().is_some_and(|p| p.beneath && p.of.failed()) {
+                continue;
+            }
             // A DM about a connector goes only while it is still due: the told mark is asked
             // here, the last point before Discord.
             if let (Some(stale), Some(events)) = (&stale, &events)
@@ -1454,7 +1475,7 @@ pub(super) fn spawn_sender<D: Discord>(
                         (None, _, Some(dm)) => health.lock().unwrap().delivered(dm),
                         (None, _, None) => {
                             if let Some(answer) = &answer {
-                                answer.part_sent(log.as_ref());
+                                answer.of.part_sent(log.as_ref());
                             }
                         }
                     },
@@ -1462,7 +1483,7 @@ pub(super) fn spawn_sender<D: Discord>(
                         log.line(&format!("send failed: {e}"));
                         event(kind::SEND_FAILED, &reference, &e);
                         if let Some(answer) = &answer {
-                            answer.part_failed();
+                            answer.of.part_failed();
                         }
                         // A notice, a health DM or an approval DM is not lost with its failed
                         // send: it is sent again until Discord takes it (a health DM only while
@@ -1573,6 +1594,37 @@ mod tests {
         outbox.cancel_all_notices();
         outbox.retry(item, generation);
         assert_eq!(outbox.len(), 0);
+    }
+
+    /// Answers that come at one moment do not mix: each stands whole, with what is beneath it.
+    #[test]
+    fn the_parts_of_answers_queued_at_once_stay_together() {
+        let outbox = Outbox::new(Arc::new(Children::new()));
+        let (threads, each, parts) = (4, 50, 20);
+        let start = std::sync::Barrier::new(threads);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    start.wait();
+                    for _ in 0..each {
+                        let (told, _over) = tokio::sync::oneshot::channel();
+                        let dm = || Dm::from(Outgoing::fixed(Text::NoteDone));
+                        let above = (1..parts).map(|_| dm()).collect();
+                        let answer = Arc::new(Delivery::line(told));
+                        assert!(outbox.enqueue_answer(1, above, vec![dm()], answer));
+                    }
+                });
+            }
+        });
+        let queue: Vec<Item> = outbox.queue.lock().unwrap().drain(..).collect();
+        assert_eq!(queue.len(), threads * each * parts);
+        for one in queue.chunks(parts) {
+            let part = |i: &Item| i.answer.clone().unwrap();
+            let first = part(&one[0]);
+            assert!(one.iter().all(|i| Arc::ptr_eq(&part(i).of, &first.of)));
+            let beneath: Vec<bool> = one.iter().map(|i| part(i).beneath).collect();
+            assert!(beneath[parts - 1] && !beneath[..parts - 1].contains(&true));
+        }
     }
 
     /// A notice is held while it waits, in flight and while it waits for its retry, and no more

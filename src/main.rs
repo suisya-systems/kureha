@@ -332,7 +332,11 @@ fn forget_before(before: &str, others: Others) -> Result<(), Error> {
     if handed.is_empty() {
         println!("記録のうえでは、この内容は、モデル提供元には渡していません。");
     } else {
-        println!("{}", kureha::bot::forget::handed_words(&handed));
+        let may = match forgot.decisions.as_slice() {
+            [] => "",
+            _ => bot::forget::MAY_HOLD,
+        };
+        println!("{}{may}", bot::forget::handed_words(&handed));
     }
     println!(
         "この記録ができる前に渡した分は、記録がないため、ここには出ません。モデル提供元に渡した会話は、これより前のものも含め、kureha からは削除できません。"

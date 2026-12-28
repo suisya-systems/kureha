@@ -386,6 +386,7 @@ pub struct Delivery {
     pending: std::sync::Mutex<Option<Pending>>,
     body: String,
     left: std::sync::atomic::AtomicUsize,
+    failed: std::sync::atomic::AtomicBool,
     /// Told once Discord accepted or refused it; dropped untold when a stop cancelled it.
     over: std::sync::Mutex<Option<oneshot::Sender<()>>>,
 }
@@ -396,6 +397,7 @@ impl Delivery {
             pending: std::sync::Mutex::new(Some(pending)),
             body: body.to_string(),
             left: std::sync::atomic::AtomicUsize::new(parts),
+            failed: Default::default(),
             over: std::sync::Mutex::new(None),
         }
     }
@@ -407,6 +409,7 @@ impl Delivery {
             pending: std::sync::Mutex::new(None),
             body: String::new(),
             left: std::sync::atomic::AtomicUsize::new(1),
+            failed: Default::default(),
             over: std::sync::Mutex::new(Some(over)),
         }
     }
@@ -432,11 +435,17 @@ impl Delivery {
     /// Discord refused one part: the answer leaves no row at once, whatever becomes of the other
     /// parts (a later cancel of them must not record it as stopped).
     pub fn part_failed(&self) {
+        self.failed.store(true, std::sync::atomic::Ordering::SeqCst);
         let pending = self.pending.lock().unwrap().take();
         if let Some(pending) = pending {
             pending.none();
         }
         self.settled();
+    }
+
+    /// Whether a part failed.
+    pub fn failed(&self) -> bool {
+        self.failed.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
