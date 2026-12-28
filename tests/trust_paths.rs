@@ -133,11 +133,14 @@ const OUTSIDE: &[&str] = &[
     // A program.
     "Command::new",
     "process::Command",
+    "read_command(",
     "libc::fork",
     "libc::exec",
     "libc::posix_spawn",
     "libc::system",
     "libc::popen",
+    // Any of the calls of libc named here can stand in a grouped import.
+    "libc::{",
     // A model child beside the one the start makes.
     "ChildModel",
     "Children::",
@@ -266,7 +269,9 @@ fn each_kind_of_outside_work_is_named_and_everyday_code_is_not() {
         "    unsafe { libc::posix_spawn(pid, path, a, b, argv, envp) };",
         "    unsafe { libc::system(line) };",
         "    unsafe { libc::popen(line, mode) };",
+        "use libc::{execvp, fork};",
         "    go(\"http://x\", Command::new(\"pandoc\"))",
+        "    screen::read_command(\"pandoc\", deadline)",
         "    ChildModel::new(argv).ask(children, prompt)",
         "    Children::run(bot.children(), &argv, prompt, None)",
         "    Arc::new(Children::new()).run(&argv, prompt, None)",
