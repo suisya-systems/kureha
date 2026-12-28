@@ -154,14 +154,21 @@ fn names(list: &[Tree], name: &str) -> bool {
     })
 }
 
-/// Whether `body` reads the value bound to `name` before the function. A field's name is no read of
-/// it, and after a `let` that binds the name again only that `let`'s own value still reads it.
+/// Whether `body` reads the value bound to `name` before the function. A field, a method or the
+/// last part of a path by that name is no read of it, and after a `let` that binds the name again only that `let`'s own value still reads it.
 fn reads(list: &[Tree], name: &str) -> bool {
     let mut i = 0;
     while i < list.len() {
         match &list[i] {
             Tree::Group(_, inside) if reads(inside, name) => return true,
-            Tree::Word(w, _) if w == name && word(list.get(i + 1)) != ":" => return true,
+            Tree::Word(w, _) if w == name && word(list.get(i + 1)) != ":" => {
+                let before = |n| word(i.checked_sub(n).and_then(|at| list.get(at)));
+                // `..name` is a read: a range's end, or what a struct is made from.
+                let member = before(1) == "::" || (before(1) == "." && before(2) != ".");
+                if !member {
+                    return true;
+                }
+            }
             Tree::Word(w, _) if w == "let" => {
                 let rest = &list[i + 1..];
                 if let Some(equals) = rest.iter().position(|t| word(Some(t)) == "=")
@@ -293,7 +300,13 @@ fn walk(list: &[Tree], mut place: Place, found: &mut Found) {
                         i += 1;
                     }
                 }
-                "let" if button_pattern(list, i + 1) => {
+                // A statement of its own, with no other pattern beside it: the `let` of an `if` or
+                // a `while` says nothing of what comes after it.
+                "let"
+                    if button_pattern(list, i + 1)
+                        && word(list.get(i + 5)) == "="
+                        && (matches!(word(before), "" | ";") || group(before, '{').is_some()) =>
+                {
                     let rest = &list[i..];
                     let end = rest.iter().position(|t| word(Some(t)) == ";");
                     let_else = rest[..end.unwrap_or(rest.len())]
@@ -311,8 +324,11 @@ fn walk(list: &[Tree], mut place: Place, found: &mut Found) {
                         i + 6
                     } else {
                         let rest = &list[i + 5..];
-                        let comma = rest.iter().position(|t| word(Some(t)) == ",");
-                        i + 5 + comma.unwrap_or(rest.len())
+                        // With no comma after it, the next arm's `=>` ends it.
+                        let end = rest
+                            .iter()
+                            .position(|t| matches!(word(Some(t)), "," | "=>"));
+                        i + 5 + end.unwrap_or(rest.len())
                     };
                 }
                 "stops" if word(list.get(i + 1)) == ":" && word(list.get(i + 2)) == "_" => {
@@ -480,6 +496,35 @@ fn a_count_after_the_button_is_known_is_let_be_and_before_it_is_not() {
         let Incoming::Button { custom_id, .. } = ev else { return None; };
     }";
     assert_eq!(found(early).len(), 1);
+}
+
+#[test]
+fn only_a_let_else_and_the_arm_itself_are_a_press() {
+    for source in [
+        "fn f(ev: &Incoming) {
+            if let Incoming::Button { .. } = ev { press() } else { message() };
+            stops_on_arrival(inner);
+        }",
+        "fn f(ev: &Incoming) {
+            let Incoming::Button { .. } | Incoming::Message { .. } = ev else { return; };
+            stops_on_arrival(inner);
+        }",
+        "fn f(ev: &Incoming) {
+            match ev {
+                Incoming::Button { .. } => if a { b } else { c }
+                Incoming::Message { .. } => stops_on_arrival(inner),
+            }
+        }",
+    ] {
+        assert_eq!(found(source).len(), 1, "{source}");
+    }
+}
+
+#[test]
+fn a_member_of_the_same_name_is_no_read_of_the_count() {
+    let source = "fn f(stops: Option<StopCount>) { inner.stops.asked(); other::stops(); }";
+    let said = found(source).join("\n");
+    assert!(said.contains("does not use it"), "{said}");
 }
 
 #[test]
