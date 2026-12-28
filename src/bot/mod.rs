@@ -58,6 +58,7 @@ pub mod ladder;
 mod later;
 mod layout;
 pub mod mail;
+pub mod mail_fetch;
 pub mod mail_text;
 pub mod makiba_keys;
 #[path = "../gate/mark.rs"]
@@ -94,6 +95,8 @@ mod stalled;
 pub mod stdin_run;
 mod stop;
 pub mod text;
+#[path = "../gate/to_makiba.rs"]
+pub mod to_makiba;
 pub mod track;
 pub mod weekly;
 pub mod why;

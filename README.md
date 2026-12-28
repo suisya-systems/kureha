@@ -153,6 +153,47 @@ Group kureha kureha-inbox kureha-sent
 Run `mkdir -p ~/Mail/kureha && mbsync kureha` once, then every few minutes from cron or your
 scheduler. kureha tells you when no new mail has arrived for `KUREHA_MAIL_SILENT_HOURS`.
 
+**To be told when the fetching stops or fails**, and not when simply no mail came, have the program
+say how each run went, in a small file named by `KUREHA_MAIL_STATUS` (a full path):
+
+```json
+{"interface": 1, "last_good": "2027-01-04T00:00:00Z", "failing": null}
+```
+
+- `last_good`: when the last run that fetched everything began, as a time with its zone, or `null`
+  when none ever did. A failed run leaves it as it was.
+- `failing`: `null` when the latest run went well, else why it did not, in one of these words:
+  `signed_out`, `permission`, `limit`, `unreachable`, `format`, `other`.
+- Both keys are always there, and the file is at most 64 KiB. Write it beside and rename it, so that
+  kureha never reads half of it.
+
+You are told once when `last_good` is older than `KUREHA_STALE_MINUTES`, also when the program itself
+stopped, and once when the file gives no good run for `KUREHA_UNREADABLE_MINUTES` (it is missing, does
+not read, or `last_good` is `null` or more than 5 minutes ahead of this machine's clock). While the
+setting is there, `KUREHA_MAIL_SILENT_HOURS` is not used. Without `KUREHA_MAIL_DIR` it has no effect.
+
+For the mbsync example, save this as a script, let your scheduler run it in place of `mbsync kureha`,
+and set `KUREHA_MAIL_STATUS=/home/you/Mail/kureha-status.json`. mbsync does not say why it failed in a
+form a script can rely on, so the word is always `other`; its own output has the reason. Let no run
+start before the one before it ended, or an older result can replace a newer one.
+
+```sh
+#!/bin/sh
+status="$HOME/Mail/kureha-status.json"
+began=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+if mbsync kureha; then
+  last="\"$began\"" failing=null
+else
+  last=null failing='"other"'
+  if [ -e "$status" ]; then
+    # Keep the time of the last good run; when it cannot be read, leave the file alone.
+    last=$(sed -n 's/.*"last_good": \([^,]*\),.*/\1/p' "$status") && [ -n "$last" ] || exit 1
+  fi
+fi
+printf '{"interface": 1, "last_good": %s, "failing": %s}\n' "$last" "$failing" > "$status.$$" &&
+  mv "$status.$$" "$status"
+```
+
 ### 5. makiba (optional)
 
 Put `makiba` on the `PATH` of the settings file and add:
@@ -264,6 +305,9 @@ the name of your time zone.
 
 **Discord**: the DMs to you carry subjects, senders, the draft's text and recipients, and check
 warnings that can quote a mail.
+
+makiba's secretary, and through it its model provider and perhaps a GitHub Issue, receives the text of a
+request you press, once you turned that on; see "Asking makiba for new work from the DM".
 
 **The outside program**, only with `KUREHA_DESK` set and only at your press: the text you wrote after
 `調べて：`, as its card shows it, and nothing else. From there it reaches that program's own model
@@ -393,6 +437,40 @@ What a PIN does not cover:
 - After each right PIN of yours somebody else has four more tries. Each leaves a reply in the DM.
 - Whoever holds your Discord account can turn the buttons off with five wrong PINs.
 
+### Asking makiba for new work from the DM
+
+Off by default. To turn it on, connect makiba, add `KUREHA_MAKIBA_REQUESTS=10` to the settings file and
+restart kureha. The number is the most a day, a whole number from 1; begin with 10. It needs a makiba
+whose `makiba request --help` says "Since makiba#2908": kureha looks at its start, and leaves requests off
+without it. Any other value leaves them off too. `kureha doctor` says so in both cases. kureha cannot
+see which makibad is running: after you update makiba, restart makibad (`makiba restart`) before you turn
+this on, and take the line away before you go back to an older makiba. To turn it off, take the line away
+and restart: cards that still wait end.
+
+DM `makiba：` and what you want. kureha answers with a card that shows the whole text; nothing is handed
+over until you press `この内容で頼む`, and then exactly that text, once.
+
+- The text goes to makiba's secretary, an AI, and so to its model provider. The secretary may write
+  Issues from it, and an Issue in a public repository can be read by anyone. Put in no secret.
+- It is a wish and approves nothing. A running makibad with makiba#2908 starts no work on an Issue filed
+  for it until you approve that at the machine. That the secretary files the Issue as one that came from a
+  request is a rule it follows, not a lock.
+- Every time kureha starts makiba's command counts toward the day's number, also when makiba refuses the
+  text or its reply is lost. At the limit the DM says so and nothing is handed over.
+- If the reply is lost, the DM says that it is not known whether the text arrived. kureha does not send
+  it again. Ask makiba's secretary before you ask again.
+- A stop ends every card that waits. Neither a stop nor a forget calls back a text that was handed over:
+  it stays in makiba's record, with the model provider and in any Issue written from it.
+- What does not come back yet: the number of the Issue, and why a request came to none.
+
+Whoever holds your Discord account can do this too, with no PIN: hand over that many texts a day in your
+name. That can fill your repositories, public ones included, with Issues written from their words, use
+up makiba's AI, and try to talk the secretary into something. If the answer buttons are on, they can
+also press yes to an ordinary question of the secretary's about such a request. kureha gives
+them no way to approve the start of the work, a range or a merge, or to raise the number. They can also
+undo a stop with `再開`: to shut them out, take the line away and restart, or stop the service, at the
+machine.
+
 ### Opening the pages from another machine
 
 The page links point at `127.0.0.1`. To open them on another machine of yours (here a Windows PC,
@@ -456,9 +534,24 @@ If two of your mail folders hold different mails under one file name, kureha sto
 under that name with a suffix. No command shows it, so the bare name deletes the first one.
 
 The second command deletes your DM conversation said before that time, and every reminder you asked
-for before it, also one whose time has not come: it is not told any more. Neither command reaches the
-daily copies, DMs already in Discord, or what the model provider received; the answer lists what
+for before it, also one whose time has not come: it is not told any more. It also empties the "about
+you" proposals that wait for your confirmation when a message they were made from is deleted, or when
+kureha cannot tell that it is still there, so a proposal can go early; what you confirmed stays. If
+you ran it with an older kureha, run it once more: proposals left from then go too.
+
+Neither command reaches the daily copies, DMs already in Discord, or what the model provider received; the answer lists what
 was handed over.
+
+`kureha forget --before` also empties the text of each request you made before that time, and ends its
+card if you had not pressed it. A request being handed over at that moment is left, and the answer names
+it: run the command again a minute later. A text that was handed over is not called back: kureha cannot
+delete it at makiba, or in an Issue made from it, and the answer lists these requests. Nor does it reach
+the daily copies and those made before a change of the record's form, your own message in Discord, the DM
+that said that it is not known whether a text arrived (it shows the beginning of the text), or a card that
+kureha cannot edit because Discord's answer was lost when it was sent: such a card can be the only one you
+see, or stand beside a newer one. Every other card is edited while kureha runs, and keeps the text for as
+long as Discord does not take the edit. `kureha forget --source` does not look into requests, also when
+you copied words of that mail into one.
 
 ## The week's numbers and other commands
 
@@ -487,6 +580,7 @@ All are optional.
 | `KUREHA_PAGE_PORT` | the system picks | First of the four ports on `127.0.0.1` the pages listen at (screen, about you, approval, ways of writing), 1024 to 49148 and none a browser refuses; see "Opening the pages from another machine" |
 | `KUREHA_MAKIBA` | decided at each start | `on` connects makiba, `off` turns it off; see "makiba (optional)" |
 | `KUREHA_ANSWER_BUTTONS` | off | `on` puts yes and no buttons on the DM of a makiba entry; see "Answering makiba from the DM" |
+| `KUREHA_MAKIBA_REQUESTS` | off | The most requests a day the DM may hand to makiba, a whole number from 1; see "Asking makiba for new work from the DM" |
 | `KUREHA_DESK` | none | The command of the outside program that looks into questions, as a JSON array of texts. Leave it unset for now; see "Asking to look something up", "The outside program's folder" and "The limits of a look-up" |
 | `KUREHA_DESK_DIR` | none | That program's own folder and no other, a full path; the model's process cannot read it. Needed with `KUREHA_DESK`. A folder named here once stays closed to the model, also after the setting is gone. When kureha cannot keep the folder closed it runs without a model; see "When kureha runs without a model". Put no key in it before the steps of "The outside program's folder" |
 | `KUREHA_LIST_TIMES` | `09:00` | Morning list times, `HH:MM` separated by commas |
@@ -499,9 +593,10 @@ All are optional.
 | `KUREHA_MAIL_MINUTES` | 5 | Minutes between reads of the mail folders |
 | `KUREHA_MAIL_WINDOW_DAYS` | 30 | Older mail is not read in |
 | `KUREHA_MAIL_SILENT_HOURS` | 24 | Hours with no new mail before a DM asks you to check the fetching program |
+| `KUREHA_MAIL_STATUS` | none | The file in which the fetching program says how its runs went, a full path; see "Mail folder (optional)" |
 | `KUREHA_STALE_MINUTES` | 60 | Minutes a source may go unread before you are told |
 | `KUREHA_AWAITED_DAYS` | 3 | Days without an answer before a thread is listed as awaited |
-| `KUREHA_BODY_DAYS` | 30 | Days after which a mail body is emptied |
+| `KUREHA_BODY_DAYS` | 30 | Days after which a mail body is emptied, and the text of a request, counted from when it came to its present state. A request you have not pressed by then ends |
 | `KUREHA_UNREADABLE_MINUTES` | 10 | Minutes makiba or a folder may be unreadable before you are told |
 | `KUREHA_STALLED_HOURS` | 72 | Age at which a pending entry is marked as stalled |
 | `KUREHA_HISTORY_TURNS` | 10 | Earlier DM turns the model is given |

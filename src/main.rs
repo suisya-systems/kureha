@@ -47,7 +47,9 @@
 //! and a thread whose newest message is older is not listed as awaited),
 //! `KUREHA_STALE_MINUTES` (how long a connector may go unread before the person is told, default 60),
 //! `KUREHA_MAIL_SILENT_HOURS` (how long no new mail may arrive in any mail folder before the person
-//! is told to check the program that fetches it, default 24),
+//! is told to check the program that fetches it, default 24), `KUREHA_MAIL_STATUS` (the file in
+//! which that program says how its fetches went; with it the person is told when they stop or fail,
+//! and not when no new mail arrives),
 //! `KUREHA_MAIL_SELF` (the person's own addresses, separated by commas; with none, no reply is
 //! awaited and no thread is judged as needing a reply), `KUREHA_AWAITED_DAYS` (default 3: days without an answer before a thread is listed
 //! as awaited), `KUREHA_BODY_DAYS` (default 30: days after which a mail body is emptied,
@@ -246,8 +248,8 @@ fn run_week(args: &[String]) -> Result<(), Error> {
 }
 
 /// Deletes the recorded utterances said before `<time>` (RFC 3339) and the reminders asked for
-/// before it, and writes one `forget` event with the count. Then it empties the text of the requests
-/// made before it.
+/// before it, empties the waiting "about you" rows made from a message that is gone, and writes one
+/// `forget` event with the count. Then it empties the text of the requests made before it.
 fn run_forget(before: &str) -> Result<(), Error> {
     let before: Timestamp = before
         .parse()
@@ -276,6 +278,10 @@ fn run_forget(before: &str) -> Result<(), Error> {
     println!(
         "この記録ができる前に渡した分は、記録がないため、ここには出ません。モデル提供元に渡した会話は、これより前のものも含め、kureha からは削除できません。"
     );
+    // Below the lines on the provider: what those say was not handed over is the messages.
+    if forgot.waiting > 0 {
+        println!("{}", bot::about_you_ask::emptied_words(forgot.waiting));
+    }
     // In a transaction of its own (kureha#374): what is above is done, whatever becomes of it.
     match bot::request::forget_before(&conn, before, Timestamp::now()) {
         Ok(erased) => print!("{}", bot::forget::request_words(&erased)),
@@ -431,6 +437,11 @@ fn run_bot() -> Result<(), Error> {
         awaited.mail_dir.is_some(),
     )?;
     say(&connected);
+    let mail_status = bot::config::mail_status();
+    if let Some(line) = bot::mail_fetch::unused(mail_status.as_deref(), awaited.mail_dir.is_some())
+    {
+        say(&[line]);
+    }
     bot::ladder::on_start(&conn, &argv, Timestamp::now())?;
     bot::weekly::on_start(&conn, Timestamp::now())?;
     let events_for_backup = Arc::clone(&events);
@@ -463,6 +474,7 @@ fn run_bot() -> Result<(), Error> {
             Ok(false) => {}
             Err(v) => eprintln!("kureha bot: KUREHA_ANSWER_BUTTONS is {v:?}, not `on`: no buttons"),
         }
+        bot::to_makiba::set_on(&bot, makiba, Arc::new(StderrLog));
         bot.set_look_ups(jobs);
         bot.set_page_port(bot::config::page_port());
         bot.set_daily_cap(daily_cap);
@@ -478,6 +490,7 @@ fn run_bot() -> Result<(), Error> {
         bot.set_mail_window(mail_window);
         bot.set_stale_limit(stale_limit);
         bot.set_mail_silent_limit(mail_silent_limit);
+        bot.set_mail_status(mail_status);
         bot.set_handover_model(
             std::env::var("KUREHA_MODEL_NAME")
                 .ok()
@@ -492,6 +505,9 @@ fn run_bot() -> Result<(), Error> {
         tokio::spawn(bot::approval::run(bot.clone(), db.clone()));
         tokio::spawn(bot::methods::run(bot.clone(), db.clone()));
         tokio::spawn(bot::gate::run(bot.clone()));
+        // With requests off as well: it ends the cards that wait and tells what was left on its way.
+        let asker = bot.clone();
+        tokio::spawn(async move { asker.request_loop().await });
         let promiser = bot.clone();
         let promises = tokio::spawn(async move { promiser.promise_loop().await });
         let lister = bot.clone();

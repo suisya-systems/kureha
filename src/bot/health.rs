@@ -7,6 +7,7 @@
 //! calls [`Health::delivered`] once Discord took it. Nothing else writes the mark: a DM that is
 //! cancelled, refused at a closed gate or refused by Discord leaves it as it was.
 
+use super::mail_fetch::Unknown;
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -30,6 +31,8 @@ struct Entry {
     readable: bool,
     /// Discord took a warning for it, and no recovery since.
     told: bool,
+    /// Why the last read failed, for a source whose warning says it (the mail program's file).
+    why: Option<Unknown>,
 }
 
 pub(super) struct Health {
@@ -81,7 +84,20 @@ impl Health {
             last_good: now,
             readable: true,
             told: false,
+            why: None,
         })
+    }
+
+    /// As [`Health::failed`], for a source whose warning says `why`.
+    pub(super) fn failed_for(&mut self, source: &str, why: Unknown, now: Instant) -> bool {
+        self.entry(source, now).why = Some(why);
+        self.failed(source, now)
+    }
+
+    /// Whether a warning that says `why` still says why its source does not read: asked with
+    /// [`Health::hand_over`], so that a reason that changed while the DM waited is not told.
+    pub(super) fn still_for(&self, source: &str, why: Unknown) -> bool {
+        self.sources.get(source).is_some_and(|e| e.why == Some(why))
     }
 
     /// A read of `source` failed; true when a warning is due now.

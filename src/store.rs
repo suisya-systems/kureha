@@ -937,10 +937,13 @@ pub struct Forgot {
     pub reminders: usize,
     /// Those of them whose time had not come.
     pub to_come: usize,
+    /// The "about you" rows waiting for confirmation that it emptied (kureha#383).
+    pub waiting: usize,
 }
 
 /// The whole of `kureha forget --before`, in one transaction: the utterances said before `before`,
-/// and every reminder asked for before it, in any state, with the words in its DMs' rows.
+/// the text of every waiting "about you" row made from one that is gone, and every reminder asked
+/// for before it, in any state, with the words in its DMs' rows.
 pub fn forget_all_before(
     conn: &mut Connection,
     before: Timestamp,
@@ -971,6 +974,7 @@ pub fn forget_all_before(
         "utterance",
         &format!("count={} before={before}", ids.len()),
     )?;
+    let waiting = crate::bot::about_you_ask::forget_waiting(&tx, now)?;
     let (reminders, to_come) = crate::bot::remind::forget_before(&tx, before, now)?;
     tx.commit()?;
     Ok(Forgot {
@@ -978,6 +982,7 @@ pub fn forget_all_before(
         handed,
         reminders,
         to_come,
+        waiting,
     })
 }
 

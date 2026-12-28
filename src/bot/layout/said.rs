@@ -13,8 +13,10 @@ use super::{
 };
 use crate::bot::connector::{Silence, Stale};
 use crate::bot::event::{Button, Outgoing};
+use crate::bot::mail_fetch::{Failing, Unknown};
 use crate::bot::no_model::Why;
 use crate::bot::text::{self, Text};
+use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde_json::Value;
 
@@ -368,6 +370,62 @@ pub(in crate::bot) fn stale(stale: &Stale, zone: &TimeZone, plain: Outgoing) -> 
         .title(Md::fixed("say_stale", vec![("connector", connector())]))
         .line(Md::fixed("say_stale_at", vec![("at", n(at))]))
         .dm(plain)
+}
+
+/// The sentence for why a fetch of the mail failed, as the program that fetches it says.
+fn fetch_why(failing: Option<Failing>) -> &'static str {
+    match failing {
+        None => "say_fetch_why_none",
+        Some(Failing::SignedOut) => "say_fetch_why_signed_out",
+        Some(Failing::Permission) => "say_fetch_why_permission",
+        Some(Failing::Limit) => "say_fetch_why_limit",
+        Some(Failing::Unreachable) => "say_fetch_why_unreachable",
+        Some(Failing::Format) => "say_fetch_why_format",
+        Some(Failing::Other) => "say_fetch_why_other",
+    }
+}
+
+/// The mail was last fetched well too long ago, at `at` (kureha#361).
+pub(in crate::bot) fn fetch_stale(at: Timestamp, failing: Option<Failing>, zone: &TimeZone) -> Dm {
+    let at = crate::bot::later::local(at, zone);
+    Said::new(Tone::Trouble, about("say_unfetched", md("say_mail")))
+        .title(Md::word("say_fetch_stale"))
+        .line(Md::fixed("say_fetch_stale_at", vec![("at", n(at))]))
+        .word(fetch_why(failing))
+        .alone()
+}
+
+/// The mail program's status file has given no good fetch for `minutes`.
+pub(in crate::bot) fn fetch_unknown(why: Unknown, minutes: u64) -> Dm {
+    let unread = |wrong: &str| {
+        Said::new(Tone::Trouble, about("say_unread", md("say_mail")))
+            .title(Md::fixed("say_fetch_unread", vec![("minutes", n(minutes))]))
+            .word("say_fetch_unread_means")
+            .word(wrong)
+    };
+    match why {
+        Unknown::Never(failing) => Said::new(Tone::Trouble, about("say_unfetched", md("say_mail")))
+            .title(Md::word("say_fetch_never"))
+            .line(Md::fixed(
+                "say_fetch_never_since",
+                vec![("minutes", n(minutes))],
+            ))
+            .word(fetch_why(failing)),
+        Unknown::Missing => unread("say_fetch_missing"),
+        Unknown::Content => unread("say_fetch_content"),
+        Unknown::Ahead => unread("say_fetch_ahead"),
+    }
+    .small(Md::word("say_fetch_next"))
+    .alone()
+}
+
+/// The file gives its last good fetch again, or for the first time.
+pub(in crate::bot) fn fetch_known(at: Timestamp, zone: &TimeZone) -> Dm {
+    let at = crate::bot::later::local(at, zone);
+    Said::new(Tone::Good, about("say_known", md("say_mail")))
+        .title(Md::word("say_fetch_known"))
+        .line(Md::fixed("say_fetch_known_at", vec![("at", n(at))]))
+        .alone()
 }
 
 /// No new mail arrives, or it arrives again.
