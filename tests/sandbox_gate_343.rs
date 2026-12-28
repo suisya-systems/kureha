@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 /// The tests that need `sandbox-exec` to start a program.
-const GATED: [(&str, &str); 38] = [
+const GATED: [(&str, &str); 39] = [
     (
         "src/bot/isolate_macos.rs",
         "the_person_key_is_held_with_its_folder_alone_and_not_without",
@@ -160,6 +160,10 @@ const GATED: [(&str, &str); 38] = [
     (
         "tests/no_model_start.rs",
         "a_start_with_no_folder_goes_past_the_isolation_with_no_model",
+    ),
+    (
+        "tests/release_check.rs",
+        "the_built_program_passes_the_release_check",
     ),
 ];
 

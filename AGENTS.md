@@ -30,6 +30,19 @@ A file of `src/` that starts a program or a model child of its own, or connects 
 for the words of its `OUTSIDE` in every other file. Put one that kureha itself needs in a listed file,
 such as one under `src/gate/`; a new single file elsewhere cannot be listed before it exists.
 
+## The check of a finished file (kureha#362)
+
+- `docs/release.md` is the design of the prebuilt executables. `scripts/release-check.sh` starts a
+  finished file once before it is released, and `tests/release_check.rs` runs it on the program built
+  there. It connects to nothing outside the machine because a money cap that is no amount ends the
+  start: `bot::start` reads the caps after the isolation and the network bound are proven, and before
+  the connection to Discord. Keep that order.
+- It knows kureha by its words: the start of `CANNOT_ISOLATE` in both `isolate` modules, the end of
+  that and of `CANNOT_BOUND`, the line of a start with no model, and doctor's `ok   KUREHA_MODEL:`. A
+  change of one of these changes the script with it.
+- `kureha --version` takes the release's name from `RELEASED_AS` when it is built. Only the release
+  workflow sets it, and not for the tests.
+
 ## What kureha reads from makiba
 
 - Knowledge of makiba belongs in `src/makiba/`. Other files of `src/` still name it;
