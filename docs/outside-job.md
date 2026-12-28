@@ -183,7 +183,9 @@ off (section 7).
 1. The person writes a DM whose first line begins with `調べて：` (or `調べて:`, or is `調べて` alone).
    The program matches it; no model decides. `調べてくれてありがとう` and `〇〇を調べて` stay ordinary
    messages. At a closed gate it gets the reply any message gets then, and no card. While look-ups are
-   off (section 7) the reply says why, and no card is made.
+   off (section 7) the reply says why, and no card is made. The same in a run that has no model since the
+   desk's folder cannot be kept from it (section 4): nothing goes outside in such a run. A text of nothing
+   but digits that may be the PIN is refused while one is set, as in any DM, and kept nowhere.
 2. Like the stop, resume and page words, it is not written to `utterance`: only `run_work` records a
    message (`src/bot/mod.rs`, `src/bot/history.rs`). So it does not travel to kureha's own model with
    later messages.
@@ -659,7 +661,8 @@ had one for new work was not checked. So nothing is generalised now.
 
 Since then (kureha#353, 2026-12-26) new work for makiba has a form of its own, `src/gate/request.rs`: the
 card with the exact text, the one press and the key made before the call, as here; no limits of time or
-money, no page and no question. The two share no code or table. It names no makiba: who takes a request is
+money, no page and no question. The two share how a card is sent, edited and tried again
+(`src/gate/card.rs`, since kureha#319), and neither a table nor the rules of an approval. It names no makiba: who takes a request is
 handed in. `src/gate/to_makiba.rs` is that one (kureha#378): it runs `makiba request`, off until the person
 sets the most a day.
 

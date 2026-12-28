@@ -164,9 +164,18 @@ KUREHA_MAKIBA=on
 Without this line kureha decides at each start: makiba is connected when kureha has read it before, or
 when `makiba` is on that `PATH`.
 
-- There is no setting yet that turns makiba off. An empty value is as no line at all. Any other value
-  but `on` is told in the log and by `kureha doctor`, and makiba stays connected. If you uninstall a
-  makiba that kureha has read, kureha tells you that it cannot be read.
+- `KUREHA_MAKIBA=off` turns makiba off from the next start of kureha, also when kureha has read it
+  before. DMs about its entries that had not gone out yet never come, entries you put off do not come
+  back, and nothing is said of makiba, also after you uninstall it. A put-off button on an old DM
+  answers that nothing was put off. Mail, reminders and talk go on. `kureha` and `kureha order`, run
+  by hand, still read makiba's screen, but record no entry.
+- To turn it on again, write `KUREHA_MAKIBA=on` and start kureha again. After its first good read of
+  makiba one DM tells every entry that still waits as new, also those you were told of before; what was
+  answered meanwhile is in no new DM. An entry whose put-off time passed meanwhile is in that DM and
+  does not come a second time; one put off to a later time comes at that time too.
+- An empty value is as no line at all. Any value but `on` and `off` is told in the log and by
+  `kureha doctor`, and makiba stays connected. If you uninstall a makiba that kureha has read and do
+  not turn it off, kureha tells you that it cannot be read.
 - The record of an older kureha can lack any sign that makiba was read, mostly where makiba never had
   a pending entry. If that makiba is not on the `PATH` when you update kureha, it counts as not
   connected, and an outage that was already running ends. `KUREHA_MAKIBA=on` keeps it connected.
@@ -257,6 +266,11 @@ warnings that can quote a mail.
 makiba's secretary, and through it its model provider and perhaps a GitHub Issue, receives the text of a
 request you press, once you turned that on; see "Asking makiba for new work from the DM".
 
+**The outside program**, only with `KUREHA_DESK` set and only at your press: the text you wrote after
+`調べて：`, as its card shows it, and nothing else. From there it reaches that program's own model
+provider and its search service, and parts of it can reach the sites it searches. It cannot be taken
+back. kureha's own model does not get such a message.
+
 The record stays on your machine, in `KUREHA_DB` (default
 `$XDG_STATE_HOME/kureha/kureha.db`, else `~/.local/state/kureha/kureha.db`), with daily copies
 beside it (7 kept). A mail older than `KUREHA_MAIL_WINDOW_DAYS` is not read in, and a mail's body
@@ -265,8 +279,9 @@ is emptied `KUREHA_BODY_DAYS` after it was read.
 ## What you see each day
 
 What comes from makiba or from mail is there only when that system is connected; with neither ever
-connected there is no morning list. If you take mail away after kureha has read some, the mail it
-recorded can still be listed.
+connected there is no morning list. `KUREHA_MAKIBA=off` leaves out everything of makiba, also what
+kureha had read before. If you take mail away after kureha has read some, the mail it recorded can
+still be listed.
 
 - **The morning list**, at `KUREHA_LIST_TIMES` in `KUREHA_TIME_ZONE`: makiba's pending entries
   (buttons `1時間後` and `明日9:00` put them off), the mail that needs a reply, the mail kureha
@@ -287,6 +302,26 @@ recorded can still be listed.
   told today. A link to "about you" comes too once it has lines, and one to the proposed ways of
   writing while one waits. The links open only on the machine kureha runs on, unless you follow
   "Opening the pages from another machine".
+
+### Asking to look something up
+
+Leave this off for now: a look-up's text stays in kureha's record, since neither the days after which a
+mail's body is emptied nor `kureha forget` reaches it yet. The page an outside program brings back is not
+shown yet either.
+
+With `KUREHA_DESK` and its limits set, a DM that begins with `調べて：` (or with a first line of `調べて`
+alone) brings a card with your exact text and the limits of time and cost. Nothing goes out before you
+press.
+
+- `この内容で渡す` hands exactly that text to the outside program, once. If nothing was handed over (a
+  stop, another look-up under way, no room in the month), the card says why, and you can press again.
+- `やめる` ends the card. It works also while kureha is stopped or look-ups are off.
+- A stop leaves a waiting card as it is, but a press from before or during the stop hands nothing over.
+  A text on its way is not called back.
+- The card keeps the limits it shows, also when you change the settings after it.
+- kureha makes no card of a text it cannot show whole, so of more than about 1,500 characters, or of one
+  with characters that show nothing. The reply says which.
+- Whoever holds your Discord account can press the button too.
 
 ### Answering makiba from the DM
 
@@ -493,10 +528,10 @@ All are optional.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `KUREHA_PAGE_PORT` | the system picks | First of the four ports on `127.0.0.1` the pages listen at (screen, about you, approval, ways of writing), 1024 to 49148 and none a browser refuses; see "Opening the pages from another machine" |
-| `KUREHA_MAKIBA` | decided at each start | `on` connects makiba; see "makiba (optional)" |
+| `KUREHA_MAKIBA` | decided at each start | `on` connects makiba, `off` turns it off; see "makiba (optional)" |
 | `KUREHA_ANSWER_BUTTONS` | off | `on` puts yes and no buttons on the DM of a makiba entry; see "Answering makiba from the DM" |
 | `KUREHA_MAKIBA_REQUESTS` | off | The most requests a day the DM may hand to makiba, a whole number from 1; see "Asking makiba for new work from the DM" |
-| `KUREHA_DESK` | none | The command of the outside program that looks into questions, as a JSON array of texts. Leave it unset: nothing makes a look-up yet; see "The outside program's folder" and "The limits of a look-up" |
+| `KUREHA_DESK` | none | The command of the outside program that looks into questions, as a JSON array of texts. Leave it unset for now; see "Asking to look something up", "The outside program's folder" and "The limits of a look-up" |
 | `KUREHA_DESK_DIR` | none | That program's own folder and no other, a full path; the model's process cannot read it. Needed with `KUREHA_DESK`. A folder named here once stays closed to the model, also after the setting is gone. When kureha cannot keep the folder closed it runs without a model; see "When kureha runs without a model". Put no key in it before the steps of "The outside program's folder" |
 | `KUREHA_LIST_TIMES` | `09:00` | Morning list times, `HH:MM` separated by commas |
 | `KUREHA_TIME_MORNING` | `09:00` | What `朝` means when you ask to be told of something, `HH:MM`. A change counts for what you ask from then on. Each of these four must be later than the one before |
@@ -522,8 +557,8 @@ All are optional.
 
 ### The limits of a look-up
 
-Nothing makes a look-up yet. With `KUREHA_DESK` set, these seven are all needed: kureha has no value of
-its own for any of them. With it unset, none is asked for.
+With `KUREHA_DESK` set, these seven are all needed: kureha has no value of its own for any of them. With
+it unset, none is asked for, and `調べて：` is an ordinary message.
 
 | Setting | First value to set | How it is written | Meaning |
 | --- | --- | --- | --- |

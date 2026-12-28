@@ -28,7 +28,7 @@ const KNOWN: &[(&str, usize)] = &[
     ("src/bot/notify.rs", 12),
     ("src/bot/resume.rs", 3),
     ("src/bot/seatbelt.rs", 1),
-    ("src/bot/text.rs", 66),
+    ("src/bot/text.rs", 65),
     ("src/doctor.rs", 28),
     ("src/error.rs", 1),
     ("src/gate/to_makiba.rs", 29),
@@ -37,7 +37,7 @@ const KNOWN: &[(&str, usize)] = &[
     ("src/page.rs", 16),
     ("src/screen.rs", 3),
     ("src/service.rs", 1),
-    ("src/store.rs", 3),
+    ("src/store.rs", 1),
     ("src/week.rs", 5),
 ];
 

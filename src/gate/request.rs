@@ -22,9 +22,11 @@
 
 use super::answer::{self, StopCount};
 use super::approval::random_hex;
+use super::card::{
+    Made, WAKE, Waits, acknowledged, after_word, begin, blocking, in_time, put, say, thousands,
+};
 use super::layout::request::{self as drawn, View};
 use super::layout::{LaidError, Place, hidden_in};
-use super::outbox::EDIT_WAIT;
 use super::stop::Origin;
 use super::text::laid;
 use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, Outgoing, pin};
@@ -32,12 +34,11 @@ use crate::Error;
 use crate::store::{self, EventLog, parse_time};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use std::collections::{HashMap, HashSet};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::task::JoinHandle;
-use tokio::time::Instant;
 
 /// The event of every step of a request; its ref is `request@<id>`, its detail the new state and
 /// why, never the text or the key.
@@ -54,12 +55,6 @@ const NO_PREFIX: &str = "kureha:request:no:";
 
 /// How long a hand-over may take from its start; after it, its end is not known.
 pub const LONGEST: Duration = Duration::from_secs(60);
-/// How long Discord may take to acknowledge a press.
-const ACK_WAIT: Duration = Duration::from_secs(3);
-/// How often the loop looks when nothing wakes it.
-const WAKE: Duration = Duration::from_secs(30);
-/// The longest a message that keeps failing waits for its next try.
-const LONGEST_WAIT: Duration = Duration::from_secs(3600);
 
 // ---- who takes a request
 
@@ -325,13 +320,6 @@ fn row(conn: &Connection, id: i64) -> Result<Option<Row>, Error> {
     Ok(Some(row))
 }
 
-fn begin(conn: &Connection) -> Result<Transaction<'_>, Error> {
-    Ok(Transaction::new_unchecked(
-        conn,
-        TransactionBehavior::Immediate,
-    )?)
-}
-
 fn note(conn: &Connection, id: i64, state: State, now: Timestamp) -> Result<(), Error> {
     let (state, why) = state.names();
     let detail = format!("{state} {why}");
@@ -550,16 +538,6 @@ fn parse(custom_id: &str) -> Option<(Press, i64, &str)> {
     Some((press, id.parse().ok()?, name))
 }
 
-/// What follows `word` and a colon at the beginning of `text`.
-fn after_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
-    let text = text.trim_start();
-    let head = text.get(..word.len()).filter(|_| !word.is_empty())?;
-    if !head.eq_ignore_ascii_case(word) {
-        return None;
-    }
-    text[word.len()..].strip_prefix(['：', ':'])
-}
-
 /// What of a request's `ev` is; `None` for any other event. The stops are read before anything that
 /// can wait.
 pub(super) fn at_arrival<D: Discord, M: Model>(
@@ -614,15 +592,8 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, arrived: 
             name,
             stops,
         } => {
-            let ack = inner.discord.acknowledge(&interaction);
-            match tokio::time::timeout(ACK_WAIT, ack).await {
-                Ok(Ok(())) => {}
-                // Discord tells the person that the press failed; the card can still be pressed.
-                Ok(Err(e)) => return inner.log.line(&format!("request {id}: no press: {e}")),
-                Err(_) => {
-                    let line = format!("request {id}: no press: not acknowledged in time");
-                    return inner.log.line(&line);
-                }
+            if let Err(e) = acknowledged(&inner, &interaction).await {
+                return inner.log.line(&format!("request {id}: no press: {e}"));
             }
             if let Some(words) = pressed(&inner, press, id, name, stops).await {
                 let to = Origin::Interaction(interaction, channel);
@@ -636,12 +607,6 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, arrived: 
 }
 
 // ---- the message
-
-/// Past the outbox, as every answer without a row.
-async fn say<D: Discord, M: Model>(inner: &Inner<D, M>, channel: u64, words: String) {
-    let turn = inner.outbox.replies.turn();
-    super::send_direct(inner, turn, channel, Outgoing::composed(words).into()).await;
-}
 
 /// `body` as it is shown and handed over, with no character that shows nothing, and how many of these
 /// were taken out.
@@ -659,19 +624,6 @@ fn cleaned(body: &str) -> (String, usize) {
             text.remove(at);
         }
     }
-}
-
-/// `n` with a comma at each thousand.
-fn thousands(n: usize) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }
 
 async fn message<D: Discord, M: Model>(
@@ -757,20 +709,6 @@ async fn offer<D: Discord, M: Model>(
         Ok(true)
     })
     .await
-}
-
-/// Runs `f` on the record, off the runtime.
-async fn blocking<D: Discord, M: Model, T: Send + 'static>(
-    inner: &Inner<D, M>,
-    f: impl FnOnce(&Connection) -> Result<T, Error> + Send + 'static,
-) -> Result<T, String> {
-    let Some(events) = inner.events.clone() else {
-        return Err("this bot keeps no database".to_string());
-    };
-    tokio::task::spawn_blocking(move || events.with_conn(f))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
 }
 
 // ---- the press
@@ -1024,15 +962,7 @@ async fn settle<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, id: i64, end: Sta
 
 // ---- the loop
 
-/// How often a request's message failed in a row, and when it is tried again.
-type Waits = HashMap<i64, (u32, Instant)>;
-
 impl<D: Discord, M: Model> Inner<D, M> {
-    /// Whether a new message may go out: no stop holds and none is on its way.
-    fn may_send(&self) -> bool {
-        self.children.is_open() && !self.stops.on_the_way()
-    }
-
     fn view<'a>(&self, row: &'a Row, words: Option<&'a Words>) -> View<'a> {
         View {
             id: row.id,
@@ -1065,16 +995,6 @@ fn buttons(row: &Row) -> Vec<Button> {
     ]
 }
 
-/// One call to Discord; one that is not answered in time may have been taken all the same.
-async fn in_time<T>(
-    call: impl std::future::Future<Output = Result<T, LaidError>>,
-) -> Result<T, LaidError> {
-    let late = || Err(LaidError::Failed("no answer in time".to_string()));
-    tokio::time::timeout(EDIT_WAIT, call)
-        .await
-        .unwrap_or_else(|_| late())
-}
-
 impl<D: Discord, M: Model> Bot<D, M> {
     /// Sets who takes the person's requests; `None`, as at first, turns them off. To be set before
     /// [`Bot::request_loop`] runs, which ends the cards of any other receiver.
@@ -1090,7 +1010,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
 
     /// Keeps the cards as the record says; the only sender and editor of them.
     pub async fn request_loop(&self) {
-        let mut waits = Waits::new();
+        let mut waits = Waits::default();
         loop {
             self.show_requests(&mut waits).await;
             let _ = tokio::time::timeout(WAKE, self.inner.requests.wake.notified()).await;
@@ -1125,21 +1045,16 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     .line(&format!("the requests could not be looked at: {e}"));
             }
         };
-        waits.retain(|id, _| behind.contains(id));
+        waits.keep(&behind);
         for id in behind {
-            if waits.get(&id).is_some_and(|w| w.1 > Instant::now()) {
+            if waits.waits(id, "") {
                 continue;
             }
             match self.show(id, words.as_ref()).await {
-                Ok(()) => {
-                    waits.remove(&id);
-                }
+                Ok(()) => waits.done(id),
                 Err(e) => {
                     inner.log.line(&format!("request {id}: not shown yet: {e}"));
-                    let failed = waits.get(&id).map_or(0, |w| w.0) + 1;
-                    let wait = WAKE * (1 << (failed - 1).min(7));
-                    let next = Instant::now() + wait.min(LONGEST_WAIT) - WAKE;
-                    waits.insert(id, (failed, next));
+                    waits.failed(id, "");
                 }
             }
         }
@@ -1184,28 +1099,15 @@ impl<D: Discord, M: Model> Bot<D, M> {
     async fn draw(&self, row: &Row, words: Option<&Words>) -> Result<(), String> {
         let inner = &self.inner;
         let view = inner.view(row, words);
-        let (channel, discord) = (row.channel, &inner.discord);
-        let laid = |form: &str| match form {
-            "laid" => drawn::card(&view, buttons(row)),
-            _ => drawn::least(&view),
+        if row.message.is_none() && !inner.may_send() {
+            return Ok(());
+        }
+        let made = match row.form.as_str() {
+            "plain" => Made::Plain(drawn::sentence(&view)),
+            "laid" => Made::Laid(drawn::card(&view, buttons(row))),
+            _ => Made::Laid(drawn::least(&view)),
         };
-        let done = match (row.message, row.form.as_str()) {
-            (None, _) if !inner.may_send() => return Ok(()),
-            (None, "plain") => {
-                let sent = discord.send_note(channel, drawn::sentence(&view));
-                in_time(async { sent.await.map_err(LaidError::Failed) }).await
-            }
-            (None, form) => in_time(discord.send_laid_note(channel, laid(form))).await,
-            (Some(m), "plain") => {
-                let edited = discord.edit(channel, m, drawn::sentence(&view));
-                let edited = async { edited.await.map_err(LaidError::Failed) };
-                in_time(edited).await.map(|()| Some(m))
-            }
-            (Some(m), form) => in_time(discord.edit_laid(channel, m, laid(form)))
-                .await
-                .map(|()| Some(m)),
-        };
-        match done {
+        match put(inner, row.channel, row.message, made).await {
             Ok(message) => {
                 let (id, shows) = (row.id, row.shows());
                 blocking(inner, move |c| {
