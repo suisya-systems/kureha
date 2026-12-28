@@ -100,6 +100,54 @@ async fn a_stop_while_the_record_is_waited_for_holds_the_card_back() {
     assert_eq!(r.texts(), [rubbish_card(1)]);
 }
 
+/// A send that a stop held back took nothing from the card that is there, though kureha does not know it.
+#[tokio::test(start_paused = true)]
+async fn the_card_that_is_there_can_be_pressed_after_a_send_held_back() {
+    let r = rig("held-back");
+    r.discord.lose_sends.store(1, Ordering::SeqCst);
+    r.decide(RUBBISH, "決めた：それで").await;
+    let there = r.button(KEEP);
+    settle(WAKE - 10).await;
+    let other = rusqlite::Connection::open(&r.path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    // In a thread of its own: the paused clock stands still while the loop waits for the record.
+    let gate = r.bot.children().clone();
+    let stop = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        gate.set_open(false);
+        other.execute_batch("ROLLBACK;").unwrap();
+    });
+    settle(WAKE).await;
+    stop.join().unwrap();
+    settle(3).await;
+    assert_eq!(r.texts(), [rubbish_card(1)]);
+    assert_eq!(r.rows("SELECT adrift FROM decision"), ["1"]);
+    assert_eq!(r.press(&there).await, None);
+    assert_eq!(r.states(), ["1 confirmed"]);
+}
+
+/// The DM about one card does not settle another that kureha does not know: that one still shows the
+/// words once they are forgotten.
+#[tokio::test(start_paused = true)]
+async fn an_unknown_card_is_told_of_at_the_forget_also_after_an_earlier_dm() {
+    let r = rig("unknown-later");
+    r.discord.lose_sends.store(1, Ordering::SeqCst);
+    r.decide(RUBBISH, "決めた：それで").await;
+    settle(WAKE).await;
+    assert_eq!(r.texts(), [rubbish_card(1), rubbish_card(1)]);
+    r.discord.refuse_edits.store(2, Ordering::SeqCst);
+    r.press(&r.button(KEEP)).await;
+    settle(WAKE).await;
+    assert_eq!(r.texts().len(), 3);
+    assert!(kureha(&r.path, &["forget", "--decision", "1"]).0);
+    settle(2 * WAKE).await;
+    let texts = r.texts();
+    assert_eq!(texts[0], rubbish_card(1), "the one that is not known");
+    let told = format!("決めごと 1：忘れました。文は kureha の記録から消しました。\n{LEFT}");
+    assert_eq!(texts[3..], [told]);
+    assert_eq!(r.states(), Vec::<String>::new());
+}
+
 /// A card given up on is told of only while it may still show the words.
 #[tokio::test(start_paused = true)]
 async fn a_card_emptied_after_all_is_not_told_of() {

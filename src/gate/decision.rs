@@ -850,6 +850,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         // not known, until its answer says otherwise.
         let fresh = blocking(inner, move |c| {
             let tx = begin(c)?;
+            let before = row(&tx, id)?.map(|r| r.name);
             tx.execute(
                 "UPDATE decision SET name = substr(name, 1, instr(name, '.')) || ?2,
                                      adrift = adrift + 1
@@ -858,14 +859,15 @@ impl<D: Discord, M: Model> Bot<D, M> {
             )?;
             let row = row(&tx, id)?;
             tx.commit()?;
-            Ok(row)
+            Ok(before.zip(row))
         });
-        let Some(row) = fresh.await?.filter(|r| r.state.has_text()) else {
+        let Some((before, row)) = fresh.await?.filter(|(_, r)| r.state.has_text()) else {
             return Ok(());
         };
-        // Stopped while the record was waited for: nothing went out.
+        // Stopped while the record was waited for: nothing went out, and the button of a card that an
+        // earlier send left is the newest still.
         if !inner.may_send() {
-            return self.not_adrift(id).await;
+            return self.not_adrift(id, before).await;
         }
         match put(inner, row.channel, None, made(&row)).await {
             Ok(message) => {
@@ -887,18 +889,19 @@ impl<D: Discord, M: Model> Bot<D, M> {
             Err(LaidError::Refused(e)) => {
                 // By itself, before the draft ends: when that cannot be written, the row is as one
                 // never sent, and what is told after the next refusal is true.
-                self.not_adrift(id).await?;
+                self.not_adrift(id, before).await?;
                 self.decision_refused(&row, e).await
             }
         }
     }
 
-    /// Takes back the count of a send that is known to have left no card.
-    async fn not_adrift(&self, id: i64) -> Result<(), String> {
+    /// Takes back the count and the name of a send that is known to have left no card; `before` is the
+    /// name it replaced.
+    async fn not_adrift(&self, id: i64, before: String) -> Result<(), String> {
         blocking(&self.inner, move |c| {
             c.execute(
-                "UPDATE decision SET adrift = adrift - 1 WHERE id = ?1",
-                [id],
+                "UPDATE decision SET adrift = adrift - 1, name = ?2 WHERE id = ?1",
+                params![id, before],
             )?;
             Ok(())
         })
@@ -1028,9 +1031,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let (owed, state) = (row.owed, row.state);
         blocking(inner, move |c| {
             let tx = begin(c)?;
-            // Forgotten meanwhile, it is told once more, with what is true then.
+            // Forgotten meanwhile, it is told once more, with what is true then. While the row has its
+            // words, a card that is not known is still counted: it is told of when they go.
             tx.execute(
-                "UPDATE decision SET owed = '', adrift = 0
+                "UPDATE decision SET owed = '',
+                        adrift = CASE WHEN state IN ('draft', 'confirmed') THEN adrift ELSE 0 END
                  WHERE id = ?1 AND owed = ?2 AND state = ?3",
                 params![id, owed, state.name()],
             )?;
