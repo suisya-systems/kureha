@@ -288,6 +288,8 @@ fn walk(list: &[Tree], mut place: Place, found: &mut Found) {
                             function: name,
                             button: false,
                         };
+                        // A parameter's own pattern can drop the count too.
+                        walk(parameters, inner, found);
                         walk(body, inner, found);
                         i = end;
                     } else {
@@ -483,6 +485,8 @@ fn a_count_that_the_compiler_would_not_miss_is_found() {
         assert!(said.contains(&says), "{said}");
     }
     let said = found("fn run(a: Arrived) { let Arrived::Message { stops: _ } = a; }").join("\n");
+    assert!(said.contains("drops the stop count"), "{said}");
+    let said = found("fn run(Arrived { stops: _, what }: Arrived) { take(what); }").join("\n");
     assert!(said.contains("drops the stop count"), "{said}");
 }
 
