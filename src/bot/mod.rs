@@ -757,8 +757,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
             _ => None,
         };
         // The same for a request to be reminded and a press on its card (kureha#359).
-        let reminder = match (&request, &look_up, &decision) {
-            (None, None, None) => remind::at_arrival(&inner, &ev),
+        let reminder = match (&request, &look_up) {
+            (None, None) => remind::at_arrival(&inner, &ev),
             _ => None,
         };
         // Whatever becomes of it (a closed gate, an old button): the person used kureha.
