@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+#[path = "common/note.rs"]
+mod note;
+
 const PERSON: u64 = 1;
 
 struct StandIn(mpsc::UnboundedSender<Outgoing>);
@@ -97,7 +100,8 @@ async fn a_call_made_before_a_restart_counts_after_it() {
     let (first, mut rx, _) = bot(&path);
     first.set_daily_cap(1);
     first.handle(dm("one")).await.unwrap();
-    assert_eq!(rx.recv().await.unwrap().text, "one");
+    let answer = rx.recv().await.unwrap().text;
+    assert_eq!(note::without_echoed(&answer), "one");
 
     // A new bot on the same database, as after a restart.
     let (second, mut rx, calls) = bot(&path);

@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "common/note.rs"]
+mod note;
+
 const PERSON: u64 = 1;
 const DM: u64 = 1000 + PERSON;
 
@@ -154,7 +157,7 @@ fn second_message_prompt_carries_the_first_exchange_after_a_restart() {
     });
     assert_eq!(first, ["answer to first question"]);
     assert_eq!(
-        prompts.lock().unwrap()[0],
+        note::without(&prompts.lock().unwrap()[0]),
         "first question",
         "with nothing before it, the prompt is the message"
     );

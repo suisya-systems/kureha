@@ -24,6 +24,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::task::JoinHandle;
 
+#[path = "common/note.rs"]
+mod note;
+
 const PERSON: u64 = 1;
 const DM: u64 = 1000 + PERSON;
 const TEN: &str = "2026-12-26T10:00";
@@ -503,9 +506,10 @@ async fn what_is_not_plain_is_asked_about_and_nothing_is_remembered() {
     let one = "この日時にお知らせしますか？";
     let answer = || "an answer".to_string();
     let lacks = "-# 🟡 まだ覚えていません ・ お知らせ\n## ";
-    let unread = format!(
-        "-# ⚪ 覚えていません ・ お知らせ\n## このメッセージからは、お知らせを覚えていません\nお知らせがほしいときは、内容と日時を1行で送ってください。\n{EXAMPLE}"
-    );
+    // The model could read it (kureha#373), and here handed nothing in.
+    let not_yet =
+        "⚪ お知らせは、まだ覚えていません。いつ、何をお知らせするか、そのまま話しかけてください。"
+            .to_string();
     type Row<'a> = (&'a str, Vec<String>, Vec<&'a str>);
     let cards: Vec<Row> = vec![
         (
@@ -567,7 +571,7 @@ async fn what_is_not_plain_is_asked_about_and_nothing_is_remembered() {
         ),
         (
             "会議の10分前にリマインドして",
-            vec![unread, answer()],
+            vec![not_yet.clone(), answer()],
             vec![],
         ),
     ];
@@ -589,7 +593,9 @@ async fn what_is_not_plain_is_asked_about_and_nothing_is_remembered() {
         for prompt in r.prompts() {
             assert!(prompt.contains(text), "{prompt}");
             let told = prompt.contains("Do not say that you will remind");
-            assert!(told, "{prompt}");
+            let offered = note::word(&prompt).is_some() && note::without(&prompt) == text;
+            let open = expected.contains(&not_yet);
+            assert_eq!((told, offered), (!open, open), "{prompt}");
         }
         // Nothing comes of it by itself.
         r.come_to("2027-01-01T17:01").await;
