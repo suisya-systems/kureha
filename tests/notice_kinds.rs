@@ -24,6 +24,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::task::JoinHandle;
 
+#[path = "common/note.rs"]
+mod note;
+
 const PERSON: u64 = 1;
 const DM: u64 = 1000 + PERSON;
 /// 08:00 in the person's zone (UTC+9).
@@ -99,7 +102,7 @@ struct Mixed;
 
 impl Model for Mixed {
     async fn ask(&self, _: &Arc<Children>, prompt: String) -> Result<String, ModelError> {
-        if prompt == "hi" {
+        if note::without(&prompt) == "hi" {
             return Ok("echo: hi".to_string());
         }
         Ok(

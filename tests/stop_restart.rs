@@ -15,6 +15,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "common/note.rs"]
+mod note;
+
 const PERSON: u64 = 1;
 const DM: u64 = 1000 + PERSON;
 /// U+518D U+958B.
@@ -294,7 +297,9 @@ fn gate_stays_closed_after_restart_until_resume() {
         let before = m.0.load(Ordering::SeqCst);
         bot.handle(dm("hello")).await.unwrap();
         until("the answer", || {
-            d.texts().iter().any(|t| t == "echo: hello")
+            let texts = d.texts();
+            let mut echoes = texts.iter().filter_map(|t| t.strip_prefix("echo: "));
+            echoes.any(|t| note::without_echoed(t) == "hello")
         })
         .await;
         assert_eq!(m.0.load(Ordering::SeqCst), before + 1);

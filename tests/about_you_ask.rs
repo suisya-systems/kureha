@@ -20,6 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "common/note.rs"]
+mod note;
+
 const PERSON: u64 = 1;
 const DM: u64 = 1000 + PERSON;
 const MODEL: &str = "m1";
@@ -392,7 +395,7 @@ fn only_confirmed_rows_reach_a_prompt() {
         bot.handle(message("hello")).await.unwrap();
         until("the answer", || !d.sent.lock().unwrap().is_empty()).await;
         assert_eq!(
-            s.dm_prompts().last().unwrap(),
+            note::without(s.dm_prompts().last().unwrap()),
             "The conversation so far, oldest turn first:\n\
              person: I start at nine and prefer mail in the morning.\n\n\
              The person's new message:\nhello"

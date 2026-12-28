@@ -5,8 +5,10 @@
 //! Any other request whose time is read whole gets a card, which remembers nothing by itself. Where a
 //! part of the time may stand unread beside it, no time is offered: [`Read::NotTaken`].
 //!
-//! What counts as the person's request is decided here alone. `Bot::handle` is the one caller, after
-//! `filter`: no mail, no text of makiba's and no answer of a model comes here.
+//! What the program itself takes as the person's request is decided here alone. `Bot::handle` is the
+//! one caller, after `filter`: no mail, no text of makiba's and no answer of a model comes here. What
+//! is [`Read::Talk`] or [`Read::NotTaken`] here the model may still propose with its answer
+//! (`remind.rs`, kureha#373).
 
 use super::config::TimeWords;
 use jiff::civil::{Date, DateTime, Time, Weekday};

@@ -781,8 +781,9 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 
 - `bot/remind_read.rs` reads a request with no model call, and only from a message of the person's own
   DM: `remind.rs::at_arrival`, called by `Bot::handle`, is its one caller (a test holds that). A plain
-  one is remembered; any other becomes a card, a question or talk. Never read a request out of mail,
-  makiba's text or a model's answer. Changing a sentence's result is a change of its inline table.
+  one is remembered; any other becomes a card, a question or talk. Never read a request out of mail or
+  makiba's text, and out of a model's answer only by a mark (below), which remembers nothing.
+  Changing a sentence's result is a change of its inline table.
   Where a part of the time may stand unread beside it, offer no time, not even on a card.
 - A request, and a press on a card's time, is held to the stops counted as it arrived, before
   anything that can wait. The write takes `gate_op`, opens an immediate transaction and compares with
@@ -801,6 +802,21 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   (`10時間後`) has none and keeps its instant.
 - `kureha forget --before` deletes the reminders made before the time, in any state
   (`store::forget_all_before`).
+
+### What the model may hand in with its answer (kureha#373)
+
+- `src/gate/mark.rs` (`bot::mark`): the prompt of a talk offers a line of the form
+  `<word> <kind> {fields}`, the word new for each call. `Word::take` is the one way from that answer to
+  what is shown or recorded, and takes out every line with the word. A mark only proposes: its kind's
+  owner checks the fields and makes a card. A new kind is a name, a line in the note and a reader; it
+  changes neither `Word::take` nor `run_work`'s way with the answer.
+- The one kind is `remind`, owned by `remind.rs`. The card's row is written by `remind::hear`, not by the
+  talk's task, which a stop aborts: it gets the mark once every part of the answer is queued, and an
+  aborted talk hands it nothing. It compares the stops of the message's arrival last, and looks in the
+  same transaction whether every turn the model was handed is still recorded (`history::all_there`).
+- The row's `made_at` is the time of the message's own `utterance` row, so a forget takes both or none.
+- The note says the date and time and never the zone's name. A test that compares a talk's prompt or
+  its echo takes the note out with `tests/common/note.rs`, which holds its whole text.
 
 ## New work the person asks for (kureha#353)
 
