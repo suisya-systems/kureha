@@ -763,7 +763,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         // The same for what the person decided and a press on its card (kureha#355), before the
         // reminders too: a time in a decision asks for no reminder.
         let decision = match (&request, &look_up) {
-            (None, None) => decision::at_arrival(&inner, &ev),
+            (None, None) => decision::at_arrival(&inner, &ev, talk_stops),
             _ => None,
         };
         // The same for a request to be reminded and a press on its card (kureha#359).

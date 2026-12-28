@@ -965,15 +965,26 @@ pub fn forget_before_listing(
     before: Timestamp,
     now: Timestamp,
 ) -> Result<(usize, Vec<crate::bot::forget::Handed>), Error> {
-    match forget_all_before(conn, before, now, None)? {
-        Before::Done(forgot) => Ok((forgot.utterances, forgot.handed)),
+    let forgot = forget_all_before(conn, before, now)?;
+    Ok((forgot.utterances, forgot.handed))
+}
+
+/// [`forget_talk`] for a caller that shows the person nothing: an error, with nothing deleted, when
+/// that would ask.
+pub fn forget_all_before(
+    conn: &mut Connection,
+    before: Timestamp,
+    now: Timestamp,
+) -> Result<Forgot, Error> {
+    match forget_talk(conn, before, now, None)? {
+        Before::Done(forgot) => Ok(forgot),
         Before::Asks(_) => Err(Error::Command(
             "nothing was forgotten: a confirmed decision would go too".into(),
         )),
     }
 }
 
-/// What [`forget_all_before`] came to.
+/// What [`forget_talk`] came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Before {
     Done(Forgot),
@@ -982,7 +993,7 @@ pub enum Before {
     Asks(crate::bot::decision::Reached),
 }
 
-/// What [`forget_all_before`] deleted.
+/// What [`forget_talk`] deleted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Forgot {
     pub utterances: usize,
@@ -1004,7 +1015,7 @@ pub struct Forgot {
 ///
 /// When a confirmed decision is among these, nothing is deleted unless `and_those` is the code of
 /// exactly the confirmed ones that would go, worked out again under the write lock.
-pub fn forget_all_before(
+pub fn forget_talk(
     conn: &mut Connection,
     before: Timestamp,
     now: Timestamp,

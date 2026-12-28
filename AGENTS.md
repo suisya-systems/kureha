@@ -863,8 +863,9 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   fail, so a restart does not begin the 24 hours anew. `owed` is the one DM still to be sent: `refused` (the
   first card was refused for good; the row is `declined`) or `left` (a card may still show words). A
   `forgotten` row is deleted once its card is empty or that DM went out.
-- `store::forget_all_before` takes every decision with a source from before the time. When a confirmed one
-  is among them it deletes nothing (`store::Before::Asks`) unless it is given the code of exactly the
+- `store::forget_talk`, which `kureha forget --before` calls (`forget_all_before` is the same for a caller
+  that shows the person nothing), takes every decision with a source from before the time. When a confirmed
+  one is among them it deletes nothing (`store::Before::Asks`) unless it is given the code of exactly the
   confirmed ones, worked out again under its write lock (`decision::reached`). Whatever else comes to go
   along with a forget extends this one mechanism.
 - Decisions are in no answer yet, and a drafted one is handed no other.

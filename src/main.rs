@@ -274,7 +274,7 @@ fn run_forget(before: &str, and_those: Option<&str>) -> Result<(), Error> {
         .parse()
         .map_err(|e: jiff::Error| Error::Command(format!("--before {before:?}: {e}")))?;
     let mut conn = store::open(&db_path()?)?;
-    let forgot = match store::forget_all_before(&mut conn, before, Timestamp::now(), and_those)? {
+    let forgot = match store::forget_talk(&mut conn, before, Timestamp::now(), and_those)? {
         store::Before::Done(forgot) => forgot,
         store::Before::Asks(reached) => {
             let again = and_those.is_some();

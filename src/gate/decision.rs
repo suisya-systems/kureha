@@ -251,11 +251,12 @@ fn parse(custom_id: &str) -> Option<(Press, i64, &str)> {
     Some((press, id.parse().ok()?, name))
 }
 
-/// What of a decision's `ev` is; `None` for any other event. The stops and the day are read before
-/// anything that can wait.
+/// What of a decision's `ev` is; `None` for any other event. `stops` are a message's, counted as it
+/// arrived (kureha#373), before anything that can wait; no stop ends a press.
 pub(super) fn at_arrival<D: Discord, M: Model>(
     inner: &Inner<D, M>,
     ev: &Incoming,
+    stops: Option<StopCount>,
 ) -> Option<Arrived> {
     match ev {
         Incoming::Message { channel, text, .. } => {
@@ -263,7 +264,7 @@ pub(super) fn at_arrival<D: Discord, M: Model>(
             Some(Arrived::Message {
                 channel: *channel,
                 text: text.clone(),
-                stops: answer::stops_on_arrival(inner),
+                stops,
                 day: inner.zone().to_datetime(inner.now()).date(),
             })
         }
