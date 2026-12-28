@@ -117,6 +117,31 @@ pub fn record_person(
     }
 }
 
+/// As [`record_person`], for a message whose answer is kept with its sources (kureha#355): nothing
+/// may be asked unless the message and every turn handed with it are on record, so any failure is an
+/// error and there is no second try. Returns the turns handed over, the message last; `None` when it
+/// was forgotten before that.
+pub fn record_all_handed(
+    conn: &rusqlite::Connection,
+    limits: Limits,
+    model: Option<&str>,
+    message: &str,
+) -> Result<Option<Vec<Utterance>>, crate::Error> {
+    let at = Timestamp::now();
+    let id = utterance_add(conn, at, Who::Person, message, false)?;
+    let handed = hand_over(conn, limits, model, Timestamp::now(), id, message)?;
+    Ok(handed.map(|mut turns| {
+        turns.push(Utterance {
+            id,
+            at,
+            who: Who::Person,
+            body: message.to_string(),
+            stopped: false,
+        });
+        turns
+    }))
+}
+
 /// Reads the turns before `id` for the prompt and writes one `handover` row for each of them and
 /// for `id`, in one transaction; returns the turns. `None`, with nothing written, when the
 /// person's message `id` (with this `message`) is no longer in the record.

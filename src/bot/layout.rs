@@ -11,7 +11,8 @@
 //!
 //! The DMs of drafts, sends and the partner are drawn from the same pieces in `layout/sheet.rs`.
 //! What kureha says itself, notices and replies, is laid out in [`said`], the card of a request for
-//! new work in [`request`], and the card of a look-up in [`look_up`].
+//! new work in [`request`], the card of a look-up in [`look_up`], and that of a decision in
+//! [`decision`].
 
 mod sheet;
 
@@ -35,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) mod decision;
 pub(super) mod look_up;
 pub(super) mod request;
 pub(super) mod said;
@@ -378,6 +380,7 @@ pub(super) fn button_style(custom_id: &str) -> u8 {
         notice::USEFUL_PREFIX,
         super::request::TAKE_PREFIX,
         super::job_card::TAKE_PREFIX,
+        super::decision::KEEP_PREFIX,
     ]) {
         3
     } else if custom_id == approval::PAGE_ID || answer::parse_explain(custom_id).is_some() {

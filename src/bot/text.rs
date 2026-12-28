@@ -1741,6 +1741,100 @@ const TABLE: &[Entry] = &[
         "look_up_press_no_way_back",
         "渡していません。ただし、記録に書けなかったか、記録を読めないため、カードのボタンが戻らないことがあります。そのときは、カードが「届いていませんでした」に変わってから、同じ文をもう一度送ってください。",
     ),
+    // The card of a decision (`gate/decision.rs`, `layout/decision.rs`). `id` is the row's.
+    e("decision_draft", "🟡 まだ確認していません"),
+    e("decision_confirmed", "🟢 確認済みです"),
+    e(
+        "decision_declined",
+        "⚪ 残していません ・ 文は kureha の記録から消しました。",
+    ),
+    e(
+        "decision_forgotten",
+        "⚪ 忘れました ・ 文は kureha の記録から消しました。",
+    ),
+    e("decision_title", "決めごと {id}：{title}"),
+    e("decision_number", "決めごと {id}"),
+    e("decision_what", "**決めたこと**"),
+    e("decision_why", "**理由**"),
+    e("decision_no_why", "理由は書かれていません。"),
+    e("decision_day", "**決めた日** {day}"),
+    e("decision_until", "**いつまで** {day} まで"),
+    e("decision_no_until", "**いつまで** 終わりの日はありません"),
+    e("decision_words", "**探すときの言葉** {words}"),
+    e("decision_no_words", "**探すときの言葉** ありません"),
+    e(
+        "decision_look",
+        "AI が書いた下書きです。違うところがあれば「残さない」を押して、言い直してください。",
+    ),
+    e("decision_keep_label", "残す"),
+    e("decision_drop_label", "残さない"),
+    e(
+        "decision_short_draft",
+        "決めごと {id}：まだ確認していません。",
+    ),
+    e("decision_short_confirmed", "決めごと {id}：確認済みです。"),
+    e(
+        "decision_short_declined",
+        "決めごと {id}：残していません。文は kureha の記録から消しました。",
+    ),
+    e(
+        "decision_short_forgotten",
+        "決めごと {id}：忘れました。文は kureha の記録から消しました。",
+    ),
+    // The DMs in place of a card, and the replies to a message and to a press.
+    e(
+        "decision_card_refused",
+        "決めごとのカードを Discord が受け付けなかったため、確認してもらえません。何も残していません。言い方を変えて、もう一度書いてください。",
+    ),
+    e(
+        "decision_card_left",
+        "カードを書き換えられませんでした。前の文やボタンが見えたままのカードがあるかもしれません。気になるときは、Discord でそのカードを消してください。",
+    ),
+    e(
+        "decision_stopped",
+        "停止したので、決めごとは何も残していません。残すときは、もう一度書いてください。",
+    ),
+    e(
+        "decision_empty",
+        "決めたことが書かれていません。「決めた：」のあとに書いてください。何も残していません。",
+    ),
+    e(
+        "decision_unwritten",
+        "記録に書けなかったため、決めごとは何も残していません。もう一度書いてください。詳細は kureha のログにあります。",
+    ),
+    e(
+        "decision_gone",
+        "もとになる会話が記録から消されたため、決めごとは何も残していません。",
+    ),
+    e(
+        "decision_failed",
+        "AI が下書きを作れませんでした。決めごとは何も残していません。もう一度書いてください。詳細は kureha のログにあります。",
+    ),
+    e(
+        "decision_unusable",
+        "AI の下書きが決まった形になっていなかったため、使いませんでした。決めごとは何も残していません。もう一度書いてください。",
+    ),
+    e("decision_nothing_kept", "決めごとは何も残していません。"),
+    e(
+        "decision_old",
+        "このボタンはもう使えません。決めごと {id} は、いちばん新しいカードのボタンを押してください。",
+    ),
+    e(
+        "decision_already_kept",
+        "決めごと {id} は、もう確認済みです。消すときは、kureha が動いている端末で `kureha forget --decision {id}` を実行してください。",
+    ),
+    e(
+        "decision_already_dropped",
+        "決めごと {id} は、もう「残さない」にしてあります。文は残っていません。",
+    ),
+    e(
+        "decision_unknown",
+        "この決めごとは、kureha の記録にありません。何も変えていません。",
+    ),
+    e(
+        "decision_press_unwritten",
+        "記録に書けなかったため、何も変えていません。もう一度押してください。",
+    ),
 ];
 
 /// The table's text `name`, found while the program is built: a name that is not in the table

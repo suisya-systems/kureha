@@ -27,6 +27,8 @@ pub mod checks;
 pub mod claims;
 pub mod config;
 pub mod connector;
+#[path = "../gate/decision.rs"]
+pub mod decision;
 #[path = "../gate/desk.rs"]
 pub mod desk;
 pub(crate) mod desk_folder;
@@ -364,6 +366,8 @@ struct Inner<D, M> {
     requests: request::Requests,
     /// The look-ups the person asks for (kureha#319).
     look_ups: job_card::LookUps,
+    /// What the person decided (kureha#355).
+    decisions: decision::Decisions,
 }
 
 impl<D, M> Inner<D, M> {
@@ -666,6 +670,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 stops: stop::Stops::default(),
                 requests: request::Requests::default(),
                 look_ups: job_card::LookUps::default(),
+                decisions: decision::Decisions::default(),
             }),
         }
     }
@@ -745,9 +750,15 @@ impl<D: Discord, M: Model> Bot<D, M> {
             Some(_) => None,
             None => job_card::at_arrival(&inner, &ev),
         };
+        // The same for what the person decided and a press on its card (kureha#355), before the
+        // reminders too: a time in a decision asks for no reminder.
+        let decision = match (&request, &look_up) {
+            (None, None) => decision::at_arrival(&inner, &ev),
+            _ => None,
+        };
         // The same for a request to be reminded and a press on its card (kureha#359).
-        let reminder = match (&request, &look_up) {
-            (None, None) => remind::at_arrival(&inner, &ev),
+        let reminder = match (&request, &look_up, &decision) {
+            (None, None, None) => remind::at_arrival(&inner, &ev),
             _ => None,
         };
         // Whatever becomes of it (a closed gate, an old button): the person used kureha.
@@ -763,6 +774,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
         }
         if let Some(arrived) = look_up {
             return tokio::spawn(job_card::run(inner, arrived));
+        }
+        if let Some(arrived) = decision {
+            return decision::start(inner, arrived);
         }
         if let Some(arrived) = reminder {
             return tokio::spawn(remind::run(inner, arrived));

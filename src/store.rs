@@ -430,6 +430,48 @@ const MIGRATIONS: &[&str] = &[
         note       TEXT,
         note_at    TEXT
     );",
+    // kureha#355: what the person decided (`gate/decision.rs`, which alone writes both tables).
+    // `title`, `what`, `why`, `words` (a JSON array): written once, afterwards only emptied.
+    // `decided_on`: the person's day as the message arrived; `until_day`: the last one it holds, NULL
+    // for no end. `drafted_by`: as OKF names an actor. `state`: draft, confirmed, declined, forgotten;
+    // the last two hold no text. `name`: random, of the newest card's buttons. `message_id`: the card,
+    // NULL while none is known. `form`: laid or least. `drawn`: the state the card shows. `adrift`: how
+    // many cards may be in Discord whose message is not known. `failed_since`: since when the edit of the
+    // card has failed. `owed`: what the person is still to be told of the card, refused or left.
+    // `decision_source`: what a decision was drafted from; `ref` and `at`: the id and the time of an
+    // `utterance`, whose id is used again; `main`: the person's own message. As above, `account` is in no
+    // key and a database put back to an older version may have the tables.
+    "CREATE TABLE IF NOT EXISTS decision (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        account      INTEGER NOT NULL,
+        title        TEXT NOT NULL,
+        what         TEXT NOT NULL,
+        why          TEXT NOT NULL,
+        words        TEXT NOT NULL,
+        decided_on   TEXT NOT NULL,
+        until_day    TEXT,
+        drafted_by   TEXT NOT NULL,
+        state        TEXT NOT NULL,
+        made_at      TEXT NOT NULL,
+        confirmed_at TEXT,
+        name         TEXT NOT NULL,
+        channel      INTEGER NOT NULL,
+        message_id   INTEGER,
+        form         TEXT NOT NULL,
+        drawn        TEXT NOT NULL,
+        adrift       INTEGER NOT NULL,
+        failed_since TEXT,
+        owed         TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS decision_source (
+        id          INTEGER PRIMARY KEY,
+        decision_id INTEGER NOT NULL,
+        account     INTEGER NOT NULL,
+        kind        TEXT NOT NULL,
+        ref         INTEGER NOT NULL,
+        at          TEXT NOT NULL,
+        main        INTEGER NOT NULL
+    );",
 ];
 
 /// The version whose migration adds `answer_card.yes_no`.
@@ -923,8 +965,21 @@ pub fn forget_before_listing(
     before: Timestamp,
     now: Timestamp,
 ) -> Result<(usize, Vec<crate::bot::forget::Handed>), Error> {
-    let forgot = forget_all_before(conn, before, now)?;
-    Ok((forgot.utterances, forgot.handed))
+    match forget_all_before(conn, before, now, None)? {
+        Before::Done(forgot) => Ok((forgot.utterances, forgot.handed)),
+        Before::Asks(_) => Err(Error::Command(
+            "nothing was forgotten: a confirmed decision would go too".into(),
+        )),
+    }
+}
+
+/// What [`forget_all_before`] came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Before {
+    Done(Forgot),
+    /// Nothing was deleted: the person is to see the confirmed decisions that would go too, and to say
+    /// so with their code (kureha#355).
+    Asks(crate::bot::decision::Reached),
 }
 
 /// What [`forget_all_before`] deleted.
@@ -939,17 +994,28 @@ pub struct Forgot {
     pub to_come: usize,
     /// The "about you" rows waiting for confirmation that it emptied (kureha#383).
     pub waiting: usize,
+    /// The decisions made from them (kureha#355).
+    pub decisions: Vec<crate::bot::decision::Named>,
 }
 
 /// The whole of `kureha forget --before`, in one transaction: the utterances said before `before`,
-/// the text of every waiting "about you" row made from one that is gone, and every reminder asked
-/// for before it, in any state, with the words in its DMs' rows.
+/// the text of every waiting "about you" row made from one that is gone, every reminder asked
+/// for before it, in any state, with the words in its DMs' rows, and every decision made from one.
+///
+/// When a confirmed decision is among these, nothing is deleted unless `and_those` is the code of
+/// exactly the confirmed ones that would go, worked out again under the write lock.
 pub fn forget_all_before(
     conn: &mut Connection,
     before: Timestamp,
     now: Timestamp,
-) -> Result<Forgot, Error> {
+    and_those: Option<&str>,
+) -> Result<Before, Error> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let reached = crate::bot::decision::reached(&tx, before)?;
+    if !reached.may_go(and_those) {
+        return Ok(Before::Asks(reached));
+    }
+    crate::bot::decision::forget_reached(&tx, &reached, now)?;
     // Times are RFC 3339 in UTC with the same shape, so text order is time order only when
     // compared as instants: read them back and compare.
     let mut ids = Vec::new();
@@ -977,13 +1043,14 @@ pub fn forget_all_before(
     let waiting = crate::bot::about_you_ask::forget_waiting(&tx, now)?;
     let (reminders, to_come) = crate::bot::remind::forget_before(&tx, before, now)?;
     tx.commit()?;
-    Ok(Forgot {
+    Ok(Before::Done(Forgot {
         utterances: ids.len(),
         handed,
         reminders,
         to_come,
         waiting,
-    })
+        decisions: reached.all,
+    }))
 }
 
 /// What the stops dropped while the gate was closed.

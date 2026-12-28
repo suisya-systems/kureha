@@ -466,6 +466,22 @@ them no way to approve the start of the work, a range or a merge, or to raise th
 undo a stop with `再開`: to shut them out, take the line away and restart, or stop the service, at the
 machine.
 
+### Keeping what you decided
+
+DM `決めた：` (or `決定：`) and what you decided, for example `決めた：ごみは火曜の朝に出す`. The AI drafts what
+was decided, the reason you gave, the last day it holds if you named one, and everyday words for it. A
+card shows all of that. Press `残す` to confirm it or `残さない` to drop it. Nothing else confirms a decision.
+
+- The AI is handed your message and the conversation before it, as for any other message, so
+  `決めた：さっきの案で` works. No message gets a card without the word.
+- The text of a decision never changes. If the draft is wrong, press `残さない` and say it again.
+- A draft you do not press stays, marked as not confirmed. `kureha decisions` lists both kinds.
+- A stop ends a draft that is still being written, but no card: you can press one while kureha is stopped.
+- Read the card before you press: confirming makes the AI's words yours.
+
+For now the decisions are only kept and listed; kureha does not use them in its answers yet. Whoever holds
+your Discord account can confirm a decision in your name. A decision approves, starts and sends nothing.
+
 ### Opening the pages from another machine
 
 The page links point at `127.0.0.1`. To open them on another machine of yours (here a Windows PC,
@@ -548,11 +564,24 @@ see, or stand beside a newer one. Every other card is edited while kureha runs, 
 long as Discord does not take the edit. `kureha forget --source` does not look into requests, also when
 you copied words of that mail into one.
 
+A decision made from the conversation goes with it, also when only one of the messages it was made from
+does. If one you confirmed would go, `kureha forget --before` deletes nothing at all: it shows the number
+and the title of each and the command to type, which ends in `--and-those` and a code. The code stands for
+exactly those decisions and that time; if they changed since, it shows them again. Drafts you did not
+confirm go without a question, and the answer names them. Until you type the second command, the command
+ends with an error, so that a script notices.
+
+`kureha forget --decision 12` forgets decision 12 alone, confirmed or not; `kureha decisions` shows the
+numbers. The conversation it was made from stays. What neither reaches: the daily copies and those made
+before a change of the record's form, your messages in Discord, what the model provider received, and a card
+that kureha cannot edit, of which one DM tells you.
+
 ## The week's numbers and other commands
 
 Commands you run by hand use your shell's environment, not the settings file (`kureha week` is the
 exception for `KUREHA_MAIL_SELF`, `KUREHA_TIME_ZONE`, `KUREHA_MAKIBA` and `KUREHA_MAIL_DIR`, and
-leaves out the lines of what is not connected unless the week holds something of it). If you set `KUREHA_DB` or anything else
+leaves out the lines of what is not connected unless the week holds something of it; `kureha decisions`
+is one for `KUREHA_TIME_ZONE`). If you set `KUREHA_DB` or anything else
 there that a command needs, load the file first, as in
 `(set -a; . "${XDG_CONFIG_HOME:-$HOME/.config}/kureha/env"; set +a; kureha spend)`.
 
@@ -563,6 +592,7 @@ there that a command needs, load the file first, as in
 | `kureha sends` | The recorded (dry-run) sends |
 | `kureha checks` | What each draft check refused, and how often you sent it unchanged anyway |
 | `kureha ready` | Whether kureha has run long and well enough on the targets below. It counts makiba's entries only |
+| `kureha decisions` | What you decided, confirmed or not; see "Keeping what you decided" |
 | `kureha order` | makiba's pending entries, ranked by what they unblock |
 | `kureha events [--since <time>]` | What kureha did |
 
