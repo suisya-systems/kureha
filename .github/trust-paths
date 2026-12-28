@@ -119,6 +119,10 @@ tests/notice.rs
 tests/proposal.rs
 tests/request_card.rs
 tests/request_card_edges.rs
+tests/request_makiba.rs
+tests/request_makiba_off.rs
+tests/request_press_words.rs
+tests/request_two_runs.rs
 tests/sender.rs
 tests/sender_placeholder.rs
 tests/why_reread.rs
