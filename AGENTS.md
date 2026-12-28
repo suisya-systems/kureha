@@ -906,6 +906,32 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   along with a forget extends this one mechanism.
 - Decisions are in no answer yet, and a drafted one is handed no other.
 
+## A record that was put back (kureha#460)
+
+- An older copy of the record gives numbers out again and has forgotten what was pressed since. So the
+  record has a life, a random name in its newest `record_put_back` event (`src/gate/life.rs`, `bot::life`).
+  `Lived`, below `Bounded`, puts it on every button but stop as `~<life>`, and `Bot::handle` refuses every
+  other press with `Text::OldButton` before a module sees it. A new kind of button needs nothing for this.
+  A new call of `Discord` that carries a button does: `Lived` must write it out, since a default of the
+  trait would go round it.
+- `<record>.mark` tells a restart from an older record. To mark is an event `record_marked` with a random
+  name, then the file with that name and the record's inode and birth time. Only the bot marks: at its
+  start, and in each daily copy before the copy has its name. Any other copy that kureha comes to make of
+  its record while it runs marks as well, at the same point. The start compares with the NEWEST such event:
+  an older one can stand in a record that was used at another path.
+- What cannot be told counts as put back: no mark, one that does not read as expected, a kill between the
+  two writes. A mark that cannot be read or written at all ends the start, and so does anything in its
+  place that is no mark of kureha: it is never replaced.
+- An edit of a message from before (its id is not above the one in the event) gets `~before`, which no
+  press passes with. A table with a new `message_id` column is added to `life::highest_message`.
+- That start also takes the receipts and cards of the waiting reminders as not sent (`remind::renew`), so
+  each comes once more with a button that works. Nothing else an older record does by itself is held here:
+  it offers a live approval again and sends what waited.
+- A custom id has 100 characters with these 21; `fits_sent` counts them in a list's bytes. No id of a
+  button holds a `~` of its own.
+- `tests/put_back.rs` presses a button of every kind after each way of putting a copy back. A new kind
+  goes into its `every_kind`.
+
 ## What was said in the DM
 
 - A bot with an event log writes each DM it answers to the `utterance` table (`id`, `at`, `who`

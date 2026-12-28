@@ -368,6 +368,8 @@ fn frame(colour: u32, parts: Vec<Value>) -> Value {
 /// label says it in words too. The one place that decides it.
 pub(super) fn button_style(custom_id: &str) -> u8 {
     use super::{approval, gate, notice};
+    // On its way out it carries the record's life (kureha#460).
+    let custom_id = super::life::own_id(custom_id);
     if let Some((yes, _)) = answer::parse(custom_id).or_else(|| answer::parse_pin(custom_id)) {
         return if yes { 3 } else { 4 };
     }
@@ -487,9 +489,20 @@ fn fits(parts: &[Value]) -> bool {
 /// kureha's of 10,357 (kureha#395). A refusal all the same ends in the plain stand-in.
 const BYTE_LIMIT: usize = 10_000;
 
-/// [`fits`], and within [`BYTE_LIMIT`] as sent.
+/// [`fits`], and within [`BYTE_LIMIT`] as sent, with what each button's id grows by on its way out
+/// (kureha#460).
 fn fits_sent(parts: &[Value]) -> bool {
-    fits(parts) && serde_json::to_vec(parts).is_ok_and(|b| b.len() <= BYTE_LIMIT)
+    let sent = |b: Vec<u8>| b.len() + ids(parts) * super::life::ADDED;
+    fits(parts) && serde_json::to_vec(parts).is_ok_and(|b| sent(b) <= BYTE_LIMIT)
+}
+
+/// How many buttons `parts` hold: rows of them stand alone or in a frame.
+fn ids(parts: &[Value]) -> usize {
+    let one = |p: &Value| {
+        let inner = p["components"].as_array().map_or(0, |inner| ids(inner));
+        usize::from(p["custom_id"].is_string()) + inner
+    };
+    parts.iter().map(one).sum()
 }
 
 /// The line that stands for a DM of `n` new entries that never arrived (kureha#395).
@@ -2352,6 +2365,58 @@ mod tests {
                     prop_assert!(!"*_~`|>#[]()<:".contains(c), "{shown}");
                 }
             }
+        }
+    }
+
+    /// With the record's life on each button, sent and edited (kureha#460).
+    #[test]
+    fn a_list_keeps_the_byte_limit_with_what_its_buttons_grow_by() {
+        use super::super::life::signed;
+        let laid_out = |size: usize| {
+            let text = "あ".repeat(size);
+            let items: Vec<Item> = (1..=6).map(|id| item(id, "answer", &text)).collect();
+            let offer = |i: &Item| {
+                let (version, by_pin) = (Some("v".into()), i.pending.id % 2 == 0);
+                let by_button = !by_pin;
+                let offer = Offer {
+                    version,
+                    by_button,
+                    by_pin,
+                };
+                (i.pending.id, offer)
+            };
+            let mut layout = Layout::pending(&items, &seen(&items), &BTreeMap::new());
+            layout.offer(&items.iter().map(offer).collect());
+            layout
+        };
+        let bytes = |laid: &Laid| serde_json::to_vec(&laid.components).unwrap().len();
+        let both = |list: &Laid| [None, Some(1)].map(|id| signed(id, list.clone()));
+        let mut uncounted = 0;
+        for size in (100..400).step_by(20) {
+            let list = laid_out(size).laid(plain());
+            for sent in both(&list) {
+                assert!(bytes(&sent) > bytes(&list), "{size}: no button");
+                assert!(bytes(&sent) <= BYTE_LIMIT, "{size}");
+            }
+            let grows = ids(list.components.as_array().unwrap()) * super::super::life::ADDED;
+            assert_eq!(bytes(&signed(None, list.clone())), bytes(&list) + grows);
+            uncounted = uncounted.max(bytes(&list) + 2 * grows);
+        }
+        // So near the limit that the count matters.
+        assert!(uncounted > BYTE_LIMIT, "{uncounted}");
+
+        // Where the last frame does not fit, only what Discord documents holds. No entry tried here
+        // gets there, so it is laid out that way directly.
+        let layout = laid_out(300);
+        let one: Vec<&Card> = layout.cards.iter().take(1).collect();
+        let components = layout.with_frames(&one, &buttons(), true, fits).unwrap();
+        let list = Laid {
+            components: Value::Array(components),
+            plain: plain(),
+        };
+        assert!(bytes(&list) > BYTE_LIMIT);
+        for sent in both(&list) {
+            check(&sent.components).unwrap();
         }
     }
 

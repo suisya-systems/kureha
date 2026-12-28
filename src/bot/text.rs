@@ -31,6 +31,10 @@ const TABLE: &[Entry] = &[
         "ゲートが閉じています：kureha は停止しました。再び開くには{resume_words}と送ってください。",
     ),
     e("unknown_button", "不明なボタンです"),
+    e(
+        "old_button",
+        "このボタンは、古い記録を戻す前か、kureha を更新する前のものなので、もう使えません。何もしていません。いまの状態を見るには{page_words}と送ってください。",
+    ),
     e("stop_label", "停止"),
     e("already_stopped", "すでに停止しています。"),
     e(
@@ -1976,6 +1980,8 @@ pub enum Text {
     /// The reply to work asked for while the gate is closed.
     Closed,
     UnknownButton,
+    /// The answer to a button from before an older record was put back (kureha#460).
+    OldButton,
     /// The label of the stop button.
     StopLabel,
     AlreadyStopped,
@@ -2142,6 +2148,7 @@ impl Text {
             Text::Working => "working",
             Text::Closed => "closed",
             Text::UnknownButton => "unknown_button",
+            Text::OldButton => "old_button",
             Text::StopLabel => "stop_label",
             Text::AlreadyStopped => "already_stopped",
             Text::AlreadyStoppedLeft { .. } => "already_stopped_left",
@@ -2194,6 +2201,7 @@ impl Text {
     fn holes(&self) -> Vec<(&'static str, String)> {
         match self {
             Text::Closed => vec![("resume_words", resume_words_quoted())],
+            Text::OldButton => vec![("page_words", page_words_quoted())],
             Text::PageLink { url } | Text::PageLinkForwarded { url } => {
                 vec![("page_words", page_words_quoted()), ("url", url.clone())]
             }
