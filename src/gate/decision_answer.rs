@@ -493,8 +493,9 @@ fn is_ours(dropped: &Dropped) -> bool {
 }
 
 fn says(taken: &Taken, found: &[Found]) -> Says {
-    // `Word::take` looks for a second one only among the lines that end the answer.
-    let another = taken.dropped.iter().any(is_ours) || taken.within.iter().any(|k| k == KIND);
+    // Any other line with the word may be a second one, but for those of another kind alone.
+    let stray = |k: &Option<String>| k.as_deref().is_none_or(|k| k == KIND);
+    let another = taken.dropped.iter().any(is_ours) || taken.strays.iter().any(stray);
     let mark = taken.marks.iter().find(|m| m.kind() == KIND);
     let Some(fields) = mark.filter(|_| !another).and_then(|m| m.read::<Fields>()) else {
         return Says::LeftOut;
@@ -583,9 +584,34 @@ mod tests {
         let line = |id| format!("{} {KIND} {{\"used\":[{id}]}}", word.as_str());
         let says = |answer: String| says(&word.take(&answer, &["remind", KIND]), &all);
         assert_eq!(says(format!("a\nb\n{}", line(1))), Says::These(vec![1]));
-        for first in [line(9), format!("- {}", line(9)), format!("> {}", line(1))] {
-            let answer = format!("a\n{first}\nb\n{}", line(1));
-            assert_eq!(says(answer), Says::LeftOut, "{first}");
+        let (w, nine) = (word.as_str(), line(9));
+        for first in [
+            nine.clone(),
+            format!("- {nine}"),
+            format!("> {}", line(1)),
+            format!("{w}: {nine}"),
+            format!("- {w}: {nine}"),
+            format!("- {w} remind {{}} {nine}"),
+            format!("- {}", nine.replace(' ', ":")),
+            nine.replace(KIND, "Decision"),
+            nine.replace(KIND, "decisions"),
+            nine.replace(' ', ""),
+            format!("- {w}\n{KIND} {{\"used\":[9]}}"),
+        ] {
+            for between in ["\nb\n", "\n"] {
+                let answer = format!("a\n{first}{between}{}", line(1));
+                assert_eq!(says(answer), Says::LeftOut, "{first}{between}");
+            }
+        }
+        // A line for a reminder is no second one, also when none was offered.
+        let answer = format!("a\n{w} remind {{}}\n{}", line(1));
+        let taken = word.take(&answer, &[KIND]);
+        assert_eq!(super::says(&taken, &all), Says::These(vec![1]));
+        for other in [format!("{w} remind {{}}"), format!("- {w} remind {{}}")] {
+            for between in ["\nb\n", "\n"] {
+                let answer = format!("a\n{other}{between}{}", line(1));
+                assert_eq!(says(answer), Says::These(vec![1]), "{other}{between}");
+            }
         }
     }
 

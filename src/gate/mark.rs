@@ -58,9 +58,11 @@ pub struct Taken {
     pub marks: Vec<Mark>,
     /// The lines meant as marks that were dropped.
     pub dropped: Vec<Dropped>,
-    /// The offered kind of each line that has one behind other words and does not end the answer, such as
-    /// `- <word> <kind> …` with prose below it. It may be a mark or talk of one: its kind's owner decides.
-    pub within: Vec<String>,
+    /// One for each line with the word, wherever it stands, that is no whole mark at the end of the
+    /// answer: the offered kind it names, wherever in the line; when it names none, the kind that stands
+    /// in a kind's place; none with neither, or when it names more than one. It may be a mark written
+    /// another way, or talk of one: a kind's owner decides. To compare alone: it can be the model's text.
+    pub strays: Vec<Option<String>>,
 }
 
 /// A line that was meant as a mark and does not count.
@@ -199,13 +201,23 @@ impl Word {
         let mut kinds: Vec<(&str, Option<&str>)> = Vec::new();
         for (n, line) in lines.iter().enumerate() {
             let ends = run.binary_search(&n).is_ok();
+            let whole = ends
+                && self.begins(line)
+                && matches!(self.behind(line), Behind::Whole(kind, _) if offered.contains(&kind));
+            if self.is_in(line) && !whole {
+                let lower = line.to_ascii_lowercase();
+                let mut named = offered.iter().filter(|k| lower.contains(**k));
+                let kind = match (named.next(), named.next()) {
+                    (None, _) => kind_of(line),
+                    (one, None) => one.copied(),
+                    _ => None,
+                };
+                taken.strays.push(kind.map(str::to_string));
+            }
             if !self.begins(line) {
                 if ends && self.is_in(line) {
                     let why = "not at the start of its line";
                     taken.dropped.push(drops(kind_of(line), why));
-                } else {
-                    let kind = kind_of(line).filter(|k| offered.contains(k));
-                    taken.within.extend(kind.map(str::to_string));
                 }
                 continue;
             }
@@ -452,20 +464,34 @@ mod tests {
     }
 
     #[test]
-    fn a_kind_behind_other_words_within_the_answer_is_told() {
-        let within = |answer: &str| {
-            let taken = Word(W.to_string()).take(answer, &["remind", "request"]);
-            assert_eq!(taken.marks.len(), 1, "{answer}");
-            assert_eq!(taken.answer, "yes\nc", "{answer}");
-            (taken.within, taken.dropped.len())
-        };
-        for line in [format!("- {ONE}"), format!("I end with `{ONE}`")] {
-            let expected = (vec!["remind".to_string()], 0);
-            assert_eq!(within(&format!("yes\n{line}\nc\n{ONE}")), expected);
-        }
-        for line in [format!("the word is {W}, I think"), format!("- {W} x {{}}")] {
+    fn each_other_line_with_the_word_is_a_stray_with_the_one_kind_it_names() {
+        let strays = |line: &str| {
             let answer = format!("yes\n{line}\nc\n{ONE}");
-            assert_eq!(within(&answer), (vec![], 0));
+            let taken = Word(W.to_string()).take(&answer, &["remind", "request"]);
+            assert_eq!((taken.marks.len(), taken.answer.as_str()), (1, "yes\nc"));
+            taken.strays
+        };
+        for line in [
+            ONE.to_string(),
+            format!("- {ONE}"),
+            format!("{W}: {ONE}"),
+            format!("I end with `{W}:REMIND`"),
+        ] {
+            assert_eq!(strays(&line), [Some("remind".to_string())], "{line}");
+        }
+        for line in [
+            format!("the word is {W}, I think"),
+            W.to_string(),
+            format!("{ONE} {W} request {{}}"),
+        ] {
+            assert_eq!(strays(&line), [None], "{line}");
+        }
+        let other = format!("- {W} x {{}}");
+        assert_eq!(strays(&other), [Some("x".to_string())]);
+        // Whole marks at the end are none, also when neither counts.
+        for end in [ONE.to_string(), format!("{ONE}\n{ONE}")] {
+            let taken = Word(W.to_string()).take(&format!("yes\n{end}"), &["remind"]);
+            assert!(taken.strays.is_empty(), "{end}");
         }
     }
 
