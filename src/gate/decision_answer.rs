@@ -494,7 +494,7 @@ fn is_ours(dropped: &Dropped) -> bool {
 
 fn says(taken: &Taken, found: &[Found]) -> Says {
     // `Word::take` looks for a second one only among the lines that end the answer.
-    let another = taken.dropped.iter().any(is_ours);
+    let another = taken.dropped.iter().any(is_ours) || taken.within.iter().any(|k| k == KIND);
     let mark = taken.marks.iter().find(|m| m.kind() == KIND);
     let Some(fields) = mark.filter(|_| !another).and_then(|m| m.read::<Fields>()) else {
         return Says::LeftOut;
@@ -573,6 +573,19 @@ mod tests {
             last_day: None,
             ended: false,
             said_at: None,
+        }
+    }
+
+    #[test]
+    fn a_second_line_anywhere_in_the_answer_leaves_the_decision_unsaid() {
+        let all = [found(1, "洗車", "月に一度", &[])];
+        let word = Word::new();
+        let line = |id| format!("{} {KIND} {{\"used\":[{id}]}}", word.as_str());
+        let says = |answer: String| says(&word.take(&answer, &["remind", KIND]), &all);
+        assert_eq!(says(format!("a\nb\n{}", line(1))), Says::These(vec![1]));
+        for first in [line(9), format!("- {}", line(9)), format!("> {}", line(1))] {
+            let answer = format!("a\n{first}\nb\n{}", line(1));
+            assert_eq!(says(answer), Says::LeftOut, "{first}");
         }
     }
 

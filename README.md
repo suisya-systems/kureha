@@ -545,8 +545,11 @@ lines. `KUREHA_DECISIONS_FOUND` and `KUREHA_DECISIONS_CHARS` set how much is han
   says what the decision says: the answer's words are the AI's. `kureha decisions` shows the text you
   confirmed.
 - An answer without these lines names no decision; that does not show that none is in it. The AI can call an
-  answer unrelated that repeats one. And when nothing was found and the AI does not say what its answer rests
+  answer unrelated that repeats one, or repeat one from an earlier answer in the conversation when this
+  search found nothing. And when nothing was found and the AI does not say what its answer rests
   on, kureha does not say "not found" by itself.
+- When Discord refuses the layout of these lines, they come as plain text. The AI's own words can be made to
+  look like that, so check a plain one with `kureha decisions`.
 - "Not found" speaks of this one search. Ask with other words, or look at `kureha decisions`.
 
 Whoever holds your Discord account can confirm a decision in your name. A decision approves, starts and
