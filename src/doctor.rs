@@ -98,6 +98,8 @@ struct Service {
     hosts: Option<OsString>,
     /// The lines (`makiba`, `mail`) of the systems the service is connected to.
     connected: Vec<&'static str>,
+    /// Its settings turn makiba off (kureha#411).
+    turned_off: bool,
 }
 
 /// Runs every check, in a fixed order, whatever fails before.
@@ -118,6 +120,15 @@ pub fn run() -> Vec<Check> {
     };
     if let Some(service) = service {
         if service.judged {
+            // A shell that does not say so takes it as connected; what it then fails for is no
+            // matter of the service.
+            if service.turned_off && shell(makiba::SETTING).is_none() {
+                let theirs = |c: &&mut Check| c.what == makiba::PROGRAM && !c.passed();
+                checks
+                    .iter_mut()
+                    .filter(theirs)
+                    .for_each(|c| c.shell_lacks = true);
+            }
             yield_to_service(&mut checks, service.hosts, &service.connected);
         }
         checks.push(service.check);
@@ -212,6 +223,7 @@ fn installed_service() -> Service {
             judged: true,
             hosts: None,
             connected: Vec::new(),
+            turned_off: false,
         },
     }
 }
@@ -274,6 +286,7 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
                 judged: false,
                 hosts: None,
                 connected: Vec::new(),
+                turned_off: false,
             };
         }
         Err(e) => {
@@ -282,6 +295,7 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
                 judged: true,
                 hosts: None,
                 connected: Vec::new(),
+                turned_off: false,
             };
         }
     };
@@ -320,15 +334,11 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
     let record = store::db_path_by(&get).map(|db| makiba::was_read_at(&root.join(db)));
     let was_read = matches!(record, Ok(Ok(true)));
     let why = makiba::connected(get(makiba::SETTING).as_deref(), was_read, on_path);
-    let untold = why.is_none() && matches!(record, Ok(Err(_)));
-    if untold {
-        warnings.push(makiba::CANNOT_TELL.to_string());
-    }
+    let turned_off = makiba::is_off(get(makiba::SETTING).as_deref());
+    let untold = why.is_none() && !turned_off && matches!(record, Ok(Err(_)));
+    warnings.extend(makiba::warning(why, untold).map(str::to_string));
     if why.is_some() && !on_path {
         lacks.push("サービスの PATH にある makiba".to_string());
-    }
-    if why == Some(makiba::Why::Wrong) {
-        warnings.push(makiba::WRONG.to_string());
     }
     let argv = get("KUREHA_MODEL")
         .and_then(|v| serde_json::from_str::<Vec<String>>(&v.to_string_lossy()).ok())
@@ -542,6 +552,7 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
         judged: true,
         hosts,
         connected,
+        turned_off,
     }
 }
 
@@ -979,10 +990,7 @@ fn makiba(get: &dyn Fn(&str) -> Option<OsString>) -> Check {
         .unwrap_or(false);
     let on_path = find_executable(makiba::PROGRAM, &get("PATH").unwrap_or_default()).is_some();
     let Some(why) = makiba::connected(get(makiba::SETTING).as_deref(), was_read, on_path) else {
-        let found = format!(
-            "つないでいません。つなぐには、makiba を PATH に置き、{}=on と書いてください",
-            makiba::SETTING
-        );
+        let found = makiba::not_connected(get(makiba::SETTING).as_deref());
         return mark(pass(WHAT, found), true);
     };
     let unreadable = |e: Error, todo: String| {

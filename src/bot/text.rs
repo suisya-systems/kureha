@@ -6,6 +6,7 @@
 //! another table entry's text. The model's own answer text is not fixed text and is not here.
 
 use super::Stopped;
+use crate::makiba::{ANSWER_OFF, EXPLAIN_OFF, LATER_AWAY};
 use crate::order::Item;
 use crate::store::Observation;
 
@@ -170,6 +171,7 @@ const TABLE: &[Entry] = &[
         "later_gone",
         "⚪ この判断待ちはもう残っていないため、後回しにしませんでした。",
     ),
+    e("later_away", LATER_AWAY),
     e(
         "later_failed",
         "⚠️ 後回しを記録できませんでした。詳細は kureha のログにあります。",
@@ -507,10 +509,7 @@ const TABLE: &[Entry] = &[
         "answer_footer_others",
         "ほかの判断待ちは、ここからは回答できません。回答は、あなた自身のシェルでの `makiba answer` で行います。",
     ),
-    e(
-        "answer_off",
-        "回答は送っていません。ボタンでの回答は、いま使えない設定です。あなた自身のシェルでの `makiba answer` で回答してください。",
-    ),
+    e("answer_off", ANSWER_OFF),
     // In place of `answer_off`, with makiba not connected (kureha#413).
     e(
         "answer_off_alone",
@@ -636,10 +635,7 @@ const TABLE: &[Entry] = &[
     ),
     e("explain_plain", "**頼んだ説明**（AI の文）"),
     // The replies to a press that was not even written down.
-    e(
-        "explain_off",
-        "説明は頼んでいません。ボタンは、いま使えない設定です。あなた自身のシェルでの `makiba answer` で頼めます。",
-    ),
+    e("explain_off", EXPLAIN_OFF),
     // In place of `explain_off`, with makiba not connected (kureha#413).
     e(
         "explain_off_alone",
@@ -1877,6 +1873,8 @@ pub enum Text {
     },
     /// The answer to a press on a DM none of whose entries is still pending.
     LaterGone,
+    /// The answer while the source is turned off, or not read again since (`store::away`).
+    LaterAway,
     /// The answer when the put-off could not be written down; the reason goes to the log.
     LaterFailed,
     /// The label of the button that takes a mail off the needs-reply list (kureha#229).
@@ -1953,6 +1951,7 @@ impl Text {
             Text::LaterMorningLabel => "later_morning_label",
             Text::LaterMade { .. } => "later_made",
             Text::LaterGone => "later_gone",
+            Text::LaterAway => "later_away",
             Text::LaterFailed => "later_failed",
             Text::NoReplyLabel => "no_reply_label",
             Text::ReturnedHead => "returned_head",

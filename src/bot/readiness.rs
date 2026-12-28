@@ -12,6 +12,9 @@
 //! - *Lost*: distinct entries that went (`gone`) without any notice of them sent, and were never
 //!   told; and entries still open and untold whose age since asked is past `median_s` (the time a
 //!   telling must meet). A younger open untold entry is *waiting*: shown, not counted lost.
+//! - The time the person had the source turned off (`store::TURNED_OFF` to `store::TURNED_BACK`)
+//!   ages no entry, and one that went in it is lost only when it was already too old by then
+//!   (kureha#411).
 //! - *Restarts survived*: `start` events after the first one in the record.
 //! - Asked is the `asked_at=` of the observation (its own time when absent); told is the first
 //!   `notice_sent` of its notice.
@@ -20,7 +23,7 @@
 
 use crate::Error;
 use crate::store::{self, Event, kind};
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -75,18 +78,24 @@ pub struct Numbers {
     pub lost: usize,
     /// Entries open and untold, of any age.
     pub waiting: usize,
-    /// Seconds from asked to `until`, of each entry counted in `waiting`.
+    /// Seconds from asked to `until`, of each entry counted in `waiting`, without those the source
+    /// was turned off for.
     pub waiting_ages_s: Vec<i64>,
+    /// The same up to when it went, of each entry that went untold while the source was turned off;
+    /// not counted in `lost`.
+    pub off_ages_s: Vec<i64>,
     pub restarts: usize,
     pub median_s: Option<i64>,
 }
 
 impl Numbers {
     /// Lost as the count judges it: the entries that went untold, and the open ones not told
-    /// within the time a telling must meet (`median_s`). Such a stuck entry fails readiness
-    /// instead of waiting for ever.
+    /// within the time a telling must meet (`median_s`), as well as those that were past it when the
+    /// source was turned off and went meanwhile. Such a stuck entry fails readiness instead of
+    /// waiting for ever.
     pub fn lost_by(&self, t: &Targets) -> usize {
-        self.lost + self.stuck_by(t)
+        let late = self.off_ages_s.iter().filter(|a| **a > t.median_s);
+        self.lost + self.stuck_by(t) + late.count()
     }
 
     /// Entries open and untold that are still younger than `median_s`.
@@ -127,7 +136,30 @@ pub fn count(events: &[Event], until: Timestamp) -> Numbers {
         asked: Timestamp,
         at: Timestamp,
         gone: bool,
+        /// The age its entry had already, where the first read after the source was turned off
+        /// recorded it anew.
+        before: SignedDuration,
+        /// Its age when it went, where it went while the source was turned off.
+        off_age: Option<SignedDuration>,
     }
+    /// The times the source was turned off, oldest first; the last can have no end yet.
+    #[derive(Default)]
+    struct Off(Vec<(Timestamp, Option<Timestamp>)>);
+    impl Off {
+        fn is_now(&self) -> bool {
+            self.0.last().is_some_and(|(_, end)| end.is_none())
+        }
+        /// The time from `asked` to `at`, without that the source was turned off for. Whole seconds
+        /// are made of it only once it is added up: cut before, they could let an entry age.
+        fn age(&self, asked: Timestamp, at: Timestamp) -> SignedDuration {
+            let off = self.0.iter().map(|(from, end)| {
+                let (from, end) = ((*from).max(asked), end.unwrap_or(at).min(at));
+                end.duration_since(from).max(SignedDuration::ZERO)
+            });
+            off.fold(at.duration_since(asked), |age, off| age - off)
+        }
+    }
+    let mut off = Off::default();
     let events: Vec<&Event> = events.iter().filter(|e| e.at <= until).collect();
     let notices = store::Told::of(&events);
     let mut obs: Vec<Obs> = Vec::new();
@@ -136,17 +168,32 @@ pub fn count(events: &[Event], until: Timestamp) -> Numbers {
     for e in &events {
         match e.kind.as_str() {
             kind::OBSERVATION_RECORDED => {
-                latest.insert(&e.reference, obs.len());
+                let before = latest
+                    .insert(&e.reference, obs.len())
+                    .map(|i| &obs[i])
+                    .filter(|o| off.is_now() && !o.gone)
+                    .map_or(SignedDuration::ZERO, |o| o.before + off.age(o.asked, e.at));
                 obs.push(Obs {
                     reference: &e.reference,
                     asked: asked_at(e),
                     at: e.at,
                     gone: false,
+                    before,
+                    off_age: None,
                 });
             }
             kind::GONE => {
                 if let Some(&i) = latest.get(e.reference.as_str()) {
                     obs[i].gone = true;
+                    obs[i].off_age = off
+                        .is_now()
+                        .then(|| obs[i].before + off.age(obs[i].asked, e.at));
+                }
+            }
+            store::TURNED_OFF if !off.is_now() => off.0.push((e.at, None)),
+            store::TURNED_BACK => {
+                if let Some((_, end @ None)) = off.0.last_mut() {
+                    *end = Some(e.at);
                 }
             }
             kind::START => starts += 1,
@@ -155,15 +202,22 @@ pub fn count(events: &[Event], until: Timestamp) -> Numbers {
     }
     let mut ask_told = Vec::new();
     let (mut told, mut gone_untold) = (HashSet::new(), HashSet::new());
+    let mut gone_off: HashMap<&str, SignedDuration> = HashMap::new();
     for o in &obs {
         match notices.at(o.at, o.reference) {
             Some(t) => {
                 told.insert(o.reference);
                 ask_told.push(t.duration_since(o.asked).as_secs());
             }
-            None if o.gone => {
-                gone_untold.insert(o.reference);
-            }
+            None if o.gone => match o.off_age {
+                Some(age) => {
+                    let oldest = gone_off.entry(o.reference).or_insert(age);
+                    *oldest = age.max(*oldest);
+                }
+                None => {
+                    gone_untold.insert(o.reference);
+                }
+            },
             None => {}
         }
     }
@@ -175,19 +229,26 @@ pub fn count(events: &[Event], until: Timestamp) -> Numbers {
             let o = &obs[**i];
             !o.gone && !told.contains(*r) && notices.at(o.at, r).is_none()
         })
-        .map(|(r, i)| (*r, until.duration_since(obs[*i].asked).as_secs()))
+        .map(|(r, i)| {
+            let age = obs[*i].before + off.age(obs[*i].asked, until);
+            (*r, age.as_secs())
+        })
         .collect();
     // An entry that went untold and came back open is counted once, as waiting.
-    let lost = gone_untold
+    let closed = |r: &str| !told.contains(r) && !open.iter().any(|(o, _)| *o == r);
+    let lost = gone_untold.iter().filter(|r| closed(r)).count();
+    let off_ages_s = gone_off
         .iter()
-        .filter(|r| !told.contains(*r) && !open.iter().any(|(o, _)| o == *r))
-        .count();
+        .filter(|(r, _)| closed(r) && !gone_untold.contains(*r))
+        .map(|(_, age)| age.as_secs())
+        .collect();
     let waiting_ages_s: Vec<i64> = open.iter().map(|(_, a)| *a).collect();
     Numbers {
         told: told.len(),
         lost,
         waiting: waiting_ages_s.len(),
         waiting_ages_s,
+        off_ages_s,
         restarts: starts.saturating_sub(1),
         median_s: median(&mut ask_told),
     }
