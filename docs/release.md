@@ -185,11 +185,12 @@ this design. They are read in a design round of their own before they go into th
   answer that they can no longer be used, and each reminder that waits comes once more with a button that
   works. The same happens after an older record was put back.
 - **The mark.** `kureha.db.mark` stands beside the record from that start on. By it the bot sees at its
-  start that an older record was put back (`src/gate/life.rs`). It is not copied and not moved with a
-  record. **Delete it before the start** in the three cases the bot may not see: a whole folder, disk or
-  machine was put back; the copy was made while kureha ran; or a kureha without kureha#460 was used on
-  the record in between (the next point). Without the mark a start always takes the record as an older one
-  that was put back.
+  start that an older record was put back (`src/gate/life.rs`). Where `KUREHA_DB` names a link, or a link
+  is on its path, the mark stands beside the real file: `realpath <the record>` prints that file, and the
+  mark is its name with `.mark`. It is not copied and not moved with a record. **Delete it before the
+  start** in the three cases the bot may not see: a whole folder, disk or machine was put back; the copy
+  was made while kureha ran; or a kureha without kureha#460 was used on the record in between (the next
+  point). Without the mark a start always takes the record as an older one that was put back.
 - **Back, when the older kureha still reads the record** (its form did not change): `stop` if it
   answers, end the service, `pgrep` as above, put `kureha.previous` back, start. The older kureha goes
   on with the same record, as after any restart. A `resume` that got no answer may have opened the
@@ -197,11 +198,11 @@ this design. They are read in a design round of their own before they go into th
   Who does not want that first asks the record, `sqlite3 -readonly <the record> 'SELECT open FROM gate
   WHERE id = 1'`: `0` is closed.
 
-  When `kureha.previous` does not have kureha#460: it does not know the buttons the newer one sent, except
-  stop, and answers `不明なボタンです`. Its own buttons carry nothing, so the newer one refuses them later.
-  **Delete `kureha.db.mark` before a kureha with kureha#460 is started on this record again.** With the
-  mark left there, that start takes the record as one that only went on, and the reminders asked for in
-  between get no new button.
+  When `kureha.previous` does not have kureha#460: the buttons the newer one sent do nothing there, except
+  stop, and it answers that it does not know them. Its own buttons carry nothing, so the newer one refuses
+  them later. **Delete the mark (above) before a kureha with kureha#460 is started on this record
+  again.** With the mark left there, that start takes the record as one that only went on, and the
+  reminders asked for in between get no new button.
 - **Back, when it does not** ("database has schema version N; this kureha knows up to M"): only with the
   copy of step 3, and **only while the new kureha has not been used**: it has sent no DM since the
   update, no button was pressed, nothing was approved on a page, and no command of the person changed

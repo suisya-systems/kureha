@@ -152,11 +152,12 @@ fn write_mark(db: &Path, name: &str) -> io::Result<()> {
     written
 }
 
-/// In the person's language: it ends a start.
+/// In the person's language: it ends a start. It names the mark where it stands, also when `db` is a link.
 fn unusable(db: &Path, e: &io::Error) -> Error {
+    let mark = paths(db).map_or_else(|_| db.to_path_buf(), |(_, mark)| mark);
     Error::Io(io::Error::other(format!(
-        "記録のしるし（{}.mark）を読み書きできません：{e}",
-        db.display()
+        "記録のしるし（{}）を読み書きできません：{e}",
+        mark.display()
     )))
 }
 
@@ -749,6 +750,26 @@ mod tests {
         // What stands where the mark is written first.
         std::fs::create_dir(d.join("kureha.db.mark.tmp")).unwrap();
         assert!(start(&db).is_err());
+    }
+
+    /// The mark to delete is the one beside the record itself, and an error names that one.
+    #[test]
+    fn a_record_named_by_a_link_has_its_mark_beside_the_record() {
+        let d = dir("link").canonicalize().unwrap();
+        std::fs::create_dir(d.join("real")).unwrap();
+        let (db, link) = (d.join("real/kureha.db"), d.join("other.db"));
+        let life = start(&db).unwrap();
+        std::os::unix::fs::symlink(&db, &link).unwrap();
+        assert_eq!(start(&link).unwrap(), life);
+        assert!(!d.join("other.db.mark").exists());
+
+        let mark = d.join("real/kureha.db.mark");
+        std::fs::remove_file(&mark).unwrap();
+        assert_ne!(start(&link).unwrap(), life);
+        std::fs::remove_file(&mark).unwrap();
+        std::fs::create_dir(&mark).unwrap();
+        let said = start(&link).unwrap_err().to_string();
+        assert!(said.contains(&mark.display().to_string()), "{said}");
     }
 
     /// The same file, the same numbers, kinds and times of the events: only the random name differs.
