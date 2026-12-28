@@ -758,20 +758,20 @@ pub(in crate::bot) fn decisions(
 fn named(said: Said, d: &Found, zone: &TimeZone) -> Said {
     let title = Part::of(Some(&d.title), usize::MAX);
     let title = vec![("id", n(d.id)), ("title", inline(&title, usize::MAX))];
-    let source = match d.said_at {
-        Some(at) => {
-            let at = zone.to_datetime(at).strftime("%Y-%m-%d %H:%M");
-            Md::fixed("beneath_dm", vec![("at", n(at))])
-        }
+    let source = match d.said_at(zone) {
+        Some(at) => Md::fixed("beneath_dm", vec![("at", n(at))]),
         None => Md::word("beneath_no_dm"),
     };
     let mut state = Md::word(match d.confirmed {
         true => "beneath_confirmed",
         false => "decision_draft",
     });
-    if let Some(day) = &d.ended_on {
+    if let Some(day) = &d.last_day {
         let holes = vec![("state", Hole::Md(state)), ("day", n(day))];
-        state = Md::fixed("beneath_ended", holes);
+        state = match d.ended {
+            true => Md::fixed("beneath_ended", holes),
+            false => Md::fixed("beneath_until", holes),
+        };
     }
     let from = vec![
         ("day", n(&d.decided_on)),

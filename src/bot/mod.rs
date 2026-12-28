@@ -970,7 +970,7 @@ async fn run_work<D: Discord, M: Model>(
             }
             // Behind the reminders: its line is the last of the answer.
             if let Some(given) = &given {
-                about.push(decision_answer::offered(&word, given));
+                about.push(decision_answer::offered(&word, given, &inner.zone()));
                 kinds.push(decision_answer::KIND);
             }
             if !about.is_empty() {

@@ -1862,6 +1862,7 @@ const TABLE: &[Entry] = &[
     e("beneath_dm", "{at} の DM"),
     e("beneath_no_dm", "不明"),
     e("beneath_confirmed", "🟢 確認済み"),
+    e("beneath_until", "{state} ・ {day} まで"),
     e("beneath_ended", "{state} ・ ⚪ {day} で終わっています"),
 ];
 

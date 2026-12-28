@@ -537,7 +537,7 @@ card shows all of that. Press `残す` to confirm it or `残さない` to drop i
 Ask in the DM what you decided, in your own words, for example `ごみっていつ出すんだっけ`. kureha searches your
 decisions for each message, hands the AI the few that fit best, and writes beneath the answer, under
 `決めごとの記録から`, which of them it rests on: number, title, the day you decided, the DM it was made from,
-whether you confirmed it, and whether it has ended. It says so when the record holds none for the question.
+whether you confirmed it, and its last day if it has one, to come or over. It says so when the record holds none for the question.
 When the AI did not say what its answer rests on, all that it was handed is listed. Other talk gets no such
 lines. `KUREHA_DECISIONS_FOUND` and `KUREHA_DECISIONS_CHARS` set how much is handed over.
 
