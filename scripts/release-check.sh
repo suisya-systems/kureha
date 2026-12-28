@@ -9,6 +9,10 @@
 # no amount, which kureha reads after the isolation and the network bound are proven. Everything it
 # makes is in a folder of its own, removed at the end. The first step that fails is named on stderr,
 # with exit status 1; 0 means that every step passed.
+#
+# What it does not show: that the start of the bot went through the network bound. `doctor` shows
+# that the bound holds in this file, and control 1 that the bot goes through the isolation; the bot
+# says nothing of a bound that held.
 set -eu
 LC_ALL=C
 export LC_ALL
@@ -23,7 +27,11 @@ case $1 in
 esac
 version=$2
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/kureha-release-check.XXXXXX")
+# In /tmp when it may be written: the proof of the network bound on macOS makes a Unix socket in the
+# temp folder kureha is given, and the path of one ends at 103 bytes. A Mac's own temp folder is too
+# long for that with the folders made here in it.
+work=$(mktemp -d /tmp/kureha-release-check.XXXXXX 2>/dev/null) ||
+    work=$(mktemp -d "${TMPDIR:-/tmp}/kureha-release-check.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 # The isolation goes by path, with no link in it.

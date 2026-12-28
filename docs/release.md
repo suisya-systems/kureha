@@ -142,8 +142,12 @@ machine that CI has never run: Intel Mac and ARM Linux. Three checks:
      says that no model runs and only then names the cap. That line comes only after the isolation was
      built and proven without the folder (`desk_folder::for_bot_or_no_model`).
 
-   What it cannot see from outside: that the proof inside that function still tries everything. The
-   suite of point 1 holds that, from the same commit.
+   What it cannot see from outside:
+   - that the proof inside that function still tries everything. The suite of point 1 holds that, from
+     the same commit;
+   - that the start of `bot` went through the network bound. `doctor` shows only that the bound holds
+     in this file, and `bot` says nothing of a bound that held. That `bot` applies it before it reads
+     the cap is read in the code (`src/main.rs`); no test holds it yet.
 3. **On the person's machine each start proves it again**, as today: a throwaway child must be refused
    the record, the token, the keys and the outside network, or the bot does not start.
 
