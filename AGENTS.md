@@ -351,6 +351,14 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   hold, so forget cannot move it back), the rows' first versions, and `mail_first_read` (so a
   folder that never held a message is told too). The marks `mail_silent_told` and
   `mail_back_told` are written once Discord took the DM.
+- With `KUREHA_MAIL_STATUS` (kureha#361, `mail_fetch.rs`) the fetching program says itself when it
+  last fetched well and why it fails, and `tell_silent` tells nothing. `mail_loop` reads that file
+  after the folders. A good one goes into `connector_read` as `mail-fetch` (`last_read_at` its
+  `last_good`, `position` its word), so `tell_stale` tells a time that stands still; one that gives no
+  good fetch goes through the `health.rs` marks under the same name, with its reason. Both DMs hold
+  the reason they give, and the sender drops one whose reason changed. The row goes when
+  `KUREHA_MAIL_STATUS` or `KUREHA_MAIL_DIR` is taken away. The file's form is an interface with the
+  programs outside (`docs/google-read.md`, section 3).
 
 ## Mail that needs a reply
 

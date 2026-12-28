@@ -197,6 +197,12 @@ pub fn mail_silent_limit() -> Result<std::time::Duration, Error> {
     }
 }
 
+/// The file in which the program that fetches the mail says how its fetches went, from
+/// `KUREHA_MAIL_STATUS` (`mail_fetch.rs`); `None` when the person set none.
+pub fn mail_status() -> Option<PathBuf> {
+    var("KUREHA_MAIL_STATUS").map(PathBuf::from)
+}
+
 /// How often the mail folder is read, from `KUREHA_MAIL_MINUTES` (a whole number of minutes, at
 /// least 1; default 5).
 pub fn mail_interval() -> Result<std::time::Duration, Error> {
