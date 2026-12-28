@@ -168,18 +168,31 @@ impl<D: Discord, M: Model> Bot<D, M> {
         }
     }
 
-    /// One read of the file into the record.
+    /// One read of the file into the record. A file that gives no good fetch leaves the time of the
+    /// last one known, and takes the reason that went with it away: it is not the reason of now.
     pub(super) async fn read_fetch(&self, events: &Arc<EventLog>, path: PathBuf) {
         let now = self.inner.now();
         let events = events.clone();
         let found = tokio::task::spawn_blocking(move || {
             let found = read(&path, now);
-            if let Ok(f) = &found {
-                let word = f.failing.map_or("", Failing::word);
-                events.with_conn(|conn| {
-                    connector::record_read(conn, 1, CONNECTOR, Some(word), f.last_good)
-                })?;
-            }
+            let failing = match &found {
+                Ok(fetched) => fetched.failing,
+                Err((Unknown::Never(failing), _)) => *failing,
+                Err(_) => None,
+            };
+            let word = failing.map_or("", Failing::word);
+            events.with_conn(|conn| {
+                let at = match &found {
+                    Ok(fetched) => Some(fetched.last_good),
+                    Err(_) => {
+                        connector::read_back(conn, 1, CONNECTOR)?.and_then(|r| r.last_read_at)
+                    }
+                };
+                match at {
+                    Some(at) => connector::record_read(conn, 1, CONNECTOR, Some(word), at),
+                    None => Ok(()),
+                }
+            })?;
             Ok::<_, crate::Error>(found)
         })
         .await;

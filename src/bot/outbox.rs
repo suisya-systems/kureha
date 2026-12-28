@@ -67,11 +67,14 @@ impl Watch {
             Watch::Mail(dm, limit, clock) => {
                 connector::silence_still_due(conn, STALE_ACCOUNT, *limit, clock.now(), *dm)
             }
+            // One whose reason cannot be checked is dropped, not sent: nothing marks it told, so a
+            // later look queues it again with the reason of then.
             Watch::Fetch(stale, word) => {
-                connector::still_due(conn, STALE_ACCOUNT, stale).and_then(|due| {
+                let due = connector::still_due(conn, STALE_ACCOUNT, stale).and_then(|due| {
                     let now = connector::position(conn, STALE_ACCOUNT, &stale.connector)?;
                     Ok(due && now == *word)
-                })
+                });
+                return due.unwrap_or(false);
             }
         }
         .unwrap_or(true)

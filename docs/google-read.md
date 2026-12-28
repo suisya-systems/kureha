@@ -96,9 +96,10 @@ Built for mail (slice A):
   check for a stale connector (`KUREHA_STALE_MINUTES`) tells the person once per spell, **also when
   the program itself stopped**.
 - The word stands in `position` of the same row (empty for none). A DM of its own kind (`Watch::Fetch`
-  in `outbox.rs`) holds time and word; just before the send both are compared with the row. Changed,
-  it is dropped and the next look queues one with the word of now. The told mark goes by the time
-  alone: one DM a spell.
+  in `outbox.rs`) holds time and word; just before the send both are compared with the row. Changed, or
+  when the row cannot be read, it is dropped and the next look queues one with the word of now. The
+  told mark goes by the time alone: one DM a spell. A file that no longer gives a good fetch leaves the
+  time in the row and replaces the word, by its own or by none.
 - A file that is missing, does not read, is of another interface, never had a good fetch, or is over
   5 minutes ahead is a failed read: a log line, one DM past `KUREHA_UNREADABLE_MINUTES`, one when it
   reads again. The warning says which of these it is, and for a file that never had a good fetch, its
@@ -175,8 +176,9 @@ guide for the Workspace command line).
   so.
 - Fetching passes the content to nobody but Google and the person's machine. **What kureha shows then
   goes to Discord**, since it is a DM: of an event its title, place and times, never its notes,
-  calendar or the answer given; of a mail, as today, subject, sender and day, and the draft of a
-  reply. To the model's provider, as today: the text of mails, nothing of an event. The README is to
+  calendar or the answer given; of a mail, as today, its subject (of one with none the id of its
+  thread, which would be Gmail's thread id), sender and day, and the draft of a reply with its
+  recipients, subject and text. To the model's provider, as today: the text of mails, nothing of an event. The README is to
   name all three (slice E).
 
 **Two holds against writing, each enough by itself:** the permission (`gmail.readonly` and the
@@ -202,8 +204,13 @@ a stand-in `gwscli` show both refusals and the token variable taken out.
   by its own label ids (`list_labels` gives the id of a name; a name not found is a failure), its date
   and its sender. A message with the label `DRAFT` is dropped first of all. Of the others, one the
   person sent (label `SENT`) is kept in a thread with a message that stays, or an answer would not be
-  seen. With no label set the program does not run. Tests have a thread of mixed labels and one with
-  an unsent draft.
+  seen. With no label set the program does not run.
+- kureha takes a mail for the person's own by its `From` alone (`KUREHA_MAIL_SELF`), and a file in the
+  Maildir carries no label. So only a message with the label `SENT` may reach it with an address of
+  the person's in `From`: the program is given the same addresses, and does not write another one, or
+  a forged sender could pass for the person's answer. Slice C settles how the program is given them.
+- Tests have a thread of mixed labels, one with an unsent draft, and one with a message that has the
+  person's address in `From` and no label `SENT`.
 - The outside program has no model. An event goes to no model; its title is escaped like all words
   from outside. A stranger's invitation can put a misleading title into the morning list, no more.
 - Mail is as today: its text can steer "needs reply" and a draft's words. The child has no tool, no

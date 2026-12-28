@@ -169,8 +169,8 @@ say how each run went, in a small file named by `KUREHA_MAIL_STATUS` (a full pat
 
 You are told once when `last_good` is older than `KUREHA_STALE_MINUTES`, also when the program itself
 stopped, and once when the file gives no good run for `KUREHA_UNREADABLE_MINUTES` (it is missing, does
-not read, or `last_good` is `null` or ahead of this machine's clock). While the setting is there,
-`KUREHA_MAIL_SILENT_HOURS` is not used. Without `KUREHA_MAIL_DIR` the setting has no effect.
+not read, or `last_good` is `null` or more than 5 minutes ahead of this machine's clock). While the
+setting is there, `KUREHA_MAIL_SILENT_HOURS` is not used. Without `KUREHA_MAIL_DIR` it has no effect.
 
 For the mbsync example, save this as a script, let your scheduler run it in place of `mbsync kureha`,
 and set `KUREHA_MAIL_STATUS=/home/you/Mail/kureha-status.json`. mbsync does not say why it failed in a
@@ -183,8 +183,11 @@ began=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 if mbsync kureha; then
   last="\"$began\"" failing=null
 else
-  last=$(sed -n 's/.*"last_good": \([^,]*\),.*/\1/p' "$status")
-  last=${last:-null} failing='"other"'
+  last=null failing='"other"'
+  if [ -e "$status" ]; then
+    # Keep the time of the last good run; when it cannot be read, leave the file alone.
+    last=$(sed -n 's/.*"last_good": \([^,]*\),.*/\1/p' "$status") && [ -n "$last" ] || exit 1
+  fi
 fi
 printf '{"interface": 1, "last_good": %s, "failing": %s}\n' "$last" "$failing" > "$status.new" &&
   mv "$status.new" "$status"
