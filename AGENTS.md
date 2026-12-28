@@ -190,9 +190,10 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 - The answer to a deferred press goes through `Inner::answer`: an edit of the deferred answer
   (`Discord::answer_deferred`), and once more as plain text when Discord refuses its layout.
 - The morning list and the return of a put-off entry are laid out too (`src/bot/layout_morning.rs`,
-  kureha#273), by the same way out. The list has a frame for the pending entries, with what yes and
-  no lead to in a closed fold each, and one for the mail sections; the heading, the first row and
-  the "more" line of every mail section are set aside before the entries get their room. A returned
+  kureha#273), by the same way out. The list has a frame for the open reminders (kureha#375), one for
+  the pending entries, with what yes and no lead to in a closed fold each, and one for the mail
+  sections; the heading, the first row and the "more" line of the reminders and of every mail section
+  are set aside before the entries get their room. A returned
   entry stands in the frame of a new one, in makiba's words from the last screen read in this run.
   Its stored layout says which version it shows and whether the words are makiba's
   (`own.Returned`); with no such words the frame says why and shows the record alone.
@@ -811,8 +812,18 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   words still hold (`remind::in_time`): one that became late while it waited for a retry does not go.
 - `due_local` is the clock time the person read: it holds when `KUREHA_TIME_ZONE` changes. A distance
   (`10時間後`) has none and keeps its instant.
+- A told one is open until the person marks it done (kureha#375). `later`: told, and put off to
+  `due_at`; it owes nothing until `look` makes it `told` again, and counts as waiting wherever `waiting`
+  does. `done` owes nothing and keeps its words until a forget. `remind::settle` alone writes both, for
+  the buttons of the DM that tells; a time there can bring back a done one. It writes at a closed gate.
+- The last press holds, by Discord's interaction ids: `reminder_press` keeps the greatest per reminder,
+  of a refused press too, and one that is not greater changes nothing. A put-off turns the `due` rows of
+  `reminder_notice` into `past`, so that an earlier telling is never taken for that of the new time.
+- A button's id holds the clock time it shows, so that it does that also after the settings changed.
+- After a change of the zone `due_at` is put right only at the next wake with the gate open. Whatever
+  reads it before that goes through `remind::instant`, or compares `due_local`.
 - `kureha forget --before` deletes the reminders made before the time, in any state
-  (`store::forget_all_before`).
+  (`store::forget_all_before`), and empties each morning list that names one, by `reminder_listed`.
 
 ### What the model may hand in with its answer (kureha#373)
 
@@ -954,6 +965,11 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   `promise-dm@<time>`); a capped return's promise is still `returned`, so the entry is in the
   next morning list. The count is read in the same transaction that queues the notice
   (`store.rs`: `queue_morning`, `return_due`).
+- The list names the open reminders first (kureha#375, `remind::listed`), whatever is connected or can
+  be read. One whose DM goes out at the list time itself stands in the next list, whichever loop is
+  first. A list that names a reminder is queued past the cap, whole; one of reminders alone
+  (`reminder_listed.alone`) is not counted. `store::queue_list` looks at them again in its transaction:
+  when anything changed it writes nothing (`Morning::Forgotten`), and the next wake makes the list again.
 
 ## "About you" rows
 

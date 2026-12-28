@@ -14,11 +14,15 @@
 //!   reminder: one whose DM of that kind and time is `sent` is owed nothing; one whose DM the outbox
 //!   holds is waited for, whatever the state of the row; for any other a new row is written and
 //!   handed over. So a restart, a stop or a lost hand-over needs no case of its own.
-//! - The person's words are in `reminder.body` and in the rows of the DMs. They are emptied when a
-//!   card is declined or lapses and when a reminder is cancelled, and no event holds them.
+//! - **Told is not done** (kureha#375). A told reminder is open until the person presses "done", also
+//!   while it is put off (`later`); an open one stands in the morning list ([`listed`]).
+//! - The person's words are in `reminder.body`, in the rows of the DMs and in those of the morning
+//!   lists that name it. They are emptied when a card is declined or lapses and when a reminder is
+//!   cancelled, and no event holds them. Those of a done one stay until a forget.
 
 use super::answer::{self, StopCount};
 use super::approval::random_hex;
+use super::awaited::escape_cut;
 use super::config::TimeWords;
 use super::history::{self, Asked};
 use super::layout::{Dm, said};
@@ -30,7 +34,7 @@ use super::text::{Text, laid};
 use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model};
 use crate::Error;
 use crate::store::{self, Sent, parse_time};
-use jiff::civil::DateTime;
+use jiff::civil::{DateTime, Time};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp, ToSpan};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -49,11 +53,18 @@ const ACCOUNT: i64 = 1;
 const TAKE_PREFIX: &str = "kureha:remind:take:";
 const NO_PREFIX: &str = "kureha:remind:no:";
 const CANCEL_PREFIX: &str = "kureha:remind:cancel:";
+const DONE_PREFIX: &str = "kureha:remind:done:";
+/// Before `<when>:<name>`, where when is `1h`, `t1700` (today) or `n0900` (the next day): the clock
+/// time that the button shows, whatever the settings are by the press.
+const LATER_PREFIX: &str = "kureha:remind:+";
 
 /// How long a card waits for a press.
 const CARD_AGE: SignedDuration = SignedDuration::from_hours(24);
 /// How much later than its time a DM is told as a late one.
 const LATE: SignedDuration = SignedDuration::from_mins(5);
+
+/// The most characters of its words in the plain morning list.
+const LISTED: usize = 60;
 
 /// The kind of the mark that proposes a reminder.
 pub(super) const KIND: &str = "remind";
@@ -74,9 +85,97 @@ pub(super) enum Press {
     Take(usize),
     No,
     Cancel,
+    Done,
+    Later(Later),
+}
+
+/// When one that was told is told again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Later {
+    Hour,
+    /// At that time on the day of the press.
+    Today(Time),
+    /// At that time on the day after.
+    Tomorrow(Time),
+}
+
+impl Later {
+    fn key(self) -> String {
+        let clock = |t: Time| t.strftime("%H%M").to_string();
+        match self {
+            Later::Hour => "1h".to_string(),
+            Later::Today(t) => format!("t{}", clock(t)),
+            Later::Tomorrow(t) => format!("n{}", clock(t)),
+        }
+    }
+
+    fn of(key: &str) -> Option<Later> {
+        if key == "1h" {
+            return Some(Later::Hour);
+        }
+        let day = key.get(..1)?;
+        let clock = Time::strptime("%H%M", key.get(1..)?).ok()?;
+        let later = match day {
+            "t" => Later::Today(clock),
+            "n" => Later::Tomorrow(clock),
+            _ => return None,
+        };
+        (later.key() == key).then_some(later)
+    }
+
+    /// The time it means for a press at `now`. The clock time is that of the instant, so that one
+    /// daylight saving skips is shown as it is told.
+    fn at(self, now: Timestamp, zone: &TimeZone) -> Result<At, jiff::Error> {
+        let today = zone.to_datetime(now).date();
+        let local = match self {
+            Later::Hour => return Ok((now.checked_add(SignedDuration::from_hours(1))?, None)),
+            Later::Today(t) => today.to_datetime(t),
+            Later::Tomorrow(t) => today.tomorrow()?.to_datetime(t),
+        };
+        let at = zone.to_timestamp(local)?;
+        Ok((at, Some(zone.to_datetime(at))))
+    }
+}
+
+/// A clock time as the person reads it.
+fn clock(t: Time) -> String {
+    format!("{}:{:02}", t.hour(), t.minute())
+}
+
+/// The buttons of the DM that tells the reminder called `name`, made at `now`.
+fn told_buttons(name: &str, now: Timestamp, zone: &TimeZone, words: &TimeWords) -> Vec<Button> {
+    let later = |later: Later, label: &str, at: Option<Time>| {
+        let holes: Vec<_> = at.map(|t| ("at", clock(t))).into_iter().collect();
+        button(
+            format!("{LATER_PREFIX}{}:{name}", later.key()),
+            laid(label, &holes),
+        )
+    };
+    let mut out = vec![
+        button(
+            format!("{DONE_PREFIX}{name}"),
+            laid("remind_done_label", &[]),
+        ),
+        later(Later::Hour, "remind_later_hour_label", None),
+    ];
+    let (evening, morning) = (words.evening, words.morning);
+    if zone.to_datetime(now).time() < evening {
+        let label = "remind_later_evening_label";
+        out.push(later(Later::Today(evening), label, Some(evening)));
+    }
+    let label = "remind_later_morning_label";
+    out.push(later(Later::Tomorrow(morning), label, Some(morning)));
+    out
 }
 
 fn parse(custom_id: &str) -> Option<(Press, &str)> {
+    if let Some(rest) = custom_id.strip_prefix(LATER_PREFIX) {
+        let (when, name) = rest.split_once(':')?;
+        return Some((Press::Later(Later::of(when)?), name));
+    }
+    if let Some(name) = custom_id.strip_prefix(DONE_PREFIX) {
+        return Some((Press::Done, name));
+    }
     if let Some(rest) = custom_id.strip_prefix(TAKE_PREFIX) {
         let (n, name) = rest.split_once(':')?;
         return Some((Press::Take(n.parse().ok()?), name));
@@ -98,7 +197,7 @@ pub(super) enum Arrived {
         interaction: InteractionRef,
         press: Press,
         name: String,
-        /// Of a press on a time; the two others write whatever the gate is.
+        /// Of a press on a card's time; the others write whatever the gate is.
         stops: Option<StopCount>,
     },
 }
@@ -135,7 +234,7 @@ pub(super) fn at_arrival<D: Discord, M: Model>(
             let (press, name) = parse(custom_id)?;
             let stops = match press {
                 Press::Take(_) => answer::stops_on_arrival(inner),
-                Press::No | Press::Cancel => None,
+                Press::No | Press::Cancel | Press::Done | Press::Later(_) => None,
             };
             Some(Arrived::Press {
                 channel: *channel,
@@ -519,8 +618,7 @@ fn begin(conn: &Connection) -> Result<Transaction<'_>, Error> {
 
 /// `at` as the person reads it, with the year when it is not this one.
 fn shown(at: DateTime, now: Timestamp, zone: &TimeZone) -> String {
-    let day = day(at, now, zone);
-    format!("{day}{}:{:02}", at.hour(), at.minute())
+    format!("{}{}", day(at, now, zone), clock(at.time()))
 }
 
 fn day(at: DateTime, now: Timestamp, zone: &TimeZone) -> String {
@@ -632,7 +730,7 @@ impl Row {
     }
 
     /// Its DM, as its state is now.
-    fn dm(&self, now: Timestamp, zone: &TimeZone) -> Result<Dm, Error> {
+    fn dm(&self, now: Timestamp, zone: &TimeZone, words: &TimeWords) -> Result<Dm, Error> {
         if self.state != "asked" {
             let at = shown(local(self.time()?, zone), now, zone);
             if self.state == "waiting" {
@@ -641,7 +739,9 @@ impl Row {
                 return Ok(said::remembered(&at, &self.body, vec![cancel]));
             }
             let asked = day(zone.to_datetime(self.made_at), now, zone);
-            return Ok(said::reminder_due(&self.body, &asked, &at, self.late));
+            let mut dm = said::reminder_due(&self.body, &asked, &at, self.late);
+            dm.plain.buttons = told_buttons(&self.name, now, zone, words);
+            return Ok(dm);
         }
         let choices: Choices = serde_json::from_str(&self.choices)?;
         let mut buttons = Vec::new();
@@ -744,12 +844,16 @@ fn insert(
     note(conn, now, conn.last_insert_rowid(), state, &until)
 }
 
-/// Whether a reminder of the same words waits for the same time.
-fn waits(conn: &Connection, body: &str, at: Timestamp) -> Result<bool, Error> {
+/// Whether a reminder of the same words waits for the same time, one that was put off too. Of two
+/// that hold to a clock time it is that time which counts: after a change of the zone the stored
+/// instant is put right only at the next wake.
+fn waits(conn: &Connection, body: &str, (at, local): At) -> Result<bool, Error> {
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM reminder
-                        WHERE state = 'waiting' AND body = ?1 AND due_at = ?2)",
-        params![body, at.to_string()],
+                        WHERE state IN ('waiting', 'later') AND body = ?1
+                          AND CASE WHEN due_local IS NULL OR ?3 IS NULL THEN due_at = ?2
+                              ELSE due_local = ?3 END)",
+        params![body, at.to_string(), local.map(|l| l.to_string())],
         |r| r.get(0),
     )?)
 }
@@ -757,7 +861,7 @@ fn waits(conn: &Connection, body: &str, at: Timestamp) -> Result<bool, Error> {
 /// Remembers a plain request; the time, with nothing written, when an equal one waits.
 fn remember(conn: &Connection, body: &str, due: Due, now: Timestamp) -> Result<Option<At>, Error> {
     let at = (due.at, due.local);
-    if waits(conn, body, due.at)? {
+    if waits(conn, body, at)? {
         return Ok(Some(at));
     }
     insert(conn, body, "waiting", "", Some(at), now, now)?;
@@ -847,14 +951,62 @@ fn end(
     note(conn, now, id, state, "")
 }
 
-/// Deletes every reminder made before `before`, in any state, with the words in its DMs' rows.
-/// Returns how many of them waited or were told, and how many of these had their time to come.
+/// Empties every morning list that names reminder `id`, as the forget of a mail does. One still
+/// `queued` is dropped, and its slot is open again, so that the list is made anew. Returns how many
+/// of these there were.
+fn empty_lists(conn: &Connection, id: i64, now: Timestamp) -> Result<usize, Error> {
+    let lists: Vec<i64> = conn
+        .prepare("SELECT DISTINCT notice_id FROM reminder_listed WHERE reminder_id = ?1")?
+        .query_map([id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut back = 0;
+    for list in lists {
+        let dropped = conn.execute(
+            "UPDATE notice SET state = 'dropped' WHERE id = ?1 AND state = 'queued'",
+            [list],
+        )?;
+        if dropped == 1 {
+            back += 1;
+            conn.execute("DELETE FROM list_slot WHERE notice_id = ?1", [list])?;
+            store::append(
+                conn,
+                now,
+                store::kind::NOTICE_DROPPED,
+                &format!("notice@{list}"),
+                "withdrawn by forget",
+            )?;
+        }
+        conn.execute(
+            "UPDATE notice SET body = '', layout = NULL WHERE id = ?1",
+            [list],
+        )?;
+        conn.execute(
+            "UPDATE notice_message SET shown = NULL WHERE notice_id = ?1",
+            [list],
+        )?;
+    }
+    Ok(back)
+}
+
+/// What a forget took.
+#[derive(Default)]
+pub(crate) struct Forgotten {
+    /// The reminders that waited for their time, or were told or done.
+    pub count: usize,
+    /// Those of them whose time had not come.
+    pub to_come: usize,
+    /// The morning lists that named one and were still to be sent.
+    pub lists: usize,
+}
+
+/// Deletes every reminder made before `before`, in any state, with the words in the rows of its DMs
+/// and of the morning lists that name it.
 pub(crate) fn forget_before(
     conn: &Connection,
     before: Timestamp,
     now: Timestamp,
-) -> Result<(usize, usize), Error> {
-    let (mut count, mut to_come) = (0, 0);
+) -> Result<Forgotten, Error> {
+    let mut out = Forgotten::default();
     let made: Vec<(i64, String, Option<String>, String)> = conn
         .prepare("SELECT id, state, due_at, made_at FROM reminder ORDER BY id")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
@@ -863,20 +1015,104 @@ pub(crate) fn forget_before(
         if parse_time(&made_at)? >= before {
             continue;
         }
-        let waiting = state == "waiting";
-        count += usize::from(waiting || state == "told");
+        let waiting = matches!(state.as_str(), "waiting" | "later");
+        out.count += usize::from(waiting || matches!(state.as_str(), "told" | "done"));
         if waiting && due_at.as_deref().map(parse_time).transpose()? > Some(now) {
-            to_come += 1;
+            out.to_come += 1;
         }
         empty_notices(conn, id, now)?;
+        out.lists += empty_lists(conn, id, now)?;
         conn.execute(
             "DELETE FROM reminder_notice WHERE reminder_id = ?1",
+            params![id],
+        )?;
+        conn.execute(
+            "DELETE FROM reminder_press WHERE reminder_id = ?1",
             params![id],
         )?;
         conn.execute("DELETE FROM reminder WHERE id = ?1", params![id])?;
         note(conn, now, id, "forgotten", "")?;
     }
-    Ok((count, to_come))
+    Ok(out)
+}
+
+// ---- the morning list
+
+/// An open reminder as the morning list names it, in the words shown. Two are equal when a list would
+/// say the same of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Open {
+    pub id: i64,
+    pub body: String,
+    /// When it was told, or is told again.
+    pub when: String,
+}
+
+/// The reminders that the morning list of the time `slot` names at `now`: those put off to a time to
+/// come, and those told by a DM made before `slot`. Any other open one is told by its own DM at this
+/// very moment, whichever of the two loops comes first, and stands in the next list.
+pub(super) fn listed(
+    conn: &Connection,
+    slot: Timestamp,
+    now: Timestamp,
+    zone: &TimeZone,
+) -> Result<Vec<Open>, Error> {
+    let mut told_at = conn.prepare(
+        "SELECT n.created_at FROM reminder_notice k JOIN notice n ON n.id = k.notice_id
+         WHERE k.reminder_id = ?1 AND k.what = 'due' AND k.due_at = ?2 AND n.state = 'sent'",
+    )?;
+    let mut out = Vec::new();
+    for row in rows(conn, "r.state IN ('told', 'later')", [])? {
+        let at = row.time()?;
+        let again = row.state == "later";
+        let named = if again {
+            instant(at, zone)? > now
+        } else {
+            let made: Vec<String> = told_at
+                .query_map(params![row.id, at.0.to_string()], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            let made = made.iter().map(|m| parse_time(m));
+            made.collect::<Result<Vec<_>, _>>()?
+                .iter()
+                .any(|m| *m < slot)
+        };
+        if !named {
+            continue;
+        }
+        let name = match again {
+            true => "laid_open_again",
+            false => "laid_open_told",
+        };
+        let at = shown(local(at, zone), now, zone);
+        out.push(Open {
+            id: row.id,
+            body: row.body,
+            when: laid(name, &[("at", at)]),
+        });
+    }
+    Ok(out)
+}
+
+/// The part of the plain morning list for `open`, within `budget` characters; its heading and one
+/// line are always there.
+pub(super) fn section(open: &[Open], budget: usize) -> String {
+    let count = |n: usize| [("n", n.to_string())];
+    let mut text = laid("laid_open", &count(open.len()));
+    for (n, o) in open.iter().enumerate() {
+        let line = format!("\n・{} — {}", escape_cut(&o.body, LISTED), o.when);
+        let more = |n: usize| match n {
+            0 => String::new(),
+            n => format!("\n{}", laid("laid_mail_more", &count(n))),
+        };
+        let left = open.len() - n;
+        let chars = |s: &str| s.chars().count();
+        if n > 0 && chars(&text) + chars(&line) + chars(&more(left - 1)) > budget {
+            text.push_str(&more(left));
+            break;
+        }
+        text.push_str(&line);
+    }
+    text
 }
 
 // ---- the presses
@@ -893,9 +1129,80 @@ enum Held {
     CancelledBefore,
     TooLate,
     Unknown,
+    Done,
+    DoneBefore,
+    /// It is told again then.
+    Later(At),
+    /// That time of the day of the press is over: nothing changed.
+    Over(Time),
+    /// A press that is not newer than the last one, of one that is told and not done.
+    TakenBefore,
 }
 
-/// The press `press` on the reminder called `name`, in its transaction.
+/// The press `id` on "done" (`later` is `None`) or on a time, on the DM that told the reminder called
+/// `name`; in its transaction.
+///
+/// The last press holds. Discord's ids grow with time, so one that is not newer than the newest of
+/// this reminder came before it, or is the same one delivered again: it changes nothing.
+fn settle(
+    conn: &Connection,
+    later: Option<Later>,
+    name: &str,
+    id: u64,
+    zone: &TimeZone,
+    now: Timestamp,
+) -> Result<Held, Error> {
+    let Some(row) = rows(conn, "r.name = ?1", [name])?.into_iter().next() else {
+        return Ok(Held::Unknown);
+    };
+    if !matches!(row.state.as_str(), "told" | "later" | "done") {
+        return Ok(Held::Unknown);
+    }
+    let newest = conn.execute(
+        "INSERT INTO reminder_press (reminder_id, account, newest) VALUES (?1, ?2, ?3)
+         ON CONFLICT (reminder_id) DO UPDATE SET newest = excluded.newest
+             WHERE excluded.newest > newest",
+        params![row.id, ACCOUNT, id as i64],
+    )?;
+    if newest == 0 {
+        return Ok(match row.state.as_str() {
+            "done" => Held::DoneBefore,
+            "later" => Held::Later(row.time()?),
+            _ => Held::TakenBefore,
+        });
+    }
+    let Some(later) = later else {
+        if row.state == "done" {
+            return Ok(Held::DoneBefore);
+        }
+        drop_queued(conn, row.id, "due", now)?;
+        conn.execute("UPDATE reminder SET state = 'done' WHERE id = ?1", [row.id])?;
+        note(conn, now, row.id, "done", "")?;
+        return Ok(Held::Done);
+    };
+    let at = later
+        .at(now, zone)
+        .map_err(|e| Error::Command(format!("no such time: {e}")))?;
+    if let Later::Today(clock) = later
+        && at.0 <= now
+    {
+        return Ok(Held::Over(clock));
+    }
+    drop_queued(conn, row.id, "due", now)?;
+    // What told it so far is never taken for the DM of the new time, whatever instant that is.
+    conn.execute(
+        "UPDATE reminder_notice SET what = 'past' WHERE reminder_id = ?1 AND what = 'due'",
+        [row.id],
+    )?;
+    conn.execute(
+        "UPDATE reminder SET state = 'later', due_at = ?2, due_local = ?3, late = 0 WHERE id = ?1",
+        params![row.id, at.0.to_string(), at.1.map(|l| l.to_string())],
+    )?;
+    note(conn, now, row.id, "later", &format!("due={}", at.0))?;
+    Ok(Held::Later(at))
+}
+
+/// The press `press` on a card or a receipt of the reminder called `name`, in its transaction.
 fn act(
     conn: &Connection,
     press: Press,
@@ -928,7 +1235,7 @@ fn act(
             if at.0 <= now {
                 return Ok(Held::Past);
             }
-            if waits(conn, &row.body, at.0)? {
+            if waits(conn, &row.body, at)? {
                 end(conn, row.id, "lapsed", Some(at), now)?;
                 return Ok(Held::Before(at));
             }
@@ -953,11 +1260,18 @@ fn act(
             end(conn, row.id, "cancelled", None, now)?;
             Held::Cancelled(at)
         }
-        (Press::Cancel, "told") => Held::TooLate,
+        (Press::Cancel, "told" | "later" | "done") => Held::TooLate,
         (_, "cancelled") => Held::CancelledBefore,
         (_, "declined") => Held::Declined,
-        // A card whose time is remembered, by itself or by an equal one.
-        (_, "waiting" | "told" | "lapsed") if row.at.is_some() => still(row.time()?),
+        // One that is done is told no more, also when it was put off to a time to come.
+        (_, "done") => Held::DoneBefore,
+        (_, "told") => Held::Past,
+        // A card whose time is remembered, by itself or by an equal one; the instant in the zone of
+        // now, which the row gets only at the next wake.
+        (_, "waiting" | "later" | "lapsed") if row.at.is_some() => {
+            let at = row.time()?;
+            still((instant(at, zone)?, at.1))
+        }
         (_, "lapsed") => Held::Old,
         _ => Held::Unknown,
     })
@@ -975,6 +1289,13 @@ impl Held {
             Held::CancelledBefore => ("remind_cancelled_before", None),
             Held::TooLate => ("remind_too_late", None),
             Held::Unknown => ("remind_unknown", None),
+            Held::Done => ("remind_done", None),
+            Held::DoneBefore => ("remind_done_before", None),
+            Held::Later(at) => ("remind_later", Some(at)),
+            Held::Over(at) => {
+                return said::reminder_line("remind_evening_over", Some(&clock(at)));
+            }
+            Held::TakenBefore => ("remind_taken_before", None),
         };
         let at = at.map(|at| shown_at(&at, inner));
         said::reminder_line(name, at.as_deref())
@@ -995,11 +1316,16 @@ async fn pressed<D: Discord, M: Model>(
         tokio::spawn(async move { stop::acknowledge(&inner, &interaction).await })
     };
     let zone = inner.zone();
-    let act = move |c: &Connection, now| act(c, press, &name, &zone, now);
+    let id = interaction.id;
+    let act = move |c: &Connection, now| match press {
+        Press::Done => settle(c, None, &name, id, &zone, now),
+        Press::Later(later) => settle(c, Some(later), &name, id, &zone, now),
+        Press::Take(_) | Press::No | Press::Cancel => act(c, press, &name, &zone, now),
+    };
     let done = match press {
         Press::Take(_) => write(&inner, stops, act).await,
-        // These two work at a closed gate, as a put-off does.
-        Press::No | Press::Cancel => {
+        // These work at a closed gate, as a put-off does.
+        Press::No | Press::Cancel | Press::Done | Press::Later(_) => {
             let now = inner.now();
             let done = blocking(&inner, move |c| {
                 let tx = begin(c)?;
@@ -1056,13 +1382,14 @@ fn look(
     held: &HashSet<i64>,
     unmarked: &[Sent],
     zone: &TimeZone,
+    words: &TimeWords,
     now: Timestamp,
     hand: bool,
 ) -> Result<Look, Error> {
     let mut look = Look::default();
     let any: bool = conn.query_row(
         &format!(
-            "SELECT EXISTS (SELECT 1 FROM reminder WHERE state IN ('asked', 'waiting'))
+            "SELECT EXISTS (SELECT 1 FROM reminder WHERE state IN ('asked', 'waiting', 'later'))
                  OR EXISTS (SELECT 1 FROM reminder r WHERE {OWED})"
         ),
         [],
@@ -1077,7 +1404,7 @@ fn look(
         store::mark_sent(&tx, sent, "dropped", now)?;
     }
     let mut soonest = |at: Timestamp| look.next = Some(look.next.map_or(at, |n| n.min(at)));
-    for row in rows(&tx, "r.state IN ('asked', 'waiting')", [])? {
+    for row in rows(&tx, "r.state IN ('asked', 'waiting', 'later')", [])? {
         if row.state == "asked" {
             if row.old(now) {
                 end(&tx, row.id, "lapsed", None, now)?;
@@ -1099,7 +1426,7 @@ fn look(
                 "UPDATE reminder_notice SET due_at = ?2 WHERE reminder_id = ?1 AND due_at = ?3",
                 params![row.id, at, was],
             )?;
-            note(&tx, now, row.id, "waiting", &format!("due={at} was={was}"))?;
+            note(&tx, now, row.id, &row.state, &format!("due={at} was={was}"))?;
         }
         if at > now {
             soonest(at);
@@ -1137,7 +1464,7 @@ fn look(
                 params![row.id],
             )?;
         }
-        let dm = row.dm(now, zone)?;
+        let dm = row.dm(now, zone, words)?;
         tx.execute(
             "INSERT INTO notice (state, body, created_at) VALUES ('queued', ?1, ?2)",
             params![dm.plain.text, now.to_string()],
@@ -1187,8 +1514,8 @@ pub(super) fn in_time(
 }
 
 /// Whether anything of a reminder is still to be sent once the gate is open: a DM is owed, or a
-/// time has come.
-fn to_send(conn: &Connection, now: Timestamp) -> Result<bool, Error> {
+/// time has come, in the zone of now.
+fn to_send(conn: &Connection, now: Timestamp, zone: &TimeZone) -> Result<bool, Error> {
     let owed: Option<i64> = conn
         .query_row(
             &format!("SELECT r.id FROM reminder r WHERE {OWED} LIMIT 1"),
@@ -1196,8 +1523,15 @@ fn to_send(conn: &Connection, now: Timestamp) -> Result<bool, Error> {
             |r| r.get(0),
         )
         .optional()?;
-    let waiting = rows(conn, "r.state = 'waiting'", [])?;
-    Ok(owed.is_some() || waiting.iter().any(|r| r.at.is_some_and(|a| a.0 <= now)))
+    if owed.is_some() {
+        return Ok(true);
+    }
+    for row in rows(conn, "r.state IN ('waiting', 'later')", [])? {
+        if instant(row.time()?, zone)? <= now {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The words of a resume: the reminders' DMs are sent although the stop cancelled them.
@@ -1210,9 +1544,9 @@ pub(super) async fn resumed<D: Discord, M: Model>(
         notices,
         calls,
     } = stored;
-    let now = inner.now();
+    let (now, zone) = (inner.now(), inner.zone());
     let to_send = match inner.events {
-        Some(_) => blocking(inner, move |c| to_send(c, now)).await,
+        Some(_) => blocking(inner, move |c| to_send(c, now, &zone)).await,
         None => Ok(false),
     };
     if to_send == Ok(false) {
@@ -1303,8 +1637,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let unmarked = outbox.unmarked();
         let marks = unmarked.clone();
         let (zone, now) = (self.inner.zone(), self.inner.now());
+        let words = *self.inner.time_words.lock().unwrap();
         let look = blocking(&self.inner, move |c| {
-            look(c, &held, &marks, &zone, now, hand)
+            look(c, &held, &marks, &zone, &words, now, hand)
         });
         let look = look.await?;
         outbox.marked(&unmarked);
@@ -1462,7 +1797,16 @@ mod tests {
                 DmChannel::default(),
             );
             let wake = || {
-                let look = look(&conn, &outbox.held(), &[], &zone(9), wall.now(), true).unwrap();
+                let look = look(
+                    &conn,
+                    &outbox.held(),
+                    &[],
+                    &zone(9),
+                    &TimeWords::default(),
+                    wall.now(),
+                    true,
+                )
+                .unwrap();
                 let count = look.dms.len();
                 for (notice, dm) in look.dms {
                     assert!(outbox.enqueue_notice(1, dm, notice));

@@ -2,7 +2,8 @@
 //! entry. Both are a [`Layout`] with an [`Own`] part, so that a replay, a refused layout and the
 //! edit once the entries are gone go the way of the DM of new entries.
 //!
-//! The morning list has a frame for the pending entries and one for the mail sections. The
+//! The morning list has a frame for the reminders that are told and not done (kureha#375), one for the
+//! pending entries and one for the mail sections. The
 //! smallest form of every section (its heading, its first row and its "more" line) is set aside
 //! before anything longer is laid out.
 
@@ -10,6 +11,7 @@ use super::*;
 use crate::bot::awaited::Awaited;
 use crate::bot::needs_reply::{Open, UNREAD_SHOWN, Unread};
 use crate::bot::notify::AwaitedPart;
+use crate::bot::remind;
 use crate::bot::stalled;
 use crate::screen::{Pending, Words};
 use crate::store::Observation;
@@ -60,12 +62,14 @@ pub(super) struct List {
     title: String,
     /// Why an entry is stalled, by its rank. kureha's own words.
     stalled: BTreeMap<usize, String>,
-    /// The mail sections that hold anything, in their order.
+    /// The sections beside makiba's that hold anything, in their order.
     sections: Vec<Section>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Kind {
+    /// The person's reminders; all others are of mail.
+    Reminders,
     Replies,
     Unread,
     Unjudged,
@@ -81,13 +85,17 @@ struct Section {
     rows: Vec<Row>,
 }
 
-/// One mail. Its subject and its sender are words from outside.
+/// One mail or one reminder. The subject and the sender are words from outside.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Row {
+    /// The words of a reminder.
     name: Part,
     who: Part,
     /// The day it came, or was sent.
     at: String,
+    /// Of a reminder: when it was told or is told again, in kureha's own words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    told: Option<String>,
     /// How many days its answer is awaited, for a mail of the person's.
     awaited: Option<i64>,
 }
@@ -104,6 +112,7 @@ impl Row {
             },
             who: part(who),
             at,
+            told: None,
             awaited: None,
         }
     }
@@ -116,6 +125,7 @@ impl Row {
         };
         let at = ("at", Hole::Md(Md(self.at.clone())));
         let when = match self.awaited {
+            _ if self.told.is_some() => self.told.clone().map(Md),
             // The record may hold no date for a mail that came.
             None if self.at.is_empty() => None,
             None => Some(Md::fixed("laid_mail_received", vec![at])),
@@ -163,10 +173,16 @@ impl Section {
                 day(a.last),
             )
         };
+        let open = |o: &remind::Open| Row {
+            told: Some(o.when.clone()),
+            ..Row::of("", Some(&o.body), None, String::new())
+        };
+        let reminders = mail.reminders.iter().take(ROWS).map(open).collect();
         let replies = mail.replies.iter().take(ROWS).map(reply).collect();
         let unreads = mail.unread.iter().take(UNREAD_SHOWN).map(unread).collect();
         let waits = mail.list.iter().take(ROWS).map(awaited).collect();
         [
+            Section::new(Kind::Reminders, mail.reminders.len(), 0, reminders),
             Section::new(Kind::Replies, mail.replies.len(), 0, replies),
             Section::new(Kind::Unread, mail.unread.len(), 0, unreads),
             Section::new(Kind::Unjudged, mail.unjudged, 0, Vec::new()),
@@ -180,6 +196,7 @@ impl Section {
     /// Its heading, the words under it, and its name and count in the list's first lines.
     fn names(&self) -> (&'static str, Option<&'static str>, &'static str) {
         match self.kind {
+            Kind::Reminders => ("laid_open", Some("laid_open_about"), "laid_count_open"),
             Kind::Replies => ("laid_mail_replies", None, "laid_count_replies"),
             Kind::Unread => (
                 "laid_mail_unread",
@@ -251,11 +268,18 @@ impl List {
         }
     }
 
-    /// The mail sections with the rows in `shown`.
-    fn mail<'a>(&'a self, drawn: &'a Drawn, shown: &'a Shown) -> impl Iterator<Item = Md> + 'a {
+    /// The mail sections with the rows in `shown`, or that of the reminders.
+    fn sections<'a>(
+        &'a self,
+        drawn: &'a Drawn,
+        shown: &'a Shown,
+        reminders: bool,
+    ) -> impl Iterator<Item = Md> + 'a {
         let rows = drawn.rows.iter().zip(&shown.rows);
         let sections = self.sections.iter().zip(rows);
-        sections.map(|(section, (rows, n))| section.md(&rows[..*n]))
+        sections
+            .filter(move |(section, _)| (section.kind == Kind::Reminders) == reminders)
+            .map(|(section, (rows, n))| section.md(&rows[..*n]))
     }
 
     /// The most that fits, as `fits` tells: the entries, then the folds, then the further rows.
@@ -498,6 +522,8 @@ impl Layout {
         shown: &Shown,
     ) -> Vec<Value> {
         let mut parts = vec![text_display(self.list_head(list))];
+        let own = list.sections(drawn, shown, true);
+        parts.extend(own.map(|section| frame(WAITING, vec![text_display(section)])));
         if let State::Gone(at) = &self.state {
             parts.push(frame(OVER, vec![text_display(Self::list_gone(at))]));
         } else if self.total > 0 {
@@ -518,7 +544,7 @@ impl Layout {
             parts.push(frame(WAITING, inner));
         }
         let mut mail = Vec::new();
-        for (n, section) in list.mail(drawn, shown).enumerate() {
+        for (n, section) in list.sections(drawn, shown, false).enumerate() {
             if n > 0 {
                 mail.push(separator());
             }
@@ -547,6 +573,7 @@ impl Layout {
 
     fn list_lines(&self, list: &List, drawn: &Drawn, buttons: &[Button], shown: &Shown) -> String {
         let mut parts = vec![self.list_head(list)];
+        parts.extend(list.sections(drawn, shown, true));
         if let State::Gone(at) = &self.state {
             parts.push(Self::list_gone(at));
         } else if self.total > 0 {
@@ -555,7 +582,7 @@ impl Layout {
             let left = drawn.folded[..shown.listed].iter().flatten().count();
             parts.extend(self.left_out(shown.listed, left));
         }
-        parts.extend(list.mail(drawn, shown));
+        parts.extend(list.sections(drawn, shown, false));
         if !buttons.is_empty() {
             parts.push(self.list_later());
         }
@@ -770,6 +797,7 @@ mod tests {
             mails
         ];
         let mail = AwaitedPart {
+            reminders: &[],
             list: &list,
             days: i64::MAX,
             zone: &TimeZone::UTC,
@@ -806,6 +834,48 @@ mod tests {
                 prop_assert_eq!(Layout::read(&layout.stored().unwrap()), Some(layout));
             }
         }
+    }
+
+    /// The most reminders, of the longest words each character of which is escaped, beside entries: the
+    /// part stands first, with its heading, a row and how many are not shown.
+    #[test]
+    fn the_longest_reminders_keep_discords_limits() {
+        let reminders: Vec<remind::Open> = (0..25)
+            .map(|id| remind::Open {
+                id,
+                body: "*".repeat(300),
+                when: "2027年12月31日（金）23:59 に、もう一度お知らせします".to_string(),
+            })
+            .collect();
+        let mail = AwaitedPart {
+            reminders: &reminders,
+            list: &[],
+            days: 3,
+            zone: &TimeZone::UTC,
+            replies: &[],
+            unread: &[],
+            unjudged: 0,
+        };
+        for entries in [0, 25] {
+            let items: Vec<Item> = (1..=entries)
+                .map(|n| item(n, "answer", &"あ".repeat(300)))
+                .collect();
+            let layout = Layout::list(&items, &BTreeMap::new(), &mail, now());
+            let laid = layout.laid(plain()).components;
+            check(&laid).unwrap();
+            let stand_in = layout.stand_in(buttons()).text;
+            assert!(units(&stand_in) <= PLAIN_LIMIT, "{}", units(&stand_in));
+            for shown in [readable(&laid), readable_text(&stand_in)] {
+                let place = |words: &str| shown.find(words).unwrap_or_else(|| panic!("{shown}"));
+                assert!(place("🔔 済んでいないお知らせ 25件") < place("もう一度"));
+                assert!(shown.contains("…ほか"), "{shown}");
+                if entries > 0 {
+                    assert!(place("もう一度") < place("#1 ・"), "{shown}");
+                }
+            }
+            assert_eq!(Layout::read(&layout.stored().unwrap()), Some(layout));
+        }
+        assert!(remind::section(&reminders, 0).chars().count() < 200);
     }
 
     /// An id of two lists: the put-off names the id alone, so neither question is shown.

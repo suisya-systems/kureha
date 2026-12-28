@@ -372,11 +372,12 @@ is emptied `KUREHA_BODY_DAYS` after it was read.
 ## What you see each day
 
 What comes from makiba or from mail is there only when that system is connected; with neither ever
-connected there is no morning list. `KUREHA_MAKIBA=off` leaves out everything of makiba, also what
-kureha had read before. If you take mail away after kureha has read some, the mail it recorded can
-still be listed.
+connected the morning list holds your reminders alone, and with none open there is no list.
+`KUREHA_MAKIBA=off` leaves out everything of makiba, also what kureha had read before. If you take
+mail away after kureha has read some, the mail it recorded can still be listed.
 
-- **The morning list**, at `KUREHA_LIST_TIMES` in `KUREHA_TIME_ZONE`: makiba's pending entries
+- **The morning list**, at `KUREHA_LIST_TIMES` in `KUREHA_TIME_ZONE`: the reminders you were told of
+  and have not marked done, makiba's pending entries
   (buttons `1時間後` and `明日9:00` put them off), the mail that needs a reply, the mail kureha
   could not read, and the replies you are still waiting for after `KUREHA_AWAITED_DAYS`. New
   makiba entries also come at once.
@@ -394,6 +395,11 @@ still be listed.
   read. The AI can misread or miss a request, and it too remembers nothing: only your press does. A
   request sent while kureha is stopped is not
   remembered. A time that passes while it is stopped or not running is told late, once it runs.
+  The DM that tells you has `済んだ`, and `あとで` for an hour later, this evening
+  (`KUREHA_TIME_EVENING`, while it is still to come) or tomorrow morning (`KUREHA_TIME_MORNING`),
+  when it comes again. Until you press `済んだ` it stands in each morning list, also while it is put
+  off. Your last press holds: a time brings back one you marked done. These buttons work also while
+  kureha is stopped. What you were told of before this version had them counts as done.
 - **Pages.** DM `画面` or `screen` for a one-time link to a page of what is pending, put off and
   told today. A link to "about you" comes too once it has lines, and one to the proposed ways of
   writing while one waits. The links open only on the machine kureha runs on, unless you follow
@@ -600,7 +606,10 @@ If two of your mail folders hold different mails under one file name, kureha sto
 under that name with a suffix. No command shows it, so the bare name deletes the first one.
 
 The second command deletes your DM conversation said before that time, and every reminder you asked
-for before it, also one whose time has not come: it is not told any more. It also empties the "about
+for before it, also one whose time has not come, which is not told any more, and one you marked done,
+whose words kureha keeps until then. A morning list that names one is emptied in the record, and made
+again without it if it was still to be sent; one being sent at that moment can still arrive, and the
+answer says so. It also empties the "about
 you" proposals that wait for your confirmation when a message they were made from is deleted, or when
 kureha cannot tell that it is still there, so a proposal can go early; what you confirmed stays. If
 you ran it with an older kureha, run it once more: proposals left from then go too.
@@ -669,7 +678,7 @@ All are optional.
 | `KUREHA_TIME_EVENING` | `17:00` | The same for `夕方` |
 | `KUREHA_TIME_NIGHT` | `20:00` | The same for `夜` |
 | `KUREHA_TIME_ZONE` | the system's | IANA name, such as `Asia/Tokyo` |
-| `KUREHA_NON_URGENT_CAP` | 3 | Morning lists and returns of put-off entries a day |
+| `KUREHA_NON_URGENT_CAP` | 3 | Morning lists and returns of put-off entries a day. A list that names a reminder of yours comes all the same, and one of reminders alone is not counted |
 | `KUREHA_MAIL_MINUTES` | 5 | Minutes between reads of the mail folders |
 | `KUREHA_MAIL_WINDOW_DAYS` | 30 | Older mail is not read in |
 | `KUREHA_MAIL_SILENT_HOURS` | 24 | Hours with no new mail before a DM asks you to check the fetching program |

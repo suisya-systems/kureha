@@ -305,6 +305,9 @@ fn run_forget(before: &str, and_those: Option<&str>) -> Result<(), Error> {
         };
         println!("お知らせ {n}件も削除しました。{to_come}");
     }
+    if forgot.lists > 0 {
+        println!("送信中の朝の一覧があれば、それだけは届くことがあります。");
+    }
     // The DM conversation was handed to the model before it was recorded as such (kureha#181), so
     // "none" can only be said of the record.
     if handed.is_empty() {
