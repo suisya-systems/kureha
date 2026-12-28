@@ -1,6 +1,9 @@
 //! kureha's own SQLite file. Only kureha opens it; its schema is versioned by `user_version`.
 
 use crate::Error;
+pub(crate) use crate::makiba::{
+    PROGRAM as SOURCE, TURNED_BACK, TURNED_OFF, Turn, away, show_anew, turn,
+};
 use crate::screen::{self, Pending};
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -1130,6 +1133,14 @@ fn source_down(conn: &Connection) -> Result<bool, Error> {
     Ok(last.as_deref() == Some(kind::SOURCE_UNREADABLE))
 }
 
+/// Ends an unreadable spell the log still holds; writes nothing where there is none.
+pub(crate) fn end_spell(conn: &Connection, now: Timestamp) -> Result<(), Error> {
+    if source_down(conn)? {
+        append(conn, now, kind::SOURCE_OFF, SOURCE, "")?;
+    }
+    Ok(())
+}
+
 impl EventLog {
     pub fn open(path: &Path) -> Result<Self, Error> {
         Ok(EventLog {
@@ -1228,9 +1239,9 @@ impl EventLog {
             }
         };
         if readable && down {
-            self.record(kind::SOURCE_READABLE, "makiba", "");
+            self.record(kind::SOURCE_READABLE, SOURCE, "");
         } else if !readable && !down {
-            self.record(kind::SOURCE_UNREADABLE, "makiba", "");
+            self.record(kind::SOURCE_UNREADABLE, SOURCE, "");
         }
     }
 
@@ -1238,12 +1249,7 @@ impl EventLog {
     /// spell the log still holds, and writes nothing where there is none. Nothing in that run tries
     /// it again, so what the record refuses is an error.
     pub fn source_off(&self) -> Result<(), Error> {
-        self.with_conn(|conn| {
-            if source_down(conn)? {
-                append(conn, Timestamp::now(), kind::SOURCE_OFF, "makiba", "")?;
-            }
-            Ok(())
-        })
+        self.with_conn(|conn| end_spell(conn, Timestamp::now()))
     }
 
     /// Whether the gate row says open. Read at start.
@@ -1468,7 +1474,8 @@ impl EventLog {
     /// the press `interaction`, in one transaction: each entry's `waiting` promise is
     /// `replaced`, then one `waiting` row and its `promise_made` event are written per entry. An
     /// entry is its makiba id: two observations of one id are one promise, of the newest.
-    /// The same interaction again writes nothing and answers what it made the first time.
+    /// The same interaction again writes nothing and answers what it made the first time. While the
+    /// source is [`away`] nothing is put off.
     pub fn put_off(
         &self,
         notice: i64,
@@ -1489,6 +1496,9 @@ impl EventLog {
                 n: made.len(),
                 review_at: parse_time(first)?,
             });
+        }
+        if away(&tx)? {
+            return Ok(PutOff::Away);
         }
         // The notice's observations whose entry is still present. `part` is of the row that
         // `MAX` picks, as SQLite documents.
@@ -1530,9 +1540,13 @@ impl EventLog {
         })
     }
 
-    /// The earliest `review_at` of a `waiting` promise.
+    /// The earliest `review_at` of a `waiting` promise; none while the source is [`away`], when
+    /// [`EventLog::return_due`] returns nothing.
     pub fn next_review(&self) -> Result<Option<Timestamp>, Error> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        if away(&conn)? {
+            return Ok(None);
+        }
         let times: Vec<String> = conn
             .prepare("SELECT review_at FROM promise WHERE state = 'waiting'")?
             .query_map([], |r| r.get(0))?
@@ -1556,6 +1570,9 @@ impl EventLog {
     /// A return that would pass the day's cap of non-urgent notices (`cap`) queues no notice and
     /// writes a `capped` event; its promise is `returned` all the same, and the entry is in the
     /// next morning list.
+    ///
+    /// While the source is [`away`] every promise stays `waiting`: the first read after it ends
+    /// those that came due.
     pub fn return_due(
         &self,
         now: Timestamp,
@@ -1564,6 +1581,9 @@ impl EventLog {
     ) -> Result<usize, Error> {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn.transaction()?;
+        if away(&tx)? {
+            return Ok(0);
+        }
         let waiting: Vec<(i64, String, i64, String)> = tx
             .prepare(
                 "SELECT pr.id, pr.review_at, o.source_id, o.part FROM promise pr
@@ -1689,9 +1709,13 @@ impl EventLog {
         Ok(ids)
     }
 
-    /// The ids of the entries the last good read of the announcer showed (`present`).
+    /// The ids of the entries the last good read of the announcer showed (`present`); none while the
+    /// source is [`away`], when that read is an old one.
     pub fn present_ids(&self) -> Result<std::collections::HashSet<i64>, Error> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        if away(&conn)? {
+            return Ok(Default::default());
+        }
         let ids = conn
             .prepare("SELECT source_id FROM present")?
             .query_map([], |r| r.get(0))?
@@ -1948,6 +1972,8 @@ pub enum PutOff {
     Made { n: usize, review_at: Timestamp },
     /// No entry the notice names is still present: nothing was written.
     Gone,
+    /// The source is [`away`]: nothing was written.
+    Away,
 }
 
 /// A sent message whose put-off buttons no longer offer anything.
@@ -2346,29 +2372,81 @@ pub fn import(conn: &mut Connection, text: &str, observed_at: Timestamp) -> Resu
     record(conn, &entries, observed_at)
 }
 
-/// Records each entry once per (id, version); returns how many observations were new.
+/// Reads the screen for a command run by hand and records it as [`import`] does; returns its text
+/// too. Nothing is recorded when the source is [`away`], or was turned off or back while the screen
+/// was read: an older screen never goes over the first one the bot recorded.
+pub fn import_read(
+    conn: &mut Connection,
+    read: impl FnOnce() -> Result<String, Error>,
+) -> Result<(String, usize), Error> {
+    let before = turn(conn)?;
+    let text = read()?;
+    let entries = screen::parse(&text)?;
+    let added = record_since(conn, &entries, Timestamp::now(), before)?;
+    Ok((text, added))
+}
+
+/// Records each entry once per (id, version); returns how many observations were new. While the
+/// source is [`away`] it records nothing: only the bot's own read ends that.
 pub fn record(
     conn: &mut Connection,
     entries: &[Pending],
     observed_at: Timestamp,
 ) -> Result<usize, Error> {
-    let tx = conn.transaction()?;
-    let added = record_in(&tx, entries, observed_at)?.len();
+    let before = turn(conn)?;
+    record_since(conn, entries, observed_at, before)
+}
+
+/// As [`record`], of a screen read when the newest turn was `before`.
+fn record_since(
+    conn: &mut Connection,
+    entries: &[Pending],
+    observed_at: Timestamp,
+    before: Turn,
+) -> Result<usize, Error> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if before.away || turn(&tx)? != before {
+        return Ok(0);
+    }
+    let added = record_in(&tx, entries, observed_at, true)?.len();
     tx.commit()?;
     Ok(added)
 }
 
-/// How many observations [`record`] would add for these entries now, by the same rule; nothing
-/// is kept. It waits for another writer, as [`record_and_queue_explained`] does.
+/// Records one read of the bot in the caller's transaction; returns the ids of the new observations
+/// and whether it is the first since the source was [`away`]. That one records every entry as new.
+/// `now` is the bot's clock, by which a put-off entry is due.
+fn record_read(
+    tx: &Connection,
+    entries: &[Pending],
+    observed_at: Timestamp,
+    now: Timestamp,
+) -> Result<(Vec<i64>, bool), Error> {
+    let back = away(tx)?;
+    if back {
+        let shown: Vec<i64> = entries.iter().map(|e| e.id).collect();
+        show_anew(tx, &shown, now, observed_at)?;
+    }
+    // An entry told again waited while the person had the source off: that is no slow telling, so
+    // its event does not say when it was asked.
+    let new = record_in(tx, entries, observed_at, !back)?;
+    if back {
+        append(tx, observed_at, TURNED_BACK, "bot", "")?;
+    }
+    Ok((new, back))
+}
+
+/// How many observations [`record_and_queue_explained`] would add for these entries now, by the
+/// same rule; nothing is kept. It waits for another writer, as that does.
 pub fn would_record(
     conn: &mut Connection,
     entries: &[Pending],
     observed_at: Timestamp,
 ) -> Result<usize, Error> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let added = record_in(&tx, entries, observed_at)?.len();
+    let (added, _) = record_read(&tx, entries, observed_at, observed_at)?;
     tx.rollback()?;
-    Ok(added)
+    Ok(added.len())
 }
 
 /// A notice queued with the observations it announces.
@@ -2474,6 +2552,7 @@ pub fn record_and_queue_laid(
         conn,
         entries,
         observed_at,
+        observed_at,
         durable,
         detail,
         body,
@@ -2491,17 +2570,21 @@ pub struct Recorded {
     pub announced: Option<Queued>,
     /// One for each explanation that arrived.
     pub explained: Vec<Queued>,
+    /// It was the first read recorded since the source was [`away`].
+    pub back: bool,
 }
 
 /// As [`record_and_queue_laid`]; `held` are the entries of which makiba holds an explanation, and
 /// when the request it answers was made. One that a press asked for, and that no notice brought yet, gets a
 /// notice of its own from `explained`, whether its version is new or not. A new version of it is
-/// then left out of the notice of `body`: the person gets the entry once (kureha#276).
+/// then left out of the notice of `body`: the person gets the entry once (kureha#276). `now` is the
+/// bot's clock, by which a put-off entry is due.
 #[allow(clippy::too_many_arguments)]
 pub fn record_and_queue_explained(
     conn: &mut Connection,
     entries: &[Pending],
     observed_at: Timestamp,
+    now: Timestamp,
     durable: bool,
     detail: impl FnOnce(usize) -> String,
     body: impl FnOnce(&[Observed]) -> NoticeBody,
@@ -2511,7 +2594,7 @@ pub fn record_and_queue_explained(
     // One that reads before it writes is refused at once while a DM is drawn again, and the screen
     // of this read may be the last that holds the explanation. This one waits.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut new = record_in(&tx, entries, observed_at)?;
+    let (mut new, back) = record_read(&tx, entries, observed_at, now)?;
     let added = new.len();
     let mut arrived = Vec::new();
     for (entry, at) in held.iter().filter(|_| durable) {
@@ -2569,6 +2652,7 @@ pub fn record_and_queue_explained(
         new: added,
         announced,
         explained: queued,
+        back,
     })
 }
 
@@ -2629,11 +2713,12 @@ fn queue(
 
 /// The observations of one read, inside the caller's transaction; returns the ids of the new
 /// ones. `prev_present` is still written for each new observation; since #36 nothing takes a
-/// record back, so nothing reads it.
+/// record back, so nothing reads it. `asked`: the event of a new one says when it was asked.
 fn record_in(
     tx: &Connection,
     entries: &[Pending],
     observed_at: Timestamp,
+    asked: bool,
 ) -> Result<Vec<i64>, Error> {
     let mut added = Vec::new();
     {
@@ -2732,7 +2817,7 @@ fn record_in(
                 observed_at,
                 kind::OBSERVATION_RECORDED,
                 &format!("{}:{}", e.part, e.id),
-                &match &asked_at {
+                &match asked_at.as_ref().filter(|_| asked) {
                     Some(t) => format!("version {version} asked_at={t}"),
                     None => format!("version {version}"),
                 },
