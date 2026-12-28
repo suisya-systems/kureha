@@ -13,8 +13,9 @@
 //! start and in each daily copy, before the copy has its name; nothing else marks. A kill between the
 //! two writes makes the next start take the record as put back, which errs on the safe side.
 //!
-//! **What it does not see:** a copy made while kureha ran, written over the record in place, and a
-//! folder put back together with its mark, unless the file differs. The person deletes the mark first
+//! **What it does not see:** a copy made while kureha ran, written over the record in place; a folder
+//! put back together with its mark, unless the file differs; and a kureha without this module that was
+//! used on the record in between, whose buttons carry nothing. The person deletes the mark first
 //! (`docs/release.md`, section 5): a record with no mark always counts as put back.
 
 use super::text::Text;

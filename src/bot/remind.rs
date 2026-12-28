@@ -1404,6 +1404,86 @@ mod tests {
         assert!(matches!(held, Held::Took((t, _)) if t == at("2026-12-27T17:00")));
     }
 
+    /// The DMs a look at `now` hands over: the reminder of each, and what it is.
+    fn handed(conn: &Connection, now: Timestamp) -> Vec<(i64, String)> {
+        let look = look(conn, &HashSet::new(), &[], &zone(9), now, true).unwrap();
+        let of = |(notice, _): &(Notice, Dm)| {
+            let sql = "SELECT reminder_id, what FROM reminder_notice WHERE notice_id = ?1";
+            let row = conn.query_row(sql, [notice.id], |r| Ok((r.get(0)?, r.get(1)?)));
+            row.unwrap()
+        };
+        look.dms.iter().map(of).collect()
+    }
+
+    fn sent(conn: &Connection) {
+        conn.execute(
+            "UPDATE notice SET state = 'sent', sent_at = created_at WHERE state = 'queued'",
+            [],
+        )
+        .unwrap();
+    }
+
+    /// Reminders in each state they can be in when an older record is put back (kureha#460).
+    #[test]
+    fn a_renewal_brings_only_what_still_waits_and_drops_what_was_queued() {
+        let conn = db("remind-renew");
+        let words = TimeWords::default();
+        let first = at("2026-12-25T09:00");
+        ask(&conn, "夕方に、古い話のこと言って", first, &words); // 1: its card gets old
+        let then = at("2026-12-26T08:00");
+        ask(&conn, "09:30に、会議のこと言って", then, &words); // 2: due by the start
+        ask(&conn, "19:00に、家賃のこと言って", then, &words); // 3: cancelled
+        assert_eq!(handed(&conn, then).len(), 3);
+        sent(&conn);
+        let cancelled = rows(&conn, "r.id = 3", []).unwrap().remove(0);
+        act(&conn, Press::Cancel, &cancelled.name, &zone(9), then).unwrap();
+        ask(&conn, "18:00に、振込のこと言って", then, &words); // 4: its receipt is still queued
+        ask(&conn, "夕方に、買い物のこと言って", then, &words); // 5: its card is still queued
+        let queued = [(4, "receipt".to_string()), (5, "card".to_string())];
+        assert_eq!(handed(&conn, then), queued);
+
+        let now = at("2026-12-26T10:00");
+        renew(&conn, now).unwrap();
+        let still: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM notice WHERE state = 'queued'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(still, 0, "what was queued goes out no more");
+        let due = (2, "due".to_string());
+        let [receipt, card] = queued;
+        assert_eq!(handed(&conn, now), [due, receipt, card]);
+        sent(&conn);
+        assert_eq!(handed(&conn, now), []);
+    }
+
+    /// A kureha from before kureha#460, gone back to on the same record, marks nothing. So the start
+    /// after it renews its reminders only with the mark deleted, as `docs/release.md` asks.
+    #[test]
+    fn a_deleted_mark_renews_the_reminders_of_a_kureha_gone_back_to() {
+        let name = "remind-back";
+        let conn = db(name);
+        let db = path(name);
+        let mark = PathBuf::from(format!("{}.mark", db.display()));
+        let _ = std::fs::remove_file(&mark);
+        let now = at("2026-12-26T10:00");
+        let start = || super::super::life::settle(&conn, &db, now, renew).unwrap();
+        let life = start();
+        // The older kureha, which leaves the mark alone.
+        let text = "18:00に、振込のこと言って";
+        ask(&conn, text, now, &TimeWords::default());
+        let receipt = [(1, "receipt".to_string())];
+        assert_eq!(handed(&conn, now), receipt);
+        sent(&conn);
+        assert_eq!(start(), life, "the mark still fits");
+        assert_eq!(handed(&conn, now), []);
+        std::fs::remove_file(&mark).unwrap();
+        assert_ne!(start(), life);
+        assert_eq!(handed(&conn, now), receipt);
+    }
+
     /// Takes nothing while `down`; counts the tries.
     #[derive(Default)]
     struct Flaky {
