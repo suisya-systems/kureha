@@ -140,7 +140,7 @@ const OUTSIDE: &[&str] = &[
     "libc::popen",
     // A model child beside the one the start makes.
     "ChildModel",
-    "Children::run",
+    "Children::",
     "children.run(",
     "children().run(",
     "children.clone().run(",
@@ -151,6 +151,7 @@ const OUTSIDE: &[&str] = &[
     "api_dial",
     "TcpSocket",
     "UnixStream",
+    "UnixDatagram",
     "libc::socket",
     "libc::connect",
 ];
@@ -268,6 +269,8 @@ fn each_kind_of_outside_work_is_named_and_everyday_code_is_not() {
         "    go(\"http://x\", Command::new(\"pandoc\"))",
         "    ChildModel::new(argv).ask(children, prompt)",
         "    Children::run(bot.children(), &argv, prompt, None)",
+        "    Arc::new(Children::new()).run(&argv, prompt, None)",
+        "    Arc::new(Children::default()).run(&argv, prompt, None)",
         "    children.run(&argv, prompt, None)",
         "    bot.children().run(&argv, prompt, None)",
         "    bot.children().clone().run(&argv, prompt, None)",
@@ -280,6 +283,7 @@ fn each_kind_of_outside_work_is_named_and_everyday_code_is_not() {
         "    egress::api_dial()(host).await",
         "    net::TcpSocket::new_v4()",
         "use std::os::unix::net::UnixStream;",
+        "    std::os::unix::net::UnixDatagram::unbound()?.connect(path)",
         "    libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)",
         "    libc::connect(s, to, len)",
     ] {
