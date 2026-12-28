@@ -870,6 +870,31 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 - That an erased text leaves its card holds for one bot on a record. It never leaves a card whose
   `message_id` was not recorded, nor the DM of an unknown end; the answer of the forget names both.
 
+## What the person decided (kureha#355)
+
+- `src/gate/decision.rs` (`bot::decision`) alone writes the tables `decision` and `decision_source`. A DM
+  that begins with `決めた：` or `決定：` is recorded, one model call (`decision`, 60 s) drafts the parts, and
+  a card shows all of them. Neither table has a column for makiba, and nothing here names it.
+- The text columns are written by the one INSERT and afterwards only emptied (`empty`): never add an
+  UPDATE of a text. Only `press` writes `confirmed`. The AI's answer is refused with any key beyond its five.
+- No model is asked unless the message and every turn handed with it have their rows
+  (`history::record_all_handed`): the source rows are these turns, by id and time. The INSERT looks once
+  more that each is there with the same words.
+- The look at the stops right before the INSERT, under `gate_op`, is the moment the draft is taken. Unlike
+  a request's card, a stop ends no card, and a press counts at a closed gate: it hands nothing out.
+- `Bot::decision_loop` is the only sender and editor. `drawn` is the state the card shows. `adrift` counts
+  the sends whose message is not known, written before the call. `failed_since` is when an edit began to
+  fail, so a restart does not begin the 24 hours anew. `owed` is the one DM still to be sent: `refused` (the
+  first card was refused for good; the row is `declined`) or `left` (a card may still show words). A
+  `forgotten` row is deleted once its card is empty or that DM went out. `owed` is cleared after Discord
+  took the DM, so the DM is never lost, and can come twice when kureha ends, or cannot write, in between.
+- `store::forget_talk`, which `kureha forget --before` calls (`forget_all_before` is the same for a caller
+  that shows the person nothing), takes every decision with a source from before the time. When a confirmed
+  one is among them it deletes nothing (`store::Before::Asks`) unless it is given the code of exactly the
+  confirmed ones, worked out again under its write lock (`decision::reached`). Whatever else comes to go
+  along with a forget extends this one mechanism.
+- Decisions are in no answer yet, and a drafted one is handed no other.
+
 ## What was said in the DM
 
 - A bot with an event log writes each DM it answers to the `utterance` table (`id`, `at`, `who`

@@ -17,6 +17,7 @@
 //! content of the mail) are left as they are. Its texts are here, in the person's language
 //! (Japanese).
 
+use super::decision::{Named, Reached};
 use crate::Error;
 use jiff::Timestamp;
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -515,6 +516,81 @@ pub fn handed_lines(handed: &[Handed]) -> String {
         ));
     }
     text
+}
+
+/// One line per decision: its number, whether it was confirmed, its title.
+fn decision_lines<'a>(named: impl Iterator<Item = &'a Named>) -> String {
+    named
+        .map(|d| {
+            let state = if d.confirmed {
+                "確認済み"
+            } else {
+                "未確認"
+            };
+            format!("- 決めごと {}（{state}）：{}\n", d.id, d.title)
+        })
+        .collect()
+}
+
+/// Where the words of a forgotten decision may still be.
+const DECISION_LEFT: &str = "決めごとの文は、次のところに残っていることがあります：これまでに取ったバックアップ、モデル提供元に渡した会話、Discord にあるあなたのメッセージ、kureha が書き換えられない決めごとのカード。ほかのカードの文は、kureha が動いているときに消します。Discord が受け付けないあいだは、残ります。\n";
+
+/// What `forget --before` says of the decisions that went (kureha#355); nothing when none did.
+pub fn decision_words(gone: &[Named]) -> String {
+    if gone.is_empty() {
+        return String::new();
+    }
+    format!(
+        "消した会話から作った決めごと {}件も消しました：\n{}{DECISION_LEFT}",
+        gone.len(),
+        decision_lines(gone.iter())
+    )
+}
+
+/// What `forget --before <before>` says when it deleted nothing: the confirmed decisions that would go
+/// too, and what to type to go on. `again`: the command named a code, which is not theirs.
+pub fn decisions_ask_words(reached: &Reached, before: Timestamp, again: bool) -> String {
+    let mut text = String::new();
+    if again {
+        text.push_str("前に見せたときと、消える決めごとが変わっています。\n");
+    }
+    text.push_str("まだ何も消していません。会話も、そのままです。\n");
+    if reached.code.is_empty() {
+        text.push_str(&format!(
+            "いまは、一緒に消える確認済みの決めごとはありません。会話を消すときは、次のように打ってください：\n  kureha forget --before {before}\n"
+        ));
+        return text;
+    }
+    text.push_str("この会話を消すと、そこから残した確認済みの決めごとも消えます：\n");
+    text.push_str(&decision_lines(reached.all.iter().filter(|d| d.confirmed)));
+    let drafts = reached.all.iter().filter(|d| !d.confirmed).count();
+    if drafts > 0 {
+        text.push_str(&format!(
+            "ほかに、まだ確認していない決めごとの下書き {drafts}件も消えます。\n"
+        ));
+    }
+    text.push_str(&format!(
+        "決めごとも一緒に消してよければ、次のように打ってください：\n  kureha forget --before {before} --and-those {}\n",
+        reached.code
+    ));
+    text
+}
+
+/// `kureha forget --decision <id>`: forgets one decision and prints the answer.
+pub fn run_decision(db: &Path, id: &str) -> Result<(), Error> {
+    let number: i64 = id
+        .parse()
+        .map_err(|_| Error::Command(format!("--decision {id:?}: not a number")))?;
+    let conn = crate::store::open(db)?;
+    let Some(gone) = super::decision::forget_one(&conn, number, Timestamp::now())? else {
+        println!("決めごと {number} の文は、記録にありません。何も消していません。");
+        return Ok(());
+    };
+    print!(
+        "決めごとを消しました：\n{}もとになった会話は消していません。消すときは `kureha forget --before <時刻>` を使ってください。\n{DECISION_LEFT}",
+        decision_lines(std::iter::once(&gone))
+    );
+    Ok(())
 }
 
 /// What `forget --before` says when the requests' texts could not be emptied, after the rest was done.

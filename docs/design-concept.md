@@ -105,7 +105,9 @@ makiba's questions.
 
 Approvals and the track record are written only from the person's operation (a Discord button or
 the screen). The AI can write neither. An "about you" row becomes real only when the person has
-confirmed it on the screen; the AI writes proposals only.
+confirmed it on the screen; the AI writes proposals only. A decision of the person's (kureha#355) is
+drafted by the AI too, and becomes a confirmed one only by the person's press on a card in the DM that
+shows all of it. It approves, starts and sends nothing.
 
 ## The gate
 
