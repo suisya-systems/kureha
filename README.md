@@ -132,9 +132,9 @@ So give the mail folders:
 
 Three more things keep mail closed:
 
-- Stop kureha and the fetching program before you make a link on the path of a mail folder, or make or turn
-  one that is its `cur`, `new` or `tmp`, or mount something there. Then start kureha, and only then the
-  program. kureha looks where links lead when it starts: until the next start the model can read mail in a
+- Stop kureha and the fetching program before you make a link, change where one leads, or mount or unmount
+  something, anywhere on the path of a mail folder or at its `cur`, `new` or `tmp`. Then start kureha, and
+  only then the program. kureha looks where links lead when it starts: until the next start the model can read mail in a
   place a new link leads to.
 - The program makes each message inside the folder, in `tmp/`, and renames it from there, as mbsync does.
   On Linux a file that was elsewhere when kureha started, and is moved in, may stay open to the model.
