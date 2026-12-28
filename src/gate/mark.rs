@@ -66,8 +66,8 @@ enum Behind<'a> {
     /// It has a kind, and its fields are no JSON object.
     Unreadable(&'a str),
     Nothing,
-    /// The line ends before it is finished.
-    Cut,
+    /// The line ends before it is finished; with its kind, when it came so far.
+    Cut(Option<&'a str>),
 }
 
 impl Word {
@@ -110,19 +110,19 @@ impl Word {
         };
         let rest = &line[at + self.0.len()..];
         if rest.trim().is_empty() {
-            return Behind::Cut;
+            return Behind::Cut(None);
         }
         if !rest.starts_with(char::is_whitespace) {
             return Behind::Nothing;
         }
         let rest = rest.trim();
         let Some((kind, fields)) = rest.split_once(char::is_whitespace) else {
-            return Behind::Cut;
+            return Behind::Cut(Some(rest));
         };
         let fields = fields.trim();
         match serde_json::from_str::<Map<String, Value>>(fields) {
             Ok(_) => Behind::Whole(kind, fields),
-            Err(e) if e.is_eof() => Behind::Cut,
+            Err(e) if e.is_eof() => Behind::Cut(Some(kind)),
             Err(_) => Behind::Unreadable(kind),
         }
     }
@@ -133,8 +133,9 @@ impl Word {
     }
 
     /// Takes every line with the word out of `answer`, and reads those that end it as marks of the
-    /// kinds in `offered`. Of a kind that is there twice none counts, and no mark at all of an answer
-    /// whose last such line is not finished: it was cut off, and a second one may be missing.
+    /// kinds in `offered`. Of a kind that is there twice none counts, also when one of them does not
+    /// read or is not finished; and no mark at all of an answer whose last such line is not finished: it
+    /// was cut off, and a second one may be missing.
     pub fn take(&self, answer: &str, offered: &[&str]) -> Taken {
         let lines: Vec<&str> = answer.lines().collect();
         let blank = |l: &str| l.trim().is_empty();
@@ -171,7 +172,7 @@ impl Word {
 
         let mut taken = Taken::default();
         let unfinished = run.last().is_some_and(|n| {
-            (cut_within && Some(*n) == last) || matches!(self.behind(lines[*n]), Behind::Cut)
+            (cut_within && Some(*n) == last) || matches!(self.behind(lines[*n]), Behind::Cut(_))
         });
         let mut kinds: Vec<(&str, Option<&str>)> = Vec::new();
         for (n, line) in lines.iter().enumerate() {
@@ -188,8 +189,8 @@ impl Word {
             }
             match self.behind(line) {
                 Behind::Whole(kind, fields) => kinds.push((kind, Some(fields))),
-                Behind::Unreadable(kind) => kinds.push((kind, None)),
-                Behind::Nothing | Behind::Cut => taken.dropped.push("not of the form"),
+                Behind::Unreadable(kind) | Behind::Cut(Some(kind)) => kinds.push((kind, None)),
+                Behind::Nothing | Behind::Cut(None) => taken.dropped.push("not of the form"),
             }
         }
         for (n, (kind, fields)) in kinds.iter().enumerate() {
@@ -354,6 +355,34 @@ mod tests {
         // One kind that is there twice takes nothing from the other.
         let answer = format!("yes\n{other}\n{ONE}\n{other}");
         assert_eq!(take(&answer), ("yes".to_string(), remind(), 2));
+    }
+
+    /// An unfinished line that does not end the answer is no cut of the answer, and is of its kind.
+    #[test]
+    fn an_unfinished_line_is_one_of_its_kind() {
+        let request = format!("{W} request {{\"text\":\"b\"}}");
+        let other = vec![("request".to_string(), r#"{"text":"b"}"#.to_string())];
+        for unfinished in ["remind", "remind ", "remind {", r#"remind {"a":"#] {
+            let first = format!("{W} {unfinished}");
+            let answer = format!("yes\n{first}\n{ONE}");
+            assert_eq!(take(&answer), ("yes".to_string(), vec![], 2), "{first}");
+            let answer = format!("yes\n{ONE}\n{first}\n{request}");
+            assert_eq!(
+                take(&answer),
+                ("yes".to_string(), other.clone(), 2),
+                "{first}"
+            );
+            // It takes nothing from another kind.
+            let answer = format!("yes\n{first}\n{request}");
+            assert_eq!(
+                take(&answer),
+                ("yes".to_string(), other.clone(), 1),
+                "{first}"
+            );
+        }
+        // With no kind it is dropped alone.
+        let answer = format!("yes\n{W}\n{ONE}");
+        assert_eq!(take(&answer), ("yes".to_string(), remind(), 1));
     }
 
     #[test]
