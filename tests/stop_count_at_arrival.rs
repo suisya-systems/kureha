@@ -4,11 +4,12 @@
 //! every file of `src/` and says:
 //!
 //! - [`COUNT`] is named in `handle`, once, and otherwise only where nothing but a button press gets:
-//!   in a match arm of `Incoming::Button` alone, or after a `let Incoming::Button .. else`. A press
-//!   counts for itself.
+//!   in the block of a match arm of `Incoming::Button` alone, or after a
+//!   `let Incoming::Button .. else`. A press counts for itself.
 //! - [`LOOK`], the count behind it, is only compared, never kept, outside [`COUNT`].
 //! - The count of the gate's closings, [`CLOSINGS`], is read only where a count is made.
-//! - A function that is handed a [`TYPE`] uses it, and no pattern drops one with `stops: _`.
+//! - A function that is handed a [`TYPE`] uses it and binds its name to nothing else in a match
+//!   arm, a closure or a `for`, and no pattern drops one with `stops: _`.
 //!
 //! A new reader is covered as it is: no file and no reader is named here. It reads words and braces,
 //! not types, so it is there against a slip or a merge, not against hiding.
@@ -157,10 +158,63 @@ fn names(list: &[Tree], name: &str) -> bool {
 /// Whether `body` reads the value bound to `name` before the function. A field, a method or the
 /// last part of a path by that name is no read of it, and after a `let` that binds the name again only that `let`'s own value still reads it.
 fn reads(list: &[Tree], name: &str) -> bool {
+    matched(list, name) || (!binds_again(list, name) && mentions(list, name))
+}
+
+/// Whether a `match` in `list` is on the value of `name`: then the count is read, whatever its arms
+/// call what they take out of it.
+fn matched(list: &[Tree], name: &str) -> bool {
+    list.iter().enumerate().any(|(i, t)| match t {
+        Tree::Group(_, inside) => matched(inside, name),
+        Tree::Word(w, _) if w == "match" => {
+            let rest = &list[i + 1..];
+            let arms = rest.iter().position(|t| group(Some(t), '{').is_some());
+            mentions(&rest[..arms.unwrap_or(0)], name)
+        }
+        _ => false,
+    })
+}
+
+/// Whether a match arm, a closure or a `for` in `list` binds `name` to something else. What reads
+/// the name there is not told from what reads the count, so none of it may.
+fn binds_again(list: &[Tree], name: &str) -> bool {
+    list.iter().enumerate().any(|(i, t)| {
+        let before = word(i.checked_sub(1).and_then(|at| list.get(at)));
+        let after = word(list.get(i + 1));
+        match t {
+            Tree::Group(_, inside) => binds_again(inside, name),
+            Tree::Word(w, _) if w == "=>" => names(pattern(&list[..i]), name),
+            Tree::Word(w, _) if w == name => {
+                (before == "for" && after == "in")
+                    || (before == "|" && matches!(after, "|" | "," | ":"))
+            }
+            _ => false,
+        }
+    })
+}
+
+/// The pattern of the arm whose `=>` follows `before`, without its guard.
+fn pattern(before: &[Tree]) -> &[Tree] {
+    let mut from = before.len();
+    while from > 0 {
+        let arm_before = from >= 2
+            && group(before.get(from - 1), '{').is_some()
+            && word(before.get(from - 2)) == "=>";
+        if arm_before || matches!(word(before.get(from - 1)), "," | "=>") {
+            break;
+        }
+        from -= 1;
+    }
+    let pattern = &before[from..];
+    let guard = pattern.iter().position(|t| word(Some(t)) == "if");
+    &pattern[..guard.unwrap_or(pattern.len())]
+}
+
+fn mentions(list: &[Tree], name: &str) -> bool {
     let mut i = 0;
     while i < list.len() {
         match &list[i] {
-            Tree::Group(_, inside) if reads(inside, name) => return true,
+            Tree::Group(_, inside) if mentions(inside, name) => return true,
             Tree::Word(w, _) if w == name && word(list.get(i + 1)) != ":" => {
                 let before = |n| word(i.checked_sub(n).and_then(|at| list.get(at)));
                 // `..name` is a read: a range's end, or what a struct is made from.
@@ -176,7 +230,7 @@ fn reads(list: &[Tree], name: &str) -> bool {
                 {
                     let value = &rest[equals + 1..];
                     let end = value.iter().position(|t| word(Some(t)) == ";");
-                    return reads(&value[..end.unwrap_or(value.len())], name);
+                    return mentions(&value[..end.unwrap_or(value.len())], name);
                 }
             }
             _ => {}
@@ -320,16 +374,11 @@ fn walk(list: &[Tree], mut place: Place, found: &mut Found) {
                         && word(list.get(i + 4)) == "=>"
                         && word(before) != "|" =>
                 {
-                    arm_ends = if group(list.get(i + 5), '{').is_some() {
-                        i + 6
-                    } else {
-                        let rest = &list[i + 5..];
-                        // With no comma after it, the next arm's `=>` ends it.
-                        let end = rest
-                            .iter()
-                            .position(|t| matches!(word(Some(t)), "," | "=>"));
-                        i + 5 + end.unwrap_or(rest.len())
-                    };
+                    // Only a block's end is plain to see: an arm with no braces is not taken for
+                    // a press's.
+                    if group(list.get(i + 5), '{').is_some() {
+                        arm_ends = i + 6;
+                    }
                 }
                 "stops" if word(list.get(i + 1)) == ":" && word(list.get(i + 2)) == "_" => {
                     found.faults.push(format!(
@@ -515,9 +564,31 @@ fn only_a_let_else_and_the_arm_itself_are_a_press() {
                 Incoming::Message { .. } => stops_on_arrival(inner),
             }
         }",
+        "fn f(ev: &Incoming) {
+            match ev {
+                Incoming::Button { .. } => if a { b } else { c }
+                Incoming::Message { .. } if stops_on_arrival(inner).is_some() => {}
+            }
+        }",
     ] {
         assert_eq!(found(source).len(), 1, "{source}");
     }
+}
+
+#[test]
+fn another_binding_of_the_same_name_is_no_read_of_the_count() {
+    for body in [
+        "match other { Some(stops) => take(stops), None => {} }",
+        "match other { Held { stops } => take(stops) }",
+        "other.map(|stops| take(stops));",
+        "for stops in others { take(stops) }",
+    ] {
+        let source = format!("fn f(stops: Option<StopCount>) {{ {body} }}");
+        let said = found(&source).join("\n");
+        assert!(said.contains("does not use it"), "{source}: {said}");
+    }
+    let guard = "fn f(stops: Option<StopCount>) { match other { Some(n) if n == stops => {} } }";
+    assert_eq!(found(guard), Vec::<String>::new());
 }
 
 #[test]
