@@ -282,6 +282,25 @@ short `PATH`, so set `PATH` in the settings file. On macOS one gap is left in th
 bound: it can also reach a program listening on the Mac's own address at exactly the port the bot
 picked for it.
 
+### One bot on a record
+
+One `kureha bot` runs on a record. A second one says so, in your language, and ends: it changes
+nothing in the record, sends no DM and does not connect to Discord. Started by hand it says it on
+the terminal and ends at once. Started by the service it says it in the log, waits 60 seconds and
+ends, and the service starts it again: once the first bot has ended, the service takes over within
+about a minute. A bot that was killed holds nothing; the next start needs no step by hand.
+`kureha forget` and the other commands work beside a running bot.
+
+A running bot holds the file `<record>.running` beside its record (`KUREHA_DB`, which must be a
+file's path, not one that begins with `file:`). This is not guarded, so keep to it:
+
+- Stop kureha before you put a copy of the record back, move the record or its folder, or turn a
+  link on its path. Do not delete `<record>.running` while kureha runs.
+- Do not give the record a second name, by a hard link or a bind mount of the file, and do not
+  keep it on a network file system without working file locks.
+- When you update kureha, stop the old bot: a version from before this does not hold the file.
+- Two records with one Discord token are still two bots that both answer.
+
 ## What leaves your machine
 
 kureha sends no mail and posts to no outside service. The only sender built in is a dry run: it
@@ -634,7 +653,9 @@ in the month, until you set it back.
 ### The outside program's folder
 
 `KUREHA_DESK_DIR` names a folder that will hold a key. kureha keeps the model out of every folder its
-record knows, and a start writes the folder there first of all. **Put no key in before you have seen
+record knows, and a start writes the folder there first of all (not a start that ends because
+another bot holds the record, or because that cannot be checked: it writes nothing; see "One bot on
+a record"). **Put no key in before you have seen
 that the record knows the folder:** otherwise a model may read the key once the setting is taken away or
 a link on the path is turned.
 

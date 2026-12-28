@@ -3,13 +3,160 @@
 //! The unit reads its settings from `$XDG_CONFIG_HOME/kureha/env` (else `$HOME/.config/...`) and
 //! is written to `$XDG_CONFIG_HOME/systemd/user/kureha.service`. Install prints the two
 //! `systemctl --user` lines to run; it never runs them.
+//!
+//! One `kureha bot` runs on a record (kureha#429). It holds an exclusive `flock` on
+//! `<record>.running` beside the record until its process ends, however it ends; a second one
+//! ends at its start. The file is not the record itself, since on macOS `flock` and SQLite's own
+//! locks act on each other. It begins with the record's name, so a model child is refused it.
 
 use crate::Error;
 use std::ffi::OsString;
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, IsTerminal};
+use std::os::fd::IntoRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::time::Duration;
 
 const UNIT_NAME: &str = "kureha.service";
+
+// The fixed texts of the one bot of a record, in the person's language (Japanese).
+const HELD: &str = "同じ記録を使う kureha bot がすでに動いているため、この起動はここで終わります。記録は何も変えていません。DM も送っていません。この起動を使う場合は、先に動いている方を止めてください。";
+const UNCHECKED: &str =
+    "この記録で kureha bot がすでに動いているかを確かめられないため、起動しません（{reason}）";
+const NOT_A_FILE: &str = "KUREHA_DB は、「file:」で始まらないファイルの場所にしてください";
+
+/// The descriptor that holds the record, -1 when this process holds none. It is never closed.
+static HOLD: AtomicI32 = AtomicI32::new(-1);
+/// Whether this start was refused the record.
+static REFUSED: AtomicBool = AtomicBool::new(false);
+/// How long a refused start of a service waits before it ends, so that a manager that starts it
+/// again does so once a minute, and never gives it up for failing in quick succession.
+const WAIT: Duration = Duration::from_secs(60);
+
+fn refused(text: String) -> Error {
+    REFUSED.store(true, Ordering::Relaxed);
+    Error::Io(io::Error::other(text))
+}
+
+fn unchecked(reason: &str) -> Error {
+    refused(UNCHECKED.replace("{reason}", reason))
+}
+
+/// Refuses a name SQLite reads as something else than the path of a file: a lock beside it would
+/// hold no record.
+fn plain_file(db: &Path) -> Result<(), Error> {
+    if db.as_os_str().as_bytes().starts_with(b"file:") || db.as_os_str() == ":memory:" {
+        return Err(unchecked(NOT_A_FILE));
+    }
+    Ok(())
+}
+
+/// The folder `path` is in; the current one for a bare name.
+fn folder(path: &Path) -> &Path {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
+/// The one path of the file `db` names, there or not yet: its links followed, then its folder's.
+fn resolved(db: &Path) -> io::Result<PathBuf> {
+    let mut path = db.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::read_link(&path) {
+            Ok(to) => path = folder(&path).join(to),
+            // Not a link, or not there.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::NotFound
+                ) =>
+            {
+                let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+                return Ok(folder(&path).canonicalize()?.join(name));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::from_raw_os_error(libc::ELOOP))
+}
+
+/// Takes the record `db` for this process's bot, or says why the bot does not start. Its folder
+/// must be there. A process that holds a record already takes no other.
+pub fn hold_record(db: &Path) -> Result<(), Error> {
+    plain_file(db)?;
+    if HOLD.load(Ordering::Relaxed) >= 0 {
+        return Ok(());
+    }
+    let mut lock = resolved(db)
+        .map_err(|e| unchecked(&format!("{}：{e}", db.display())))?
+        .into_os_string();
+    lock.push(".running");
+    let lock = PathBuf::from(lock);
+    let cannot = |e: io::Error| unchecked(&format!("{}：{e}", lock.display()));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock)
+        .map_err(cannot)?;
+    match file.try_lock() {
+        Ok(()) => {
+            HOLD.store(file.into_raw_fd(), Ordering::Relaxed);
+            Ok(())
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Err(refused(HELD.to_string())),
+        Err(std::fs::TryLockError::Error(e)) => Err(cannot(e)),
+    }
+}
+
+/// Takes the record before a start writes anything into it, and says whether that first write
+/// (`Isolation::note_desk_folders`) is to be made. With no folder for the record and none of the
+/// outside program's set there is no record to hold and nothing to write: no folder is made, and
+/// the record is taken once the settings are judged.
+pub fn hold_early() -> Result<bool, Error> {
+    let Ok(db) = crate::store::db_path() else {
+        // The start says what is missing.
+        return Ok(true);
+    };
+    plain_file(&db)?;
+    let desk = std::env::var_os("KUREHA_DESK_DIR").is_some_and(|dir| !dir.is_empty());
+    let dir = folder(&db);
+    if desk {
+        std::fs::create_dir_all(dir).map_err(|e| unchecked(&format!("{}：{e}", dir.display())))?;
+    } else if matches!(dir.try_exists(), Ok(false)) {
+        return Ok(false);
+    }
+    hold_record(&db)?;
+    Ok(true)
+}
+
+/// Lets go of the record in a forked child that runs no other program, which would else keep it
+/// held after its parent was killed. Async-signal-safe. Only the Linux isolation forks such a
+/// child.
+#[cfg(any(not(target_os = "macos"), test))]
+pub(crate) fn close_hold_in_child() {
+    let fd = HOLD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        // SAFETY: closes the child's own copy of the descriptor; the parent's still holds.
+        unsafe { libc::close(fd) };
+    }
+}
+
+/// After a refused start of a service (`env_file`: the LaunchAgent's form; else systemd's mark
+/// and no terminal), waits before the process ends. It holds and touches nothing meanwhile.
+pub fn wait_if_refused(env_file: bool) {
+    let service = env_file
+        || (std::env::var_os("INVOCATION_ID").is_some() && !std::io::stderr().is_terminal());
+    if service && REFUSED.load(Ordering::Relaxed) {
+        std::thread::sleep(WAIT);
+    }
+}
 
 /// The `PATH` systemd gives a user service that sets none (its built-in one).
 pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -240,5 +387,84 @@ pub fn uninstall(unit: &Path) -> Result<(), Error> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::time::Instant;
+
+    fn fresh(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kureha-429-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn a_record_not_there_yet_has_one_path_through_its_links() {
+        let dir = fresh("resolve");
+        std::fs::create_dir(dir.join("store")).unwrap();
+        symlink("store", dir.join("folder")).unwrap();
+        symlink("folder/kureha.db", dir.join("dangling")).unwrap();
+        let want = dir.join("store/kureha.db");
+        for name in ["store/kureha.db", "folder/kureha.db", "dangling"] {
+            assert_eq!(resolved(&dir.join(name)).unwrap(), want, "{name}");
+        }
+        symlink("no-folder/kureha.db", dir.join("nowhere")).unwrap();
+        assert!(resolved(&dir.join("nowhere")).is_err());
+        symlink("loop", dir.join("loop")).unwrap();
+        assert!(resolved(&dir.join("loop")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_forked_child_that_let_go_keeps_nothing_held() {
+        let dir = fresh("fork");
+        hold_record(&dir.join("kureha.db")).unwrap();
+        let fd = HOLD.load(Ordering::Relaxed);
+        let mut ready = [0; 2];
+        // SAFETY: two descriptors are written into a live array of two.
+        assert_eq!(unsafe { libc::pipe(ready.as_mut_ptr()) }, 0);
+        // SAFETY: the child makes only system calls, and ends only when killed.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            close_hold_in_child();
+            // SAFETY: as above; the byte is a live constant.
+            unsafe {
+                libc::write(ready[1], b"k".as_ptr().cast(), 1);
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        let mut byte = 0u8;
+        // SAFETY: reads one byte into a live local from a pipe this test made.
+        let read = unsafe { libc::read(ready[0], (&raw mut byte).cast(), 1) };
+        // The parent lets go, as it does by ending.
+        // SAFETY: the descriptor is the one taken above, and no other test takes one.
+        unsafe { libc::close(fd) };
+        let lock = std::fs::File::open(dir.join("kureha.db.running")).unwrap();
+        // A program another test starts holds a copy until it runs: wait for that.
+        let end = Instant::now() + Duration::from_secs(30);
+        while lock.try_lock().is_err() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let free = lock.try_lock().is_ok();
+        let mut status = 0;
+        // SAFETY: kills and reaps this test's own child, and closes its pipe.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, &mut status, 0);
+            libc::close(ready[0]);
+            libc::close(ready[1]);
+        }
+        HOLD.store(-1, Ordering::Relaxed);
+        assert_eq!(read, 1);
+        assert!(free, "the child kept it held");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

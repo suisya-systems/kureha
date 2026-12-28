@@ -491,6 +491,7 @@ fn prove(p: &Prepared) -> Result<(), String> {
         return Err(NO_NAMESPACES.replace("{error}", &io::Error::last_os_error().to_string()));
     }
     if pid == 0 {
+        crate::service::close_hold_in_child();
         let (stage, e) = match enter(p, end)
             .and_then(|()| seal(p))
             .and_then(|()| check_bound())
