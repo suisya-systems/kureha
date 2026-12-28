@@ -174,7 +174,8 @@ setting is there, `KUREHA_MAIL_SILENT_HOURS` is not used. Without `KUREHA_MAIL_D
 
 For the mbsync example, save this as a script, let your scheduler run it in place of `mbsync kureha`,
 and set `KUREHA_MAIL_STATUS=/home/you/Mail/kureha-status.json`. mbsync does not say why it failed in a
-form a script can rely on, so the word is always `other`; its own output has the reason.
+form a script can rely on, so the word is always `other`; its own output has the reason. Let no run
+start before the one before it ended, or an older result can replace a newer one.
 
 ```sh
 #!/bin/sh
@@ -189,8 +190,8 @@ else
     last=$(sed -n 's/.*"last_good": \([^,]*\),.*/\1/p' "$status") && [ -n "$last" ] || exit 1
   fi
 fi
-printf '{"interface": 1, "last_good": %s, "failing": %s}\n' "$last" "$failing" > "$status.new" &&
-  mv "$status.new" "$status"
+printf '{"interface": 1, "last_good": %s, "failing": %s}\n' "$last" "$failing" > "$status.$$" &&
+  mv "$status.$$" "$status"
 ```
 
 ### 5. makiba (optional)

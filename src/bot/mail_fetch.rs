@@ -174,6 +174,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
     pub(super) async fn read_fetch(&self, events: &Arc<EventLog>, path: PathBuf) {
         let now = self.inner.now();
         let events = events.clone();
+        let mark = self.inner.mail_read.lock().unwrap().fetch_written.clone();
         let found = tokio::task::spawn_blocking(move || {
             let found = read(&path, now);
             let failing = match &found {
@@ -182,25 +183,26 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 Err(_) => None,
             };
             let word = failing.map_or("", Failing::word);
-            let kept = events.with_conn(|conn| {
+            let kept: Result<(), crate::Error> = events.with_conn(|conn| {
+                // What the row says is told only while it is what the file said last. The sender asks
+                // for both under the lock held here, so the mark changes before it is let go: down
+                // first, which is where any error leaves it.
+                mark.store(false, Ordering::SeqCst);
                 let at = match &found {
                     Ok(fetched) => Some(fetched.last_good),
                     Err(_) => {
                         connector::read_back(conn, 1, CONNECTOR)?.and_then(|r| r.last_read_at)
                     }
                 };
-                match at {
-                    Some(at) => connector::record_read(conn, 1, CONNECTOR, Some(word), at),
-                    None => Ok(()),
+                if let Some(at) = at {
+                    connector::record_read(conn, 1, CONNECTOR, Some(word), at)?;
                 }
+                mark.store(true, Ordering::SeqCst);
+                Ok(())
             });
             (found, kept)
         })
         .await;
-        // What the row says is told only while it is what the file said last.
-        let written = matches!(&found, Ok((_, Ok(()))));
-        let mark = self.inner.mail_read.lock().unwrap().fetch_written.clone();
-        mark.store(written, Ordering::SeqCst);
         let found = match found {
             Ok((found, kept)) => {
                 if let Err(e) = kept {
