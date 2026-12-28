@@ -248,8 +248,8 @@ fn run_week(args: &[String]) -> Result<(), Error> {
 }
 
 /// Deletes the recorded utterances said before `<time>` (RFC 3339) and the reminders asked for
-/// before it, and writes one `forget` event with the count. Then it empties the text of the requests
-/// made before it.
+/// before it, empties the waiting "about you" rows made from a message that is gone, and writes one
+/// `forget` event with the count. Then it empties the text of the requests made before it.
 fn run_forget(before: &str) -> Result<(), Error> {
     let before: Timestamp = before
         .parse()
@@ -278,6 +278,10 @@ fn run_forget(before: &str) -> Result<(), Error> {
     println!(
         "この記録ができる前に渡した分は、記録がないため、ここには出ません。モデル提供元に渡した会話は、これより前のものも含め、kureha からは削除できません。"
     );
+    // Below the lines on the provider: what those say was not handed over is the messages.
+    if forgot.waiting > 0 {
+        println!("{}", bot::about_you_ask::emptied_words(forgot.waiting));
+    }
     // In a transaction of its own (kureha#374): what is above is done, whatever becomes of it.
     match bot::request::forget_before(&conn, before, Timestamp::now()) {
         Ok(erased) => print!("{}", bot::forget::request_words(&erased)),

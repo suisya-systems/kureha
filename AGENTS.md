@@ -850,7 +850,8 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   meanwhile does not bring the words back. It is still sent; the log says it was not recorded. A
   message that could not be recorded gets no `kureha` row either.
 - `kureha forget --before <RFC 3339 time>` deletes the rows said before that time and writes one
-  `forget` event (`count=<n> before=<time>`) in the same transaction.
+  `forget` event (`count=<n> before=<time>`) in the same transaction. The event's `before` is read
+  again by `about_you_ask::forget_waiting`.
 
 ## The money caps
 
@@ -915,6 +916,13 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   are handed again on a later day. Only when a pass stored a proposal, one DM with a fresh page
   link: `「あなたについて」に、確認待ちの項目が{n}件あります（…）：{url}` (not counted in the
   day's cap of non-urgent notices).
+- `kureha forget --before` empties a `proposed` row (`body = ''`, state `rejected`, an
+  `about_you_emptied` event) unless every message of its call is provably still there
+  (`about_you_ask::forget_waiting`, in `store::forget_all_before`'s transaction, kureha#383).
+  `confirmed` and `replaced` rows stay. The call is found by the one time a pass writes as
+  `handover.at`, `about_you.proposed_at` and the time of `about_you_asked`: keep the three the same. The
+  row is not deleted: its id would be given again, and a form the page drew before would confirm the
+  later row.
 - The DM answer's prompt starts with `prompt_section`'s text (`About the person (confirmed by
   the person):` and `- <body>` per confirmed row) and a blank line when a row is confirmed; with
   none it is as before. The rows are read and one `handover` row each written in one
