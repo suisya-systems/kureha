@@ -139,8 +139,9 @@ const OUTSIDE: &[&str] = &[
     "libc::posix_spawn",
     "libc::system",
     "libc::popen",
-    // Any of the calls of libc named here can stand in a grouped import.
+    // Any of the calls of libc named here can come by an import of several names.
     "libc::{",
+    "libc::*",
     // A model child beside the one the start makes.
     "ChildModel",
     "Children::",
@@ -270,6 +271,7 @@ fn each_kind_of_outside_work_is_named_and_everyday_code_is_not() {
         "    unsafe { libc::system(line) };",
         "    unsafe { libc::popen(line, mode) };",
         "use libc::{execvp, fork};",
+        "use libc::*;",
         "    go(\"http://x\", Command::new(\"pandoc\"))",
         "    screen::read_command(\"pandoc\", deadline)",
         "    ChildModel::new(argv).ask(children, prompt)",
