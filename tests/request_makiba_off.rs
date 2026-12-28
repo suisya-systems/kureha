@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const DM: u64 = 1001;
+/// Set only for the copy of the test that this file starts: the folder made for it.
+const AGAIN: &str = "KUREHA_TEST_REQUEST_OFF_DIR";
 const WATCHDOG: Duration = Duration::from_secs(30);
 const HELP: &str = include_str!("fixtures/makiba_request_help.txt");
 const OFF_WORDS: &str = "DM からの頼みごとは、いま切れています。この文は、どこにも渡していません。理由は、kureha の起動時のログにあります。";
@@ -161,12 +163,13 @@ fn row(path: &Path, sql: &str) -> String {
 /// with them set.
 #[test]
 fn with_makiba_off_no_card_is_made_and_an_old_card_hands_nothing_over() {
-    if std::env::var_os(SETTING).is_some() {
+    if let Some(dir) = std::env::var_os(AGAIN) {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
-        return runtime.block_on(a_run_with_requests_and_then_one_with_makiba_off());
+        let dir = Path::new(&dir);
+        return runtime.block_on(a_run_with_requests_and_then_one_with_makiba_off(dir));
     }
     let dir = fresh("start");
     program(&dir);
@@ -177,6 +180,7 @@ fn with_makiba_off_no_card_is_made_and_an_old_card_hands_nothing_over() {
             "with_makiba_off_no_card_is_made_and_an_old_card_hands_nothing_over",
         ],
         &[
+            (AGAIN, dir.to_str().unwrap()),
             ("PATH", &path_with(&dir)),
             (SETTING, "10"),
             (makiba::SETTING, "off"),
@@ -188,9 +192,8 @@ fn with_makiba_off_no_card_is_made_and_an_old_card_hands_nothing_over() {
     assert!(said.contains("1 passed"), "{said}");
 }
 
-async fn a_run_with_requests_and_then_one_with_makiba_off() {
+async fn a_run_with_requests_and_then_one_with_makiba_off(dir: &Path) {
     let search = std::env::var_os("PATH").unwrap();
-    let dir = std::env::split_paths(&search).next().unwrap();
     let there = dir.join("makiba");
     let path = dir.join("kureha.db");
     store::open(&path).unwrap();
@@ -263,7 +266,7 @@ async fn a_run_with_requests_and_then_one_with_makiba_off() {
         custom_id: take.clone(),
     };
     off.handle(press()).await.unwrap();
-    assert_eq!(runs(&dir), 0, "the press handed the text over");
+    assert_eq!(runs(dir), 0, "the press handed the text over");
     let looper = off.clone();
     let looping = tokio::spawn(async move { looper.request_loop().await });
     until("the old card ends", || {
@@ -275,7 +278,7 @@ async fn a_run_with_requests_and_then_one_with_makiba_off() {
     off.handle(press()).await.unwrap();
     let state = "SELECT trim(state || ' ' || why) FROM request WHERE id = 1";
     assert_eq!(row(&path, state), "dismissed off");
-    assert_eq!(runs(&dir), 0, "the press handed the text over");
+    assert_eq!(runs(dir), 0, "the press handed the text over");
     assert_eq!(discord.cards.lock().unwrap().len(), 1);
     looping.abort();
 }
