@@ -31,6 +31,9 @@
 //!
 //! `kureha schema proposal`: print the JSON schema of a proposal from the AI.
 //!
+//! `kureha --version`: print which release this file is, or that it is none (kureha#362). It opens
+//! no record and reads no setting.
+//!
 //! The database is `$KUREHA_DB` when set, else `$XDG_STATE_HOME/kureha/kureha.db`, else
 //! `$HOME/.local/state/kureha/kureha.db`.
 //!
@@ -111,13 +114,14 @@ fn main() -> ExitCode {
             db_path().and_then(|p| bot::forget::run(&p, s, r))
         }
         [a, b] if a == "schema" && b == "proposal" => print_proposal_schema(),
+        [a] if a == "--version" => print_version(),
         [a, b] if a == "service" && b == "install" => service_install(),
         [a, b] if a == "service" && b == "uninstall" => service_uninstall(),
         _ => {
             eprintln!(
                 "usage: kureha [order | bot | doctor | events [--since <time>] | \
                  week [--json] [--until <time>] | ready | forget --before <time> | spend | sends | checks | pin set | pin unlock | schema proposal | service install | \
-                 service uninstall]"
+                 service uninstall | --version]"
             );
             return ExitCode::from(2);
         }
@@ -299,6 +303,20 @@ fn print_proposal_schema() -> Result<(), Error> {
         &mut std::io::stdout().lock(),
         format!("{text}\n").as_bytes(),
     )?;
+    Ok(())
+}
+
+/// The release's name is given when the file is built, by the workflow that makes the release
+/// (`docs/release.md`), so a build of anything else cannot pass for one.
+fn print_version() -> Result<(), Error> {
+    let line = match option_env!("RELEASED_AS") {
+        Some(name) if !name.is_empty() => format!("kureha {name}\n"),
+        _ => format!(
+            "kureha {} (not a release build)\n",
+            env!("CARGO_PKG_VERSION")
+        ),
+    };
+    std::io::Write::write_all(&mut std::io::stdout().lock(), line.as_bytes())?;
     Ok(())
 }
 

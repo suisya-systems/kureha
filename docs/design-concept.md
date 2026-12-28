@@ -274,6 +274,15 @@ Added after research:
 - 2026-12-28 (kureha#361): That program is a small one of ours around Google's command line, in a
   public repository of its own, and a second user account of the machine holds the key. It is built
   only after a trial by the person has shown whether the connection lasts.
+- 2026-12-28 (kureha#362): kureha is installed from a prebuilt executable (`docs/release.md`):
+  - Four files: macOS on Apple silicon and on Intel (Intel until GitHub's Intel machines end, Fall
+    2027), Linux on x86-64 and ARM64, with glibc 2.35 and kernel 6.2 or later.
+  - macOS without an Apple account for now: downloaded with `curl`, or with one written line after a
+    download with a browser. Signing can be added later.
+  - The person pushes the tag that starts a release and presses "Publish release". One job alone may
+    write releases, and it runs no build.
+  - After an update that changed the form of the record, the way back to the older kureha is open only
+    until the new one has been used.
 
 ## Open
 
