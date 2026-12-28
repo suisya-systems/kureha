@@ -79,6 +79,50 @@ async fn a_refusal_that_cannot_be_written_is_met_again_and_told_once() {
     assert_eq!(r.states(), ["1 declined"]);
 }
 
+/// The loop looks at the gate once more after it waited for the record.
+#[tokio::test(start_paused = true)]
+async fn a_stop_while_the_record_is_waited_for_holds_the_card_back() {
+    let mut r = still("stop-in-between");
+    r.decide(RUBBISH, "決めた：それで").await;
+    // Another process writes: the loop can read, and waits before it writes.
+    let other = rusqlite::Connection::open(&r.path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    r.begin();
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(300));
+    tokio::task::spawn_blocking(wait).await.unwrap();
+    r.bot.children().set_open(false);
+    other.execute_batch("ROLLBACK;").unwrap();
+    settle(2 * WAKE).await;
+    assert_eq!(r.texts(), Vec::<String>::new());
+    assert_eq!(r.rows("SELECT state, adrift FROM decision"), ["draft 0"]);
+    r.bot.children().set_open(true);
+    settle(WAKE).await;
+    assert_eq!(r.texts(), [rubbish_card(1)]);
+}
+
+/// A card given up on is told of only while it may still show the words.
+#[tokio::test(start_paused = true)]
+async fn a_card_emptied_after_all_is_not_told_of() {
+    let r = rig("emptied-after-all");
+    r.decide(RUBBISH, "決めた：それで").await;
+    let keep = r.button(KEEP);
+    r.say("stop").await;
+    r.discord.refuse_edits.store(2, Ordering::SeqCst);
+    r.press(&keep).await;
+    settle(WAKE).await;
+    assert_eq!(
+        r.rows("SELECT state, owed FROM decision"),
+        ["confirmed left"]
+    );
+    assert!(kureha(&r.path, &["forget", "--decision", "1"]).0);
+    settle(WAKE).await;
+    r.say("resume").await;
+    settle(WAKE).await;
+    assert_eq!(r.states(), Vec::<String>::new());
+    let texts = r.texts();
+    assert!(!texts.iter().any(|t| t.contains(LEFT)), "{texts:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_answer_with_no_names_for_its_parts_is_refused() {
     let r = rig("positions");

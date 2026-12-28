@@ -740,6 +740,11 @@ fn settle(conn: &Connection, id: i64, shown: State, now: Timestamp) -> Result<()
         params![id, shown.name()],
     )?;
     if !shown.has_text() {
+        // Also when kureha had given up on this card before: it is empty after all.
+        conn.execute(
+            "UPDATE decision SET owed = '' WHERE id = ?1 AND adrift = 0 AND owed = ?2",
+            params![id, LEFT],
+        )?;
         let left = conn.execute(
             "UPDATE decision SET owed = ?2 WHERE id = ?1 AND adrift > 0",
             params![id, LEFT],
@@ -858,6 +863,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let Some(row) = fresh.await?.filter(|r| r.state.has_text()) else {
             return Ok(());
         };
+        // Stopped while the record was waited for: nothing went out.
+        if !inner.may_send() {
+            return self.not_adrift(id).await;
+        }
         match put(inner, row.channel, None, made(&row)).await {
             Ok(message) => {
                 let (state, now) = (row.state, inner.now());
@@ -878,17 +887,22 @@ impl<D: Discord, M: Model> Bot<D, M> {
             Err(LaidError::Refused(e)) => {
                 // By itself, before the draft ends: when that cannot be written, the row is as one
                 // never sent, and what is told after the next refusal is true.
-                blocking(inner, move |c| {
-                    c.execute(
-                        "UPDATE decision SET adrift = adrift - 1 WHERE id = ?1",
-                        [id],
-                    )?;
-                    Ok(())
-                })
-                .await?;
+                self.not_adrift(id).await?;
                 self.decision_refused(&row, e).await
             }
         }
+    }
+
+    /// Takes back the count of a send that is known to have left no card.
+    async fn not_adrift(&self, id: i64) -> Result<(), String> {
+        blocking(&self.inner, move |c| {
+            c.execute(
+                "UPDATE decision SET adrift = adrift - 1 WHERE id = ?1",
+                [id],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     async fn edit_decision(&self, row: &Row, message: u64) -> Result<(), String> {
@@ -991,12 +1005,13 @@ impl<D: Discord, M: Model> Bot<D, M> {
     /// The one DM about a card that could not be sent, or that may still show words.
     async fn tell_owed(&self, id: i64) -> Result<(), String> {
         let inner = &self.inner;
-        if !inner.may_send() {
-            return Ok(());
-        }
         let Some(row) = blocking(inner, move |c| row(c, id)).await? else {
             return Ok(());
         };
+        // After the record was waited for.
+        if !inner.may_send() {
+            return Ok(());
+        }
         let words = match row.owed.as_str() {
             "" => return Ok(()),
             REFUSED => laid("decision_card_refused", &[]),
