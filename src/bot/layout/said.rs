@@ -537,8 +537,8 @@ pub(in crate::bot) fn reminder_words(raw: &str) -> Option<String> {
         return None;
     }
     let shown = super::clean_line(raw);
-    // Not on the list of `hidden_in`: the controls and blanks of hieroglyphs (their whole block), a
-    // filler and an empty note.
+    // The controls and blanks of hieroglyphs (their whole block), a filler and an empty note. Of these
+    // the list of `hidden_in` lacks U+13441 to U+1345F alone.
     let unlisted = |c| matches!(c, '\u{13430}'..='\u{1345f}' | '\u{16fe4}' | '\u{1d159}');
     (hidden_in(&shown, Place::Line).is_empty() && !shown.contains(unlisted)).then_some(shown)
 }

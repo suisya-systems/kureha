@@ -750,7 +750,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         // follows its word is for the outside program.
         let look_up = match request {
             Some(_) => None,
-            None => job_card::at_arrival(&inner, &ev),
+            None => job_card::at_arrival(&inner, &ev, talk_stops),
         };
         // The same for a request to be reminded and a press on its card (kureha#359).
         let reminder = match (&request, &look_up) {
