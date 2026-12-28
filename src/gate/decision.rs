@@ -350,8 +350,7 @@ async fn message<D: Discord, M: Model>(
         history::record_all_handed(c, limits, model.as_deref(), &text)
     });
     let turns = match recorded.await {
-        Ok(Some(turns)) => turns,
-        Ok(None) => return tell("decision_gone").await,
+        Ok(turns) => turns,
         Err(e) => {
             inner.log.line(&format!(
                 "a decision was not drafted: its message or what is handed over was not recorded: {e}"
@@ -445,7 +444,12 @@ fn there<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
 
 /// Reads the AI's answer; the error names what is wrong and holds nothing of it.
 fn read(answer: &str, today: Date) -> Result<Draft, &'static str> {
-    let a: Answer = serde_json::from_str(answer.trim()).map_err(|_| "not the form asked for")?;
+    let answer = answer.trim();
+    // serde reads a list of the parts in their order, with no names, as well.
+    if !answer.starts_with('{') {
+        return Err("not the form asked for");
+    }
+    let a: Answer = serde_json::from_str(answer).map_err(|_| "not the form asked for")?;
     let part = |text: &str, most: usize, place: Place| {
         // Before it is made tidy, which takes such characters out.
         if !hidden_in(text.trim(), place).is_empty() {
@@ -872,6 +876,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
             }
             Err(LaidError::Failed(e)) => Err(e),
             Err(LaidError::Refused(e)) => {
+                // By itself, before the draft ends: when that cannot be written, the row is as one
+                // never sent, and what is told after the next refusal is true.
                 blocking(inner, move |c| {
                     c.execute(
                         "UPDATE decision SET adrift = adrift - 1 WHERE id = ?1",
@@ -903,9 +909,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 let now = inner.now();
                 let over = blocking(inner, move |c| {
                     let tx = begin(c)?;
+                    // Not when it is in another state by now: that one's time has not begun.
                     tx.execute(
-                        "UPDATE decision SET failed_since = coalesce(failed_since, ?2) WHERE id = ?1",
-                        params![id, now.to_string()],
+                        "UPDATE decision SET failed_since = coalesce(failed_since, ?2)
+                         WHERE id = ?1 AND state = ?3",
+                        params![id, now.to_string(), state.name()],
                     )?;
                     let since: Option<String> = tx
                         .query_row(

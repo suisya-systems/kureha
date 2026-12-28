@@ -862,7 +862,8 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   the sends whose message is not known, written before the call. `failed_since` is when an edit began to
   fail, so a restart does not begin the 24 hours anew. `owed` is the one DM still to be sent: `refused` (the
   first card was refused for good; the row is `declined`) or `left` (a card may still show words). A
-  `forgotten` row is deleted once its card is empty or that DM went out.
+  `forgotten` row is deleted once its card is empty or that DM went out. `owed` is cleared after Discord
+  took the DM, so the DM is never lost, and can come twice when kureha ends, or cannot write, in between.
 - `store::forget_talk`, which `kureha forget --before` calls (`forget_all_before` is the same for a caller
   that shows the person nothing), takes every decision with a source from before the time. When a confirmed
   one is among them it deletes nothing (`store::Before::Asks`) unless it is given the code of exactly the

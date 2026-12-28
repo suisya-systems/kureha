@@ -167,33 +167,32 @@ pub fn record_person(
 }
 
 /// As [`record_person`], for a message whose answer is kept with its sources (kureha#355): nothing
-/// may be asked unless the message and every turn handed with it are on record, so any failure is an
-/// error and there is no second try. Returns the turns handed over, the message last; `None` when it
-/// was forgotten before that.
+/// may be asked unless the message and every turn handed with it are on record. All of it is one
+/// transaction: a failure is an error, there is no second try, and the message is no part of the talk.
+/// Returns the turns handed over, the message last.
 pub fn record_all_handed(
     conn: &rusqlite::Connection,
     limits: Limits,
     model: Option<&str>,
     message: &str,
-) -> Result<Option<Vec<Utterance>>, crate::Error> {
+) -> Result<Vec<Utterance>, crate::Error> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let at = Timestamp::now();
-    let id = utterance_add(conn, at, Who::Person, message, false)?;
-    let handed = hand_over(conn, limits, model, Timestamp::now(), id, message)?;
-    Ok(handed.map(|mut turns| {
-        turns.push(Utterance {
-            id,
-            at,
-            who: Who::Person,
-            body: message.to_string(),
-            stopped: false,
-        });
-        turns
-    }))
+    let id = utterance_add(&tx, at, Who::Person, message, false)?;
+    let mut turns = turns_handed(&tx, limits, model, Timestamp::now(), id)?;
+    tx.commit()?;
+    turns.push(Utterance {
+        id,
+        at,
+        who: Who::Person,
+        body: message.to_string(),
+        stopped: false,
+    });
+    Ok(turns)
 }
 
-/// Reads the turns before `id` for the prompt and writes one `handover` row for each of them and
-/// for `id`, in one transaction; returns the turns. `None`, with nothing written, when the
-/// person's message `id` (with this `message`) is no longer in the record.
+/// [`turns_handed`] in one transaction of its own. `None`, with nothing written, when the person's
+/// message `id` (with this `message`) is no longer in the record.
 fn hand_over(
     conn: &rusqlite::Connection,
     limits: Limits,
@@ -206,16 +205,29 @@ fn hand_over(
     if !message_present(&tx, id, message)? {
         return Ok(None);
     }
-    let earlier = crate::store::utterances_before(&tx, id, limits.turns, limits.chars)?;
+    let earlier = turns_handed(&tx, limits, model, now, id)?;
+    tx.commit()?;
+    Ok(Some(earlier))
+}
+
+/// Reads the turns before `id` for the prompt and writes one `handover` row for each of them and
+/// for `id`, in the caller's transaction; returns the turns.
+fn turns_handed(
+    tx: &rusqlite::Connection,
+    limits: Limits,
+    model: Option<&str>,
+    now: Timestamp,
+    id: i64,
+) -> Result<Vec<Utterance>, crate::Error> {
+    let earlier = crate::store::utterances_before(tx, id, limits.turns, limits.chars)?;
     let mut ids: Vec<i64> = earlier
         .iter()
         .filter(|u| !u.stopped)
         .map(|u| u.id)
         .collect();
     ids.push(id);
-    insert_rows(&tx, model, now, &ids)?;
-    tx.commit()?;
-    Ok(Some(earlier))
+    insert_rows(tx, model, now, &ids)?;
+    Ok(earlier)
 }
 
 /// Whether the person's message `id` with this `message` is still in the record.
