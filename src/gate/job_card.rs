@@ -1,0 +1,1022 @@
+//! A look-up the person asks for in the DM (kureha#319, `docs/outside-job.md`, section 5): a message that
+//! begins with `調べて：` becomes one row of `job` and one card, and only a press on that card hands the
+//! row's text to the outside program.
+//!
+//! `job.rs` keeps the jobs and alone starts that program; here are the word, the card and the press.
+//! This file alone writes the table `job_card`. Its rules:
+//!
+//! - **A press counts for a card that Discord is known to have**: it is found by the card's name, which
+//!   is new for each send, and only while the card's message is known and not to be given up. So a copy
+//!   of a card that kureha lost sight of has buttons that find nothing.
+//! - **A card stays until it is pressed or dismissed.** Unlike a request (`request.rs`) it takes another
+//!   press when one handed nothing over, also after a stop and a restart. A message and a press are
+//!   held to the stops counted as they arrived, compared under `gate_op`.
+//! - **"Nothing was handed over" is said of this press alone, or of a row that was read.** The look at the
+//!   row, [`Jobs::begin`] and the look after an error are one hold of `gate_op`.
+//! - **One loop sends and edits the cards** ([`Bot::look_up_loop`]). `job_card.drawn` is taken away
+//!   before each call to Discord and written after it. An edit without a clear answer may still arrive
+//!   later, so its message is given up and the card goes anew.
+//!
+//! No model sees such a message. Its text is in `job.request` alone: in no event, log line, `utterance`
+//! or prompt.
+
+use super::answer::{self, StopCount};
+use super::approval::random_hex;
+use super::card::{
+    Made, WAKE, Waits, acknowledged, after_word, begin, blocking, put, say, thousands,
+};
+use super::desk::{self, Limits, Most, Settings, Who};
+use super::job::{Held, Jobs, Room, Shown, Stage};
+use super::layout::look_up::{self as drawn, View, money};
+use super::layout::{LaidError, Place, hidden_in};
+use super::no_model::Why;
+use super::stop::Origin;
+use super::text::laid;
+use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, Outgoing, pin};
+use crate::Error;
+use crate::store::{self, EventLog, parse_time};
+use jiff::Timestamp;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+/// The one account there is.
+const ACCOUNT: i64 = 1;
+
+/// What a message that asks for a look-up begins with.
+const WORD: &str = "調べて";
+
+pub(super) const TAKE_PREFIX: &str = "kureha:lookup:take:";
+const NO_PREFIX: &str = "kureha:lookup:no:";
+
+/// How `job_card.drawn` begins for a card that never changes again.
+const ENDED: &str = "end:";
+
+/// What the bot keeps for look-ups.
+#[derive(Default)]
+pub(super) struct LookUps {
+    jobs: Mutex<Option<Arc<Jobs>>>,
+    wake: tokio::sync::Notify,
+    to_give_up: Mutex<ToGiveUp>,
+}
+
+/// The messages that are to be given up and are not yet: a write that failed is tried again before
+/// anything else is done with the card, and until then no press on it counts.
+#[derive(Default)]
+struct ToGiveUp {
+    /// The edits that an earlier run left without an answer were given up.
+    began: bool,
+    /// The cards of this run, and whether they go on as a plain message.
+    lost: HashMap<i64, bool>,
+}
+
+impl LookUps {
+    fn jobs(&self) -> Option<Arc<Jobs>> {
+        self.jobs.lock().unwrap().clone()
+    }
+
+    /// Whether card `id`, whose message is known, is to go anew. `drawn`: what it shows is known.
+    fn goes_anew(&self, id: i64, drawn: bool) -> bool {
+        let all = self.to_give_up.lock().unwrap();
+        all.lost.contains_key(&id) || (!all.began && !drawn)
+    }
+}
+
+// ---- the event as it arrives
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Press {
+    Take,
+    No,
+}
+
+enum What {
+    /// What follows the word.
+    Message(String),
+    Press(InteractionRef, Press, String),
+}
+
+/// A message that asks for a look-up, or a press on a card.
+pub(super) struct Arrived {
+    channel: u64,
+    jobs: Arc<Jobs>,
+    stops: Option<StopCount>,
+    what: What,
+}
+
+/// What follows the word: it stands before a colon, or alone on the first line.
+fn asked(text: &str) -> Option<&str> {
+    after_word(text, WORD).or_else(|| {
+        let text = text.trim_start();
+        let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+        (first.trim_end() == WORD).then_some(rest)
+    })
+}
+
+/// What of a look-up's `ev` is; `None` for any other event. The stops are read before anything that can
+/// wait. With `KUREHA_DESK` unset the word is ordinary talk, while the cards there are still answer.
+pub(super) fn at_arrival<D: Discord, M: Model>(
+    inner: &Inner<D, M>,
+    ev: &Incoming,
+) -> Option<Arrived> {
+    let jobs = inner.look_ups.jobs()?;
+    let what = match ev {
+        Incoming::Message { text, .. } => {
+            if *jobs.settings() == Settings::Unset {
+                return None;
+            }
+            What::Message(asked(text)?.to_string())
+        }
+        Incoming::Button {
+            interaction,
+            custom_id,
+            ..
+        } => {
+            let (press, name) = match custom_id.strip_prefix(TAKE_PREFIX) {
+                Some(name) => (Press::Take, name),
+                None => (Press::No, custom_id.strip_prefix(NO_PREFIX)?),
+            };
+            What::Press(interaction.clone(), press, name.to_string())
+        }
+        Incoming::Form { .. } => return None,
+    };
+    Some(Arrived {
+        channel: ev.channel(),
+        jobs,
+        stops: answer::stops_on_arrival(inner),
+        what,
+    })
+}
+
+/// The step of a message or a press. Its task is not in `inner.work`: a stop does not abort it, so the
+/// hold of `gate_op` lasts as long as what is done under it.
+pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, arrived: Arrived) {
+    let Arrived {
+        channel,
+        jobs,
+        stops,
+        what,
+    } = arrived;
+    let (interaction, press, name) = match what {
+        What::Message(body) => {
+            if let Some(words) = message(&inner, jobs, channel, body.trim(), stops).await {
+                say(&inner, channel, words).await;
+            }
+            return;
+        }
+        What::Press(interaction, press, name) => (interaction, press, name),
+    };
+    if let Err(e) = acknowledged(&inner, &interaction).await {
+        return inner.log.line(&format!("a look-up's card: no press: {e}"));
+    }
+    let words = match press {
+        Press::Take => take(&inner, jobs, name, stops).await,
+        Press::No => dismiss(&inner, jobs, name).await,
+    };
+    inner.look_ups.wake.notify_one();
+    if let Some(words) = words {
+        let to = Origin::Interaction(interaction, channel);
+        let dm = Outgoing::composed(words).into();
+        if let Err(e) = super::answer_past_stop(&inner, &to, dm).await {
+            inner.log.line(&format!("reply to the press failed: {e}"));
+        }
+    }
+}
+
+// ---- the words
+
+fn word(name: &str) -> String {
+    laid(name, &[])
+}
+
+/// The entry `name` with why this run has no model.
+fn no_model(name: &str, why: Why) -> String {
+    let (found, todo) = (why.found().to_string(), why.todo().to_string());
+    laid(name, &[("found", found), ("todo", todo)])
+}
+
+/// Four values of a look-up, as a card or the settings have them.
+struct Values<'a> {
+    minutes: i64,
+    cost_micros: i64,
+    currency: &'a str,
+    wait_hours: i64,
+}
+
+impl<'a> Values<'a> {
+    fn of(card: &'a Shown) -> Values<'a> {
+        Values {
+            minutes: card.minutes,
+            cost_micros: card.cost_micros,
+            currency: &card.currency,
+            wait_hours: card.wait_hours,
+        }
+    }
+
+    /// Which value is above its ceiling in `most`: the name of its words, its setting, the value and
+    /// the ceiling. `None` when `held` is about none of the three.
+    fn above(
+        &self,
+        held: &Held,
+        most: &Most,
+    ) -> Option<(&'static str, &'static str, String, String)> {
+        let n = |name, n: i64| laid(name, &[("n", n.to_string())]);
+        Some(match held {
+            Held::CeilingMinutes => (
+                "look_up_what_minutes",
+                desk::JOB_MINUTES,
+                n("look_up_minutes", self.minutes),
+                n("look_up_minutes", most.minutes),
+            ),
+            Held::CeilingCost => (
+                "look_up_what_cost",
+                desk::JOB_COST,
+                money(self.cost_micros, self.currency),
+                money(most.cost_micros, &most.currency),
+            ),
+            Held::CeilingWaitHours => (
+                "look_up_what_hours",
+                desk::WAIT_HOURS,
+                n("look_up_hours", self.wait_hours),
+                n("look_up_hours", most.wait_hours),
+            ),
+            _ => return None,
+        })
+    }
+}
+
+/// The reply when the settings are above what the desk allows.
+fn above(over: &[Held], limits: &Limits, most: &Most) -> String {
+    let set = Values {
+        minutes: limits.job_minutes,
+        cost_micros: limits.job_cost_micros,
+        currency: &limits.currency,
+        wait_hours: limits.wait_hours,
+    };
+    let mut lines = vec![word("look_up_above")];
+    for held in over {
+        lines.push(match set.above(held, most) {
+            Some((what, setting, value, ceiling)) => laid(
+                "look_up_above_one",
+                &[
+                    ("what", word(what)),
+                    ("setting", setting.to_string()),
+                    ("value", value),
+                    ("ceiling", ceiling),
+                ],
+            ),
+            None => laid(
+                "look_up_above_currency",
+                &[
+                    ("setting", desk::CURRENCY.to_string()),
+                    ("value", limits.currency.clone()),
+                    ("ceiling", most.currency.clone()),
+                ],
+            ),
+        });
+    }
+    lines.join("\n")
+}
+
+/// Why a press on `card` handed nothing over. `most` is what the desk allows, where it said so;
+/// `currency` is the one set now.
+fn why(held: &Held, card: &Shown, room: Room, most: Option<&Most>, currency: &str) -> String {
+    let above = most.and_then(|most| Values::of(card).above(held, most));
+    if let Some((what, _, value, ceiling)) = above {
+        let holes = [("what", word(what)), ("value", value), ("ceiling", ceiling)];
+        return laid("look_up_why_above", &holes);
+    }
+    let with = |name, currency: &str| laid(name, &[("currency", currency.to_string())]);
+    match held {
+        Held::Closed | Held::Stopped => word("look_up_why_stop"),
+        Held::NoAnswer => word("look_up_why_no_answer"),
+        Held::OtherDesk => word("look_up_why_desk"),
+        Held::OtherFolder => word("look_up_why_folder"),
+        Held::FolderNotKept => word("look_up_why_folder_not_kept"),
+        Held::CeilingCurrency => with(
+            "look_up_why_desk_currency",
+            most.map_or("", |most| &most.currency),
+        ),
+        Held::Busy => word("look_up_why_busy"),
+        Held::OtherCurrency => with("look_up_why_currency", currency),
+        Held::Month if room == Room::TooLarge => word("look_up_why_month_too_large"),
+        Held::Month => word("look_up_why_month"),
+        Held::NotStarted => word("look_up_why_not_started"),
+        // The ceilings were told above, and the others are answered by a reply.
+        _ => word("look_up_why_record"),
+    }
+}
+
+/// A press's line on the card. `at` is the day and time as the person reads them.
+fn pressed_line(at: &str, why: &str) -> String {
+    let holes = [("at", at.to_string()), ("why", why.to_string())];
+    laid("look_up_pressed", &holes)
+}
+
+/// Each line a press can leave on `card`, at its longest.
+fn longest_lines(card: &Shown) -> Vec<String> {
+    let most = Most {
+        minutes: i64::MAX,
+        cost_micros: i64::MAX,
+        currency: card.currency.clone(),
+        wait_hours: i64::MAX,
+    };
+    let month = [Room::Fits, Room::TooLarge].map(|room| (Held::Month, room));
+    [
+        Held::Stopped,
+        Held::NoAnswer,
+        Held::OtherDesk,
+        Held::OtherFolder,
+        Held::FolderNotKept,
+        Held::CeilingMinutes,
+        Held::CeilingCost,
+        Held::CeilingWaitHours,
+        Held::CeilingCurrency,
+        Held::Busy,
+        Held::OtherCurrency,
+        Held::NotStarted,
+        Held::Record(String::new()),
+    ]
+    .map(|held| (held, Room::Fits))
+    .iter()
+    .chain(&month)
+    .map(|(held, room)| why(held, card, *room, Some(&most), &card.currency))
+    .map(|why| pressed_line("12/31 23:59", &why))
+    .collect()
+}
+
+// ---- the message
+
+/// Makes the card, or gives the reply that says why there is none.
+async fn message<D: Discord, M: Model>(
+    inner: &Arc<Inner<D, M>>,
+    jobs: Arc<Jobs>,
+    channel: u64,
+    text: &str,
+    stops: Option<StopCount>,
+) -> Option<String> {
+    // As any message at a closed gate.
+    if super::tell_closed(inner, channel).await {
+        return None;
+    }
+    // Stopped as it arrived, and open again by now.
+    if answer::stopped_since(inner, stops) {
+        return Some(word("look_up_stopped"));
+    }
+    let limits = match jobs.settings() {
+        Settings::On { limits, .. } => limits,
+        Settings::Off { causes, .. } => {
+            let causes = desk::told(causes, true);
+            return Some(laid("look_up_off", &[("causes", causes)]));
+        }
+        Settings::Unset => return None,
+    };
+    if let Some(why) = inner.children.no_model() {
+        return Some(no_model("look_up_no_model", why));
+    }
+    if text.is_empty() {
+        return Some(word("look_up_empty"));
+    }
+    if pin::may_be_one(text) && pin::may_be_set(inner).await {
+        return Some(word("look_up_pin"));
+    }
+    let hidden = hidden_in(text, Place::Body).len();
+    if hidden > 0 {
+        return Some(laid("look_up_hidden", &[("n", hidden.to_string())]));
+    }
+    if text.contains("```") {
+        return Some(word("look_up_fence"));
+    }
+    let card = Shown {
+        id: i64::MAX,
+        text: text.to_string(),
+        stage: Stage::Offered,
+        minutes: limits.job_minutes,
+        cost_micros: limits.job_cost_micros,
+        currency: limits.currency.clone(),
+        wait_hours: limits.wait_hours,
+        reason: None,
+        missing: false,
+        cancelled: false,
+        forgotten: false,
+    };
+    if !drawn::fits_whole(&card, &longest_lines(&card)) {
+        let n = thousands(text.chars().count());
+        return Some(laid("look_up_too_long", &[("n", n)]));
+    }
+    let Ok(who) = ask_who(&jobs).await else {
+        return Some(word("look_up_no_answer"));
+    };
+    match jobs.above(&who) {
+        Ok(over) if over.is_empty() => {}
+        Ok(over) => return Some(above(&over, limits, &who.most)),
+        Err(_) => return Some(word("look_up_no_answer")),
+    }
+    match offer(inner, jobs.clone(), channel, card.text, who, stops).await {
+        Ok(_) => {
+            inner.look_ups.wake.notify_one();
+            None
+        }
+        Err(Held::Stopped) => Some(word("look_up_stopped")),
+        Err(e) => {
+            inner
+                .log
+                .line(&format!("a look-up could not be written down: {e:?}"));
+            Some(word("look_up_unwritten"))
+        }
+    }
+}
+
+/// The desk as it is now. Up to 30 s, with no lock.
+async fn ask_who(jobs: &Arc<Jobs>) -> Result<Who, Held> {
+    let jobs = jobs.clone();
+    tokio::task::spawn_blocking(move || jobs.who())
+        .await
+        .unwrap_or(Err(Held::NoAnswer))
+}
+
+/// Writes the job and its card down, unless a stop came with or since the message.
+async fn offer<D: Discord, M: Model>(
+    inner: &Arc<Inner<D, M>>,
+    jobs: Arc<Jobs>,
+    channel: u64,
+    text: String,
+    who: Who,
+    stops: Option<StopCount>,
+) -> Result<i64, Held> {
+    // A stop is counted before it waits for this lock, so one that arrives meanwhile is seen.
+    let _op = inner.gate_op.lock().await;
+    let inner = inner.clone();
+    let made = tokio::task::spawn_blocking(move || {
+        jobs.make_with(&text, &who, |tx, id| {
+            tx.execute(
+                "INSERT INTO job_card
+                     (job_id, account, name, channel, message_id, form, drawn, note, note_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL, 'laid', NULL, NULL, NULL)",
+                params![id, ACCOUNT, random_hex(), channel as i64],
+            )?;
+            match answer::stopped_since(&inner, stops) {
+                true => Err(Held::Stopped),
+                false => Ok(()),
+            }
+        })
+    });
+    made.await
+        .unwrap_or_else(|e| Err(Held::Record(e.to_string())))
+}
+
+// ---- the press
+
+/// The card that a press by `name` counts for, while it waits for one; else what to say.
+fn may_press(
+    look_ups: &LookUps,
+    events: &EventLog,
+    jobs: &Jobs,
+    name: &str,
+) -> Result<Shown, String> {
+    let old = || word("look_up_press_old");
+    let unread = |_: Error| word("look_up_press_unread");
+    let found: Option<(i64, bool)> = events
+        .with_conn(|c| {
+            let found = c.query_row(
+                "SELECT job_id, drawn IS NOT NULL FROM job_card
+                 WHERE account = ?1 AND name = ?2 AND message_id IS NOT NULL",
+                params![ACCOUNT, name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            );
+            Ok::<_, Error>(found.optional()?)
+        })
+        .map_err(unread)?;
+    let (id, drawn) = found.ok_or_else(old)?;
+    if look_ups.goes_anew(id, drawn) {
+        return Err(old());
+    }
+    let card = jobs.shown(id).map_err(unread)?;
+    let card = card.filter(|c| !c.forgotten).ok_or_else(old)?;
+    match card.stage {
+        _ if card.waits() => Ok(card),
+        Stage::Offered | Stage::Dismissed => Err(word("look_up_press_dismissed")),
+        _ => Err(word("look_up_press_already")),
+    }
+}
+
+/// Runs `f`, a look at or a write to the record, off the runtime; `None` when it broke off.
+async fn aside<D: Discord, M: Model, T: Send + 'static>(
+    inner: &Arc<Inner<D, M>>,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(done) => Some(done),
+        Err(e) => {
+            inner
+                .log
+                .line(&format!("a press on a look-up's card broke off: {e}"));
+            None
+        }
+    }
+}
+
+/// Carries `この内容で渡す` out. Gives what to reply; `None` when the card says what became of it.
+async fn take<D: Discord, M: Model>(
+    inner: &Arc<Inner<D, M>>,
+    jobs: Arc<Jobs>,
+    name: String,
+    stops: Option<StopCount>,
+) -> Option<String> {
+    // Of a press that broke off it is not known how far it came: the card says it.
+    let broke = || Some(word("look_up_press_already"));
+    let Some(events) = inner.events.clone() else {
+        return Some(word("look_up_press_unread"));
+    };
+    let first = {
+        let (events, jobs, name) = (events.clone(), jobs.clone(), name.clone());
+        let inner_ = inner.clone();
+        aside(inner, move || {
+            may_press(&inner_.look_ups, &events, &jobs, &name)
+        })
+        .await
+    };
+    match first {
+        Some(Ok(_)) => {}
+        Some(Err(words)) => return Some(words),
+        None => return broke(),
+    }
+    // What holds for the whole run is asked before the stop, whose words say that a press after the
+    // resume hands over.
+    let who = if !matches!(jobs.settings(), Settings::On { .. }) {
+        Err(Held::Off)
+    } else if inner.children.no_model().is_some() {
+        Err(Held::NoModel)
+    } else if answer::stopped_since(inner, stops) {
+        Err(Held::Stopped)
+    } else {
+        ask_who(&jobs).await
+    };
+    let done = {
+        // A stop holds this lock while it closes the gate: it comes before the start, and ends the
+        // press, or after it.
+        let _op = inner.gate_op.lock().await;
+        let (inner_, jobs) = (inner.clone(), jobs.clone());
+        aside(inner, move || {
+            under_lock(&inner_, &events, &jobs, &name, who, stops)
+        })
+        .await
+    };
+    match done {
+        Some(Pressed::Over(over)) => {
+            inner.look_ups.wake.notify_one();
+            // Up to 30 s. What cannot be written is found by the thread that follows the jobs.
+            match aside(inner, move || jobs.finish(*over)).await {
+                Some(Ok(_)) => None,
+                Some(Err(e)) => {
+                    inner
+                        .log
+                        .line(&format!("the end of a hand-over could not be written: {e}"));
+                    None
+                }
+                None => broke(),
+            }
+        }
+        Some(Pressed::Reply(words)) => Some(words),
+        Some(Pressed::OnTheCard) => None,
+        None => broke(),
+    }
+}
+
+/// What a press came to under the lock.
+enum Pressed {
+    /// The text is on its way.
+    Over(Box<super::job::HandOver>),
+    Reply(String),
+    /// Nothing was handed over, and the card says why.
+    OnTheCard,
+}
+
+/// Everything of a press that is done in one hold of `gate_op`: the look at the card, the hand-over, and
+/// after an error the look at what the row is now. Nothing else takes a card that waits further, so
+/// that is this press's own doing.
+fn under_lock<D: Discord, M: Model>(
+    inner: &Inner<D, M>,
+    events: &EventLog,
+    jobs: &Jobs,
+    name: &str,
+    who: Result<Who, Held>,
+    stops: Option<StopCount>,
+) -> Pressed {
+    let card = match may_press(&inner.look_ups, events, jobs, name) {
+        Ok(card) => card,
+        Err(words) => return Pressed::Reply(words),
+    };
+    let mut stopped = || answer::stopped_since(inner, stops);
+    let (held, most) = match who {
+        Ok(who) => match jobs.begin(&inner.children, card.id, &who, &mut stopped) {
+            Ok(over) => return Pressed::Over(Box::new(over)),
+            Err(held) => (held, Some(who.most)),
+        },
+        Err(held) => (held, None),
+    };
+    match (&held, jobs.settings(), inner.children.no_model()) {
+        (Held::Off, Settings::Off { causes, .. }, _) => {
+            let causes = desk::told(causes, true);
+            return Pressed::Reply(laid("look_up_press_off", &[("causes", causes)]));
+        }
+        (Held::Off, ..) => return Pressed::Reply(word("look_up_press_unset")),
+        (Held::NoModel, _, Some(why)) => {
+            return Pressed::Reply(no_model("look_up_press_no_model", why));
+        }
+        // Another process marked the row since the look above.
+        (Held::NotOffered | Held::Cancelled | Held::Forgotten, ..) => {
+            let now = may_press(&inner.look_ups, events, jobs, name).err();
+            return Pressed::Reply(now.unwrap_or_else(|| word("look_up_press_old")));
+        }
+        _ => {}
+    }
+    if let Held::Record(e) = &held {
+        inner
+            .log
+            .line(&format!("look-up {}: not handed over: {e}", card.id));
+    }
+    match jobs.shown(card.id) {
+        Ok(Some(now)) if now.stage == Stage::Offered => {}
+        // Its card says that the text did not arrive.
+        Ok(Some(now)) if now.stage == Stage::NotTaken => return Pressed::OnTheCard,
+        _ => return Pressed::Reply(word("look_up_press_no_way_back")),
+    }
+    let currency = match jobs.settings() {
+        Settings::On { limits, .. } => limits.currency.as_str(),
+        _ => "",
+    };
+    let room = jobs.room(&card).unwrap_or(Room::NotAsked);
+    let why = why(&held, &card, room, most.as_ref(), currency);
+    let now = inner.now();
+    let written = events.with_conn(|c| {
+        c.execute(
+            "UPDATE job_card SET note = ?2, note_at = ?3 WHERE job_id = ?1",
+            params![card.id, why, now.to_string()],
+        )?;
+        Ok::<_, Error>(())
+    });
+    match written {
+        Ok(()) => Pressed::OnTheCard,
+        Err(e) => {
+            inner
+                .log
+                .line(&format!("look-up {}: no line on the card: {e}", card.id));
+            Pressed::Reply(pressed_line(&inner.day_and_time(now), &why))
+        }
+    }
+}
+
+/// Carries `やめる` out. It asks for no setting, no desk, no gate and no stop.
+async fn dismiss<D: Discord, M: Model>(
+    inner: &Arc<Inner<D, M>>,
+    jobs: Arc<Jobs>,
+    name: String,
+) -> Option<String> {
+    let Some(events) = inner.events.clone() else {
+        return Some(word("look_up_press_unread"));
+    };
+    let _op = inner.gate_op.lock().await;
+    let inner_ = inner.clone();
+    let done = aside(inner, move || {
+        let look_ups = &inner_.look_ups;
+        let card = match may_press(look_ups, &events, &jobs, &name) {
+            Ok(card) => card,
+            Err(words) => return Some(words),
+        };
+        match jobs.dismiss(card.id) {
+            Ok(true) => None,
+            Ok(false) => may_press(look_ups, &events, &jobs, &name).err(),
+            Err(e) => {
+                inner_
+                    .log
+                    .line(&format!("look-up {}: not dismissed: {e}", card.id));
+                Some(word("look_up_press_not_dismissed"))
+            }
+        }
+    });
+    done.await
+        .unwrap_or_else(|| Some(word("look_up_press_not_dismissed")))
+}
+
+// ---- the loop
+
+/// One row of `job_card`, without what it was drawn from.
+struct Card {
+    name: String,
+    channel: u64,
+    message: Option<u64>,
+    plain: bool,
+    drawn: Option<String>,
+    note: Option<(String, Timestamp)>,
+}
+
+fn card(conn: &Connection, id: i64) -> Result<Option<Card>, Error> {
+    let read = conn
+        .query_row(
+            "SELECT name, channel, message_id, form, drawn, note, note_at FROM job_card
+             WHERE job_id = ?1",
+            [id],
+            |r| {
+                let card = Card {
+                    name: r.get(0)?,
+                    channel: r.get::<_, i64>(1)? as u64,
+                    message: r.get::<_, Option<i64>>(2)?.map(|m| m as u64),
+                    plain: r.get::<_, String>(3)? == "plain",
+                    drawn: r.get(4)?,
+                    note: None,
+                };
+                let note: (Option<String>, Option<String>) = (r.get(5)?, r.get(6)?);
+                Ok((card, note))
+            },
+        )
+        .optional()?;
+    let Some((mut card, note)) = read else {
+        return Ok(None);
+    };
+    if let (Some(why), Some(at)) = note {
+        card.note = Some((why, parse_time(&at)?));
+    }
+    Ok(Some(card))
+}
+
+/// What a card shows, as `job_card.drawn` holds it: everything that can change on it.
+fn look(card: &Shown, room: Room, pressed: Option<&str>) -> String {
+    let over =
+        !card.waits() && !matches!(card.stage, Stage::Calling | Stage::Unknown | Stage::Open);
+    let begin = if over { ENDED } else { "" };
+    let (stage, missing) = (card.stage.name(), card.missing);
+    let reason = card.reason.as_deref().unwrap_or("");
+    let mut look = format!("{begin}{stage}:{reason}:{missing}");
+    if card.waits() {
+        look += &match room {
+            Room::Fits | Room::NotAsked => String::new(),
+            Room::TooLarge => ":too_large".to_string(),
+            Room::Full { sum, month } => format!(":full:{sum}:{month}"),
+        };
+        look += &pressed.map(|p| format!(":{p}")).unwrap_or_default();
+    }
+    look
+}
+
+fn buttons(card: &Shown, room: Room, name: &str) -> Vec<Button> {
+    if !card.waits() {
+        return Vec::new();
+    }
+    let button = |prefix, label| Button {
+        custom_id: format!("{prefix}{name}"),
+        label: word(label),
+    };
+    let take = matches!(room, Room::Fits | Room::NotAsked)
+        .then(|| button(TAKE_PREFIX, "look_up_take_label"));
+    let no = button(NO_PREFIX, "look_up_no_label");
+    take.into_iter().chain([no]).collect()
+}
+
+/// What became of one look at a card.
+enum Went {
+    /// Discord shows what the row says, or nothing can be done now.
+    Well,
+    /// To be tried again, ever later: what it was to show, and why it does not.
+    Badly(String, String),
+    /// Its message is to be given up, and whether the next one is plain.
+    Lost(bool, String),
+}
+
+impl<D: Discord, M: Model> Inner<D, M> {
+    fn day_and_time(&self, at: Timestamp) -> String {
+        let at = self.zone().to_datetime(at);
+        at.strftime("%-m/%-d %H:%M").to_string()
+    }
+}
+
+impl<D: Discord, M: Model> Bot<D, M> {
+    /// Sets the jobs that the word `調べて` makes; to be set before [`Bot::look_up_loop`] runs.
+    pub fn set_look_ups(&self, jobs: Arc<Jobs>) {
+        *self.inner.look_ups.jobs.lock().unwrap() = Some(jobs);
+    }
+
+    /// Keeps the cards as the record says; the only sender and editor of them.
+    pub async fn look_up_loop(&self) {
+        let mut waits = Waits::default();
+        loop {
+            if let Some(jobs) = self.inner.look_ups.jobs() {
+                self.show_look_ups(&jobs, &mut waits).await;
+            }
+            let _ = tokio::time::timeout(WAKE, self.inner.look_ups.wake.notified()).await;
+        }
+    }
+
+    async fn show_look_ups(&self, jobs: &Arc<Jobs>, waits: &mut Waits) {
+        let inner = &self.inner;
+        if inner.events.is_none() {
+            return;
+        }
+        let to_give_up = &inner.look_ups.to_give_up;
+        let began = to_give_up.lock().unwrap().began;
+        if !began {
+            // Known messages with nothing known of what they show: an edit was cut off by the end of
+            // that run, and may have been taken, or arrive yet.
+            let given_up = self.give_up("message_id IS NOT NULL AND drawn IS NULL", None, false);
+            if let Err(e) = given_up.await {
+                return inner
+                    .log
+                    .line(&format!("the look-ups could not be looked at: {e}"));
+            }
+            to_give_up.lock().unwrap().began = true;
+        }
+        let cards = blocking(inner, |c| {
+            let mut stmt = c.prepare(
+                "SELECT job_id FROM job_card WHERE drawn IS NULL OR drawn NOT LIKE ?1 || '%'
+                 ORDER BY job_id",
+            )?;
+            let ids = stmt.query_map([ENDED], |r| r.get(0))?;
+            Ok(ids.collect::<Result<Vec<i64>, _>>()?)
+        });
+        let cards = match cards.await {
+            Ok(ids) => ids,
+            Err(e) => {
+                return inner
+                    .log
+                    .line(&format!("the look-ups could not be looked at: {e}"));
+            }
+        };
+        waits.keep(&cards);
+        for id in cards {
+            let lost = to_give_up.lock().unwrap().lost.contains_key(&id);
+            if !lost {
+                match self.show_look_up(jobs, id, waits).await {
+                    Ok(Went::Well) => continue,
+                    Ok(Went::Badly(look, e)) => {
+                        inner.log.line(&format!("look-up {id}: not shown yet: {e}"));
+                        waits.failed(id, &look);
+                        continue;
+                    }
+                    Ok(Went::Lost(plain, e)) => {
+                        to_give_up.lock().unwrap().lost.insert(id, plain);
+                        let line = format!("look-up {id}: its card goes anew: {e}");
+                        inner.log.line(&line);
+                    }
+                    // The record does not read; the look it should have is not known.
+                    Err(e) => {
+                        if !waits.waits(id, "") {
+                            inner.log.line(&format!("look-up {id}: not shown yet: {e}"));
+                            waits.failed(id, "");
+                        }
+                        continue;
+                    }
+                }
+            }
+            let plain = to_give_up.lock().unwrap().lost.get(&id).copied();
+            let plain = plain.unwrap_or(false);
+            match self.give_up("job_id = ?1", Some(id), plain).await {
+                Ok(()) => {
+                    to_give_up.lock().unwrap().lost.remove(&id);
+                    waits.done(id);
+                    inner.look_ups.wake.notify_one();
+                }
+                Err(e) => {
+                    let line = format!("look-up {id}: its message is not given up yet: {e}");
+                    inner.log.line(&line);
+                }
+            }
+        }
+    }
+
+    /// Takes the message back of the cards `which` names, so that a press on it finds nothing and the
+    /// card is sent anew. Under `gate_op`, as the look at a card and its hand-over are.
+    async fn give_up(
+        &self,
+        which: &'static str,
+        id: Option<i64>,
+        plain: bool,
+    ) -> Result<(), String> {
+        let _op = self.inner.gate_op.lock().await;
+        let now = self.inner.now();
+        blocking(&self.inner, move |c| {
+            let tx = begin(c)?;
+            let set = match plain {
+                true => "message_id = NULL, drawn = NULL, form = 'plain'",
+                false => "message_id = NULL, drawn = NULL",
+            };
+            let sql = format!("UPDATE job_card SET {set} WHERE {which}");
+            match id {
+                Some(id) => tx.execute(&sql, [id])?,
+                None => tx.execute(&sql, [])?,
+            };
+            if let Some(id) = id.filter(|_| plain) {
+                let reference = format!("job@{id}");
+                store::append(&tx, now, store::kind::LAYOUT_REFUSED, &reference, "")?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Brings the card of job `id` up to its row.
+    async fn show_look_up(
+        &self,
+        jobs: &Arc<Jobs>,
+        id: i64,
+        waits: &mut Waits,
+    ) -> Result<Went, String> {
+        let inner = &self.inner;
+        // One after the other: the jobs and the events each have a lock of their own, and neither is
+        // waited for under the other.
+        let of = jobs.clone();
+        let job = tokio::task::spawn_blocking(move || {
+            let Some(shown) = of.shown(id)?.filter(|s| !s.forgotten) else {
+                return Ok::<_, Error>(None);
+            };
+            let room = match shown.waits() {
+                true => of.room(&shown)?,
+                false => Room::NotAsked,
+            };
+            Ok(Some((shown, room)))
+        });
+        let job = job.await.map_err(|e| e.to_string())?;
+        let Some((shown, room)) = job.map_err(|e| e.to_string())? else {
+            return Ok(Went::Well);
+        };
+        let Some(card) = blocking(inner, move |c| card(c, id)).await? else {
+            return Ok(Went::Well);
+        };
+        let pressed = card
+            .note
+            .as_ref()
+            .map(|(why, at)| pressed_line(&inner.day_and_time(*at), why));
+        let look = look(&shown, room, pressed.as_deref());
+        if card.drawn.as_ref() == Some(&look) {
+            waits.done(id);
+            return Ok(Went::Well);
+        }
+        if waits.waits(id, &look) || (card.message.is_none() && !inner.may_send()) {
+            return Ok(Went::Well);
+        }
+        // Written before Discord is called: what the card shows is not known from here on, and a new
+        // message has a name of its own. A row that is forgotten by now is neither sent nor edited.
+        let name = match card.message {
+            Some(_) => card.name.clone(),
+            None => random_hex(),
+        };
+        let fresh = name.clone();
+        let ready = blocking(inner, move |c| {
+            let tx = begin(c)?;
+            tx.execute(
+                "UPDATE job_card SET drawn = NULL, name = ?2 WHERE job_id = ?1",
+                params![id, fresh],
+            )?;
+            let there: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM job WHERE id = ?1 AND forgotten_at IS NULL)",
+                [id],
+                |r| r.get(0),
+            )?;
+            tx.commit()?;
+            Ok(there)
+        });
+        match ready.await {
+            Ok(true) if card.message.is_some() || inner.may_send() => {}
+            Ok(_) => return Ok(Went::Well),
+            Err(e) => return Ok(Went::Badly(look, e)),
+        }
+        let view = View {
+            card: &shown,
+            room,
+            pressed: pressed.as_deref(),
+        };
+        let laid = drawn::card(&view, buttons(&shown, room, &name));
+        let made = match card.plain {
+            true => Made::Plain(laid.plain),
+            false => Made::Laid(laid),
+        };
+        let edits = card.message.is_some();
+        let message = match put(inner, card.channel, card.message, made).await {
+            Ok(Some(message)) => message,
+            // Without its id no press on it counts.
+            Ok(None) => return Ok(Went::Badly(look, "no id came".to_string())),
+            Err(LaidError::Refused(e)) if !card.plain => return Ok(Went::Lost(true, e)),
+            Err(LaidError::Refused(e) | LaidError::Failed(e)) => {
+                return Ok(match edits {
+                    true => Went::Lost(false, e),
+                    false => Went::Badly(look, e),
+                });
+            }
+        };
+        let shows = look.clone();
+        let written = blocking(inner, move |c| {
+            c.execute(
+                "UPDATE job_card SET message_id = ?2, drawn = ?3 WHERE job_id = ?1",
+                params![id, message as i64, shows],
+            )?;
+            Ok(())
+        });
+        Ok(match written.await {
+            Ok(()) => {
+                waits.done(id);
+                Went::Well
+            }
+            Err(e) => Went::Badly(look, e),
+        })
+    }
+}
