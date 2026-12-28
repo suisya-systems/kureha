@@ -106,6 +106,8 @@ tests/forget_meanwhile.rs
 tests/forget_offer_205.rs
 tests/gate.rs
 tests/gate_retry.rs
+tests/job_card.rs
+tests/job_card_edges.rs
 tests/job_record.rs
 tests/kind.rs
 tests/mail.rs
@@ -119,6 +121,8 @@ tests/notice.rs
 tests/proposal.rs
 tests/request_card.rs
 tests/request_card_edges.rs
+tests/request_forget.rs
+tests/request_forget_again.rs
 tests/sender.rs
 tests/sender_placeholder.rs
 tests/why_reread.rs
@@ -161,6 +165,7 @@ tests/dm_layout.rs
 tests/dm_layout_morning.rs
 tests/dm_layout_morning_delivery.rs
 tests/explain.rs
+tests/makiba_off_and_on.rs
 tests/press_at_arrival.rs
 tests/screen_interface3.rs
 tests/screen_shape.rs
