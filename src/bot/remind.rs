@@ -808,6 +808,21 @@ fn drop_queued(conn: &Connection, id: i64, what: &str, now: Timestamp) -> Result
     Ok(())
 }
 
+/// Takes the DMs of the reminders and cards that wait as not sent, at a start that found an older
+/// record (kureha#460): their buttons are refused from now on, and asking again would bring none. The
+/// loop then owes each its DM, and sends it once more.
+pub(super) fn renew(conn: &Connection, now: Timestamp) -> Result<(), Error> {
+    for row in rows(conn, "r.state IN ('asked', 'waiting')", [])? {
+        drop_queued(conn, row.id, "", now)?;
+        conn.execute(
+            "UPDATE reminder_notice SET what = 'before'
+             WHERE reminder_id = ?1 AND what IN ('card', 'receipt')",
+            params![row.id],
+        )?;
+    }
+    Ok(())
+}
+
 /// Takes the words of reminder `id` out of the rows of its DMs.
 fn empty_notices(conn: &Connection, id: i64, now: Timestamp) -> Result<(), Error> {
     drop_queued(conn, id, "", now)?;

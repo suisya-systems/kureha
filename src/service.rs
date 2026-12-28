@@ -63,7 +63,7 @@ fn folder(path: &Path) -> &Path {
 }
 
 /// The one path of the file `db` names, there or not yet: its links followed, then its folder's.
-fn resolved(db: &Path) -> io::Result<PathBuf> {
+pub(crate) fn resolved(db: &Path) -> io::Result<PathBuf> {
     let mut path = db.to_path_buf();
     for _ in 0..40 {
         match std::fs::read_link(&path) {

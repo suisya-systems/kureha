@@ -3,8 +3,12 @@
 //! A copy is written with SQLite's `VACUUM INTO` to a temporary name and renamed into place, so a
 //! copy that exists is a whole one. The copies sit beside the database: `kureha.db.before-v<N>`
 //! (N the schema version the migration brings the database to) and `kureha.db.daily.<YYYY-MM-DD>`.
+//!
+//! A daily copy gets its name only after the record was marked anew (`gate/life.rs`), so that the
+//! next start knows such a copy from the record that went on.
 
 use crate::Error;
+use crate::bot::life;
 use crate::store::{self, kind};
 use jiff::{Timestamp, tz::TimeZone};
 use rusqlite::Connection;
@@ -34,6 +38,15 @@ pub fn daily_path(db: &Path, date: &str) -> PathBuf {
 
 /// Writes a whole copy of `conn`'s database to `dest`, replacing a copy already there.
 pub fn copy(conn: &Connection, dest: &Path) -> Result<(), Error> {
+    copy_then(conn, dest, || Ok(()))
+}
+
+/// As [`copy`]; the copy gets its name only once `then` was done.
+fn copy_then(
+    conn: &Connection,
+    dest: &Path,
+    then: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
     // A name of its own per copy: two copies at once never touch each other's output.
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let tmp = beside(
@@ -48,6 +61,7 @@ pub fn copy(conn: &Connection, dest: &Path) -> Result<(), Error> {
     let written = conn
         .execute("VACUUM INTO ?1", [tmp.to_string_lossy().as_ref()])
         .map_err(Error::from)
+        .and_then(|_| then())
         .and_then(|_| std::fs::rename(&tmp, dest).map_err(Error::from));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
@@ -65,7 +79,9 @@ pub fn daily(db: &Path, now: Timestamp, zone: &TimeZone) -> Result<Option<PathBu
         None
     } else {
         let conn = Connection::open(db)?;
-        copy(&conn, &dest)?;
+        // The record goes on from here with an event the copy lacks, so that the copy is known when
+        // it is put back (kureha#460).
+        copy_then(&conn, &dest, || life::mark(&conn, db, now))?;
         Some(dest)
     };
     // Also when today's copy exists: a prune that failed earlier is retried at the next check.
@@ -213,6 +229,30 @@ mod tests {
             })
             .count();
         assert_eq!(leftovers, 0);
+    }
+
+    /// A daily copy that has its name always lacks the newest marking (kureha#460).
+    #[test]
+    fn a_daily_copy_whose_marking_fails_gets_no_name_and_the_next_try_makes_it() {
+        let d = dir("mark-fail");
+        let db = d.join("kureha.db");
+        drop(store::open(&db).unwrap());
+        // A folder stands where the mark is written first.
+        let blocks = d.join("kureha.db.mark.tmp");
+        std::fs::create_dir(&blocks).unwrap();
+        let now = at("2026-12-02T03:00:00Z");
+        assert!(daily(&db, now, &TimeZone::UTC).is_err());
+        assert_eq!(daily_names(&d), Vec::<String>::new());
+        std::fs::remove_dir(&blocks).unwrap();
+
+        let copy = daily(&db, now, &TimeZone::UTC).unwrap().unwrap();
+        let marked = |db: &Path| -> i64 {
+            let sql = "SELECT count(*) FROM event WHERE kind = 'record_marked'";
+            let conn = Connection::open(db).unwrap();
+            conn.query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(marked(&db), marked(&copy) + 1);
+        assert!(d.join("kureha.db.mark").is_file());
     }
 
     #[test]

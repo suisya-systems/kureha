@@ -206,6 +206,7 @@ fn the_table_holds_japanese_for_every_entry_and_every_text() {
         Text::Working,
         Text::Closed,
         Text::UnknownButton,
+        Text::OldButton,
         Text::StopLabel,
         Text::AlreadyStopped,
         Text::Stopped {
