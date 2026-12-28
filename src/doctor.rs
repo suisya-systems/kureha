@@ -98,6 +98,8 @@ struct Service {
     hosts: Option<OsString>,
     /// The lines (`makiba`, `mail`) of the systems the service is connected to.
     connected: Vec<&'static str>,
+    /// Its settings turn makiba off (kureha#411).
+    turned_off: bool,
 }
 
 /// Runs every check, in a fixed order, whatever fails before.
@@ -118,6 +120,15 @@ pub fn run() -> Vec<Check> {
     };
     if let Some(service) = service {
         if service.judged {
+            // A shell that does not say so takes it as connected; what it then fails for is no
+            // matter of the service.
+            if service.turned_off && shell(makiba::SETTING).is_none() {
+                let theirs = |c: &&mut Check| c.what == makiba::PROGRAM && !c.passed();
+                checks
+                    .iter_mut()
+                    .filter(theirs)
+                    .for_each(|c| c.shell_lacks = true);
+            }
             yield_to_service(&mut checks, service.hosts, &service.connected);
         }
         checks.push(service.check);
@@ -212,7 +223,18 @@ fn installed_service() -> Service {
             judged: true,
             hosts: None,
             connected: Vec::new(),
+            turned_off: false,
         },
+    }
+}
+
+/// The settings file of the service that runs: on macOS the one the installed LaunchAgent was
+/// started with, elsewhere the one of the systemd unit.
+pub fn service_env_file() -> Result<PathBuf, Error> {
+    if cfg!(target_os = "macos") {
+        launch_agent_env_file()
+    } else {
+        systemd::env_file()
     }
 }
 
@@ -264,6 +286,7 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
                 judged: false,
                 hosts: None,
                 connected: Vec::new(),
+                turned_off: false,
             };
         }
         Err(e) => {
@@ -272,6 +295,7 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
                 judged: true,
                 hosts: None,
                 connected: Vec::new(),
+                turned_off: false,
             };
         }
     };
@@ -304,17 +328,17 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
         }
     };
     let mut warnings = Vec::new();
-    // Decided as the bot does at its start (kureha#360), with the service's record; one that does
-    // not read may show that makiba was read, so that a missing program is named.
+    // Decided as the bot does at its start (kureha#360), with the service's record. Where only
+    // that record could tell and it does not read, the line says that it cannot (kureha#413).
     let on_path = found(makiba::PROGRAM);
-    let was_read =
-        store::db_path_by(&get).is_ok_and(|db| makiba::was_read_at(&root.join(db)).unwrap_or(true));
+    let record = store::db_path_by(&get).map(|db| makiba::was_read_at(&root.join(db)));
+    let was_read = matches!(record, Ok(Ok(true)));
     let why = makiba::connected(get(makiba::SETTING).as_deref(), was_read, on_path);
+    let turned_off = makiba::is_off(get(makiba::SETTING).as_deref());
+    let untold = why.is_none() && !turned_off && matches!(record, Ok(Err(_)));
+    warnings.extend(makiba::warning(why, untold).map(str::to_string));
     if why.is_some() && !on_path {
         lacks.push("サービスの PATH にある makiba".to_string());
-    }
-    if why == Some(makiba::Why::Wrong) {
-        warnings.push(makiba::WRONG.to_string());
     }
     let argv = get("KUREHA_MODEL")
         .and_then(|v| serde_json::from_str::<Vec<String>>(&v.to_string_lossy()).ok())
@@ -478,16 +502,21 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
         (makiba, "makiba", makiba::SETTING),
         (mail, "メール", mail::SETTING),
     ];
+    // What cannot be told stands in neither list.
     let off: Vec<String> = systems
         .iter()
-        .filter(|(on, ..)| !on)
+        .filter(|(on, _, setting)| !(*on || untold && *setting == makiba::SETTING))
         .map(|(_, name, setting)| format!("{name}（{setting}）"))
         .collect();
-    let mut ending = format!("。{}", makiba::names(makiba, mail));
+    let mut ending = String::new();
+    if !untold || mail {
+        ending = format!("。{}", makiba::names(makiba, mail));
+    }
     if !off.is_empty() {
         ending.push_str(&format!("。つないでいないもの：{}", off.join("、")));
     }
-    let connected = [(makiba, "makiba"), (mail, "mail")]
+    // The shell's line of a system that may be connected is still a matter of the shell.
+    let connected = [(makiba || untold, "makiba"), (mail, "mail")]
         .into_iter()
         .filter_map(|(on, line)| on.then_some(line))
         .collect();
@@ -523,6 +552,7 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
         judged: true,
         hosts,
         connected,
+        turned_off,
     }
 }
 
@@ -742,12 +772,7 @@ fn last_start(shell: &dyn Fn(&str) -> Option<OsString>) -> Vec<Check> {
 /// The lines of the settings file the `service` line judges: the one the service that runs was
 /// started with.
 fn service_lines() -> Option<Vec<launchd::Line>> {
-    let env_file = if cfg!(target_os = "macos") {
-        launch_agent_env_file()
-    } else {
-        systemd::env_file()
-    };
-    launchd::read_env_lines(&env_file.ok()?).ok()
+    launchd::read_env_lines(&service_env_file().ok()?).ok()
 }
 
 /// Why the last start on the record `db` ran no model. A record that does not read is the
@@ -965,10 +990,7 @@ fn makiba(get: &dyn Fn(&str) -> Option<OsString>) -> Check {
         .unwrap_or(false);
     let on_path = find_executable(makiba::PROGRAM, &get("PATH").unwrap_or_default()).is_some();
     let Some(why) = makiba::connected(get(makiba::SETTING).as_deref(), was_read, on_path) else {
-        let found = format!(
-            "つないでいません。つなぐには、makiba を PATH に置き、{}=on と書いてください",
-            makiba::SETTING
-        );
+        let found = makiba::not_connected(get(makiba::SETTING).as_deref());
         return mark(pass(WHAT, found), true);
     };
     let unreadable = |e: Error, todo: String| {

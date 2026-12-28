@@ -78,7 +78,12 @@ fn two_missing_settings_are_both_named_in_one_run() {
     // It went on past the failures: the checks after them ran and passed.
     let ok_lines: Vec<&str> = all.lines().filter(|l| l.starts_with("ok")).collect();
     assert!(ok_lines.iter().any(|l| l.contains("token")), "{all}");
-    assert!(ok_lines.iter().any(|l| l.contains("makiba")), "{all}");
+    assert!(
+        ok_lines
+            .iter()
+            .any(|l| l.starts_with("ok   makiba: ") && l.contains("画面を読めました")),
+        "{all}"
+    );
     assert!(ok_lines.iter().any(|l| l.contains("database")), "{all}");
     assert!(!all.contains(TOKEN), "{all}");
 }

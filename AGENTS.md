@@ -27,13 +27,23 @@ corrects its line there too.
 
 ## What kureha reads from makiba
 
+- Knowledge of makiba belongs in `src/makiba/`. Other files of `src/` still name it;
+  `tests/makiba_in_one_place.rs` holds that list, with the number of lines of each, comment lines
+  left out. Put new knowledge of makiba in `src/makiba/`, not in the list. When a change takes some
+  out, the test fails until the list has the lower number.
 - makiba is optional, as mail is (kureha#360). `src/makiba/` decides once, at the start, whether it is
-  connected: `KUREHA_MAKIBA=on` or any other value, a record that shows a good read, or the program on
-  `PATH`. Not connected is not unreadable: nothing reads it and nothing is told of it. Connected and
+  connected: not with `KUREHA_MAKIBA=off`; with `on` or any other value, a record that shows a good
+  read, or the program on `PATH`. Not connected is not unreadable: nothing reads it and nothing is told of it. Connected and
   unreadable is told. A new reader of makiba asks `Bot::has_makiba` first and reads through
   `Bot::read_screen`, which marks the first good read in `connector_read` (a row with no time, so it
-  is never stale). There is no way to turn makiba off yet: with it not connected, the record holds no
-  entry the person was told of, and the code rests on that.
+  is never stale).
+- Turned off (kureha#411): a start with `KUREHA_MAKIBA=off` writes the event `makiba_off` and drops the
+  queued DMs about makiba's entries; the bot's first recorded read after it writes `makiba_back`, in
+  the transaction that ends the put-offs that came due and records every entry that still waits as new.
+  Between the two events `store::away` is true, also in a later run that has makiba connected but no
+  good read yet: `present` and the promises are old. Code that tells, lists, returns, puts off, shows
+  or answers an entry from the record asks `store::away` in the transaction or read it acts on.
+  Only the bot's own read ends it: a read by hand records no entry meanwhile.
 - kureha reads makiba only through `makiba screen model`, never makiba's database or files. At the
   start it opens makiba's key files for the isolation's proof, and reads nothing of them (below).
   The one other command it runs is `makiba answer`, for a press of the person ("The answer
@@ -104,7 +114,11 @@ corrects its line there too.
     calls `weekly::page_answered` too. A day before the acts were recorded (`person_act_recorded`,
     written once at a start) is not counted; that day itself and a day still running count only
     once something was done.
-  - `KUREHA_MAIL_SELF` and `KUREHA_TIME_ZONE`, where the shell does not set them, are read from
+  - With makiba not connected its lines are left out, unless the week holds something of it. With
+    mail not connected the lines of drafts and missed mail are left out, unless a draft was shown in
+    the week or the record holds a mail. The JSON keeps every key (kureha#413).
+  - `KUREHA_MAIL_SELF`, `KUREHA_TIME_ZONE`, `KUREHA_MAKIBA` and `KUREHA_MAIL_DIR`, where the shell
+    does not set them, are read from
     the settings file of the service. One set to nothing in the shell stays so.
 
 ## How a DM is laid out
@@ -609,7 +623,7 @@ corrects its line there too.
 ## The record of the jobs (kureha#390)
 
 - `src/gate/job.rs` alone writes the table `job`, one row for each text offered or handed to the desk, and
-  alone calls `desk::Caller`; `tests/job_record.rs` holds both. No button or card makes a job yet. The bot's
+  alone calls `desk::Caller`; `tests/job_record.rs` holds both. The card in the DM makes them (below). The bot's
   start runs the thread that follows the rows, also with look-ups off; it carries no text.
 - A hand-over is three calls: `Jobs::who` and `Jobs::finish` are slow and are called with no lock,
   `Jobs::begin` is the one between them that a caller may put under `gate_op`. The commit in `begin`
@@ -622,6 +636,27 @@ corrects its line there too.
 - `called_at` puts a job in its month and never changes once the text is out; waits run from `wait_from`.
 - What a job counts with is in `counted` alone. The figures are the desk's word.
 - The events `job_state` and `job_cost` and the log hold numbers, states and reasons from closed lists.
+
+## The card of a look-up (kureha#319)
+
+- `src/gate/job_card.rs` (`bot::job_card`) reads the word `調べて`, makes the card and takes its press. It
+  alone writes the table `job_card`; all about the job itself it asks of `Jobs`. `Bot::handle` asks it after
+  the requests for new work and before the reminders. With `KUREHA_DESK` unset the word is ordinary talk.
+- The text is in `job.request` alone: in no event, log line, `utterance` or prompt. It is shown whole in
+  both forms of the DM and in every state of the card (`layout::look_up::fits_whole`), or there is no card.
+  A new line or state of the card goes into that measure.
+- A press finds its card by the name of a message Discord is known to have. The name is new before each
+  send. The look at the row, `Jobs::begin` and the look after an error are one hold of `gate_op`; `who` and
+  `finish` are outside it. "Nothing was handed over" is said only of the press itself or of a row that was
+  read.
+- Unlike a request's card (below) it stays `offered` when nothing was handed over, also after a stop and a
+  restart. `やめる` asks for no setting, gate or stop.
+- `Bot::look_up_loop` is the only sender and editor. `drawn` is NULL from before a call to Discord until
+  its answer is written. **An edit without a clear answer is not made again:** it may arrive later, so the
+  message is given up under `gate_op` and the card goes anew.
+- `src/gate/card.rs` holds what this card and a request's share: how a card is sent, edited and tried again,
+  and how a press is acknowledged. It writes no table and knows no state of a card.
+- `kureha forget` and expiry do not reach the text yet; `KUREHA_DESK` stays unset until they do.
 
 ## The model child on macOS (kureha#111, kureha#221)
 
@@ -774,7 +809,17 @@ corrects its line there too.
   (`drawn`), sends nothing at a closed gate, and edits there too. A card can come twice; only the newest
   one's name works.
 - The text is in `request.text` alone, the key in `request.key` alone: in no event, log line, `utterance`
-  or prompt. `kureha forget` does not reach them yet, and must before a receiver is set.
+  or prompt.
+- `kureha forget --before` empties the texts of the requests made before the time
+  (`request::forget_before`, in a transaction of its own after `store::forget_all_before`), and the
+  hourly expiry those `KUREHA_BODY_DAYS` after `state_at` (`request::expire`) (kureha#374). `text = ''` is
+  the one sign of it. Row, key and events stay; the event is `request_emptied`, not a new state. An
+  `offered` row becomes `dismissed erased` in the same transaction. A `calling` row is left: the erasure
+  and the press each take the write lock first, so one is wholly before the other, also across processes.
+  Only `request_loop` turns a `calling` row of an earlier run into `unknown` and takes an erased text off
+  its card, so it must run at every start once there can be a row, also with no receiver.
+- That an erased text leaves its card holds for one bot on a record. It never leaves a card whose
+  `message_id` was not learned, nor the DM of an unknown end; the answer of the forget names both.
 
 ## What was said in the DM
 

@@ -219,8 +219,28 @@ pub fn numbers(
     })
 }
 
-/// The numbers as lines, `name<TAB>value`.
-pub fn render(n: &Numbers) -> String {
+/// Whether the week says anything of mail (kureha#413): mail is `connected`, a draft was shown in
+/// the week, or the record holds a mail.
+pub fn shows_mail(conn: &Connection, n: &Numbers, connected: bool) -> Result<bool, Error> {
+    if connected || n.drafts.offered > 0 {
+        return Ok(true);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM source_observation WHERE account = ?1 AND source = ?2)",
+        params![ACCOUNT, super::mail::SOURCE],
+        |r| r.get(0),
+    )?)
+}
+
+/// The numbers as lines, `name<TAB>value`; without `mail`, the unused days alone.
+pub fn render(n: &Numbers, mail: bool) -> String {
+    let unused = format!(
+        "{UNUSED}\t{}日（数えられた{}日のうち）\n",
+        n.unused_days, n.days_counted
+    );
+    if !mail {
+        return unused;
+    }
     let d = &n.drafts;
     let missed = match n.missed {
         needs_reply::Missed::Threads(n) => format!("{n}件"),
@@ -229,21 +249,16 @@ pub fn render(n: &Numbers) -> String {
     };
     format!(
         "{DRAFTS}\t{}件\n{AS_IS}\t{}件\n{EDITED}\t{}件\n{DISMISSED}\t{}件\n{LEFT}\t{}件\n\
-         {MISSED}\t{missed}\n{UNUSED}\t{}日（数えられた{}日のうち）\n",
-        d.offered,
-        d.approved_as_is,
-        d.approved_edited,
-        d.dismissed,
-        d.left,
-        n.unused_days,
-        n.days_counted
+         {MISSED}\t{missed}\n{unused}",
+        d.offered, d.approved_as_is, d.approved_edited, d.dismissed, d.left,
     )
 }
 
-/// Adds the numbers to what `kureha week` prints (`text` is the JSON object when `json`).
-pub fn append(n: &Numbers, json: bool, text: String) -> Result<String, Error> {
+/// Adds the numbers to what `kureha week` prints (`text` is the JSON object when `json`, which
+/// keeps every key whatever `mail` says).
+pub fn append(n: &Numbers, mail: bool, json: bool, text: String) -> Result<String, Error> {
     if !json {
-        return Ok(format!("{text}{}", render(n)));
+        return Ok(format!("{text}{}", render(n, mail)));
     }
     let mut v: Value = serde_json::from_str(&text)?;
     let d = &n.drafts;

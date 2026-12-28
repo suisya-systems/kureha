@@ -34,8 +34,8 @@
 //! The database is `$KUREHA_DB` when set, else `$XDG_STATE_HOME/kureha/kureha.db`, else
 //! `$HOME/.local/state/kureha/kureha.db`.
 //!
-//! The bot reads `KUREHA_MAKIBA` (`on` connects makiba; unset, it is connected when it was read
-//! before or is on `PATH`, see `makiba`), `KUREHA_DAILY_CAP` (model calls a day, default 200),
+//! The bot reads `KUREHA_MAKIBA` (`on` connects makiba, `off` turns it off; unset, it is connected
+//! when it was read before or is on `PATH`, see `makiba`), `KUREHA_DAILY_CAP` (model calls a day, default 200),
 //! `KUREHA_MAIL_DAILY_CAP` (how many of them judging mail and writing drafts may take together,
 //! default 120, at most three fifths of the day's cap),
 //! `KUREHA_UNREADABLE_MINUTES` (how long makiba may stay unreadable before the person is told,
@@ -50,7 +50,8 @@
 //! is told to check the program that fetches it, default 24),
 //! `KUREHA_MAIL_SELF` (the person's own addresses, separated by commas; with none, no reply is
 //! awaited and no thread is judged as needing a reply), `KUREHA_AWAITED_DAYS` (default 3: days without an answer before a thread is listed
-//! as awaited), `KUREHA_BODY_DAYS` (default 30: days after which a mail body is emptied), `KUREHA_PERSON_ID`,
+//! as awaited), `KUREHA_BODY_DAYS` (default 30: days after which a mail body is emptied,
+//! and the text of a request that came to its state then), `KUREHA_PERSON_ID`,
 //! `KUREHA_MODEL` (a JSON array; the bot does not start unless it turns the CLI's tools off),
 //! `KUREHA_MODEL_NO_TOOLS` (program names, separated by commas, that the person declares as models without
 //! tools of their own; never for `claude`), `KUREHA_MODEL_API_HOSTS` (the hosts the model child may
@@ -133,9 +134,9 @@ fn run(show_order: bool) -> Result<(), Error> {
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let text = screen::read_from_makiba()?;
+    // Opened before the read: what is turned off or back meanwhile is seen (kureha#411).
     let mut conn = store::open(&db)?;
-    let added = store::import(&mut conn, &text, Timestamp::now())?;
+    let (text, added) = store::import_read(&mut conn, screen::read_from_makiba)?;
     // A read that showed no entry leaves nothing else behind (kureha#360).
     makiba::mark_read(&conn)?;
     if show_order {
@@ -182,7 +183,7 @@ fn take_settings(names: &[&str]) {
         .copied()
         .filter(|n| std::env::var_os(n).is_none())
         .collect();
-    let Ok(path) = kureha::service::env_file() else {
+    let Ok(path) = doctor::service_env_file() else {
         return;
     };
     if missing.is_empty() || !path.exists() {
@@ -203,7 +204,12 @@ fn take_settings(names: &[&str]) {
 
 /// Prints the seven days up to now (or `--until`), from the record only; no model is called.
 fn run_week(args: &[String]) -> Result<(), Error> {
-    take_settings(&[bot::awaited::SELF_SETTING, "KUREHA_TIME_ZONE"]);
+    take_settings(&[
+        bot::awaited::SELF_SETTING,
+        "KUREHA_TIME_ZONE",
+        makiba::SETTING,
+        bot::mail::SETTING,
+    ]);
     let (mut json, mut until) = (false, Timestamp::now());
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -230,16 +236,18 @@ fn run_week(args: &[String]) -> Result<(), Error> {
             serde_json::to_string_pretty(&kureha::week::to_json(&week))?
         )
     } else {
-        kureha::week::render(&week, &zone)
+        kureha::week::render(&week, &zone, makiba::here(&conn)?)
     };
-    let text = bot::weekly::append(&numbers, json, text)?;
+    let mail = bot::weekly::shows_mail(&conn, &numbers, bot::mail::setting().is_some())?;
+    let text = bot::weekly::append(&numbers, mail, json, text)?;
     let text = bot::track::append(&conn, &week, json, text)?;
     std::io::Write::write_all(&mut std::io::stdout().lock(), text.as_bytes())?;
     Ok(())
 }
 
 /// Deletes the recorded utterances said before `<time>` (RFC 3339) and the reminders asked for
-/// before it, and writes one `forget` event with the count.
+/// before it, and writes one `forget` event with the count. Then it empties the text of the requests
+/// made before it.
 fn run_forget(before: &str) -> Result<(), Error> {
     let before: Timestamp = before
         .parse()
@@ -268,6 +276,14 @@ fn run_forget(before: &str) -> Result<(), Error> {
     println!(
         "この記録ができる前に渡した分は、記録がないため、ここには出ません。モデル提供元に渡した会話は、これより前のものも含め、kureha からは削除できません。"
     );
+    // In a transaction of its own (kureha#374): what is above is done, whatever becomes of it.
+    match bot::request::forget_before(&conn, before, Timestamp::now()) {
+        Ok(erased) => print!("{}", bot::forget::request_words(&erased)),
+        Err(e) => {
+            println!("{}", bot::forget::REQUESTS_FAILED);
+            return Err(e);
+        }
+    }
     Ok(())
 }
 
@@ -392,7 +408,7 @@ fn run_bot() -> Result<(), Error> {
     let mail_window = bot::config::mail_window()?;
     let stale_limit = bot::config::stale_limit()?;
     let mail_silent_limit = bot::config::mail_silent_limit()?;
-    // A wrong one turns off look-ups alone, never the start (kureha#318). Nothing makes any yet.
+    // A wrong one turns off look-ups alone, never the start (kureha#318).
     let look_ups = bot::desk::at_start(&StderrLog);
     let db = db_path()?;
     if let Some(dir) = db.parent() {
@@ -402,7 +418,8 @@ fn run_bot() -> Result<(), Error> {
     bot::expire::spawn(db.clone(), bot::expire::days()?);
     // Follows the jobs of the record, with look-ups off as well (kureha#390).
     let caller = bot::desk::Caller::new(Arc::new(StderrLog));
-    bot::job::Jobs::new(&db, look_ups, zone.clone(), caller, Arc::new(StderrLog))?.spawn();
+    let jobs =
+        bot::job::Jobs::new(&db, look_ups, zone.clone(), caller, Arc::new(StderrLog))?.spawn();
     let events = Arc::new(store::EventLog::open(&db)?);
     events.record(store::kind::START, "bot", "");
     // Once, before any loop: what is not connected is no fault, and nothing is told of it
@@ -446,6 +463,7 @@ fn run_bot() -> Result<(), Error> {
             Ok(false) => {}
             Err(v) => eprintln!("kureha bot: KUREHA_ANSWER_BUTTONS is {v:?}, not `on`: no buttons"),
         }
+        bot.set_look_ups(jobs);
         bot.set_page_port(bot::config::page_port());
         bot.set_daily_cap(daily_cap);
         bot.set_mail_share(mail_daily_cap);
@@ -499,6 +517,8 @@ fn run_bot() -> Result<(), Error> {
         let no_model = tokio::spawn(async move { teller.no_model_loop().await });
         let pin_bot = bot.clone();
         let pin = tokio::spawn(async move { pin_bot.pin_loop().await });
+        let asker = bot.clone();
+        let look_ups = tokio::spawn(async move { asker.look_up_loop().await });
         let backup = tokio::spawn(kureha::backup::daily_loop(
             db,
             events_for_backup,
@@ -513,6 +533,7 @@ fn run_bot() -> Result<(), Error> {
         money.abort();
         no_model.abort();
         pin.abort();
+        look_ups.abort();
         backup.abort();
         egress.abort();
         result

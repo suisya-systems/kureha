@@ -15,7 +15,7 @@
 //! - Events and the log hold numbers, states and reasons: no text, key, desk or folder.
 
 use super::desk::{
-    self, Asked, Asking, Caller, Limits, Order, Refusal, Settings, State, Verb, Who,
+    self, Asked, Asking, Caller, Limits, Most, Order, Refusal, Settings, State, Verb, Who,
 };
 use super::stdin_run::NotStarted;
 use super::{Children, Log, money};
@@ -66,7 +66,7 @@ pub enum Stage {
 }
 
 impl Stage {
-    const ALL: [Stage; 10] = [
+    pub(super) const ALL: [Stage; 10] = [
         Stage::Offered,
         Stage::Dismissed,
         Stage::Calling,
@@ -487,6 +487,67 @@ fn counted(conn: &Connection, currency: &str, since: Timestamp) -> Result<Option
     Ok(sum)
 }
 
+/// Whether a job with the limit `cost` fits in the month's amount beside `sum`.
+fn fits(sum: Option<i64>, cost: i64, limits: &Limits) -> bool {
+    sum.and_then(|sum| sum.checked_add(cost))
+        .is_some_and(|sum| sum <= limits.month_cost_micros)
+}
+
+/// Which limits of a job a desk with the ceilings `most` does not allow. Another currency comes
+/// first: with it the cost says nothing.
+fn above(most: &Most, minutes: i64, cost: i64, currency: &str, wait_hours: i64) -> Vec<Held> {
+    let other = most.currency != currency;
+    [
+        (other, Held::CeilingCurrency),
+        (minutes > most.minutes, Held::CeilingMinutes),
+        (!other && cost > most.cost_micros, Held::CeilingCost),
+        (wait_hours > most.wait_hours, Held::CeilingWaitHours),
+    ]
+    .into_iter()
+    .filter_map(|(is, why)| is.then_some(why))
+    .collect()
+}
+
+/// What a card shows of a row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    pub id: i64,
+    /// What is handed over, byte for byte.
+    pub text: String,
+    pub stage: Stage,
+    pub minutes: i64,
+    pub cost_micros: i64,
+    pub currency: String,
+    pub wait_hours: i64,
+    pub reason: Option<String>,
+    /// It was cancelled since the desk did not know it at first.
+    pub missing: bool,
+    pub cancelled: bool,
+    pub forgotten: bool,
+}
+
+impl Shown {
+    /// Whether the card waits for a press.
+    pub fn waits(&self) -> bool {
+        self.stage == Stage::Offered && !self.cancelled && !self.forgotten
+    }
+}
+
+/// How the limit of a card stands to the month.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Room {
+    Fits,
+    /// It does not fit beside `sum` in the amount `month`.
+    Full {
+        sum: i64,
+        month: i64,
+    },
+    /// The sum is too large to reckon with.
+    TooLarge,
+    /// Look-ups are off, or the card is in another currency than the one set now.
+    NotAsked,
+}
+
 /// What this process remembers of its questions.
 #[derive(Default)]
 struct Memory {
@@ -586,8 +647,30 @@ impl Jobs {
         self.caller.who(command).map_err(|_| Held::NoAnswer)
     }
 
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Which of the limits set now `who` does not allow; the currency first.
+    pub fn above(&self, who: &Who) -> Result<Vec<Held>, Held> {
+        let (_, l) = self.on()?;
+        let (minutes, cost) = (l.job_minutes, l.job_cost_micros);
+        Ok(above(&who.most, minutes, cost, &l.currency, l.wait_hours))
+    }
+
     /// Makes the row of a new card for `text`, with the limits set now and the desk `who`.
     pub fn make(&self, text: &str, who: &Who) -> Result<i64, Held> {
+        self.make_with(text, who, |_, _| Ok(()))
+    }
+
+    /// The same, with `step` as the last thing of the transaction: what it is given is the new row's
+    /// id. When it fails, there is no row.
+    pub fn make_with(
+        &self,
+        text: &str,
+        who: &Who,
+        step: impl FnOnce(&Transaction, i64) -> Result<(), Held>,
+    ) -> Result<i64, Held> {
         let (command, limits) = self.on()?;
         let key = new_key()?;
         self.write(|tx| {
@@ -613,7 +696,61 @@ impl Jobs {
                     words(command),
                 ],
             )?;
-            Ok(tx.last_insert_rowid())
+            let id = tx.last_insert_rowid();
+            step(tx, id)?;
+            Ok(id)
+        })
+    }
+
+    /// Ends the card `id` that waits for a press, with nothing handed over; whether it waited.
+    pub fn dismiss(&self, id: i64) -> Result<bool, Error> {
+        self.write(|tx| {
+            let row = Row::one(tx, id)?;
+            let Some(mut row) = row.filter(|r| r.state == Stage::Offered) else {
+                return Ok(false);
+            };
+            row.go(tx, self.now(), Stage::Dismissed, "person")?;
+            row.save(tx, None)?;
+            Ok(true)
+        })
+    }
+
+    /// What a card shows of the row `id`.
+    pub fn shown(&self, id: i64) -> Result<Option<Shown>, Error> {
+        let conn = lock(&self.conn);
+        let Some(row) = Row::one(&conn, id)? else {
+            return Ok(None);
+        };
+        let text = conn.query_row("SELECT request FROM job WHERE id = ?1", [id], |r| r.get(0))?;
+        Ok(Some(Shown {
+            id,
+            text,
+            stage: row.state,
+            minutes: row.minutes,
+            cost_micros: row.limit,
+            currency: row.currency,
+            wait_hours: row.wait_hours,
+            reason: row.reason,
+            missing: row.cancel_why.as_deref() == Some("missing"),
+            cancelled: row.cancel_asked_at.is_some(),
+            forgotten: row.forgotten_at.is_some(),
+        }))
+    }
+
+    /// Whether the limit of `card` fits in what is left of the month.
+    pub fn room(&self, card: &Shown) -> Result<Room, Error> {
+        let Settings::On { limits, .. } = &self.settings else {
+            return Ok(Room::NotAsked);
+        };
+        if limits.currency != card.currency {
+            return Ok(Room::NotAsked);
+        }
+        let (since, _) = money::month_of(&self.zone, self.now())?;
+        let month = limits.month_cost_micros;
+        Ok(match counted(&lock(&self.conn), &limits.currency, since)? {
+            None => Room::TooLarge,
+            Some(sum) if fits(Some(sum), card.cost_micros, limits) => Room::Fits,
+            Some(sum) => Room::Full { sum, month },
         })
     }
 
@@ -710,30 +847,31 @@ impl Jobs {
             |r| r.get(0),
         )?;
         let (month, _) = money::month_of(&self.zone, now)?;
-        let fits = counted(tx, &limits.currency, month)?
-            .and_then(|sum| sum.checked_add(row.limit))
-            .is_some_and(|sum| sum <= limits.month_cost_micros);
-        let most = &who.most;
-        for (wrong, why) in [
+        let fits = fits(counted(tx, &limits.currency, month)?, row.limit, limits);
+        let (cost, wait) = (row.limit, row.wait_hours);
+        let above = above(&who.most, row.minutes, cost, &row.currency, wait);
+        let first = [
             (row.forgotten_at.is_some(), Held::Forgotten),
             (row.cancel_asked_at.is_some(), Held::Cancelled),
             (row.state != Stage::Offered, Held::NotOffered),
             (who.desk != row.desk, Held::OtherDesk),
             (who.folder != row.folder, Held::OtherFolder),
             (!kept, Held::FolderNotKept),
-            (most.currency != row.currency, Held::CeilingCurrency),
-            (row.minutes > most.minutes, Held::CeilingMinutes),
-            (row.limit > most.cost_micros, Held::CeilingCost),
-            (row.wait_hours > most.wait_hours, Held::CeilingWaitHours),
+        ];
+        let last = [
             (busy, Held::Busy),
             (limits.currency != row.currency, Held::OtherCurrency),
             (!fits, Held::Month),
-        ] {
-            if wrong {
-                return Err(why);
-            }
+        ];
+        let wrong =
+            |all: Vec<(bool, Held)>| all.into_iter().find(|(is, _)| *is).map(|(_, why)| why);
+        match wrong(first.into())
+            .or(above.into_iter().next())
+            .or(wrong(last.into()))
+        {
+            Some(why) => Err(why),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Takes a row back whose command did not start.
@@ -921,9 +1059,11 @@ impl Jobs {
     // ---- the pass ----
 
     /// Looks each second for the rows to ask about, on a thread of its own, also at a closed gate,
-    /// with look-ups off and with no command set. It carries no text.
-    pub fn spawn(self) {
-        let jobs = Arc::new(self);
+    /// with look-ups off and with no command set. It carries no text. Gives the jobs it follows, for
+    /// the bot.
+    pub fn spawn(self) -> Arc<Jobs> {
+        let all = Arc::new(self);
+        let jobs = all.clone();
         std::thread::spawn(move || {
             let mut told = None;
             loop {
@@ -936,6 +1076,7 @@ impl Jobs {
                 std::thread::sleep(EVERY);
             }
         });
+        all
     }
 
     /// One look: gives each row that is due a short-lived thread that asks about it, and gives

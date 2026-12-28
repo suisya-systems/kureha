@@ -682,7 +682,10 @@ fn recorded(o: &Observation, now: Timestamp) -> Item {
 /// Which reminder a stored notice is.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::bot) enum Reminder {
-    List,
+    /// With `makiba` not connected, its words send the person nowhere (kureha#413).
+    List {
+        makiba: bool,
+    },
     Return,
 }
 
@@ -699,7 +702,8 @@ pub(in crate::bot) fn from_row(plain: Outgoing, stored: Option<&str>, which: Rem
         };
     }
     let words = match which {
-        Reminder::List => "laid_list_unreadable",
+        Reminder::List { makiba: true } => "laid_list_unreadable",
+        Reminder::List { makiba: false } => "laid_list_unreadable_alone",
         Reminder::Return => "laid_returned_unreadable",
     };
     Dm {
