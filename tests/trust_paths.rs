@@ -1,9 +1,11 @@
 //! `.github/trust-paths` (kureha#300) is read by makiba. A line whose file was renamed or removed
 //! guards nothing, and a line in another form makes the whole list unreadable; neither shows by
 //! itself (kureha#301). `.github/design-hold` (kureha#398) is written in the same form and is checked
-//! alike (kureha#404). This says nothing about which files are listed: the person decides that.
+//! alike (kureha#404). Which files are listed is for the person to decide. This says one thing about
+//! it: a source file that could take heavy work into kureha is on the trust list (kureha#312). It
+//! reads words, so it is there against forgetting, not against hiding.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -123,4 +125,176 @@ fn each_kind_of_bad_line_is_named() {
         faults(LIST, "file\nfull/\nfile\n", &root),
         [format!("{LIST}:3: \"file\" is there twice")]
     );
+}
+
+/// What a source file names when it starts a program, starts a model child of its own, or opens a
+/// connection in a way `tests/sender.rs` does not look for (kureha#312).
+const OUTSIDE: &[&str] = &[
+    // A program.
+    "Command::new",
+    "process::Command",
+    "libc::fork",
+    "libc::exec",
+    "libc::posix_spawn",
+    "libc::system",
+    "libc::popen",
+    // A model child beside the one the start makes.
+    "ChildModel",
+    "Children::run",
+    "children.run(",
+    "children().run(",
+    // A connection.
+    "api_dial",
+    "TcpSocket",
+    "UnixStream",
+    "libc::socket",
+    "libc::connect",
+];
+
+/// Whether `list` names `path`, or a folder that holds it.
+fn listed(list: &str, path: &str) -> bool {
+    list.lines()
+        .any(|line| line == path || (line.ends_with('/') && path.starts_with(line)))
+}
+
+/// `text` without its comments, its lines kept. It does not know strings: a `//` or `/*` in one is
+/// taken for a comment too.
+fn without_comments(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = ["//", "/*"].iter().filter_map(|c| rest.find(c)).min() {
+        let (code, comment) = rest.split_at(at);
+        let end = if comment.starts_with("//") {
+            comment.find('\n')
+        } else {
+            comment.find("*/").map(|end| end + 2)
+        };
+        let (comment, after) = comment.split_at(end.unwrap_or(comment.len()));
+        out.push_str(code);
+        out.extend(comment.matches('\n'));
+        rest = after;
+    }
+    out + rest
+}
+
+/// The lines of `text` where one of [`OUTSIDE`] begins, however the code is broken over lines, when
+/// `list` does not name its file `path`. Lines that are only a comment are left out; one behind code
+/// counts, since telling it from a string takes more than this.
+fn unseen(list: &str, path: &str, text: &str) -> Vec<String> {
+    if listed(list, path) {
+        return Vec::new();
+    }
+    let mut named = BTreeMap::new();
+    // As it is too, since a string that looks like a comment takes code away with it.
+    for text in [text, &without_comments(text)] {
+        // The code without its white space, and the line each byte of it is from.
+        let mut code = String::new();
+        let mut from = Vec::new();
+        for (at, line) in text.lines().enumerate() {
+            if !line.trim_start().starts_with("//") {
+                code.extend(line.split_whitespace());
+                from.resize(code.len(), at + 1);
+            }
+        }
+        for word in OUTSIDE {
+            for (at, _) in code.match_indices(word) {
+                named.entry(from[at]).or_insert(word);
+            }
+        }
+    }
+    named
+        .iter()
+        .map(|(line, word)| format!("{path}:{line}: names `{word}`"))
+        .collect()
+}
+
+fn sources(root: &Path, dir: &Path, into: &mut Vec<(String, String)>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            sources(root, &path, into);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+            into.push((name.to_string(), fs::read_to_string(&path).unwrap()));
+        }
+    }
+}
+
+/// Heavy work is done outside kureha (AGENTS.md, "The design concept"), so the person looks at each
+/// file that could take it in.
+#[test]
+fn a_source_file_that_starts_a_program_or_connects_is_on_the_trust_list() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let list = fs::read_to_string(root.join(LIST)).unwrap();
+    let mut files = Vec::new();
+    sources(root, &root.join("src"), &mut files);
+    let found = |list: &str| -> Vec<String> {
+        files
+            .iter()
+            .flat_map(|(path, text)| unseen(list, path, text))
+            .collect()
+    };
+    // The search finds what it looks for where it is.
+    let all = found("").join("\n");
+    for path in ["src/bot/model.rs", "src/gate/desk.rs", "src/screen.rs"] {
+        assert!(all.contains(path), "{path} was not read:\n{all}");
+    }
+
+    let unseen = found(&list);
+    assert!(
+        unseen.is_empty(),
+        "\n{}\n{LIST} does not name these files. Work that takes long or needs an outside program is \
+         asked of an outside system (AGENTS.md, \"The design concept\"). What kureha itself must \
+         start or reach belongs in a file the list names, such as one under src/gate/.",
+        unseen.join("\n")
+    );
+}
+
+#[test]
+fn each_kind_of_outside_work_is_named_and_everyday_code_is_not() {
+    let list = "# src/new.rs\nsrc/listed.rs\nsrc/gate/\n";
+    for line in [
+        "    Command::new(\"pandoc\").spawn()",
+        "use std::process::Command as Run;",
+        "    let pid = unsafe { libc::fork() };",
+        "    unsafe { libc::execv(path, argv) };",
+        "    unsafe { libc::posix_spawn(pid, path, a, b, argv, envp) };",
+        "    unsafe { libc::system(line) };",
+        "    unsafe { libc::popen(line, mode) };",
+        "    go(\"http://x\", Command::new(\"pandoc\"))",
+        "    ChildModel::new(argv).ask(children, prompt)",
+        "    Children::run(bot.children(), &argv, prompt, None)",
+        "    children.run(&argv, prompt, None)",
+        "    bot.children().run(&argv, prompt, None)",
+        "    bot.children()\n        .run(&argv, prompt, None)",
+        "    bot.children() // the model\n        .run(&argv, prompt, None)",
+        "    bot.children() /* the\n    model */ .run(&argv, prompt, None)",
+        "    egress::api_dial()(host).await",
+        "    net::TcpSocket::new_v4()",
+        "use std::os::unix::net::UnixStream;",
+        "    libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)",
+        "    libc::connect(s, to, len)",
+    ] {
+        let text = format!("// first\n{line}\n");
+        let faults = unseen(list, "src/new.rs", &text);
+        assert_eq!(faults.len(), 1, "{line}: {faults:?}");
+        assert!(faults[0].starts_with("src/new.rs:2: "), "{}", faults[0]);
+        assert_eq!(unseen(list, "src/gate.rs", &text).len(), 1, "{line}");
+        // The person looks at a listed file anyway.
+        for seen in ["src/listed.rs", "src/gate/new.rs"] {
+            assert_eq!(unseen(list, seen, &text), Vec::<String>::new(), "{line}");
+        }
+    }
+    for line in [
+        "// Command::new is for src/screen.rs",
+        "    /// Asks the [`ChildModel`].",
+        "    let name = format!(\"kureha-{}.db\", std::process::id());",
+        "use std::process::ExitCode;",
+        "    return Err(Error::Command(\"it does not read\".into()));",
+        "    model.ask_within(children, prompt, LIMIT)",
+        "    bot.children().is_open()",
+    ] {
+        let faults = unseen(list, "src/new.rs", line);
+        assert_eq!(faults, Vec::<String>::new(), "{line}");
+    }
 }

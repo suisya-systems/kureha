@@ -25,6 +25,11 @@ a task that changes a file it names until the person has approved the task's des
 such list is held by its whole trust list. A change that moves, renames or removes a file named there
 corrects its line there too.
 
+A file of `src/` that starts a program or a model child of its own, or connects in a way
+`tests/sender.rs` does not look for, is on the trust list (kureha#312): `tests/trust_paths.rs` looks
+for the words of its `OUTSIDE` in every other file. Put one that kureha itself needs in a listed file,
+such as one under `src/gate/`; a new single file elsewhere cannot be listed before it exists.
+
 ## What kureha reads from makiba
 
 - Knowledge of makiba belongs in `src/makiba/`. Other files of `src/` still name it;
