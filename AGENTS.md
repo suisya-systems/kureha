@@ -34,9 +34,9 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 
 - `docs/release.md` is the design of the prebuilt executables. `scripts/release-check.sh` starts a
   finished file once before it is released, and `tests/release_check.rs` runs it on the program built
-  there. It connects to nothing because a money cap that is no amount ends the start: `bot::start` reads
-  the caps after the isolation and the network bound are proven, and before the connection to Discord.
-  Keep that order.
+  there. It connects to nothing outside the machine because a money cap that is no amount ends the
+  start: `bot::start` reads the caps after the isolation and the network bound are proven, and before
+  the connection to Discord. Keep that order.
 - It knows kureha by its words: the start of `CANNOT_ISOLATE` in both `isolate` modules, the end of
   that and of `CANNOT_BOUND`, the line of a start with no model, and doctor's `ok   KUREHA_MODEL:`. A
   change of one of these changes the script with it.

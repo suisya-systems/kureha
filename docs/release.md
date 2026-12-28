@@ -125,7 +125,8 @@ machine that CI has never run: Intel Mac and ARM Linux. Three checks:
    hold stays on and only the archive's profile is loaded, by `scripts/release-check.sh`, with a
    cleared environment, a made-up token and no Rust on its `PATH`. No Discord and no model is called:
    the start is ended by a money cap that is no amount, which is read after the isolation and the
-   network bound have been proven and before anything connects (`bot::start` in `src/bot/mod.rs`).
+   network bound have been proven and before the connection to Discord (`bot::start` in
+   `src/bot/mod.rs`).
    It requires:
    - `--version` prints exactly the release's line;
    - `doctor` has a line that begins with exactly `ok   KUREHA_MODEL:`, the colon included (the line
@@ -195,8 +196,9 @@ this design. They are read in a design round of their own before they go into th
   3. If a key was put into the outside program's folder since the update: withdraw it where it was
      issued and delete its file. It is not moved elsewhere, where the model could read it. A new key is
      made only after README's steps for that folder have been done again.
-  4. Move `kureha.db` aside as `kureha.db.newer`, copy `kureha.db.before-update` to `kureha.db`, put
-     `kureha.previous` back, start, send `resume`.
+  4. Move `kureha.db` aside as `kureha.db.newer`. If a `kureha.db-journal` is there, move it with it, as
+     `kureha.db.newer-journal`: left where it is, it would be written into the older record. Copy
+     `kureha.db.before-update` to `kureha.db`, put `kureha.previous` back, start, send `resume`.
 - **Once the new kureha has been used, there is no way back over a change of form**, and README says so
   before the update. The old record would give out again the numbers used since, and a button in an
   older DM carries only such a number (`src/gate/gate.rs`): it could then act on another draft than the
