@@ -143,6 +143,10 @@ const OUTSIDE: &[&str] = &[
     "Children::run",
     "children.run(",
     "children().run(",
+    "children.clone().run(",
+    "children().clone().run(",
+    "children).run(",
+    "children()).run(",
     // A connection.
     "api_dial",
     "TcpSocket",
@@ -178,8 +182,8 @@ fn without_comments(text: &str) -> String {
 }
 
 /// The lines of `text` where one of [`OUTSIDE`] begins, however the code is broken over lines, when
-/// `list` does not name its file `path`. Lines that are only a comment are left out; one behind code
-/// counts, since telling it from a string takes more than this.
+/// `list` does not name its file `path`. Lines that are only a `//` comment are left out; any other
+/// comment counts, since telling it from a string takes more than this.
 fn unseen(list: &str, path: &str, text: &str) -> Vec<String> {
     if listed(list, path) {
         return Vec::new();
@@ -266,6 +270,10 @@ fn each_kind_of_outside_work_is_named_and_everyday_code_is_not() {
         "    Children::run(bot.children(), &argv, prompt, None)",
         "    children.run(&argv, prompt, None)",
         "    bot.children().run(&argv, prompt, None)",
+        "    bot.children().clone().run(&argv, prompt, None)",
+        "    children.clone().run(&argv, prompt, None)",
+        "    Arc::clone(bot.children()).run(&argv, prompt, None)",
+        "    Arc::clone(&children).run(&argv, prompt, None)",
         "    bot.children()\n        .run(&argv, prompt, None)",
         "    bot.children() // the model\n        .run(&argv, prompt, None)",
         "    bot.children() /* the\n    model */ .run(&argv, prompt, None)",
