@@ -1174,6 +1174,7 @@ async fn a_card_ends_when_its_receiver_is_off_or_another_one() {
 #[tokio::test(start_paused = true)]
 async fn a_card_whose_answer_was_lost_comes_again_and_only_the_newest_button_counts() {
     let r = rig("lost-send");
+    settle(1).await; // The loop's first look is over, so the message wakes it only once.
     r.discord.lose_sends.store(1, Ordering::SeqCst);
     r.say(&format!("Desk：{ASK}")).await;
     let dead = r.button(TAKE);

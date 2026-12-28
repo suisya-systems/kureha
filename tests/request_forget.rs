@@ -780,6 +780,7 @@ async fn an_erased_text_is_not_in_a_dm_that_goes_after_it() {
 #[tokio::test(start_paused = true)]
 async fn a_card_that_kureha_does_not_know_keeps_the_text_and_the_answer_says_so() {
     let r = rig("lost-send");
+    settle(1).await; // The loop's first look is over, so the message wakes it only once.
     r.discord.lose_sends.store(1, Ordering::SeqCst);
     r.offered().await;
     r.bot.handle(dm("停止")).await.unwrap();
