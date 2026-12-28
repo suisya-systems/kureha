@@ -130,6 +130,17 @@ fn write_mark(db: &Path, name: &str) -> io::Result<()> {
     let mut tmp = mark.clone().into_os_string();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
+    // Only a file is replaced or removed: a link there may be the very name the record is opened by.
+    for path in [&mark, &tmp] {
+        match std::fs::symlink_metadata(path) {
+            Ok(there) if !there.is_file() => {
+                let said = format!("{} is no plain file", path.display());
+                return Err(io::Error::other(said));
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
     // Only the bot that holds the record marks, one at a time: a file there was left by a kill.
     match std::fs::remove_file(&tmp) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -770,6 +781,22 @@ mod tests {
         std::fs::create_dir(&mark).unwrap();
         let said = start(&link).unwrap_err().to_string();
         assert!(said.contains(&mark.display().to_string()), "{said}");
+    }
+
+    /// The record may be opened by a link that has the name of the mark or of its first form.
+    #[test]
+    fn a_link_with_the_marks_name_is_never_replaced_or_removed() {
+        for name in ["kureha.db.mark", "kureha.db.mark.tmp"] {
+            let d = dir("link-name");
+            let (db, link) = (d.join("kureha.db"), d.join(name));
+            drop(store::open(&db).unwrap());
+            std::os::unix::fs::symlink(&db, &link).unwrap();
+            for _ in 0..2 {
+                assert!(start(&link).is_err(), "{name}");
+                assert_eq!(std::fs::read_link(&link).unwrap(), db, "{name}");
+            }
+            store::open(&db).unwrap();
+        }
     }
 
     /// The same file, the same numbers, kinds and times of the events: only the random name differs.

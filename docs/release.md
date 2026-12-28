@@ -199,9 +199,8 @@ this design. They are read in a design round of their own before they go into th
   WHERE id = 1'`: `0` is closed.
 
   When `kureha.previous` does not have kureha#460: the buttons the newer one sent do nothing there, except
-  stop, and it answers that it does not know them. Its own buttons carry nothing, so the newer one refuses
-  them later. **Delete the mark (above) before a kureha with kureha#460 is started on this record
-  again.** With the mark left there, that start takes the record as one that only went on, and the
+  stop. Its own buttons carry nothing, so the newer one refuses them later. **Delete the mark (above)
+  before a kureha with kureha#460 is started on this record again.** With the mark left there, that start takes the record as one that only went on, and the
   reminders asked for in between get no new button.
 - **Back, when it does not** ("database has schema version N; this kureha knows up to M"): only with the
   copy of step 3, and **only while the new kureha has not been used**: it has sent no DM since the
