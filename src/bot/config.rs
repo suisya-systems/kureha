@@ -265,6 +265,38 @@ pub fn history_limits() -> Result<(usize, usize), Error> {
     ))
 }
 
+/// How many decisions a DM's prompt carries at most, and how many characters of them, from
+/// `KUREHA_DECISIONS_FOUND` (1 to 10, default 3) and `KUREHA_DECISIONS_CHARS` (at least the length of the
+/// longest decision, default 4000).
+pub fn decision_limits() -> Result<(usize, usize), Error> {
+    use super::decision_answer::Limits;
+    let number = |key: &str, default: usize, least: usize, most: usize| {
+        let Some(raw) = var(key) else {
+            return Ok(default);
+        };
+        let read = raw.to_string_lossy().trim().parse::<usize>().ok();
+        read.filter(|n| (least..=most).contains(n)).ok_or_else(|| {
+            let most = match most {
+                usize::MAX => String::new(),
+                most => format!(" and at most {most}"),
+            };
+            Error::Config(format!(
+                "{key} is not a whole number of at least {least}{most}"
+            ))
+        })
+    };
+    let usual = Limits::default();
+    Ok((
+        number("KUREHA_DECISIONS_FOUND", usual.found, 1, Limits::MOST)?,
+        number(
+            "KUREHA_DECISIONS_CHARS",
+            usual.chars,
+            Limits::LEAST_CHARS,
+            usize::MAX,
+        )?,
+    ))
+}
+
 /// The times of day the morning list goes out at, from `KUREHA_LIST_TIMES` (`HH:MM`, several
 /// separated by commas; default `09:00`), read in the person's time zone.
 pub fn list_times() -> Result<Vec<jiff::civil::Time>, Error> {

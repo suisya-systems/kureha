@@ -17,9 +17,11 @@
 //! content of the mail) are left as they are. Its texts are here, in the person's language
 //! (Japanese).
 
-use super::decision::{Named, Reached};
+use super::decision::{Named, One, Others, Reached};
 use crate::Error;
 use jiff::Timestamp;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
 use rusqlite::{Connection, TransactionBehavior, params};
 use std::path::Path;
 
@@ -438,6 +440,32 @@ pub fn handed_of(
     table: &str,
     ids: &[i64],
 ) -> Result<Vec<Handed>, Error> {
+    handed_of_all(conn, account, &[(table, ids)])
+}
+
+/// [`handed_of`] for rows of several tables together: a prompt that carried several of them is one entry,
+/// since it writes all its rows with one time.
+pub fn handed_of_all(
+    conn: &Connection,
+    account: i64,
+    all: &[(&str, &[i64])],
+) -> Result<Vec<Handed>, Error> {
+    let mut groups = Groups::new();
+    for (table, ids) in all {
+        add_handed(conn, account, table, ids, &mut groups)?;
+    }
+    Ok(groups.into_values().collect())
+}
+
+type Groups = std::collections::BTreeMap<(Timestamp, String, Option<String>), Handed>;
+
+fn add_handed(
+    conn: &Connection,
+    account: i64,
+    table: &str,
+    ids: &[i64],
+    groups: &mut Groups,
+) -> Result<(), Error> {
     let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
     // `utterance` and `about_you` ids are reused after a delete (no AUTOINCREMENT, and no
     // migration here), so a handover counts only when it was written at or after the row it
@@ -463,8 +491,6 @@ pub fn handed_of(
             r.get::<_, Option<String>>(3)?,
         ))
     })?;
-    let mut groups: std::collections::BTreeMap<(Timestamp, String, Option<String>), Handed> =
-        Default::default();
     for row in rows {
         let (at, provider, model, born) = row?;
         let instant: Timestamp = at
@@ -485,7 +511,7 @@ pub fn handed_of(
             })
             .rows += 1;
     }
-    Ok(groups.into_values().collect())
+    Ok(())
 }
 
 /// The lines that say which provider was handed the rows, and when, and that kureha cannot take
@@ -533,62 +559,190 @@ fn decision_lines<'a>(named: impl Iterator<Item = &'a Named>) -> String {
 }
 
 /// Where the words of a forgotten decision may still be.
-const DECISION_LEFT: &str = "決めごとの文は、次のところに残っていることがあります：これまでに取ったバックアップ、モデル提供元に渡した会話、Discord にあるあなたのメッセージ、kureha が書き換えられない決めごとのカード。ほかのカードの文は、kureha が動いているときに消します。Discord が受け付けないあいだは、残ります。\n";
+const DECISION_LEFT: &str = "決めごとの文は、次のところに残っていることがあります：これまでに取ったバックアップ、モデル提供元に渡した会話、Discord にあるあなたのメッセージ、kureha の答えの DM（kureha からは消せません）、頼んだお知らせの文、kureha が書き換えられない決めごとのカード。ほかのカードの文は、kureha が動いているときに消します。Discord が受け付けないあいだは、残ります。\n";
 
-/// What `forget --before` says of the decisions that went (kureha#355); nothing when none did.
-pub fn decision_words(gone: &[Named]) -> String {
+/// What `forget --before` says of the decisions that went (kureha#355), and of what went with them;
+/// nothing when none did.
+pub fn decision_words(gone: &[Named], kept: &[Named], answers: usize) -> String {
     if gone.is_empty() {
         return String::new();
     }
-    format!(
-        "消した会話から作った決めごと {}件も消しました：\n{}{DECISION_LEFT}",
-        gone.len(),
-        decision_lines(gone.iter())
-    )
+    let mut text = String::new();
+    let (through, made): (Vec<&Named>, Vec<&Named>) = gone.iter().partition(|d| d.through);
+    for (which, named) in [
+        ("消した会話から作った決めごと", made),
+        ("その内容が入っているかもしれない決めごと", through),
+    ] {
+        if !named.is_empty() {
+            text.push_str(&format!(
+                "{which} {}件も消しました：\n{}",
+                named.len(),
+                decision_lines(named.into_iter())
+            ));
+        }
+    }
+    text.push_str(&along_words("消した", answers, kept));
+    text.push_str(DECISION_LEFT);
+    text
 }
 
-/// What `forget --before <before>` says when it deleted nothing: the confirmed decisions that would go
-/// too, and what to type to go on. `again`: the command named a code, which is not theirs.
-pub fn decisions_ask_words(reached: &Reached, before: Timestamp, again: bool) -> String {
+/// The answers that went with forgotten decisions, and the decisions that were kept.
+fn along_words(which: &str, answers: usize, kept: &[Named]) -> String {
+    let mut text = String::new();
+    if answers > 0 {
+        text.push_str(&format!(
+            "{which}決めごとを見て書いた、または見たかもしれない kureha の答え {answers}件も、記録から消しました。\n"
+        ));
+    }
+    if !kept.is_empty() {
+        let ids: Vec<String> = kept.iter().map(|d| d.id.to_string()).collect();
+        text.push_str(&format!(
+            "残した決めごとには、消した決めごとの内容が入っていることがあります：{}\n",
+            ids.join("、")
+        ));
+    }
+    text
+}
+
+/// Which forget asks what becomes of the confirmed decisions that would go too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asking {
+    Before(Timestamp),
+    Decision(i64),
+}
+
+/// What a forget says when it deleted nothing: the confirmed decisions that would go too, and what to
+/// type to go on. `again`: the command named a code, which is not theirs.
+pub fn decisions_ask_words(reached: &Reached, asking: Asking, again: bool) -> String {
     let mut text = String::new();
     if again {
         text.push_str("前に見せたときと、消える決めごとが変わっています。\n");
     }
-    text.push_str("まだ何も消していません。会話も、そのままです。\n");
+    // Its command, what it is for, and whose words the answers and the later decisions may hold.
+    let (command, itself, whose) = match asking {
+        Asking::Before(before) => {
+            text.push_str("まだ何も消していません。会話も、そのままです。\n");
+            (
+                format!("kureha forget --before {before}"),
+                "会話".to_string(),
+                "消える決めごと".to_string(),
+            )
+        }
+        Asking::Decision(id) => {
+            text.push_str("まだ何も消していません。\n");
+            let itself = format!("決めごと {id} ");
+            (
+                format!("kureha forget --decision {id}"),
+                itself.clone(),
+                itself,
+            )
+        }
+    };
     if reached.code.is_empty() {
         text.push_str(&format!(
-            "いまは、一緒に消える確認済みの決めごとはありません。会話を消すときは、次のように打ってください：\n  kureha forget --before {before}\n"
+            "いまは、一緒に消える確認済みの決めごとはありません。{itself}を消すときは、次のように打ってください：\n  {command}\n"
         ));
         return text;
     }
-    text.push_str("この会話を消すと、そこから残した確認済みの決めごとも消えます：\n");
-    text.push_str(&decision_lines(reached.all.iter().filter(|d| d.confirmed)));
-    let drafts = reached.all.iter().filter(|d| !d.confirmed).count();
+    let mut made = Vec::new();
+    if matches!(asking, Asking::Before(_)) {
+        made.extend(reached.all.iter().filter(|d| d.confirmed && !d.through));
+    }
+    if !made.is_empty() {
+        text.push_str("この会話を消すと、そこから残した確認済みの決めごとも消えます：\n");
+        text.push_str(&decision_lines(made.into_iter()));
+    }
+    let keepable = reached.keepable().count();
+    if keepable > 0 {
+        text.push_str(&format!(
+            "{whose}を見て書いた kureha の答えも消します。そのあとの会話から残した、確認済みの決めごとが {keepable}件あります：\n{}{whose}の内容が、この中に入っているかもしれません。\n",
+            decision_lines(reached.keepable())
+        ));
+    }
+    let asked = |d: &&Named| asking == Asking::Decision(d.id);
+    let drafts = reached.all.iter().filter(|d| !d.confirmed && !asked(d));
+    let drafts = drafts.count();
     if drafts > 0 {
         text.push_str(&format!(
             "ほかに、まだ確認していない決めごとの下書き {drafts}件も消えます。\n"
         ));
     }
-    text.push_str(&format!(
-        "決めごとも一緒に消してよければ、次のように打ってください：\n  kureha forget --before {before} --and-those {}\n",
-        reached.code
-    ));
+    let code = &reached.code;
+    let go = match asking {
+        Asking::Before(_) => "決めごとも一緒に消してよければ、次のように打ってください",
+        Asking::Decision(_) => "これらも一緒に消すときは、次のように打ってください",
+    };
+    text.push_str(&format!("{go}：\n  {command} --and-those {code}\n"));
+    if keepable > 0 {
+        let rest = match (asking, drafts > 0) {
+            (Asking::Before(_), _) => {
+                "あとの会話から残したものだけを残して、ほかを消すときは".into()
+            }
+            (_, true) => format!("これらを残して、{itself}と、下書きと、答えだけを消すときは"),
+            (_, false) => format!("これらを残して、{itself}と答えだけを消すときは"),
+        };
+        text.push_str(&format!(
+            "{rest}、次のように打ってください：\n  {command} --keep-those {code}\n"
+        ));
+    }
     text
 }
 
-/// `kureha forget --decision <id>`: forgets one decision and prints the answer.
-pub fn run_decision(db: &Path, id: &str) -> Result<(), Error> {
+/// Which provider was handed forgotten decisions or answers, from which day to which, and how often; one
+/// line for each provider and model. Nothing when the record knows of no such call.
+fn calls_words(handed: &[Handed], zone: &TimeZone) -> Result<String, Error> {
+    if handed.is_empty() {
+        return Ok(String::new());
+    }
+    let mut calls: std::collections::BTreeMap<_, (Date, Date, usize)> = Default::default();
+    for h in handed {
+        let day = zone.to_datetime(crate::store::parse_time(&h.at)?).date();
+        let (from, to, count) = calls
+            .entry((&h.provider, h.model.as_deref()))
+            .or_insert((day, day, 0));
+        *from = day.min(*from);
+        *to = day.max(*to);
+        *count += 1;
+    }
+    let mut text = String::from(
+        "この決めごとと答えは、次のモデル提供元に渡しました。渡した分は kureha からは削除できません（渡す直前に止まった分も、数に入っていることがあります）：\n",
+    );
+    for ((provider, model), (from, to, count)) in calls {
+        let model = model.map(|m| format!("（{m}）")).unwrap_or_default();
+        text.push_str(&format!(
+            "- {provider}{model}、{from} から {to} まで、{count}回\n"
+        ));
+    }
+    Ok(text)
+}
+
+/// `kureha forget --decision <id>`: forgets one decision, and what may hold its words, and prints the
+/// answer. Like `--before` it asks first when other confirmed decisions would go.
+pub fn run_decision(db: &Path, id: &str, others: Others, zone: &TimeZone) -> Result<(), Error> {
     let number: i64 = id
         .parse()
         .map_err(|_| Error::Command(format!("--decision {id:?}: not a number")))?;
     let conn = crate::store::open(db)?;
-    let Some(gone) = super::decision::forget_one(&conn, number, Timestamp::now())? else {
-        println!("決めごと {number} の文は、記録にありません。何も消していません。");
-        return Ok(());
+    let gone = match super::decision::forget_one(&conn, number, others, Timestamp::now())? {
+        One::Done(gone) => gone,
+        One::NotThere => {
+            println!("決めごと {number} の文は、記録にありません。何も消していません。");
+            return Ok(());
+        }
+        One::Asks(reached) => {
+            let again = others != Others::Unsaid;
+            print!(
+                "{}",
+                decisions_ask_words(&reached, Asking::Decision(number), again)
+            );
+            return Err(Error::Command("nothing was forgotten yet".into()));
+        }
     };
     print!(
-        "決めごとを消しました：\n{}もとになった会話は消していません。消すときは `kureha forget --before <時刻>` を使ってください。\n{DECISION_LEFT}",
-        decision_lines(std::iter::once(&gone))
+        "決めごとを消しました：\n{}{}{}もとになった会話は消していません。消すときは `kureha forget --before <時刻>` を使ってください。\n{DECISION_LEFT}",
+        decision_lines(gone.decisions.iter()),
+        along_words("この", gone.answers, &gone.kept),
+        calls_words(&gone.handed, zone)?,
     );
     Ok(())
 }

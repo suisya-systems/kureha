@@ -20,9 +20,10 @@
 use super::answer::{self, StopCount};
 use super::approval::random_hex;
 use super::config::TimeWords;
+use super::decision_answer;
 use super::history::{self, Asked};
 use super::layout::{Dm, said};
-use super::mark::{Mark, Taken, Word};
+use super::mark::{Dropped, Mark, Taken, Word};
 use super::outbox::{Made, Notice, NoticeKind};
 use super::remind_read::{self, Due, Missing, Proposal, Read};
 use super::stop::{self, Ack, Origin};
@@ -272,9 +273,9 @@ pub(super) enum Offer {
 
 /// How a talk ended. One that a stop ended sends nothing.
 pub(super) enum Heard {
-    /// The answer, whose parts are all queued by now, and the turns the model was handed; none when
-    /// the message could not be recorded.
-    Answer(Taken, Vec<Asked>),
+    /// The answer, whose parts are all queued by now, the turns the model was handed (none when the
+    /// message could not be recorded), and the decisions whose words may be in it.
+    Answer(Taken, Vec<Asked>, Vec<i64>),
     /// The model gave no answer, and the person was told so.
     NoAnswer,
     /// It was not asked, and there is nothing to say of a reminder.
@@ -345,8 +346,13 @@ enum Card {
     Written,
     /// Every time is over, or skipped by the clock.
     Over,
-    /// A turn that the model was handed is no longer in the record.
+    /// A turn or a decision that the model was handed is no longer in the record.
     Forgotten,
+}
+
+/// The log's line for a line of an answer that did not count.
+pub(super) fn dropped_line(dropped: &Dropped) -> String {
+    format!("a line the model handed in was dropped: {}", dropped.why)
 }
 
 /// Waits for the end of a talk, writes the card of what the model read, and says what the person must
@@ -360,17 +366,19 @@ pub(super) async fn hear<D: Discord, M: Model>(
     heard: oneshot::Receiver<Heard>,
 ) {
     let stopped = || said::reminder_line("remind_stopped", None);
-    let (taken, turns) = match heard.await {
-        Ok(Heard::Answer(taken, turns)) => (taken, turns),
+    let (taken, turns, decisions) = match heard.await {
+        Ok(Heard::Answer(taken, turns, decisions)) => (taken, turns, decisions),
         Ok(Heard::NoAnswer) if seen => return say(&inner, channel, said::reminder_unread()).await,
         Ok(Heard::NoAnswer | Heard::NotAsked) => return,
         Err(_) if seen => return say(&inner, channel, stopped()).await,
         Err(_) => return,
     };
-    for why in &taken.dropped {
-        let line = format!("a line the model handed in was dropped: {why}");
-        inner.log.line(&line);
+    for dropped in &taken.dropped {
+        inner.log.line(&dropped_line(dropped));
     }
+    // One of an unknown kind may have been a reminder.
+    let other = |d: &Dropped| d.kind.as_deref() == Some(decision_answer::KIND);
+    let dropped = !taken.dropped.iter().all(other);
     let mark = taken.marks.iter().find(|m| m.kind() == KIND);
     let read = mark.and_then(read_mark);
     if mark.is_some() && read.is_none() {
@@ -390,7 +398,7 @@ pub(super) async fn hear<D: Discord, M: Model>(
         }
     };
     let Some((what, times)) = read else {
-        if seen || mark.is_some() || !taken.dropped.is_empty() {
+        if seen || mark.is_some() || dropped {
             not_yet().await;
         }
         return;
@@ -399,7 +407,10 @@ pub(super) async fn hear<D: Discord, M: Model>(
         Err("the message it came with is not in the record".to_string())
     } else {
         let zone = inner.zone();
-        let card = move |c: &Connection, now| propose_read(c, what, &times, &turns, &zone, now);
+        let card = move |c: &Connection, now| match decision_answer::all_kept(c, &decisions)? {
+            true => propose_read(c, what, &times, &turns, &zone, now),
+            false => Ok(Card::Forgotten),
+        };
         write(&inner, stops, card).await
     };
     match written {

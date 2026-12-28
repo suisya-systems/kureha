@@ -12,6 +12,7 @@ use super::{
     frame, hidden_in, inline, quoted, text_display, units,
 };
 use crate::bot::connector::{Silence, Stale};
+use crate::bot::decision_answer::Found;
 use crate::bot::event::{Button, Outgoing};
 use crate::bot::mail_fetch::{Failing, Unknown};
 use crate::bot::no_model::Why;
@@ -713,6 +714,74 @@ pub(in crate::bot) fn reminder_unwritten() -> Dm {
         .alone()
 }
 
+/// What stands above the decisions beneath an answer (kureha#453).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::bot) enum About {
+    /// The record holds none for the question.
+    Absent,
+    /// The model did not say what the answer rests on: these are all that it was handed.
+    NotSaid,
+}
+
+/// The most decisions that one message names, each with a title of any form.
+const NAMED: usize = 5;
+
+/// The program's word on the decisions of an answer: `shown`, each whole, in as many messages as they
+/// need. `gone`: the text of one left the record meanwhile.
+pub(in crate::bot) fn decisions(
+    about: Option<About>,
+    gone: bool,
+    shown: &[Found],
+    zone: &TimeZone,
+) -> Vec<Dm> {
+    let first = || Said::new(Tone::Now, Md::word("beneath_state"));
+    let mut said = first();
+    if gone {
+        said = said.word("beneath_gone");
+    }
+    said = match about {
+        Some(About::Absent) => said.word("beneath_absent"),
+        Some(About::NotSaid) => said.word("beneath_not_said"),
+        None => said,
+    };
+    let mut out = Vec::new();
+    for (n, d) in shown.iter().enumerate() {
+        if n > 0 && n % NAMED == 0 {
+            out.push(std::mem::replace(&mut said, first()).alone());
+        }
+        said = named(said, d, zone);
+    }
+    out.push(said.alone());
+    out
+}
+
+fn named(said: Said, d: &Found, zone: &TimeZone) -> Said {
+    let title = Part::of(Some(&d.title), usize::MAX);
+    let title = vec![("id", n(d.id)), ("title", inline(&title, usize::MAX))];
+    let source = match d.said_at {
+        Some(at) => {
+            let at = zone.to_datetime(at).strftime("%Y-%m-%d %H:%M");
+            Md::fixed("beneath_dm", vec![("at", n(at))])
+        }
+        None => Md::word("beneath_no_dm"),
+    };
+    let mut state = Md::word(match d.confirmed {
+        true => "beneath_confirmed",
+        false => "decision_draft",
+    });
+    if let Some(day) = &d.ended_on {
+        let holes = vec![("state", Hole::Md(state)), ("day", n(day))];
+        state = Md::fixed("beneath_ended", holes);
+    }
+    let from = vec![
+        ("day", n(&d.decided_on)),
+        ("source", Hole::Md(source)),
+        ("state", Hole::Md(state)),
+    ];
+    said.line(Md::fixed("decision_title", title))
+        .line(Md::fixed("beneath_from", from))
+}
+
 /// An answer about a reminder that is one line, its state in it: the entry `name`, with a time when
 /// it names one.
 pub(in crate::bot) fn reminder_line(name: &str, at: Option<&str>) -> Dm {
@@ -947,6 +1016,17 @@ mod tests {
         ] {
             out.push(link(waits, true, "http://127.0.0.1:1/?t=0", long()));
         }
+        // The longest title there is, of characters of two units and of escaped ones.
+        for title in ["𠮷".repeat(80), "*".repeat(80)] {
+            let ten = (0..10).map(|n| Found::longest(i64::MAX - n, &title));
+            let ten: Vec<Found> = ten.collect();
+            for about in [None, Some(About::NotSaid)] {
+                let two = decisions(about, true, &ten, &zone);
+                assert_eq!(two.len(), 2);
+                out.extend(two);
+            }
+        }
+        out.extend(decisions(Some(About::Absent), true, &[], &zone));
         out
     }
 

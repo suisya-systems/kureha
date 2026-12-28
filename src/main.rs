@@ -13,10 +13,11 @@
 //!
 //! `kureha forget --before <time>`: delete the recorded DM conversation said before that time
 //! and write one event with the count. When a confirmed decision would go with it, it deletes nothing,
-//! names it and wants the same command with `--and-those <code>`.
+//! names it and wants the same command with `--and-those <code>`, or with `--keep-those <code>` to keep
+//! those that only a later talk made.
 //!
 //! `kureha decisions`: list what the person decided, from the record. `kureha forget --decision
-//! <number>` forgets one.
+//! <number>` forgets one, with every answer that may hold its words, and asks in the same way.
 //!
 //! `kureha bot`: run the Discord bot (the person's DM only, with stop). Its first act, before any
 //! setting that may end the start, is to write the outside program's folder (`KUREHA_DESK_DIR`)
@@ -75,6 +76,7 @@
 //! has a draft written for each matter that has none (`bot::draft`) and offers it for approval.
 
 use jiff::Timestamp;
+use kureha::bot::decision::Others;
 use kureha::bot::{self, ChildModel, StderrLog};
 use kureha::{Error, doctor, launchd, makiba, order, screen, store};
 use std::path::{Path, PathBuf};
@@ -117,12 +119,19 @@ fn main() -> ExitCode {
         [a] if a == "checks" => db_path().and_then(|db| bot::checked::print(&db)),
         [a] if a == "ready" => db_path().and_then(|p| bot::readiness::run(&p, Timestamp::now())),
         [a] if a == "decisions" => run_decisions(),
-        [a, flag, t] if a == "forget" && flag == "--before" => run_forget(t, None),
-        [a, f1, t, f2, code] if a == "forget" && f1 == "--before" && f2 == "--and-those" => {
-            run_forget(t, Some(code))
+        [a, flag, what] if a == "forget" && (flag == "--before" || flag == "--decision") => {
+            run_forget(flag, what, Others::Unsaid)
         }
-        [a, flag, id] if a == "forget" && flag == "--decision" => {
-            db_path().and_then(|p| bot::forget::run_decision(&p, id))
+        [a, flag, what, others, code]
+            if a == "forget"
+                && (flag == "--before" || flag == "--decision")
+                && (others == "--and-those" || others == "--keep-those") =>
+        {
+            let others = match others.as_str() {
+                "--keep-those" => Others::Keep(code),
+                _ => Others::Go(code),
+            };
+            run_forget(flag, what, others)
         }
         [a, f1, s, f2, r] if a == "forget" && f1 == "--source" && f2 == "--ref" => {
             db_path().and_then(|p| bot::forget::run(&p, s, r))
@@ -134,7 +143,7 @@ fn main() -> ExitCode {
         _ => {
             eprintln!(
                 "usage: kureha [order | bot | doctor | events [--since <time>] | \
-                 week [--json] [--until <time>] | ready | decisions | forget --before <time> [--and-those <code>] | forget --decision <number> | spend | sends | checks | pin set | pin unlock | schema proposal | service install | \
+                 week [--json] [--until <time>] | ready | decisions | forget (--before <time> | --decision <number>) [--and-those <code> | --keep-those <code>] | spend | sends | checks | pin set | pin unlock | schema proposal | service install | \
                  service uninstall | --version]"
             );
             return ExitCode::from(2);
@@ -272,23 +281,33 @@ fn run_decisions() -> Result<(), Error> {
     bot::decision::print(&db_path()?, &bot::config::time_zone()?)
 }
 
+/// `kureha forget --before <time>` or `--decision <number>`.
+fn run_forget(flag: &str, what: &str, others: Others) -> Result<(), Error> {
+    if flag == "--before" {
+        return forget_before(what, others);
+    }
+    take_settings(&["KUREHA_TIME_ZONE"]);
+    bot::forget::run_decision(&db_path()?, what, others, &bot::config::time_zone()?)
+}
+
 /// Deletes the recorded utterances said before `<time>` (RFC 3339) and the reminders asked for
 /// before it, empties the waiting "about you" rows made from a message that is gone, and writes one
 /// `forget` event with the count. Then it empties the text of the requests made before it. When a
-/// confirmed decision was made from one of these utterances, it does none of this and asks, unless
-/// `and_those` is the code it showed for exactly these decisions.
-fn run_forget(before: &str, and_those: Option<&str>) -> Result<(), Error> {
+/// confirmed decision was made from one of these utterances, or may hold the words of one that was, it
+/// does none of this and asks, unless `others` has the code it showed for exactly these decisions.
+fn forget_before(before: &str, others: Others) -> Result<(), Error> {
     let before: Timestamp = before
         .parse()
         .map_err(|e: jiff::Error| Error::Command(format!("--before {before:?}: {e}")))?;
     let mut conn = store::open(&db_path()?)?;
-    let forgot = match store::forget_talk(&mut conn, before, Timestamp::now(), and_those)? {
+    let forgot = match store::forget_talk(&mut conn, before, Timestamp::now(), others)? {
         store::Before::Done(forgot) => forgot,
         store::Before::Asks(reached) => {
-            let again = and_those.is_some();
+            let asking = bot::forget::Asking::Before(before);
+            let again = others != Others::Unsaid;
             print!(
                 "{}",
-                bot::forget::decisions_ask_words(&reached, before, again)
+                bot::forget::decisions_ask_words(&reached, asking, again)
             );
             return Err(Error::Command("nothing was forgotten yet".into()));
         }
@@ -319,7 +338,10 @@ fn run_forget(before: &str, and_those: Option<&str>) -> Result<(), Error> {
     if forgot.waiting > 0 {
         println!("{}", bot::about_you_ask::emptied_words(forgot.waiting));
     }
-    print!("{}", bot::forget::decision_words(&forgot.decisions));
+    print!(
+        "{}",
+        bot::forget::decision_words(&forgot.decisions, &forgot.kept, forgot.answers)
+    );
     // In a transaction of its own (kureha#374): what is above is done, whatever becomes of it.
     match bot::request::forget_before(&conn, before, Timestamp::now()) {
         Ok(erased) => print!("{}", bot::forget::request_words(&erased)),
@@ -466,6 +488,7 @@ fn run_bot() -> Result<(), Error> {
     let unreadable_limit = bot::config::unreadable_limit()?;
     let zone = bot::config::time_zone()?;
     let (history_turns, history_chars) = bot::config::history_limits()?;
+    let (decisions_found, decisions_chars) = bot::config::decision_limits()?;
     let list_times = bot::config::list_times()?;
     let time_words = bot::config::time_words()?;
     let non_urgent_cap = bot::config::non_urgent_cap()?;
@@ -544,6 +567,7 @@ fn run_bot() -> Result<(), Error> {
         bot.set_unreadable_limit(unreadable_limit);
         bot.set_time_zone(zone);
         bot.set_history(history_turns, history_chars);
+        bot.set_decision_limits(decisions_found, decisions_chars);
         bot.set_list_times(list_times);
         bot.set_time_words(time_words);
         bot.set_non_urgent_cap(non_urgent_cap);

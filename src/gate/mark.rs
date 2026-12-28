@@ -56,8 +56,17 @@ pub struct Taken {
     /// What may be shown and recorded.
     pub answer: String,
     pub marks: Vec<Mark>,
-    /// Why lines meant as marks were dropped; for the log, with none of their words.
-    pub dropped: Vec<&'static str>,
+    /// The lines meant as marks that were dropped.
+    pub dropped: Vec<Dropped>,
+}
+
+/// A line that was meant as a mark and does not count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dropped {
+    /// Its kind, where the line has one that was offered.
+    pub kind: Option<String>,
+    /// For the log, with none of the line's words.
+    pub why: &'static str,
 }
 
 /// What stands behind the word on a line.
@@ -171,6 +180,16 @@ impl Word {
             && lines[..from - 1].iter().filter(is_fence).count() % 2 == 0;
 
         let mut taken = Taken::default();
+        let drops = |kind: Option<&str>, why| Dropped {
+            kind: kind.filter(|k| offered.contains(k)).map(str::to_string),
+            why,
+        };
+        let kind_of = |line| match self.behind(line) {
+            Behind::Whole(kind, _) | Behind::Unreadable(kind) | Behind::Cut(Some(kind)) => {
+                Some(kind)
+            }
+            Behind::Nothing | Behind::Cut(None) => None,
+        };
         let unfinished = run.last().is_some_and(|n| {
             (cut_within && Some(*n) == last) || matches!(self.behind(lines[*n]), Behind::Cut(_))
         });
@@ -179,18 +198,22 @@ impl Word {
             let ends = run.binary_search(&n).is_ok();
             if !self.begins(line) {
                 if ends && self.is_in(line) {
-                    taken.dropped.push("not at the start of its line");
+                    let why = "not at the start of its line";
+                    taken.dropped.push(drops(kind_of(line), why));
                 }
                 continue;
             }
             if !ends {
-                taken.dropped.push("not at the end of the answer");
+                let why = "not at the end of the answer";
+                taken.dropped.push(drops(kind_of(line), why));
                 continue;
             }
             match self.behind(line) {
                 Behind::Whole(kind, fields) => kinds.push((kind, Some(fields))),
                 Behind::Unreadable(kind) | Behind::Cut(Some(kind)) => kinds.push((kind, None)),
-                Behind::Nothing | Behind::Cut(None) => taken.dropped.push("not of the form"),
+                Behind::Nothing | Behind::Cut(None) => {
+                    taken.dropped.push(drops(None, "not of the form"));
+                }
             }
         }
         for (n, (kind, fields)) in kinds.iter().enumerate() {
@@ -209,10 +232,10 @@ impl Word {
                     continue;
                 }
             };
-            taken.dropped.push(why);
+            taken.dropped.push(drops(Some(kind), why));
         }
         if cut_within {
-            taken.dropped.push("the answer was cut off");
+            taken.dropped.push(drops(None, "the answer was cut off"));
         }
 
         let fences = |n: usize| {
@@ -400,6 +423,26 @@ mod tests {
         }
         let open = format!("yes\n```\n{ONE}\n{W} rem");
         assert_eq!(take(&open).0, "yes");
+    }
+
+    #[test]
+    fn a_dropped_line_names_its_kind_where_it_has_one_that_was_offered() {
+        let kinds = |answer: &str| -> Vec<Option<String>> {
+            let taken = Word(W.to_string()).take(answer, &["remind", "request"]);
+            taken.dropped.into_iter().map(|d| d.kind).collect()
+        };
+        // Also one that does not end the answer.
+        for known in [
+            format!("{ONE}\nc\n{ONE}"),
+            format!("yes\n- {ONE}"),
+            format!("yes\n{W} remind []"),
+            format!("yes\n{W} remind {{\"a"),
+        ] {
+            assert_eq!(kinds(&known), [Some("remind".to_string())], "{known}");
+        }
+        for unknown in [format!("{W} other {{}}"), format!("{W} rem"), W.to_string()] {
+            assert_eq!(kinds(&format!("yes\n{unknown}")), [None], "{unknown}");
+        }
     }
 
     #[test]

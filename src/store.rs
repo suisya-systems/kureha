@@ -472,6 +472,18 @@ const MIGRATIONS: &[&str] = &[
         at          TEXT NOT NULL,
         main        INTEGER NOT NULL
     );",
+    // kureha#453: whose words may be in an answer (`gate/decision_answer.rs`, which alone writes it). One
+    // row for each recorded answer that was handed a decision or carried one: `ref` and `at` are the
+    // answer's `utterance`, whose id is used again; `decisions` a JSON array of numbers, each of a decision
+    // that has its text. `decision_source.kind` is from here on also `decision`: the draft may hold words
+    // of decision `ref`, made at `at`.
+    "CREATE TABLE IF NOT EXISTS decision_handed (
+        id        INTEGER PRIMARY KEY,
+        account   INTEGER NOT NULL,
+        ref       INTEGER NOT NULL,
+        at        TEXT NOT NULL,
+        decisions TEXT NOT NULL
+    );",
 ];
 
 /// The version whose migration adds `answer_card.yes_no`.
@@ -976,7 +988,7 @@ pub fn forget_all_before(
     before: Timestamp,
     now: Timestamp,
 ) -> Result<Forgot, Error> {
-    match forget_talk(conn, before, now, None)? {
+    match forget_talk(conn, before, now, crate::bot::decision::Others::Unsaid)? {
         Before::Done(forgot) => Ok(forgot),
         Before::Asks(_) => Err(Error::Command(
             "nothing was forgotten: a confirmed decision would go too".into(),
@@ -997,7 +1009,7 @@ pub enum Before {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Forgot {
     pub utterances: usize,
-    /// The handovers to a model provider of those utterances.
+    /// The handovers to a model provider of those utterances, and of what went along with them.
     pub handed: Vec<crate::bot::forget::Handed>,
     /// The reminders that waited for their time or were told (kureha#359).
     pub reminders: usize,
@@ -1005,28 +1017,32 @@ pub struct Forgot {
     pub to_come: usize,
     /// The "about you" rows waiting for confirmation that it emptied (kureha#383).
     pub waiting: usize,
-    /// The decisions made from them (kureha#355).
+    /// The decisions made from them (kureha#355), and those that may hold the words of one of these.
     pub decisions: Vec<crate::bot::decision::Named>,
+    /// The confirmed decisions among the last that the person kept (kureha#453).
+    pub kept: Vec<crate::bot::decision::Named>,
+    /// The later answers that may hold the words of one of `decisions`.
+    pub answers: usize,
 }
 
 /// The whole of `kureha forget --before`, in one transaction: the utterances said before `before`,
 /// the text of every waiting "about you" row made from one that is gone, every reminder asked
-/// for before it, in any state, with the words in its DMs' rows, and every decision made from one.
+/// for before it, in any state, with the words in its DMs' rows, every decision made from one, and
+/// every answer and decision that may hold the words of such a decision.
 ///
-/// When a confirmed decision is among these, nothing is deleted unless `and_those` is the code of
+/// When a confirmed decision is among these, nothing is deleted unless `others` holds the code of
 /// exactly the confirmed ones that would go, worked out again under the write lock.
 pub fn forget_talk(
     conn: &mut Connection,
     before: Timestamp,
     now: Timestamp,
-    and_those: Option<&str>,
+    others: crate::bot::decision::Others,
 ) -> Result<Before, Error> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let reached = crate::bot::decision::reached(&tx, before)?;
-    if !reached.may_go(and_those) {
+    if !reached.may_go(others) {
         return Ok(Before::Asks(reached));
     }
-    crate::bot::decision::forget_reached(&tx, &reached, now)?;
     // Times are RFC 3339 in UTC with the same shape, so text order is time order only when
     // compared as instants: read them back and compare.
     let mut ids = Vec::new();
@@ -1040,10 +1056,11 @@ pub fn forget_talk(
             }
         }
     }
-    let handed = crate::bot::forget::handed_of(&tx, 1, "utterance", &ids)?;
+    let gone = crate::bot::decision::forget_reached(&tx, &reached, others, &ids, now)?;
     for id in &ids {
         tx.execute("DELETE FROM utterance WHERE id = ?1", params![id])?;
     }
+    crate::bot::decision_answer::drop_left(&tx)?;
     append(
         &tx,
         now,
@@ -1056,11 +1073,13 @@ pub fn forget_talk(
     tx.commit()?;
     Ok(Before::Done(Forgot {
         utterances: ids.len(),
-        handed,
+        handed: gone.handed,
         reminders,
         to_come,
         waiting,
-        decisions: reached.all,
+        decisions: gone.decisions,
+        kept: gone.kept,
+        answers: gone.answers,
     }))
 }
 

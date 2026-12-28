@@ -1844,6 +1844,25 @@ const TABLE: &[Entry] = &[
         "decision_press_unwritten",
         "記録に書けなかったため、何も変えていません。もう一度押してください。",
     ),
+    // Beneath an answer: the decisions it rests on (`gate/decision_answer.rs`).
+    e("beneath_state", "決めごとの記録から"),
+    e(
+        "beneath_absent",
+        "この質問に当てはまる決めごとは、記録から見つかりませんでした。",
+    ),
+    e(
+        "beneath_not_said",
+        "この答えが決めごとに基づくかどうかは、確かめられませんでした。AI に渡した決めごとは次のとおりです。",
+    ),
+    e(
+        "beneath_gone",
+        "この答えのもとになった決めごとの一部は、答えているあいだに記録から消えました。この答えは記録に残しません。",
+    ),
+    e("beneath_from", "決めた日 {day} ・ もと {source} ・ {state}"),
+    e("beneath_dm", "{at} の DM"),
+    e("beneath_no_dm", "不明"),
+    e("beneath_confirmed", "🟢 確認済み"),
+    e("beneath_ended", "{state} ・ ⚪ {day} で終わっています"),
 ];
 
 /// The table's text `name`, found while the program is built: a name that is not in the table

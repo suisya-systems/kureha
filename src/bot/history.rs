@@ -2,6 +2,7 @@
 //! is written to the `utterance` table by the program, and the prompt of a DM is built here from
 //! the last turns, then the new message. The model child never sees the database.
 
+use super::decision_answer::{self, Given, Search};
 use crate::store::{EventLog, Utterance, Who, utterance_add};
 use jiff::Timestamp;
 use std::sync::Arc;
@@ -65,6 +66,9 @@ pub struct Recorded {
     pub asked: Option<Asked>,
     /// The rows of the turns whose words the prompt carries, the message's own last.
     pub turns: Vec<Asked>,
+    /// The decisions handed with it (kureha#453); `None` when that could not be recorded, and then none
+    /// may be.
+    pub decisions: Option<Given>,
 }
 
 impl Asked {
@@ -98,9 +102,12 @@ pub fn all_there(conn: &rusqlite::Connection, turns: &[Asked]) -> Result<bool, c
 /// answer carries no text, so it has none). When they cannot be written the earlier turns are
 /// left out and only the new message's own row is tried again, so no turn goes unrecorded unless
 /// that fails too (a log line).
+///
+/// The decisions that `search` finds for the message are recorded as handed over with the turns.
 pub fn record_person(
     events: &EventLog,
     limits: Limits,
+    search: &Search,
     handover: Option<&str>,
     message: &str,
     clock: &dyn Fn() -> Timestamp,
@@ -116,6 +123,7 @@ pub fn record_person(
                 prompt: message.to_string(),
                 asked: None,
                 turns: Vec::new(),
+                decisions: None,
             });
         }
     };
@@ -126,16 +134,18 @@ pub fn record_person(
     let model = handover;
     // The turns are read and their handovers written in one transaction: a `forget --before`
     // that runs meanwhile either deleted a turn first (it is not carried) or finds its row.
-    let carried = events.with_conn(|c| hand_over(c, limits, model, now, id, message));
+    let carried = events.with_conn(|c| hand_over(c, limits, search, model, now, id, message));
     match carried {
-        Ok(Some(earlier)) => {
-            let carried = earlier.iter().filter(|u| !u.stopped);
-            let mut turns: Vec<Asked> = carried.map(|u| Asked { id: u.id, at: u.at }).collect();
+        Ok(Some(carried)) => {
+            let earlier = carried.turns;
+            let with_words = earlier.iter().filter(|u| !u.stopped);
+            let mut turns: Vec<Asked> = with_words.map(|u| Asked { id: u.id, at: u.at }).collect();
             turns.push(asked);
             Some(Recorded {
                 prompt: prompt(&earlier, message),
                 asked: Some(asked),
                 turns,
+                decisions: Some(carried.decisions),
             })
         }
         // A `forget --before` deleted the message between its record and now: nothing of it is
@@ -161,6 +171,7 @@ pub fn record_person(
                 prompt: message.to_string(),
                 asked: Some(asked),
                 turns: vec![asked],
+                decisions: None,
             })
         }
     }
@@ -191,23 +202,32 @@ pub fn record_all_handed(
     Ok(turns)
 }
 
-/// [`turns_handed`] in one transaction of its own. `None`, with nothing written, when the person's
-/// message `id` (with this `message`) is no longer in the record.
+/// What a prompt carries besides the new message.
+#[derive(Debug, PartialEq, Eq)]
+struct Carried {
+    turns: Vec<Utterance>,
+    decisions: Given,
+}
+
+/// [`turns_handed`] and the decisions for the message, in one transaction of its own. `None`, with nothing
+/// written, when the person's message `id` (with this `message`) is no longer in the record.
 fn hand_over(
     conn: &rusqlite::Connection,
     limits: Limits,
+    search: &Search,
     model: Option<&str>,
     now: Timestamp,
     id: i64,
     message: &str,
-) -> Result<Option<Vec<Utterance>>, crate::Error> {
+) -> Result<Option<Carried>, crate::Error> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     if !message_present(&tx, id, message)? {
         return Ok(None);
     }
-    let earlier = turns_handed(&tx, limits, model, now, id)?;
+    let turns = turns_handed(&tx, limits, model, now, id)?;
+    let decisions = decision_answer::hand_over(&tx, search, model, now, &turns, message)?;
     tx.commit()?;
-    Ok(Some(earlier))
+    Ok(Some(Carried { turns, decisions }))
 }
 
 /// Reads the turns before `id` for the prompt and writes one `handover` row for each of them and
@@ -281,10 +301,11 @@ fn insert_rows(
 /// Records kureha's answer, or that it was stopped, only while the message it answers is still
 /// in the record: a forget meanwhile must not have its words brought back. The look and the write
 /// are one transaction, so no forget fits between them. False, with nothing written, when the
-/// message is gone.
+/// message is gone, or the text of one of `decisions`, whose words may be in the answer.
 fn record_answer(
     conn: &rusqlite::Connection,
     asked: Asked,
+    decisions: &[i64],
     body: &str,
     stopped: bool,
 ) -> Result<bool, crate::Error> {
@@ -294,30 +315,42 @@ fn record_answer(
         rusqlite::params![asked.id, asked.at.to_string()],
         |r| r.get(0),
     )?;
-    if !there {
+    // A stopped answer has no words.
+    if !there || !(stopped || decision_answer::all_kept(&tx, decisions)?) {
         return Ok(false);
     }
-    utterance_add(&tx, Timestamp::now(), Who::Kureha, body, stopped)?;
+    let at = Timestamp::now();
+    let id = utterance_add(&tx, at, Who::Kureha, body, stopped)?;
+    if !stopped {
+        decision_answer::record(&tx, id, at, decisions)?;
+    }
     tx.commit()?;
     Ok(true)
 }
 
-const NOT_RECORDED: &str =
-    "the answer was not recorded: the message it answers is no longer in the record";
+const NOT_RECORDED: &str = "the answer was not recorded: the message it answers, or a decision whose \
+     words may be in it, is no longer in the record";
 
 /// The answer to one DM, until it is given or given up. Dropped without either (a stop aborted
 /// the work, or the model call ended `Stopped`) it records the answer as stopped.
 pub struct Pending {
     /// Where the answer is recorded, and for which message; `None` records nothing.
     to: Option<(Arc<EventLog>, Asked)>,
+    /// The decisions whose words may be in the answer (kureha#453).
+    decisions: Vec<i64>,
     log: Arc<dyn super::Log>,
     open: bool,
 }
 
 impl Pending {
-    pub fn new(to: Option<(Arc<EventLog>, Asked)>, log: Arc<dyn super::Log>) -> Self {
+    pub fn new(
+        to: Option<(Arc<EventLog>, Asked)>,
+        decisions: Vec<i64>,
+        log: Arc<dyn super::Log>,
+    ) -> Self {
         Pending {
             to,
+            decisions,
             log,
             open: true,
         }
@@ -327,7 +360,7 @@ impl Pending {
     pub fn given(mut self, body: &str, log: &dyn super::Log) {
         self.open = false;
         if let Some((events, asked)) = &self.to {
-            match events.with_conn(|c| record_answer(c, *asked, body, false)) {
+            match events.with_conn(|c| record_answer(c, *asked, &self.decisions, body, false)) {
                 Ok(true) => {}
                 Ok(false) => log.line(NOT_RECORDED),
                 Err(e) => log.line(&format!("could not record the answer: {e}")),
@@ -410,7 +443,7 @@ impl Drop for Pending {
         if self.open
             && let Some((events, asked)) = &self.to
         {
-            match events.with_conn(|c| record_answer(c, *asked, "", true)) {
+            match events.with_conn(|c| record_answer(c, *asked, &[], "", true)) {
                 Ok(true) => {}
                 Ok(false) => self.log.line(NOT_RECORDED),
                 Err(e) => self
@@ -451,15 +484,16 @@ mod tests {
                 .unwrap()
         };
         // Present: the earlier turn and the message are carried, one row each.
-        let carried = hand_over(&conn, Limits::default(), None, now, new, "new").unwrap();
-        assert_eq!(carried.unwrap().len(), 1);
+        let search = Search::default();
+        let carried = hand_over(&conn, Limits::default(), &search, None, now, new, "new").unwrap();
+        assert_eq!(carried.unwrap().turns.len(), 1);
         assert_eq!(rows(&conn), 2);
         // A `forget --before` that ran in the gap: the message is gone, so nothing is written.
         let mut conn = conn;
         let later = now + std::time::Duration::from_secs(60);
         store::forget_before(&mut conn, later, later).unwrap();
         assert_eq!(
-            hand_over(&conn, Limits::default(), None, now, new, "new").unwrap(),
+            hand_over(&conn, Limits::default(), &search, None, now, new, "new").unwrap(),
             None
         );
         assert_eq!(rows(&conn), 2);
@@ -492,7 +526,7 @@ mod tests {
         store::forget_before(&mut conn, later, later).unwrap();
         // The same words again, under the id the forgotten row had.
         assert_eq!(say(&conn, Who::Person, "msg"), id);
-        assert!(!record_answer(&conn, Asked { id, at }, "answer", false).unwrap());
+        assert!(!record_answer(&conn, Asked { id, at }, &[], "answer", false).unwrap());
         let kureha: i64 = conn
             .query_row(
                 "SELECT count(*) FROM utterance WHERE who = 'kureha'",

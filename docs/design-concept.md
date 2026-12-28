@@ -107,7 +107,8 @@ Approvals and the track record are written only from the person's operation (a D
 the screen). The AI can write neither. An "about you" row becomes real only when the person has
 confirmed it on the screen; the AI writes proposals only. A decision of the person's (kureha#355) is
 drafted by the AI too, and becomes a confirmed one only by the person's press on a card in the DM that
-shows all of it. It approves, starts and sends nothing.
+shows all of it. It approves, starts and sends nothing. When an answer rests on one (kureha#453), the
+program writes from its own record which one, from when and whether it was confirmed; the AI only names it.
 
 ## The gate
 

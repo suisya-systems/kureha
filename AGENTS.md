@@ -821,7 +821,8 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   what is shown or recorded, and takes out every line with the word. A mark only proposes: its kind's
   owner checks the fields and makes a card. A new kind is a name, a line in the note and a reader; it
   changes neither `Word::take` nor `run_work`'s way with the answer.
-- The one kind is `remind`, owned by `remind.rs`. The card's row is written by `remind::hear`, not by the
+- The kinds are `remind`, owned by `remind.rs`, and `decision`, owned by `decision_answer.rs` (below). A
+  dropped line carries its kind when that was offered, so that each owner tells of its own. The card's row is written by `remind::hear`, not by the
   talk's task, which a stop aborts: it gets the mark once every part of the answer is queued, and an
   aborted talk hands it nothing. It compares the stops of the message's arrival last, and looks in the
   same transaction whether every turn the model was handed is still recorded (`history::all_there`).
@@ -893,7 +894,24 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   one is among them it deletes nothing (`store::Before::Asks`) unless it is given the code of exactly the
   confirmed ones, worked out again under its write lock (`decision::reached`). Whatever else comes to go
   along with a forget extends this one mechanism.
-- Decisions are in no answer yet, and a drafted one is handed no other.
+- The call that drafts a decision is handed no other one; the answers in its conversation may hold their
+  words, so `decision_source` also has a row (`decision`) for each decision that such an answer names.
+
+### A question answered from the decisions (kureha#453)
+
+- `src/gate/decision_answer.rs` (`bot::decision_answer`) searches for each talk message, in memory, by
+  character pairs; the end day is judged first, and each decision found is handed over whole. The model
+  proposes one line, `<word> decision {"used":…}`; the program alone writes the frame beneath the answer
+  (`layout::said::decisions`), out of the rows. Never let the model write a source or a state, and never
+  make a line that is missing or wrong into "not found": all that was handed is listed instead.
+- `decision_handed` holds, for each recorded answer, the numbers of the decisions whose words may be in it:
+  those handed over, and those that the answers in its conversation name. It is written in the answer's own
+  transaction (`history::record_answer`), which looks once more that each is still kept; otherwise the
+  answer is sent, told of and not recorded. An answer is recorded only with its list, and
+  `decision_handed` rows go with their answer (`drop_left`).
+- Emptying a decision (`decision::empty`), by a forget or by `残さない`, deletes every answer that names it. A
+  forget that would reach other confirmed decisions through such answers deletes nothing until the person
+  chose `--and-those` or `--keep-those` with the code (`decision::reached`).
 
 ## What was said in the DM
 
@@ -913,7 +931,8 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 - A `kureha` row, stopped or not, is written only while the row of the message it answers is still
   there (same id and time; the look and the write are one transaction), so an answer forgotten
   meanwhile does not bring the words back. It is still sent; the log says it was not recorded. A
-  message that could not be recorded gets no `kureha` row either.
+  message that could not be recorded gets no `kureha` row either. The same holds when a decision that the
+  answer may hold was forgotten meanwhile (kureha#453).
 - `kureha forget --before <RFC 3339 time>` deletes the rows said before that time and writes one
   `forget` event (`count=<n> before=<time>`) in the same transaction. The event's `before` is read
   again by `about_you_ask::forget_waiting`.
