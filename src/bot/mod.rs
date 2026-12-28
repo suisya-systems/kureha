@@ -17,6 +17,8 @@ pub mod approval;
 pub mod awaited;
 pub mod bound;
 mod cap;
+#[path = "../gate/card.rs"]
+mod card;
 #[path = "../gate/checked.rs"]
 pub mod checked;
 #[path = "../gate/checks.rs"]
@@ -48,6 +50,8 @@ pub mod isolate;
 pub mod isolate;
 #[path = "../gate/job.rs"]
 pub mod job;
+#[path = "../gate/job_card.rs"]
+mod job_card;
 #[path = "../gate/kind.rs"]
 pub mod kind;
 pub mod ladder;
@@ -356,6 +360,8 @@ struct Inner<D, M> {
     stops: stop::Stops,
     /// The person's requests for new work (kureha#353).
     requests: request::Requests,
+    /// The look-ups the person asks for (kureha#319).
+    look_ups: job_card::LookUps,
 }
 
 impl<D, M> Inner<D, M> {
@@ -657,6 +663,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 pin_wake: tokio::sync::Notify::new(),
                 stops: stop::Stops::default(),
                 requests: request::Requests::default(),
+                look_ups: job_card::LookUps::default(),
             }),
         }
     }
@@ -730,10 +737,16 @@ impl<D: Discord, M: Model> Bot<D, M> {
         // The same for a request for new work and a press on its card (kureha#353). It comes before
         // the reminders: what follows its word is for its receiver, whatever it says.
         let request = request::at_arrival(&inner, &ev);
-        // The same for a request to be reminded and a press on its card (kureha#359).
-        let reminder = match request {
+        // The same for a look-up and a press on its card (kureha#319), before the reminders too: what
+        // follows its word is for the outside program.
+        let look_up = match request {
             Some(_) => None,
-            None => remind::at_arrival(&inner, &ev),
+            None => job_card::at_arrival(&inner, &ev),
+        };
+        // The same for a request to be reminded and a press on its card (kureha#359).
+        let reminder = match (&request, &look_up) {
+            (None, None) => remind::at_arrival(&inner, &ev),
+            _ => None,
         };
         // Whatever becomes of it (a closed gate, an old button): the person used kureha.
         if let Some(events) = &inner.events {
@@ -745,6 +758,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
         }
         if let Some(arrived) = request {
             return tokio::spawn(request::run(inner, arrived));
+        }
+        if let Some(arrived) = look_up {
+            return tokio::spawn(job_card::run(inner, arrived));
         }
         if let Some(arrived) = reminder {
             return tokio::spawn(remind::run(inner, arrived));

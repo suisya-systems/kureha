@@ -23,7 +23,7 @@ use super::outbox::Made;
 use super::text::Text;
 use super::{Bot, Discord, Inner, Model, send_direct};
 use crate::Error;
-use crate::store::EventLog;
+use crate::store::{self, EventLog};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rusqlite::{Connection, OpenFlags};
@@ -299,12 +299,14 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<(String, Option<String>)>>
 }
 
 /// The three sections, read from the record through a read-only handle; what was told alone, without
-/// `makiba`.
+/// `makiba` or while the entries of the record are old ones (`store::away`).
 fn read_page(db: &Path, now: Timestamp, zone: &TimeZone, makiba: bool) -> Result<String, Error> {
     let conn = Connection::open_with_flags(
         db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    // One state of the record: a first read may be recorded between two of the queries (kureha#411).
+    let conn = conn.unchecked_transaction()?;
     let pending = pending(&conn)?;
     let later: Vec<(String, Option<String>, String)> = conn
         .prepare(
@@ -356,7 +358,7 @@ fn read_page(db: &Path, now: Timestamp, zone: &TimeZone, makiba: bool) -> Result
         Some(r) => format!("{} — {}", escape(label), escape(r)),
         None => escape(label),
     };
-    if makiba {
+    if makiba && !store::away(&conn)? {
         list(
             &mut out,
             H_PENDING,
@@ -581,9 +583,11 @@ pub(super) async fn send_link<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, cha
 }
 
 /// The DM with the link `url`, saying how many entries the page shows as pending, or, without
-/// `makiba`, what it shows.
+/// `makiba` or while the entries of the record are old ones (`store::away`), what it shows.
 fn link_dm(events: Option<&EventLog>, makiba: bool, forwarded: bool, url: String) -> Dm {
-    let waits = if makiba {
+    // What cannot be read is taken for old, as an answer button takes it (`bot/answer.rs`).
+    let old = events.is_some_and(|e| e.with_conn(|c| store::away(c).unwrap_or(true)));
+    let waits = if makiba && !old {
         let pending = events.and_then(|e| e.with_conn(|c| pending(c).ok()));
         Waits::Pending(pending.map(|p| p.len()))
     } else {

@@ -449,13 +449,14 @@ fn the_start_decides_from_the_setting_the_record_and_the_path() {
         assert!(!connected(&path, setting, false));
         assert!(connected(&path, setting, true));
     }
-    // There is no value that turns makiba off.
-    for setting in ["on", "off", "no"] {
+    // Only `off` turns makiba off, also with the program there (tests/makiba_off_and_on.rs).
+    for setting in ["on", "no"] {
         assert!(connected(&path, Some(setting), false), "{setting}");
     }
-    let line = "KUREHA_MAKIBA に書けるのは on だけです（外す設定はまだありません）。\
+    assert!(!connected(&path, Some("off"), true));
+    let line = "KUREHA_MAKIBA に書けるのは on か off だけです。\
                 いまの値は使えないため、つなぐものとして扱います";
-    for (setting, warned) in [("on", false), ("off", true)] {
+    for (setting, warned) in [("on", false), ("off", false), ("no", true)] {
         let said = start(&path, Some(setting), false, false).1;
         assert_eq!(said.iter().any(|l| l == line), warned, "{said:?}");
     }
@@ -718,11 +719,16 @@ fn doctor_fails_for_a_connected_makiba_that_cannot_be_read() {
         "{old}"
     );
     let good = makiba_on_path(&home, "good", &empty());
-    let wrong = doctor(&good, "off");
+    let wrong = doctor(&good, "no");
     assert!(wrong.starts_with("WARN "), "{wrong}");
     assert!(
-        wrong.contains("KUREHA_MAKIBA に書けるのは on だけです（外す設定はまだありません）"),
+        wrong.contains("KUREHA_MAKIBA に書けるのは on か off だけです"),
         "{wrong}"
+    );
+    let off = doctor(&good, "off");
+    assert!(
+        off.starts_with("ok   ") && off.contains(NOT_CONNECTED),
+        "{off}"
     );
     // Read once, and then gone from the PATH.
     kureha(&[], &home, &[("PATH", &good)]);
@@ -806,11 +812,17 @@ fn the_service_line_ends_with_what_the_service_is_connected_to() {
     assert!(lacks.starts_with("FAIL service:"), "{lacks}");
     let only = "サービスに足りないもの：サービスの PATH にある makiba。つないでいるもの：makiba。";
     assert!(lacks.contains(only), "{lacks}");
-    let wrong = service(true, "KUREHA_MAKIBA=off\n");
+    let wrong = service(true, "KUREHA_MAKIBA=no\n");
     assert!(wrong.starts_with("WARN service:"), "{wrong}");
     assert!(
-        wrong.contains("KUREHA_MAKIBA に書けるのは on だけです"),
+        wrong.contains("KUREHA_MAKIBA に書けるのは on か off だけです"),
         "{wrong}"
+    );
+    let off = service(true, "KUREHA_MAKIBA=off\n");
+    assert!(off.starts_with("ok   service:"), "{off}");
+    assert!(
+        off.contains("つないでいないもの：makiba（KUREHA_MAKIBA）"),
+        "{off}"
     );
 }
 

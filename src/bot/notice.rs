@@ -679,10 +679,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
             let date = local.date();
             // With no model in this run the slot stays open for a start with one (kureha#335), and so
             // it does with makiba not connected, whose entries are all a notice rests on
-            // (kureha#360).
+            // (kureha#360), and until the first read after it was turned off is recorded
+            // (kureha#411).
             if self.inner.children.is_open()
                 && self.inner.children.no_model().is_none()
                 && self.has_makiba()
+                && !self.entries_are_old(&events).await
                 && let Some(t) = times.iter().filter(|t| **t <= local.time()).max()
             {
                 let slot = format!("notice {date} {}", t.strftime("%H:%M"));
@@ -701,6 +703,19 @@ impl<D: Discord, M: Model> Bot<D, M> {
             }
             tokio::time::sleep(wait).await;
         }
+    }
+
+    /// Whether the record's entries are those of before the source was turned off (`store::away`). A
+    /// record that cannot be read counts as such: the slot stays open.
+    async fn entries_are_old(&self, events: &Arc<store::EventLog>) -> bool {
+        let ev = events.clone();
+        let away = tokio::task::spawn_blocking(move || ev.with_conn(store::away)).await;
+        match away.map_err(|e| e.to_string()) {
+            Ok(Ok(away)) => return away,
+            Ok(Err(e)) => self.log_notice("read the record's last turn", &e.to_string()),
+            Err(e) => self.log_notice("read the record's last turn", &e),
+        }
+        true
     }
 
     /// Hands the partner rows for `slot`, once, and deals with its answer. A read or a DM that

@@ -167,6 +167,7 @@ async fn put_off<D: Discord, M: Model>(
             at: local(review_at, &zone),
         },
         Ok(PutOff::Gone) => Text::LaterGone,
+        Ok(PutOff::Away) => Text::LaterAway,
         Err(e) => {
             inner
                 .log

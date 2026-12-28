@@ -370,6 +370,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             conn,
             &view.entries,
             at,
+            self.inner.now(),
             durable,
             |new| format!("{new} new observation(s), to channel {channel}"),
             |new| {
@@ -401,6 +402,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 Some(body)
             },
         )?;
+        if done.back {
+            // The promises wait again: one can be due sooner than that loop would look.
+            self.inner.promise_wake.notify_one();
+        }
         let queued = done.announced.map(|q| (q, laying)).into_iter();
         for (q, laying) in queued.chain(done.explained.into_iter().zip(layings)) {
             // A notice with a row names its new observations: it carries the put-off buttons.

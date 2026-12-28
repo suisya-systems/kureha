@@ -360,6 +360,8 @@ enum Begun {
 /// Why no answer may be given on a card.
 enum Refused {
     GateClosed,
+    /// The record's entries are old ones (`store::away`), also while this run has the buttons.
+    Away,
     /// Wrong PINs turned every answer button off.
     Locked,
     /// No card has this name, or its DM was dropped or emptied.
@@ -386,6 +388,7 @@ impl Refused {
     fn words(&self) -> &'static str {
         match self {
             Refused::GateClosed => "answer_gate_closed",
+            Refused::Away => "answer_off",
             Refused::Locked => "answer_pin_locked",
             Refused::NoCard => "answer_no_card",
             Refused::NotYetSent => "answer_not_yet_sent",
@@ -472,10 +475,11 @@ pub fn asked_before(conn: &Connection, entry_id: i64, at: Timestamp) -> Result<V
     Ok(asked.map(|(id, _)| id).collect())
 }
 
-/// Whether answer buttons are shown and acted on: the run has them (`on`), and no wrong PINs
-/// turned them off. A record that cannot be read counts as turned off.
+/// Whether answer buttons are shown and acted on: the run has them (`on`), no wrong PINs turned them
+/// off, and the entries of the record are not old ones (`store::away`). A record that cannot be read
+/// counts as turned off.
 fn usable(conn: &Connection, on: bool) -> bool {
-    on && !pin::locked(conn).unwrap_or(true)
+    on && !pin::locked(conn).unwrap_or(true) && !store::away(conn).unwrap_or(true)
 }
 
 /// Makes the cards of the queued notice `notice` ready for one send of `layout`, and writes them
@@ -557,6 +561,9 @@ fn open_card(tx: &Connection, name: &str, wish: Wish) -> Result<Result<OpenCard,
     let open: bool = tx.query_row("SELECT open FROM gate WHERE id = 1", [], |r| r.get(0))?;
     if !open {
         return Ok(Err(Refused::GateClosed));
+    }
+    if store::away(tx)? {
+        return Ok(Err(Refused::Away));
     }
     if pin::locked(tx)? {
         return Ok(Err(Refused::Locked));
