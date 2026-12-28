@@ -98,10 +98,13 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         [] => run(false),
         [a] if a == "order" => run(true),
-        [a] if a == "bot" => {
-            say(&bot::isolate::Isolation::note_desk_folders());
+        // The record is this bot's before anything is written into it (kureha#429).
+        [a] if a == "bot" => kureha::service::hold_early().and_then(|note| {
+            if note {
+                say(&bot::isolate::Isolation::note_desk_folders());
+            }
             run_bot()
-        }
+        }),
         [a] if a == "doctor" => return run_doctor(),
         [a] if a == "events" => run_events(None),
         [a, flag, t] if a == "events" && flag == "--since" => run_events(Some(t)),
@@ -137,6 +140,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("kureha: {e}");
+            kureha::service::wait_if_refused(false);
             ExitCode::FAILURE
         }
     }
@@ -339,19 +343,25 @@ fn say(lines: &[String]) {
 }
 
 /// The bot as launchd starts it: the settings file's values first (on the only thread), then the
-/// outside program's folder into the record (kureha#341), since a log that does not open ends the
-/// start, then the log, and only then anything that is said.
+/// record for this bot (kureha#429), then the outside program's folder into the record
+/// (kureha#341), since a log that does not open ends the start, then the log, and only then
+/// anything that is said.
 fn run_service_bot(env_file: &Path) -> ExitCode {
     let log = launchd::log_file_in(std::env::var_os("HOME"));
     let settings = launchd::read_env_file(env_file);
     let mut noted = Vec::new();
+    let mut held = Ok(());
     if let Ok(vars) = &settings {
         for (name, value) in vars {
             // SAFETY: called from `main` before any thread is started.
             unsafe { std::env::set_var(name, value) };
         }
-        // It may leave a thread behind: no variable is set after it.
-        noted = bot::isolate::Isolation::note_desk_folders();
+        match kureha::service::hold_early() {
+            // It may leave a thread behind: no variable is set after it.
+            Ok(true) => noted = bot::isolate::Isolation::note_desk_folders(),
+            Ok(false) => {}
+            Err(e) => held = Err(e),
+        }
     }
     let _guard = match log.and_then(|path| {
         let log = launchd::BoundedLog::open(&path, launchd::LOG_LIMIT)?;
@@ -365,10 +375,11 @@ fn run_service_bot(env_file: &Path) -> ExitCode {
         }
     };
     say(&noted);
-    match settings.and_then(|_| run_bot()) {
+    match settings.and(held).and_then(|()| run_bot()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("kureha: {e}");
+            kureha::service::wait_if_refused(true);
             ExitCode::FAILURE
         }
     }
@@ -420,9 +431,10 @@ fn service_uninstall() -> Result<(), Error> {
 
 fn run_bot() -> Result<(), Error> {
     // First of all: a model command not read as tools-off is refused before any other setting is
-    // read or anything is started (kureha#161). One thing came before, in `main`: a look at the
-    // record and, when the outside program's folder was ever given, the write of its path
-    // (kureha#341). It starts nothing that lasts and reads no token.
+    // read or anything is started (kureha#161). Two things came before, in `main`: the record was
+    // taken for this bot (kureha#429), and there was a look at it and, when the outside program's
+    // folder was ever given, the write of its path (kureha#341). They start nothing that lasts and
+    // read no token.
     let argv = bot::config::model_argv()?;
     if let Some(line) = kureha::model_tools::refusal(&argv, &bot::config::model_no_tools()) {
         return Err(Error::Config(line));
@@ -450,6 +462,8 @@ fn run_bot() -> Result<(), Error> {
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    // Held already, unless this start found no folder for the record.
+    kureha::service::hold_record(&db)?;
     let conn = store::open(&db)?;
     bot::expire::spawn(db.clone(), bot::expire::days()?);
     // Follows the jobs of the record, with look-ups off as well (kureha#390).

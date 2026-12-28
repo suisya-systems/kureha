@@ -583,7 +583,10 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   command is judged, and in the macOS service before the log opens, so that a start that stops on any
   other setting leaves no folder unknown. It never ends the start, starts nothing that lasts, reads no
   token, and with no folder set and none in the record makes and says nothing. A new way for a start to
-  end goes after that call.
+  end goes after that call, with one exception (kureha#429, the person's decision): a start refused
+  the record, since another `kureha bot` holds it or since that cannot be checked
+  (`service::hold_early`), ends before it and writes no folder, so that it changes nothing. Such a
+  start makes no isolation, runs no model and prints no folder line.
 - `Isolation::for_bot_or_no_model` alone makes the bot's isolation. It writes the same paths again before
   the rules are built (a link may have turned), and refuses every path of that table. No row is ever
   changed or removed, so taking the setting away opens nothing. No event, DM, page or prompt holds a path of it.

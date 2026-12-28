@@ -520,6 +520,7 @@ fn prove(
         return Err(io::Error::last_os_error());
     }
     if pid == 0 {
+        crate::service::close_hold_in_child();
         // SAFETY (each block): NUL-terminated paths; a descriptor opened is closed.
         // The error number of an open, 0 when it opened.
         let open_error = |p: &CString| unsafe {
