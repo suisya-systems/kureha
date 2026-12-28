@@ -372,13 +372,12 @@ fn walk(list: &[Tree], mut place: Place, found: &mut Found) {
                 "Incoming"
                     if button_pattern(list, i)
                         && word(list.get(i + 4)) == "=>"
-                        && word(before) != "|" =>
+                        && word(before) != "|"
+                        // Only a block's end is plain to see: an arm with no braces is not taken
+                        // for a press's.
+                        && group(list.get(i + 5), '{').is_some() =>
                 {
-                    // Only a block's end is plain to see: an arm with no braces is not taken for
-                    // a press's.
-                    if group(list.get(i + 5), '{').is_some() {
-                        arm_ends = i + 6;
-                    }
+                    arm_ends = i + 6;
                 }
                 "stops" if word(list.get(i + 1)) == ":" && word(list.get(i + 2)) == "_" => {
                     found.faults.push(format!(
