@@ -3,6 +3,10 @@
 //! it later (kureha#317). `KUREHA_DESK_DIR` names it. Built on every system; `isolate.rs` and
 //! `isolate_macos.rs` hold the folders with their own means, and the proof at the start tries each.
 //!
+//! The folders that programs outside put what they fetched in (`config::fetched_into`, kureha#441) go
+//! the same way: today those of `KUREHA_MAIL_DIR`. All below holds for them too, but that none of them
+//! has to be there, that the check code is the desk's alone, and that no key is spoken of.
+//!
 //! Every path ever given stays refused, also with the setting gone: at each start, before the rules
 //! are built, the path as given and the folder it leads to with every link followed are written into
 //! the table `desk_folder`, whose rows nothing changes or removes. So are the places where the paths
@@ -40,6 +44,8 @@
 //! - another record (another `KUREHA_DB`, or an old copy put back), which does not know the folders
 //!   written since;
 //! - a link on the way to the folder turned while kureha runs: known at the next start;
+//! - the folder moved elsewhere: the record holds paths, so no start finds it at its new place until a
+//!   setting names that;
 //! - on Linux, a file or folder that was there at the start directly in a folder above a protected
 //!   one, and is moved into this folder later: it keeps the reading it was granted (the gap accepted
 //!   for the keys, kureha#272);
@@ -110,42 +116,43 @@ impl Fault {
             ),
             Fault::TooWide(path, held) => (
                 format!(
-                    "調べもの係のフォルダ {} は {held} を含むので、守るとモデルが動けません",
+                    "モデルに読ませないフォルダ {} は {held} を含むので、守るとモデルが動けません",
                     path.display()
                 ),
-                "調べもの係だけのフォルダを KUREHA_DESK_DIR に書いてください".into(),
+                "KUREHA_MAIL_DIR にはメールだけのフォルダを、KUREHA_DESK_DIR には調べもの係だけのフォルダを書いてください"
+                    .into(),
             ),
             Fault::Within(path, place) => (
                 format!(
-                    "調べもの係のフォルダ {} は {place} の中にあるので、使えません",
+                    "モデルに読ませないフォルダ {} は {place} の中にあるので、使えません",
                     path.display()
                 ),
-                "ほかの場所に作った、調べもの係だけのフォルダを KUREHA_DESK_DIR に書いてください"
+                "ほかの場所に作った専用のフォルダを、KUREHA_MAIL_DIR か KUREHA_DESK_DIR に書いてください"
                     .into(),
             ),
             Fault::Name(path) => (
                 format!(
-                    "調べもの係のフォルダ {} の名前には、確かに守れない文字（日本語など英数字でない文字か、\" \\ [ ] ^ のどれか）があります",
+                    "モデルに読ませないフォルダ {} の名前には、確かに守れない文字（日本語など英数字でない文字か、\" \\ [ ] ^ のどれか）があります",
                     path.display()
                 ),
-                "フォルダの名前を英数字に変えてください".into(),
+                "フォルダの名前を英数字に変え、設定も直してください".into(),
             ),
             Fault::Unlisted(path, error) => (
                 format!(
-                    "調べもの係のフォルダの {} の中を確かめられません（{error}）",
+                    "モデルに読ませないフォルダの {} の中を確かめられません（{error}）",
                     path.display()
                 ),
                 "本人が開けるようにしてください".into(),
             ),
             Fault::SecondName(path) => (
                 format!(
-                    "調べもの係のフォルダの {} には、フォルダの外にも名前（ハードリンク）があり、そこから読めてしまいます",
+                    "モデルに読ませないフォルダの {} には、フォルダの外にも名前（ハードリンク）があり、そこから読めてしまいます",
                     path.display()
                 ),
                 "外の名前を消してください".into(),
             ),
             Fault::Opened => (
-                "隔離した試しの子プロセスが、調べもの係のフォルダを開けました".into(),
+                "隔離した試しの子プロセスが、読ませないはずのフォルダを開けました".into(),
                 "フォルダが別の場所からも見えていないか（マウントや共有）を確かめてください".into(),
             ),
         }
@@ -226,15 +233,16 @@ fn why(e: &io::Error) -> Why {
         .map_or(Why::Unproven, |found| found.fault.why(found.recorded))
 }
 
-const CHANGED: &str = "調べもの係のフォルダの記録が、確かめている間に何度も変わりました。ほかに動いている kureha bot を止めてください";
+const CHANGED: &str = "モデルに読ませないフォルダの記録が、確かめている間に何度も変わりました。ほかに動いている kureha bot を止めてください";
 
 // What the first act of a start says (`note`), in the person's language. None holds the folder's path
 // but a fault, which names it as the start's own line does.
 const KNOWN: &str = "調べもの係のフォルダは、この kureha の記録にあります（照合番号 {code}）。この行は {at} に起動したプロセス {process} のものです。";
 const NOT_NOTED: &str = "調べもの係のフォルダを記録できませんでした：{reason}。kureha doctor の desk folder の行が ok になるまで、そこに鍵を置かないでください。";
-const NO_HOME: &str = "HOME が設定されていないため、調べもの係のフォルダがホームフォルダを含まないか確かめられません。HOME を設定してください";
-const KEPT_NOT_FOUND: &str = "調べもの係のフォルダに含めてはいけない場所（ホームフォルダなど）を、時間内に確かめられませんでした";
-const NO_THREAD: &str = "調べもの係のフォルダを確かめるスレッドを作れませんでした（{error}）";
+const FETCHED_NOT_NOTED: &str = "メールのフォルダ（KUREHA_MAIL_DIR）の全部または一部を、モデルに読ませないフォルダとして記録できませんでした：{reason}。記録できないうちに KUREHA_MAIL_DIR を消したり変えたりすると、モデルの子プロセスがそのフォルダのメールを読めます。";
+const NO_HOME: &str = "HOME が設定されていないため、モデルに読ませないフォルダがホームフォルダを含まないか確かめられません。HOME を設定してください";
+const KEPT_NOT_FOUND: &str = "モデルに読ませないフォルダに含めてはいけない場所（ホームフォルダなど）を、時間内に確かめられませんでした";
+const NO_THREAD: &str = "モデルに読ませないフォルダを確かめるスレッドを作れませんでした（{error}）";
 const NOT_FOLLOWED: &str =
     "時間内に確かめられなかったフォルダが {n} 個あります（応答しないディスクなど）";
 
@@ -393,6 +401,11 @@ fn held_by_name(path: &Path) -> bool {
 
 /// Where `path` leads, when every name it goes by can be protected.
 fn follow(path: &Path, kept: &Kept) -> io::Result<Result<End, Fault>> {
+    // The record holds text, also of a path whose odd part is a link and leads elsewhere.
+    let text = path.to_str();
+    if text.is_none_or(|p| p.chars().any(char::is_control)) {
+        return Ok(Err(Fault::Name(path.to_path_buf())));
+    }
     let end = walk(path)?;
     for name in end.names.iter().chain([&end.path]) {
         if let Err(fault) = kept.not_in(name) {
@@ -448,6 +461,26 @@ pub(crate) fn judged(
     }
 }
 
+/// The faults `kureha doctor` finds in the folders things are fetched into, without a look inside.
+/// One that is not there has none.
+pub(crate) fn fetched_faults(get: &dyn Fn(&str) -> Option<OsString>, root: &Path) -> Vec<Fault> {
+    let kept = Kept::found(get, root);
+    let fault = |path: &PathBuf| {
+        let found = follow(path, &kept);
+        found
+            .unwrap_or_else(|e| Err(Fault::Unlisted(path.clone(), e.to_string())))
+            .err()
+    };
+    let paths = config::fetched_into(get, root);
+    paths.iter().filter_map(fault).collect()
+}
+
+/// The folders things are fetched into, by this process's settings. A folder this process cannot
+/// say where it is leaves a relative path, which `walk` then gives an error for.
+fn fetched_now() -> Vec<PathBuf> {
+    config::fetched_into(&var, &std::env::current_dir().unwrap_or_default())
+}
+
 /// Whether this user opens `path` as a folder, as it was given.
 fn opened(path: &Path) -> Result<(), Fault> {
     match std::fs::read_dir(path) {
@@ -457,7 +490,7 @@ fn opened(path: &Path) -> Result<(), Fault> {
     }
 }
 
-/// The folders of one start: those the record knows and the one now set. With neither, nothing.
+/// The folders of one start: those the record knows and those now set. With neither, nothing.
 #[derive(Debug, Clone, Default)]
 pub(super) struct DeskFolders {
     db: PathBuf,
@@ -599,11 +632,14 @@ fn with_folders<T>(
     build: &impl Fn(DeskFolders) -> io::Result<(T, BTreeSet<PathBuf>)>,
 ) -> Result<T, Failed> {
     let conn = store::open(db).map_err(Failed::record)?;
+    let fetched = fetched_now();
     let Desk { set, dir } = match config::desk(&var) {
         Ok(desk) => desk,
         Err(fault) => {
-            // Where the paths of the record lead now is written all the same.
-            let given = recorded(&conn).map_err(Failed::record)?;
+            // The other folders set, and where the paths of the record lead now, are written all
+            // the same.
+            let mut given = recorded(&conn).map_err(Failed::record)?;
+            given.extend(fetched);
             if !given.is_empty() {
                 let db = db.to_path_buf();
                 let _ = build(DeskFolders {
@@ -629,7 +665,7 @@ fn with_folders<T>(
     };
     for _ in 0..MAX_BUILDS {
         let mut given = recorded(&conn).map_err(Failed::record)?;
-        given.extend(dir.clone());
+        given.extend(dir.iter().chain(&fetched).cloned());
         let at_stake = !given.is_empty();
         let (built, known) = build(DeskFolders {
             db: db.to_path_buf(),
@@ -644,8 +680,42 @@ fn with_folders<T>(
     Err(failed(io::Error::other(CHANGED), true))
 }
 
+/// What `note` could not write down, by whose words say it.
+#[derive(Debug, Default)]
+struct Wrong {
+    /// Of the desk's folder.
+    desk: Vec<String>,
+    /// Of the folders things are fetched into.
+    fetched: Vec<String>,
+}
+
+impl Wrong {
+    /// `why`, of the folders set in general or of a path of the record, which does not say whose it
+    /// was: said in the words of each kind that is set, and in the desk's when none is.
+    fn of_all(&mut self, why: &str, desk: bool, fetched: bool) {
+        if desk || !fetched {
+            put(&mut self.desk, why);
+        }
+        if fetched {
+            put(&mut self.fetched, why);
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.desk.is_empty() && self.fetched.is_empty()
+    }
+}
+
+/// Adds `why` to `to`, once.
+fn put(to: &mut Vec<String>, why: &str) {
+    if !to.iter().any(|w| w == why) {
+        to.push(why.to_string());
+    }
+}
+
 /// The first act of a start (kureha#341), before any setting that may end it is read: writes down
-/// the folder now set and where each path of the record leads, so that a start that then stops
+/// the folders now set and where each path of the record leads, so that a start that then stops
 /// leaves none of them unknown. Gives what to say, and never ends the start: `for_bot` does that.
 /// With no folder set and none in the record it makes, changes and says nothing.
 ///
@@ -658,8 +728,9 @@ where
 {
     // A fault of the settings gives no folder. `for_bot` says it.
     let dir = config::desk(&var).ok().and_then(|desk| desk.dir);
+    let (desk, fetched) = (dir.is_some(), !fetched_now().is_empty());
     let db = store::db_path();
-    if dir.is_none() {
+    if !desk && !fetched {
         let rows = db.as_ref().ok().and_then(|db| look(db).ok().flatten());
         if rows.is_none_or(|look| look.rows.is_empty()) {
             return Vec::new();
@@ -667,7 +738,11 @@ where
     }
     let (known, wrong) = match db.and_then(|db| note_in(&db, dir, shown)) {
         Ok(noted) => noted,
-        Err(e) => (None, vec![e.to_string()]),
+        Err(e) => {
+            let mut wrong = Wrong::default();
+            wrong.of_all(&e.to_string(), desk, fetched);
+            (None, wrong)
+        }
     };
     // Which start the line is of: the log keeps those of starts that are over.
     let known = known.map(|code| {
@@ -676,16 +751,21 @@ where
         let known = KNOWN.replace("{code}", &code).replace("{at}", &at);
         known.replace("{process}", &std::process::id().to_string())
     });
-    let wrong = (!wrong.is_empty()).then(|| NOT_NOTED.replace("{reason}", &wrong.join("、")));
-    known.into_iter().chain(wrong).collect()
+    let said = |line: &str, why: Vec<String>| {
+        (!why.is_empty()).then(|| line.replace("{reason}", &why.join("、")))
+    };
+    let desk = said(NOT_NOTED, wrong.desk);
+    let fetched = said(FETCHED_NOT_NOTED, wrong.fetched);
+    known.into_iter().chain(desk).chain(fetched).collect()
 }
 
-/// The check code of the folder `dir`, when it opens and the record knows it, and what went wrong.
+/// Writes down the desk's folder `dir`, the folders things are fetched into and where the record's
+/// paths lead. The check code of `dir`, when it opens and the record knows it, and what went wrong.
 fn note_in<S>(
     db: &Path,
     dir: Option<PathBuf>,
     shown: impl FnOnce() -> io::Result<S> + Send + 'static,
-) -> Result<(Option<String>, Vec<String>), Error>
+) -> Result<(Option<String>, Wrong), Error>
 where
     S: Fn(&Path) -> BTreeSet<PathBuf> + Send + Sync + 'static,
 {
@@ -693,9 +773,13 @@ where
         std::fs::create_dir_all(folder)?;
     }
     let mut conn = store::open(db)?;
+    let fetched = fetched_now();
     let mut paths: Vec<PathBuf> = dir.iter().cloned().collect();
-    let others = recorded(&conn)?.into_iter();
-    paths.extend(others.filter(|p| Some(p) != dir.as_ref()));
+    for path in fetched.iter().cloned().chain(recorded(&conn)?) {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
     let until = Instant::now() + PREPARE_DEADLINE;
     let first = || Ok(kept_now().and_then(|kept| Ok((kept, shown()?))));
     let (kept, shown) = within(PREPARE_DEADLINE / 2, first)
@@ -708,13 +792,15 @@ where
         let code = opens.then(|| code(path, &end.path, &of));
         Ok((end, code))
     };
-    let (mut known, mut wrong) = (None, Vec::new());
-    let mut say = |why: String| {
-        if !wrong.contains(&why) {
-            wrong.push(why);
-        }
-    };
+    let (mut known, mut wrong) = (None, Wrong::default());
+    let (desk_set, fetched_set) = (dir.is_some(), !fetched.is_empty());
     let left = each_beside(paths, until, &mut spawn, one, |path, found| {
+        let is_desk = dir.as_deref() == Some(path);
+        let is_fetched = fetched.iter().any(|p| p == path);
+        let mut say = |why: String| match is_desk || is_fetched {
+            true => wrong.of_all(&why, is_desk, is_fetched),
+            false => wrong.of_all(&why, desk_set, fetched_set),
+        };
         let (end, code) = match found {
             Ok(found) => found,
             Err(e) => return say(e.to_string()),
@@ -730,7 +816,8 @@ where
         }
     })?;
     if left > 0 {
-        say(NOT_FOLLOWED.replace("{n}", &left.to_string()));
+        let why = NOT_FOLLOWED.replace("{n}", &left.to_string());
+        wrong.of_all(&why, desk_set, fetched_set);
     }
     Ok((known, wrong))
 }
@@ -1205,6 +1292,52 @@ mod tests {
             names(&[&desk, &dir.0.join("none")]).openable().unwrap(),
             [desk.clone(), desk.join("sub/x")]
         );
+    }
+
+    // kureha#441: the proof tries what these name, so it finds a child that can read a mail.
+    #[test]
+    fn the_proof_gets_the_mail_folders_and_a_mail_also_behind_a_link() {
+        let dir = Scratch::new("fetched");
+        let (inbox, away) = (dir.0.join("inbox"), dir.0.join("away"));
+        for folder in [&inbox, &away] {
+            std::fs::create_dir_all(folder.join("new")).unwrap();
+            std::fs::write(folder.join("new/1"), "made up").unwrap();
+        }
+        std::os::unix::fs::symlink(&away, inbox.join("cur")).unwrap();
+        let get = |name: &str| (name == "KUREHA_MAIL_DIR").then(|| "inbox".into());
+        let given = config::fetched_into(&get, &dir.0);
+        let desk = DeskFolders {
+            db: dir.0.join("db"),
+            given: given.into_iter().collect(),
+            needed: None,
+        };
+        let alone = |p: &Path| BTreeSet::from([p.to_path_buf()]);
+        let names = desk.resolve_beside(&Kept::default(), alone).unwrap();
+        let tried = names.openable().unwrap();
+        for path in [&inbox, &away] {
+            assert!(tried.contains(path), "{tried:?}");
+            assert!(tried.contains(&path.join("new/1")), "{tried:?}");
+        }
+    }
+
+    #[test]
+    fn a_mail_folder_no_rule_can_refuse_is_a_fault_of_its_own_name_or_what_it_holds() {
+        let faults = |folder: &str| {
+            let get = |name: &str| match name {
+                "KUREHA_MAIL_DIR" => Some(folder.into()),
+                "HOME" => Some("/nowhere/u".into()),
+                _ => None,
+            };
+            fetched_faults(&get, Path::new("/"))
+        };
+        assert_eq!(faults("/nowhere/u/mail"), []);
+        assert_eq!(faults(""), []);
+        let named = "/nowhere/mail/送信";
+        assert_eq!(faults(named), [Fault::Name(named.into())]);
+        // No text of a row could name it again.
+        assert_eq!(faults("/nowhere/a\u{7}/../b").len(), 4);
+        let home = Fault::TooWide("/nowhere/u".into(), "ホームフォルダ");
+        assert_eq!(faults("/nowhere/u"), [home]);
     }
 
     /// `each_beside` over `paths`, of which each that begins with `/hang` waits until the sender is

@@ -110,6 +110,37 @@ KUREHA_MAIL_SELF=you@example.com
 hands your own mail back to you, name the sent folder first. `KUREHA_MAIL_SELF` holds your own
 addresses, separated by commas; without it no mail is judged and no reply is awaited.
 
+**The model cannot open these folders.** kureha reads them itself and hands the model only the texts it
+decides on. A start writes each folder named here into kureha's record, and a folder in the record stays
+closed to the model, also after the setting is gone; each start tries it. A folder that is not there yet
+is closed from the moment it is made. When kureha cannot keep a folder closed, it runs **without a model**
+until that is put right; see "When kureha runs without a model".
+
+**A folder that could not be written into the record is closed only while the setting names it.** Do not
+take away or change `KUREHA_MAIL_DIR` after a start whose log says
+「メールのフォルダ（KUREHA_MAIL_DIR）の全部または一部を…記録できませんでした」, or that ended before it
+could say anything, until a later start has gone through without that line. The same goes when `KUREHA_DB`
+names another record or an old copy: it does not know the folders written since, so name them again.
+
+So give the mail folders:
+
+- a last name in plain letters, digits and signs, without `"`, `\`, `[`, `]` or `^` (`sent`, not `送信済み`);
+- nothing but mail: not your home, kureha's record or token, the temp folder or the model's command;
+- no file with a second name (a hard link) outside the folders named here, as some backups make, and no
+  folder inside that kureha may not list;
+- not some hundred thousand files, which a start may not get through in its 10 seconds.
+
+Three more things keep mail closed:
+
+- Stop kureha and the fetching program before you make a link, change where one leads, or mount or unmount
+  something, anywhere on the path of a mail folder or at its `cur`, `new` or `tmp`. Then start kureha, and
+  only then the program. kureha looks where links lead when it starts: until the next start the model can read mail in a
+  place a new link leads to.
+- The program makes each message inside the folder, in `tmp/`, and renames it from there, as mbsync does.
+  On Linux a file that was elsewhere when kureha started, and is moved in, may stay open to the model.
+- To move a mail folder, stop kureha, move it, write the new path here, and start kureha. The model can
+  read mail at a place kureha was never told of, or a copy of it.
+
 One example is [mbsync](https://isync.sourceforge.io/) (isync), in `~/.mbsyncrc`. It was written
 from mbsync's online manual and has not been tried against a mail server, so check after the first run
 that nothing changed in your account (an unread mail is still unread).
@@ -719,8 +750,8 @@ written the folder: then it runs without a model until you move that thing out o
 
 ### When kureha runs without a model
 
-When kureha cannot keep the model out of the outside program's folder, or out of one its record knows, it
-starts all the same and runs no model until the next start. A DM says why and what to do, once for each
+When kureha cannot keep the model out of the outside program's folder, a mail folder, or one its record
+knows, it starts all the same and runs no model until the next start. A DM says why and what to do, once for each
 reason until a start has a model again; a message to kureha is answered with the same; and `kureha doctor`
 has the line `FAIL last start`. None of these names the folder's path; kureha's log does.
 
@@ -731,10 +762,16 @@ has the line `FAIL last start`. None of these names the folder's path; kureha's 
 - Mail that comes meanwhile is judged after a start with a model, but not a mail whose date is more than 7
   days back by then.
 
-To repair it, first take a key in the folder away. Then do what the DM says and restart kureha. For a
-folder that is in kureha's record a change of `KUREHA_DESK_DIR` repairs nothing, since kureha keeps the
-model out of every folder it was ever given: move what is in the way out of that folder, or put back or
-take away the link or mount on its path. Then do the steps above again before a new key goes in.
+To repair it, first take a key in the outside program's folder away. Then do what the DM says and restart
+kureha. For a folder that is in kureha's record a change of `KUREHA_DESK_DIR` or `KUREHA_MAIL_DIR` repairs
+nothing, since kureha keeps the model out of every folder it was ever given: move what is in the way out of
+that folder, or put back or take away the link or mount on its path. Then do the steps above again before a
+new key goes in.
+
+For a mail folder with a name or a place kureha cannot close: stop kureha, move the mail to a folder of its
+own with a plain name (move it, leave no copy), write that path into `KUREHA_MAIL_DIR`, here and in the
+fetching program, and start kureha. **Do not take the setting away instead:** such a folder is not in
+kureha's record, so the model would run and could read mail in it.
 
 When another file cannot be kept from the model either, such as the token, `kureha bot` does not start, as
 without such a folder. Whether the model's network can be bounded is not tried in a run without a model: if

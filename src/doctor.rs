@@ -1200,6 +1200,19 @@ fn mail_settings(get: &dyn Fn(&str) -> Option<OsString>, root: &Path, bare: bool
             mail::SETTING
         ));
     }
+    // A folder no rule can refuse to the model: the bot would run without one (kureha#441).
+    for fault in bot::desk_folder::fetched_faults(get, root) {
+        let (found, repair) = fault.told();
+        wrong.push(if bare {
+            format!(
+                "{} のフォルダに、モデルの子プロセスから守れないものがあり、kureha はモデルなしで動きます",
+                mail::SETTING
+            )
+        } else {
+            found
+        });
+        todo.push(repair);
+    }
     // Only an address that was never given, with folders that read, is the shell's lack.
     let only_own_unset = wrong.is_empty() && get(awaited::SELF_SETTING).is_none();
     let own = get(awaited::SELF_SETTING).unwrap_or_default();
