@@ -34,7 +34,7 @@ use super::stop::Origin;
 use super::text::{Text, laid};
 use super::{
     Began, Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, ModelError, Outgoing,
-    history, pin,
+    history, pin, put_back,
 };
 use crate::Error;
 use crate::store::{self, Utterance, parse_time};
@@ -856,6 +856,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         if row.drawn != row.state.name() {
             match row.message {
+                Some(_) if row.state.has_text() && blocking(inner, put_back::holds).await? => {}
                 Some(message) => self.edit_decision(&row, message).await?,
                 None if row.state.has_text() => self.send_decision(id).await?,
                 // There is no card to take the words off.

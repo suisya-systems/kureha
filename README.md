@@ -348,7 +348,8 @@ what you did after the copy was made, so look at this before you resume:
 kureha sees that a copy was put back by the file `<record>.mark` beside the record. It cannot see it when a
 whole folder, disk or machine was put back, when the copy was made while kureha ran, or when an older
 kureha that does not look was used on the record in between. Then delete `<record>.mark` before you start
-kureha: without it, a start always takes the record as an older one.
+kureha: without it, a start always takes the record as an older one. When a link leads to the record, the
+mark is beside the real file, which `realpath <record>` prints.
 
 kureha starts the same way when it cannot tell that the record is the one it used last: at the first start
 after an update from a version that did not look, and when `kureha pin set` ran before the very first

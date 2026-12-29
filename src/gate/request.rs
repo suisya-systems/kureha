@@ -29,7 +29,9 @@ use super::layout::request::{self as drawn, View};
 use super::layout::{LaidError, Place, hidden_in};
 use super::stop::Origin;
 use super::text::laid;
-use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, Outgoing, pin};
+use super::{
+    Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, Outgoing, pin, put_back,
+};
 use crate::Error;
 use crate::store::{self, EventLog, parse_time};
 use jiff::Timestamp;
@@ -1100,6 +1102,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let inner = &self.inner;
         let view = inner.view(row, words);
         if row.message.is_none() && !inner.may_send() {
+            return Ok(());
+        }
+        if !row.text.is_empty() && blocking(inner, put_back::holds).await? {
             return Ok(());
         }
         let made = match row.form.as_str() {

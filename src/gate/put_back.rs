@@ -49,9 +49,21 @@ pub(super) fn renew(conn: &Connection, db: &Path, now: Timestamp) -> Result<(), 
     store::append(conn, now, HELD, "bot", &detail)
 }
 
+/// Whether such a start still waits for the person's resume word. Until then no card gets words of the
+/// record in place of what it shows (`request.rs`, `decision.rs`): a forget since the copy may have taken
+/// them off it, and the person can have them forgotten again first.
+pub(super) fn holds(conn: &Connection) -> Result<bool, Error> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM event WHERE kind = ?1
+             AND id > (SELECT coalesce(max(id), 0) FROM event WHERE kind = ?2))",
+        [HELD, store::kind::RESUME],
+        |r| r.get(0),
+    )?)
+}
+
 /// Whether the record was never used: it was never marked, no run but this one started on it, and it
-/// holds nothing of the person, a mail included. An older kureha did not mark, and the write of this run's
-/// `start` event may have failed, so none of these is enough alone.
+/// holds nothing of the person that could go out. An older kureha did not mark, and the write of this
+/// run's `start` event may have failed, so none of these is enough alone.
 fn is_new(conn: &Connection, db: &Path, now: Timestamp) -> Result<bool, Error> {
     if life::ever_marked(conn, db)? {
         return Ok(false);
@@ -59,7 +71,9 @@ fn is_new(conn: &Connection, db: &Path, now: Timestamp) -> Result<bool, Error> {
     let holds: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM utterance) OR EXISTS (SELECT 1 FROM notice)
              OR EXISTS (SELECT 1 FROM approval) OR EXISTS (SELECT 1 FROM send)
-             OR EXISTS (SELECT 1 FROM answer_pin) OR EXISTS (SELECT 1 FROM source_observation)",
+             OR EXISTS (SELECT 1 FROM answer_pin) OR EXISTS (SELECT 1 FROM source_observation)
+             OR EXISTS (SELECT 1 FROM reminder) OR EXISTS (SELECT 1 FROM request)
+             OR EXISTS (SELECT 1 FROM job) OR EXISTS (SELECT 1 FROM decision)",
         [],
         |r| r.get(0),
     )?;
