@@ -540,8 +540,32 @@ card shows all of that. Press `残す` to confirm it or `残さない` to drop i
 - A stop ends a draft that is still being written, but no card: you can press one while kureha is stopped.
 - Read the card before you press: confirming makes the AI's words yours.
 
-For now the decisions are only kept and listed; kureha does not use them in its answers yet. Whoever holds
-your Discord account can confirm a decision in your name. A decision approves, starts and sends nothing.
+Ask in the DM what you decided, in your own words, for example `ごみっていつ出すんだっけ`. kureha searches your
+decisions for each message, hands the AI the few that fit best, and writes beneath the answer, under
+`決めごとの記録から`, which of them it rests on: number, title, the day you decided, the DM it was made from,
+whether you confirmed it, and its last day if it has one, to come or over. It says so when the record holds none for the question.
+When the AI did not say what its answer rests on, all that it was handed is listed, also beneath other talk
+if the search found something. Talk that the AI calls unrelated gets no such lines. When a decision that may
+be in the answer was forgotten while the AI wrote it, the lines say so, beneath unrelated talk too, and that
+decision is not listed.
+`KUREHA_DECISIONS_FOUND` and `KUREHA_DECISIONS_CHARS` set how much is handed over.
+
+- These lines say what the AI named, checked against what it was handed. They do not prove that the answer
+  says what the decision says: the answer's words are the AI's. The text you
+  confirmed is on the decision's own card in the DM; `kureha decisions` shows its number, title, state,
+  dates and source, not the text.
+- An answer without these lines names no decision; that does not show that none is in it. The AI can call an
+  answer unrelated that repeats one, or repeat one from an earlier answer in the conversation when this
+  search found nothing. And when nothing was found and the AI does not say what its answer rests
+  on, kureha does not say "not found" by itself. When a part of an answer could not be sent, the lines are
+  left out.
+- When Discord refuses the layout of these lines, they come as plain text. The AI's own words can be made to
+  look like that, so check a plain one with `kureha decisions`: it shows whether there is a decision with
+  that number, title, state and dates, not whether the answer rests on it.
+- "Not found" speaks of this one search. Ask with other words, or look at `kureha decisions`.
+
+Whoever holds your Discord account can confirm a decision in your name. A decision approves, starts and
+sends nothing.
 
 ### Opening the pages from another machine
 
@@ -635,17 +659,27 @@ exactly those decisions and that time; if they changed since, it shows them agai
 confirm go without a question, and the answer names them. Until you type the second command, the command
 ends with an error, so that a script notices.
 
-`kureha forget --decision 12` forgets decision 12 alone, confirmed or not; `kureha decisions` shows the
-numbers. The conversation it was made from stays. What neither reaches: the daily copies and those made
-before a change of the record's form, your messages in Discord, what the model provider received, and a card
-that kureha cannot edit, of which one DM tells you.
+`kureha forget --decision 12` forgets decision 12, confirmed or not; `kureha decisions` shows the numbers.
+The conversation it was made from stays.
+
+With a decision, by either command, goes every answer of kureha's in the record that was written with it at
+hand, or with such an answer in the conversation before it: each may hold its words. An answer still being
+written then is sent, says so, and is not recorded. A later decision made from a conversation with such an
+answer may hold the words too. If you confirmed one like that, nothing is deleted yet: the command names them
+and gives two ways to go on, each with a code. `--and-those` deletes them as well; `--keep-those` keeps them
+and deletes the rest, and the answer then names the ones kept, which may still hold what you forgot.
+
+What neither command reaches: the daily copies and those made before a change of the record's form, your
+messages and kureha's answers in Discord, what you wrote of the decision yourself in the DM (until
+`forget --before`), the words of a reminder you asked for, what the model provider received (the answer of
+the command counts these calls), and a card that kureha cannot edit, of which one DM tells you.
 
 ## The week's numbers and other commands
 
 Commands you run by hand use your shell's environment, not the settings file (`kureha week` is the
 exception for `KUREHA_MAIL_SELF`, `KUREHA_TIME_ZONE`, `KUREHA_MAKIBA` and `KUREHA_MAIL_DIR`, and
 leaves out the lines of what is not connected unless the week holds something of it; `kureha decisions`
-is one for `KUREHA_TIME_ZONE`). If you set `KUREHA_DB` or anything else
+and `kureha forget --decision` are for `KUREHA_TIME_ZONE`). If you set `KUREHA_DB` or anything else
 there that a command needs, load the file first, as in
 `(set -a; . "${XDG_CONFIG_HOME:-$HOME/.config}/kureha/env"; set +a; kureha spend)`.
 
@@ -690,6 +724,8 @@ All are optional.
 | `KUREHA_STALLED_HOURS` | 72 | Age at which a pending entry is marked as stalled |
 | `KUREHA_HISTORY_TURNS` | 10 | Earlier DM turns the model is given |
 | `KUREHA_HISTORY_CHARS` | 4000 | Their length at most, in characters |
+| `KUREHA_DECISIONS_FOUND` | 3 | The most of your decisions the model is given with a message, 1 to 10; see "Keeping what you decided" |
+| `KUREHA_DECISIONS_CHARS` | 4000 | Their length at most, in characters, from 1080, the longest one there is: each is given whole |
 | `KUREHA_READY_TOLD` | 20 | `kureha ready`: entries told at least |
 | `KUREHA_READY_LOST` | 0 | `kureha ready`: entries lost at most |
 | `KUREHA_READY_RESTARTS` | 3 | `kureha ready`: restarts survived at least |

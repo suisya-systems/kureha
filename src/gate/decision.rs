@@ -26,6 +26,8 @@ use super::approval::random_hex;
 use super::card::{
     Made, WAKE, Waits, acknowledged, after_word, begin, blocking, in_time, put, say,
 };
+use super::decision_answer;
+use super::forget::{Handed, handed_of_all};
 use super::layout::decision::{self as drawn, View};
 use super::layout::{LaidError, Place, hidden_in, said};
 use super::stop::Origin;
@@ -41,6 +43,7 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Deserializer};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -69,6 +72,8 @@ const GIVE_UP: SignedDuration = SignedDuration::from_hours(24);
 const TITLE: usize = 80;
 const WHAT: usize = 500;
 const WHY: usize = 500;
+/// The most characters of the three together.
+pub(super) const LONGEST: usize = TITLE + WHAT + WHY;
 const WORD_COUNT: usize = 10;
 const WORD: usize = 30;
 
@@ -183,7 +188,8 @@ fn note(conn: &Connection, id: i64, step: &str, now: Timestamp) -> Result<(), Er
 }
 
 /// Takes every text off row `id` and moves it to `to`, `declined` or `forgotten`, in the caller's
-/// transaction: the one way a text goes.
+/// transaction: the one way a text goes. Every recorded answer whose words may hold it goes too, and no
+/// other decision names it as a source any more (kureha#453).
 fn empty(conn: &Connection, id: i64, to: State, now: Timestamp) -> Result<(), Error> {
     conn.execute(
         "UPDATE decision SET title = '', what = '', why = '', words = '[]', until_day = NULL,
@@ -191,8 +197,21 @@ fn empty(conn: &Connection, id: i64, to: State, now: Timestamp) -> Result<(), Er
          WHERE id = ?1",
         params![id, to.name()],
     )?;
-    conn.execute("DELETE FROM decision_source WHERE decision_id = ?1", [id])?;
+    conn.execute(
+        "DELETE FROM decision_source WHERE decision_id = ?1 OR (kind = 'decision' AND ref = ?1)",
+        [id],
+    )?;
+    decision_answer::delete_naming(conn, id)?;
     note(conn, id, to.name(), now)
+}
+
+/// The decisions whose words may be in decision `id`: those of the answers it was drafted from.
+pub(super) fn drafted_from(conn: &Connection, id: i64) -> Result<Vec<i64>, Error> {
+    let mut stmt = conn.prepare(
+        "SELECT ref FROM decision_source WHERE decision_id = ?1 AND kind = 'decision' ORDER BY ref",
+    )?;
+    let rows = stmt.query_map([id], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// Deletes row `id` when it is forgotten and nothing of it is left to do.
@@ -555,8 +574,9 @@ async fn keep<D: Discord, M: Model>(
     say(&inner, channel, laid(name, &[])).await;
 }
 
-/// The one INSERT of a decision, with a source row for each turn that was handed over. `stopped` is
-/// asked last: that look is the moment the draft is taken.
+/// The one INSERT of a decision, with a source row for each turn that was handed over and for each
+/// decision whose words may be in one of these (kureha#453). `stopped` is asked last: that look is the
+/// moment the draft is taken.
 fn write(
     conn: &Connection,
     channel: u64,
@@ -577,6 +597,11 @@ fn write(
         if !there {
             return Ok(Kept::Gone);
         }
+    }
+    // Each has its text: an answer whose list names one without is not in the record.
+    let mut named = Vec::new();
+    for from in decision_answer::named_in(&tx, turns)? {
+        named.push((from, made_at(&tx, from)?));
     }
     if stopped() {
         return Ok(Kept::Stopped);
@@ -614,6 +639,13 @@ fn write(
                 turn.at.to_string(),
                 Some(turn.id) == message
             ],
+        )?;
+    }
+    for (from, at) in named {
+        tx.execute(
+            "INSERT INTO decision_source (decision_id, account, kind, ref, at, main)
+             VALUES (?1, ?2, 'decision', ?3, ?4, 0)",
+            params![id, ACCOUNT, from, at.to_string()],
         )?;
     }
     note(&tx, id, State::Draft.name(), now)?;
@@ -1051,7 +1083,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
 /// Whether a stored row is a confirmed decision: the state, and that the press came at or after the
 /// making of its text (the rule of OKF for a confirmation).
 fn is_confirmed(state: State, made_at: &str, confirmed_at: Option<&str>) -> Result<bool, Error> {
-    let Some(at) = confirmed_at.filter(|_| state == State::Confirmed) else {
+    Ok(state == State::Confirmed && pressed_after(made_at, confirmed_at)?)
+}
+
+pub(super) fn pressed_after(made_at: &str, confirmed_at: Option<&str>) -> Result<bool, Error> {
+    let Some(at) = confirmed_at else {
         return Ok(false);
     };
     Ok(parse_time(at)? >= parse_time(made_at)?)
@@ -1110,72 +1146,157 @@ pub struct Named {
     pub id: i64,
     pub title: String,
     pub confirmed: bool,
+    /// It goes only because an answer it was drafted from may hold the words of another that goes
+    /// (kureha#453).
+    pub through: bool,
 }
 
-/// Forgets decision `id`, draft or confirmed; `None` when the record holds no text of it.
-pub fn forget_one(conn: &Connection, id: i64, now: Timestamp) -> Result<Option<Named>, Error> {
+/// What the person says of the confirmed decisions that a forget would take along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Others<'a> {
+    Unsaid,
+    /// They go too: the code they were shown with.
+    Go(&'a str),
+    /// Those that go only [`Named::through`] others stay. The same code.
+    Keep(&'a str),
+}
+
+/// What came of [`forget_one`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum One {
+    /// The record holds no text of it.
+    NotThere,
+    /// Nothing was deleted: the person is to see what would go too, and to say what becomes of it.
+    Asks(Reached),
+    Done(Gone),
+}
+
+/// What a forget of decisions did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gone {
+    pub decisions: Vec<Named>,
+    /// Those that stay by [`Others::Keep`].
+    pub kept: Vec<Named>,
+    /// How many answers went, beside the utterances that the forget itself was for.
+    pub answers: usize,
+    /// The handovers of all of it, those utterances included.
+    pub handed: Vec<Handed>,
+}
+
+/// Forgets decision `id`, draft or confirmed, and what may hold its words.
+pub fn forget_one(
+    conn: &Connection,
+    id: i64,
+    others: Others,
+    now: Timestamp,
+) -> Result<One, Error> {
     let tx = begin(conn)?;
-    let Some(row) = row(&tx, id)?.filter(|r| r.state.has_text()) else {
-        return Ok(None);
-    };
-    empty(&tx, id, State::Forgotten, now)?;
+    if row(&tx, id)?.is_none_or(|r| !r.state.has_text()) {
+        return Ok(One::NotThere);
+    }
+    let of = format!("decision {id} {}", made_at(&tx, id)?);
+    let reached = reach(&tx, &of, BTreeSet::from([id]), Some(id))?;
+    if !reached.may_go(others) {
+        return Ok(One::Asks(reached));
+    }
+    let gone = forget_reached(&tx, &reached, others, &[], now)?;
     tx.commit()?;
-    Ok(Some(Named {
-        id,
-        title: row.title,
-        confirmed: row.state == State::Confirmed,
-    }))
+    Ok(One::Done(gone))
 }
 
-/// The decisions that a forget of the talk before a time would take, read under its write lock.
+/// The decisions that a forget would take, read under its write lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reached {
     /// All of them, by number.
     pub all: Vec<Named>,
-    /// Stands for exactly the confirmed ones and the time of the forget; empty when there is none.
+    /// Stands for the forget and exactly the confirmed ones that it was not itself for; empty when there
+    /// is none.
     pub code: String,
 }
 
 impl Reached {
-    /// Whether the forget may go on: no confirmed decision would go, or `shown` is the code of exactly
-    /// those that would. A code that is not of them holds the forget also when none is left.
-    pub(crate) fn may_go(&self, shown: Option<&str>) -> bool {
-        shown.unwrap_or_default() == self.code
+    /// Whether the forget may go on: it would take no confirmed decision along, or the person was shown
+    /// exactly those that it would. A code that is not of them holds the forget also when none is left.
+    pub(crate) fn may_go(&self, others: Others) -> bool {
+        match others {
+            Others::Unsaid => self.code.is_empty(),
+            Others::Go(shown) => shown == self.code,
+            // Only where it was offered.
+            Others::Keep(shown) => shown == self.code && self.keepable().next().is_some(),
+        }
+    }
+
+    /// The confirmed ones that the person may keep.
+    pub(crate) fn keepable(&self) -> impl Iterator<Item = &Named> {
+        self.all.iter().filter(|d| d.confirmed && d.through)
     }
 }
 
 /// What a forget of everything said before `before` reaches: each decision with a turn from before it
-/// among its sources, also one turn of several.
+/// among its sources, also one turn of several, and what may hold the words of one of these.
 pub(crate) fn reached(conn: &Connection, before: Timestamp) -> Result<Reached, Error> {
-    let mut stmt = conn.prepare(
-        "SELECT d.id, d.title, d.state, d.made_at, d.confirmed_at, s.at
-         FROM decision d JOIN decision_source s ON s.decision_id = d.id
-         WHERE s.kind = 'utterance' ORDER BY d.id",
-    )?;
+    let mut stmt =
+        conn.prepare("SELECT decision_id, at FROM decision_source WHERE kind = 'utterance'")?;
     let mut rows = stmt.query([])?;
-    let mut all: Vec<Named> = Vec::new();
-    let mut terms = format!("{before}\n");
+    let mut from_talk = BTreeSet::new();
     while let Some(r) = rows.next()? {
-        let id: i64 = r.get(0)?;
-        let at: String = r.get(5)?;
         // Compared as instants: a fraction of a second sorts wrongly as text.
-        if all.last().is_some_and(|d| d.id == id) || parse_time(&at)? >= before {
-            continue;
+        if parse_time(&r.get::<_, String>(1)?)? < before {
+            from_talk.insert(r.get(0)?);
         }
-        let title: String = r.get(1)?;
-        let confirmed = r.get::<_, String>(2)? == State::Confirmed.name();
-        if confirmed {
-            let (made, press): (String, Option<String>) = (r.get(3)?, r.get(4)?);
+    }
+    reach(conn, &before.to_string(), from_talk, None)
+}
+
+/// `first`, and every decision whose words may hold those of one that goes, until none is added. `of`
+/// says which forget it is, and `asked` the one that it is for, which nobody is asked about.
+fn reach(
+    conn: &Connection,
+    of: &str,
+    first: BTreeSet<i64>,
+    asked: Option<i64>,
+) -> Result<Reached, Error> {
+    let drafted: Vec<(i64, i64)> = conn
+        .prepare("SELECT decision_id, ref FROM decision_source WHERE kind = 'decision'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut ids = first.clone();
+    loop {
+        let before = ids.len();
+        for (id, from) in &drafted {
+            if ids.contains(from) {
+                ids.insert(*id);
+            }
+        }
+        if ids.len() == before {
+            break;
+        }
+    }
+    let mut all: Vec<Named> = Vec::new();
+    let mut terms = format!("{of}\n");
+    let mut asks = false;
+    for id in ids {
+        let (title, state, made, press): (String, String, String, Option<String>) = conn
+            .query_row(
+                "SELECT title, state, made_at, confirmed_at FROM decision WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+        let confirmed = state == State::Confirmed.name();
+        let through = !first.contains(&id);
+        if confirmed && asked != Some(id) {
+            asks = true;
             let press = press.unwrap_or_default();
-            terms.push_str(&format!("{id} {made} {press} {title}\n"));
+            terms.push_str(&format!("{id} {through} {made} {press} {title}\n"));
         }
         all.push(Named {
             id,
             title,
             confirmed,
+            through,
         });
     }
-    let code = match all.iter().any(|d| d.confirmed) {
+    let code = match asks {
         true => ring::digest::digest(&ring::digest::SHA256, terms.as_bytes()).as_ref()[..5]
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -1185,14 +1306,34 @@ pub(crate) fn reached(conn: &Connection, before: Timestamp) -> Result<Reached, E
     Ok(Reached { all, code })
 }
 
-/// Forgets every decision of `reached`, in the transaction that read it.
+/// Forgets the decisions of `reached`, but for those that `others` keeps, and every answer that may hold
+/// words of one that goes, in the transaction that read them. The caller deletes `utterances` after it.
 pub(crate) fn forget_reached(
     conn: &Connection,
     reached: &Reached,
+    others: Others,
+    utterances: &[i64],
     now: Timestamp,
-) -> Result<(), Error> {
-    for decision in &reached.all {
-        empty(conn, decision.id, State::Forgotten, now)?;
+) -> Result<Gone, Error> {
+    let keeps = |d: &&Named| matches!(others, Others::Keep(_)) && d.confirmed && d.through;
+    let (kept, decisions): (Vec<&Named>, Vec<&Named>) = reached.all.iter().partition(keeps);
+    let ids: BTreeSet<i64> = decisions.iter().map(|d| d.id).collect();
+    let answers: Vec<i64> = decision_answer::naming(conn, &ids)?
+        .into_iter()
+        .map(|a| a.id)
+        .filter(|id| !utterances.contains(id))
+        .collect();
+    // While the rows are still there: an utterance's id is used again.
+    let said: Vec<i64> = utterances.iter().chain(&answers).copied().collect();
+    let ids: Vec<i64> = ids.into_iter().collect();
+    let handed = handed_of_all(conn, ACCOUNT, &[("utterance", &said), ("decision", &ids)])?;
+    for id in ids {
+        empty(conn, id, State::Forgotten, now)?;
     }
-    Ok(())
+    Ok(Gone {
+        decisions: decisions.into_iter().cloned().collect(),
+        kept: kept.into_iter().cloned().collect(),
+        answers: answers.len(),
+        handed,
+    })
 }

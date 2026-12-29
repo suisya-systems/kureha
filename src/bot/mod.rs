@@ -29,6 +29,8 @@ pub mod config;
 pub mod connector;
 #[path = "../gate/decision.rs"]
 pub mod decision;
+#[path = "../gate/decision_answer.rs"]
+pub mod decision_answer;
 #[path = "../gate/desk.rs"]
 pub mod desk;
 pub(crate) mod desk_folder;
@@ -320,6 +322,8 @@ struct Inner<D, M> {
     promise_wake: tokio::sync::Notify,
     /// How much of the earlier conversation a DM's prompt carries.
     history: Mutex<history::Limits>,
+    /// How many of the person's decisions it carries.
+    decision_limits: Mutex<decision_answer::Limits>,
     /// The times of day the morning list goes out at, in the person's zone.
     list_times: Mutex<Vec<jiff::civil::Time>>,
     /// What 朝, 昼, 夕方 and 夜 mean in a request to be reminded (kureha#359).
@@ -531,6 +535,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
         *self.inner.history.lock().unwrap() = history::Limits { turns, chars };
     }
 
+    /// Sets how many of the person's decisions, and how many characters of them, a DM's prompt carries at
+    /// most ([`config::decision_limits`]).
+    pub fn set_decision_limits(&self, found: usize, chars: usize) {
+        *self.inner.decision_limits.lock().unwrap() = decision_answer::Limits { found, chars };
+    }
+
     /// Sets how long a source may stay unreadable before the person is told (default 10
     /// minutes).
     pub fn set_unreadable_limit(&self, limit: Duration) {
@@ -653,6 +663,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 zone: Mutex::new(jiff::tz::TimeZone::system()),
                 promise_wake: tokio::sync::Notify::new(),
                 history: Mutex::new(history::Limits::default()),
+                decision_limits: Mutex::default(),
                 list_times: Mutex::new(morning::default_list_times()),
                 time_words: Mutex::default(),
                 non_urgent_cap: Mutex::new(morning::DEFAULT_NON_URGENT_CAP),
@@ -880,9 +891,22 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 } else {
                     remind::Offer::Nothing
                 };
+                // Compared under the lock that a stop aborts the work under, after it was counted, as
+                // `remind::message` does. What a stop ended before it began is not answered: the person
+                // is told that kureha is stopped, or, when it no longer is, to send it again. The
+                // outbox takes the latter, so none goes out after a further stop.
                 let mut work = self.inner.work.lock().unwrap();
                 work.retain(|h| !h.is_finished());
-                let task = tokio::spawn(run_work(inner, channel, text, offer));
+                let task = if answer::stopped_since(&inner, talk_stops) {
+                    tokio::spawn(async move {
+                        if !tell_closed(&inner, channel).await {
+                            let said = Outgoing::composed(text::laid("talk_stopped", &[]));
+                            inner.outbox.enqueue(channel, said);
+                        }
+                    })
+                } else {
+                    tokio::spawn(run_work(inner, channel, text, offer))
+                };
                 work.push(task.abort_handle());
                 task
             }
@@ -899,7 +923,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
     }
 }
 
-/// Whether the stops are counted as `ev` arrives, for a card it may bring. Never for a stop itself: that
+/// Whether the stops are counted as `ev` arrives, for its work and a card it may bring. Never for a stop itself: that
 /// look can wait for a model process that is starting, and a stop is counted before anything waits.
 fn held_to_stops(ev: &Incoming) -> bool {
     matches!(ev, Incoming::Message { text, .. } if !is_stop_word(text))
@@ -914,10 +938,14 @@ async fn run_work<D: Discord, M: Model>(
     offer: remind::Offer,
 ) {
     let answered = matches!(offer, remind::Offer::Answered);
-    let (word, told) = match offer {
-        remind::Offer::Mark(told) => (Some(mark::Word::new()), Some(told)),
-        remind::Offer::Nothing | remind::Offer::Answered => (None, None),
+    let told = match offer {
+        remind::Offer::Mark(told) => Some(told),
+        remind::Offer::Nothing | remind::Offer::Answered => None,
     };
+    let reminds = told.is_some();
+    let word = mark::Word::new();
+    // The kinds of marks that the call is offered.
+    let mut kinds = Vec::new();
     let tell = |heard| {
         if let Some(told) = told {
             let _ = told.send(heard);
@@ -943,14 +971,24 @@ async fn run_work<D: Discord, M: Model>(
     // program; a bot with no event log has no record and asks with the message alone. The answer
     // is recorded as stopped when this task is dropped before it is given (a stop aborts it).
     let mut turns = Vec::new();
+    // What the person decided, as far as the call is handed it (kureha#453).
+    let mut given = None;
+    let names = |given: &Option<decision_answer::Given>| {
+        given.as_ref().map_or(Vec::new(), |g| g.names().to_vec())
+    };
     let (mut prompt, pending) = match &inner.events {
         Some(events) => {
             let limits = *inner.history.lock().unwrap();
+            let search = decision_answer::Search {
+                limits: *inner.decision_limits.lock().unwrap(),
+                today: inner.zone().to_datetime(inner.now()).date(),
+            };
             let model = inner.handover_model.lock().unwrap().clone();
             // None: the message was forgotten before it was handed over; nothing is asked or sent.
             let Some(recorded) = history::record_person(
                 events,
                 limits,
+                &search,
                 model.as_deref(),
                 &text,
                 &|| inner.now(),
@@ -959,12 +997,22 @@ async fn run_work<D: Discord, M: Model>(
                 return tell(remind::Heard::NotAsked);
             };
             turns = recorded.turns;
+            given = recorded.decisions;
             // The program's note stands before the conversation, so that the message stays last.
             let mut prompt = recorded.prompt;
-            if let Some(word) = &word {
+            let mut about = Vec::new();
+            if reminds {
                 let words = *inner.time_words.lock().unwrap();
-                let about = remind::offered(word, inner.now(), &inner.zone(), &words);
-                prompt.insert_str(0, &mark::Word::note(&about));
+                about.push(remind::offered(&word, inner.now(), &inner.zone(), &words));
+                kinds.push(remind::KIND);
+            }
+            // Behind the reminders: its line is the last of the answer.
+            if let Some(given) = &given {
+                about.push(decision_answer::offered(&word, given, &inner.zone()));
+                kinds.push(decision_answer::KIND);
+            }
+            if !about.is_empty() {
+                prompt.insert_str(0, &mark::Word::note(&about.join("\n")));
             }
             // kureha#142: the rows the person confirmed go first; no other row reaches it.
             (
@@ -977,11 +1025,15 @@ async fn run_work<D: Discord, M: Model>(
                 ),
                 history::Pending::new(
                     recorded.asked.map(|asked| (events.clone(), asked)),
+                    names(&given),
                     inner.log.clone(),
                 ),
             )
         }
-        None => (text, history::Pending::new(None, inner.log.clone())),
+        None => (
+            text,
+            history::Pending::new(None, Vec::new(), inner.log.clone()),
+        ),
     };
     if answered {
         prompt.push_str(remind::PROMPT_NOTE);
@@ -1002,28 +1054,55 @@ async fn run_work<D: Discord, M: Model>(
         Ok(answer) => {
             // From here on nothing sees the lines that the model handed in (kureha#373).
             let empty = answer.trim().is_empty();
-            let taken = match &word {
-                Some(word) => word.take(&answer, &[remind::KIND]),
-                None => mark::Taken {
+            let taken = match kinds.as_slice() {
+                [] => mark::Taken {
                     answer,
                     ..Default::default()
                 },
+                kinds => word.take(&answer, kinds),
             };
-            if taken.answer.is_empty() && !empty {
-                // It was such lines alone: there is no answer to send or to record.
-                pending.none();
-            } else {
+            if !reminds {
+                // `hear` writes them otherwise.
+                for dropped in &taken.dropped {
+                    inner.log.line(&remind::dropped_line(dropped));
+                }
+            }
+            if !taken.answer.is_empty() || empty {
+                // The program's own word on the decisions is the last part (kureha#453).
+                let beneath = match (&inner.events, &given) {
+                    (Some(events), Some(given)) => {
+                        let log = inner.log.as_ref();
+                        decision_answer::beneath(events, given, &taken, &inner.zone(), log)
+                    }
+                    _ => Vec::new(),
+                };
                 // The answer is recorded by the outbox's sender once Discord took every part; a
                 // stop that cancels a queued part, or a closed gate, records it as stopped.
                 let parts = answer_parts(&taken.answer);
-                let delivery = history::Delivery::new(pending, &taken.answer, parts.len());
-                let delivery = Arc::new(delivery);
-                for part in parts {
-                    inner.outbox.enqueue_answer(channel, part, delivery.clone());
-                }
+                let count = parts.len() + beneath.len();
+                let delivery = Arc::new(history::Delivery::new(pending, &taken.answer, count));
+                let parts = parts.into_iter().map(layout::Dm::from).collect();
+                inner
+                    .outbox
+                    .enqueue_answer(channel, parts, beneath, delivery);
+                heard = Some(remind::Heard::Answer(taken, turns, names(&given)));
+                Text::NoteDone
+            } else if decision_answer::is_all(&taken) {
+                // Nothing for the person, and no reminder: as a call that failed.
+                pending.none();
+                inner
+                    .log
+                    .line("the model gave no answer but its line on the decisions");
+                inner
+                    .outbox
+                    .enqueue_dm(channel, said::fixed(Text::ModelFailed));
+                Text::NoteFailed
+            } else {
+                // It was such lines alone: there is no answer to send or to record.
+                pending.none();
+                heard = Some(remind::Heard::Answer(taken, turns, names(&given)));
+                Text::NoteDone
             }
-            heard = Some(remind::Heard::Answer(taken, turns));
-            Text::NoteDone
         }
         Err(ModelError::GateClosed) => {
             pending.none();

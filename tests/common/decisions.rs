@@ -1,4 +1,4 @@
-//! What `tests/decision_card.rs` and `tests/decision_forget.rs` share (kureha#355): stand-ins for
+//! What the tests of decisions share (kureha#355, kureha#453): stand-ins for
 //! Discord, the model and the clock, and a bot on a record of its own. No network; every decision is
 //! made up.
 #![allow(dead_code)]
@@ -115,6 +115,8 @@ pub struct StandIn {
     /// Layouts are refused for good: so many sends, so many edits.
     pub refuse_sends: AtomicUsize,
     pub refuse_edits: AtomicUsize,
+    /// So many frames beneath an answer are refused for good (kureha#453).
+    pub refuse_frames: AtomicUsize,
     /// So many sends of a layout fail, and are not taken.
     pub fail_sends: AtomicUsize,
     /// So many sends of a layout are taken while their answer is lost.
@@ -145,6 +147,9 @@ impl Discord for StandIn {
         Ok(())
     }
     async fn send_laid(&self, channel: u64, msg: Laid) -> Result<(), LaidError> {
+        if one_less(&self.refuse_frames) {
+            return Err(LaidError::Refused("400".to_string()));
+        }
         self.take(channel, shown(&msg.components));
         Ok(())
     }
@@ -198,7 +203,14 @@ impl Discord for StandIn {
     }
 }
 
-/// Gives the answers it was handed, in order, and keeps every prompt.
+/// The word that a call's prompt gives for the lines of the program (kureha#373).
+pub fn word(prompt: &str) -> Option<String> {
+    let at = prompt.find("mark-")?;
+    prompt.get(at..at + 17).map(str::to_string)
+}
+
+/// Gives the answers it was handed, in order, `{W}` in them being the word of the call, and keeps every
+/// prompt.
 #[derive(Clone, Default)]
 pub struct Script {
     pub answers: Arc<Mutex<VecDeque<String>>>,
@@ -211,6 +223,7 @@ pub struct Script {
 
 impl Model for Script {
     async fn ask(&self, _: &Arc<Children>, prompt: String) -> Result<String, ModelError> {
+        let word = word(&prompt).unwrap_or_else(|| "no-word".to_string());
         self.prompts.lock().unwrap().push(prompt);
         let act = self.during.lock().unwrap().take();
         if let Some(act) = act {
@@ -220,7 +233,8 @@ impl Model for Script {
             std::future::pending::<()>().await;
         }
         let answer = self.answers.lock().unwrap().pop_front();
-        Ok(answer.unwrap_or_else(|| "an answer".to_string()))
+        let answer = answer.unwrap_or_else(|| "an answer".to_string());
+        Ok(answer.replace("{W}", &word))
     }
 }
 
