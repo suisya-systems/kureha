@@ -670,6 +670,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
             }
         }
         loop {
+            // Before anything of this wake that can wait: a stop and a resume there end it too.
+            let began = self.inner.timer_began();
             self.retry_buttons(&db, &conn).await;
             let now = self.inner.now();
             let zone = self.inner.zone();
@@ -680,7 +682,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             // it does with makiba not connected, whose entries are all a notice rests on
             // (kureha#360), and until the first read after it was turned off is recorded
             // (kureha#411).
-            if let Some(began) = self.inner.timer_began()
+            if let Some(began) = began
                 && self.inner.children.no_model().is_none()
                 && self.has_makiba()
                 && !self.entries_are_old(&events).await
