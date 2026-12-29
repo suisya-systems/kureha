@@ -182,8 +182,8 @@ this design. They are read in a design round of their own before they go into th
   The record is apart from the program (`~/.local/state/kureha/`), so an update keeps it.
 
   Once, at the first start of a kureha that has kureha#460, the buttons already in Discord, except stop,
-  answer that they can no longer be used, and each reminder that waits comes once more with a button that
-  works. The same happens after an older record was put back.
+  answer that they can no longer be used, and each reminder that waits, or was told and is still open,
+  comes once more with buttons that work. The same happens after an older record was put back.
 - **The mark.** `kureha.db.mark` stands beside the record from that start on. By it the bot sees at its
   start that an older record was put back (`src/gate/life.rs`). Where `KUREHA_DB` names a link, or a link
   is on its path, the mark stands beside the real file: `realpath <the record>` prints that file, and the
