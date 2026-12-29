@@ -17,6 +17,7 @@ src/bot/event.rs
 src/bot/mail.rs
 src/bot/mail_text.rs
 src/bot/awaited.rs
+src/bot/morning.rs
 #
 # What the model may hand in, with no field for an approval
 src/bot/draft.rs
@@ -94,6 +95,7 @@ tests/checks_gate.rs
 tests/checks_gate_unused.rs
 tests/checks_kinds.rs
 tests/claims.rs
+tests/decision_frame_order.rs
 tests/discord_reply.rs
 tests/dm_layout_answers.rs
 tests/dm_layout_drafts.rs
@@ -142,9 +144,11 @@ tests/approval_retry_open.rs
 tests/approval_shown.rs
 tests/approval_take_out.rs
 tests/approval_take_out_label.rs
+tests/decision_answer.rs
 tests/decision_card.rs
 tests/decision_edges.rs
 tests/decision_forget.rs
+tests/decision_forget_edges.rs
 tests/forget_about_you.rs
 tests/forget_waiting_about_you.rs
 tests/forget_shown.rs
@@ -159,9 +163,11 @@ tests/page_address.rs
 tests/page_policy.rs
 tests/page_session.rs
 tests/page_session_link.rs
+tests/put_back.rs
 tests/reminder.rs
 tests/reminder_ai.rs
 tests/reminder_ai_edges.rs
+tests/reminder_open.rs
 tests/textarea_line_breaks.rs
 tests/track.rs
 #
@@ -236,9 +242,11 @@ tests/page_link_stop_during_open.rs
 tests/page_link_unopened.rs
 tests/press_no_wait.rs
 tests/press_before_stop.rs
+tests/question_at_arrival.rs
 tests/restart.rs
 tests/stop_ack.rs
 tests/stop_button_lifecycle.rs
+tests/stop_count_at_arrival.rs
 tests/stop_reply_order.rs
 tests/stop_restart.rs
 tests/stop_undo_window_107.rs
