@@ -1092,8 +1092,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
             true => Ok(()),
             false => self.draw(&row, words).await,
         };
-        // Also when the card cannot be edited, for one because the person deleted it.
-        if row.state == State::Unknown {
+        // Also when the card cannot be edited, for one because the person deleted it. Not by a look that
+        // began before the resume: a forget may come between its read and the DM.
+        if row.state == State::Unknown && !holds {
             self.tell_unknown(id).await?;
         }
         drawn
