@@ -302,7 +302,7 @@ pub(super) fn at_arrival<D: Discord, M: Model>(
                 name: name.to_string(),
             })
         }
-        Incoming::Form { .. } => None,
+        Incoming::Form { .. } | Incoming::Words { .. } => None,
     }
 }
 

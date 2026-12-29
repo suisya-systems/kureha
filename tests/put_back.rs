@@ -17,7 +17,7 @@ use kureha::bot::pin::{self, Typed};
 use kureha::bot::request::{NotStarted, Receiver, Waiting, Words};
 use kureha::bot::{
     Bot, Clock, Config, Discord, ForBot, Form, Incoming, InteractionRef, Laid, LaidError, Log,
-    Model, ModelError, Outgoing, STOP_ID, Source, StartedModel, gate,
+    Model, ModelError, Outgoing, STOP_ID, Source, StartedModel, WordsForm, gate,
 };
 use kureha::store::{self, EventLog};
 use kureha::{Error, backup};
@@ -89,6 +89,8 @@ struct StandIn {
     edited: Mutex<Vec<u64>>,
     replies: Mutex<Vec<Shown>>,
     forms: Mutex<Vec<Form>>,
+    /// The forms that correct a reminder.
+    corrections: AtomicUsize,
 }
 
 impl StandIn {
@@ -141,6 +143,10 @@ impl Discord for StandIn {
     }
     async fn ask_pin(&self, _: &InteractionRef, form: Form) -> Result<(), String> {
         self.forms.lock().unwrap().push(form);
+        Ok(())
+    }
+    async fn ask_words(&self, _: &InteractionRef, _: WordsForm) -> Result<(), String> {
+        self.corrections.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
     async fn followup(&self, _: &InteractionRef, msg: Outgoing) -> Result<(), String> {
@@ -389,10 +395,11 @@ impl World {
 
     /// What was handed to makiba, to the receiver of new work, and how many forms were opened.
     fn acts(&self) -> (usize, usize, usize) {
+        let corrections = self.discord.corrections.load(Ordering::SeqCst);
         (
             self.makiba.calls.lock().unwrap().len(),
             self.bench.0.load(Ordering::SeqCst),
-            self.discord.forms.lock().unwrap().len(),
+            self.discord.forms.lock().unwrap().len() + corrections,
         )
     }
 }
@@ -658,6 +665,24 @@ fn look_up(c: &Connection) {
     .unwrap();
 }
 
+/// Reminders called `name` in the state `state`; one that was deleted can be taken back by its name.
+fn reminder(c: &Connection, name: &str, state: &str) {
+    c.execute(
+        "INSERT INTO reminder (account, name, body, state, choices, due_at, late, made_at)
+         VALUES (1, ?1, ?1, ?2, '', '2026-12-26T00:30:00Z', 0, '2026-12-26T00:00:00Z')",
+        params![name, state],
+    )
+    .unwrap();
+    if state == "deleted" {
+        c.execute(
+            "INSERT INTO reminder_deleted (reminder_id, account, name, was, until)
+             VALUES (?1, 1, ?2, 'told', '2026-12-27T00:30:00Z')",
+            params![c.last_insert_rowid(), name],
+        )
+        .unwrap();
+    }
+}
+
 /// A button of every kind, and the table its press writes in where it is still good; for some that is
 /// none.
 struct Button {
@@ -700,6 +725,15 @@ async fn every_kind<M: Model>(run: &mut Run<M>) -> Vec<Button> {
     let yes = run.buttons("kureha:answer:yes:");
     let no = run.buttons("kureha:answer:no:");
     assert_eq!((yes.len(), no.len()), (2, 2), "{:#?}", run.messages());
+    // Told ones come first in the list, so its first buttons are theirs.
+    reminder(&conn, "told-a", "told");
+    reminder(&conn, "told-b", "told");
+    reminder(&conn, "deleted-c", "deleted");
+    for n in 0..4 {
+        reminder(&conn, &format!("told-{n}"), "told");
+    }
+    run.say("お知らせ").await;
+    let of_list = |what: &str| run.buttons(&format!("kureha:remind:list:{what}:"));
 
     let kinds = [
         ("send", own(format!("kureha:send:{send}")), Some("send")),
@@ -753,6 +787,23 @@ async fn every_kind<M: Model>(run: &mut Run<M>) -> Vec<Button> {
             Some("reminder"),
         ),
         ("no reminder", sent("kureha:remind:no:"), None),
+        (
+            "done in the list",
+            of_list("done")[0].clone(),
+            Some("reminder"),
+        ),
+        (
+            "delete in the list",
+            of_list("delete")[1].clone(),
+            Some("reminder"),
+        ),
+        ("correct in the list", of_list("fix")[2].clone(), None),
+        ("turn the list", of_list("page")[0].clone(), None),
+        (
+            "take a deletion back",
+            own("kureha:remind:back:deleted-c".into()),
+            Some("reminder"),
+        ),
         ("open the page", own("kureha:approval-page".into()), None),
     ];
     kinds
@@ -774,6 +825,8 @@ async fn all_work<M: Model>(run: &Run<M>, buttons: &[Button]) {
     }
     let forms = run.discord.forms.lock().unwrap().len();
     assert_eq!(forms, 2, "the two answers with the PIN open a form");
+    let corrections = run.discord.corrections.load(Ordering::SeqCst);
+    assert_eq!(corrections, 1, "the one that corrects opens one too");
 }
 
 /// Every button is refused with the words, and nothing else comes of it.

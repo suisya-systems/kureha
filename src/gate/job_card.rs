@@ -141,7 +141,7 @@ pub(super) fn at_arrival<D: Discord, M: Model>(
             let what = What::Press(interaction.clone(), press, name.to_string());
             (what, answer::stops_on_arrival(inner))
         }
-        Incoming::Form { .. } => return None,
+        Incoming::Form { .. } | Incoming::Words { .. } => return None,
     };
     Some(Arrived {
         channel: ev.channel(),

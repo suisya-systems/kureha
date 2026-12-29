@@ -16,9 +16,18 @@
 //!   handed over. So a restart, a stop or a lost hand-over needs no case of its own.
 //! - **Told is not done** (kureha#375). A told reminder is open until the person presses "done", also
 //!   while it is put off (`later`); an open one stands in the morning list ([`listed`]).
+//! - **The list** (kureha#379): one word brings what waits, was told or was put off ([`page_of`]), with
+//!   no model call and past the outbox, so it has no row. From there one is marked done, deleted
+//!   ([`delete`], for 24 hours to be taken back by [`take_back`]) and corrected by a form
+//!   ([`correct`]). Each writes in one transaction and drops what was still on its way with the old
+//!   words ([`withdraw`]). A corrected time that is not settled becomes a card that `replaces` the
+//!   reminder: its press corrects that one and makes none.
+//! - **The last press holds**, by Discord's ids ([`newer`]): every press and form that changes a
+//!   reminder asks it.
 //! - The person's words are in `reminder.body`, in the rows of the DMs and in those of the morning
-//!   lists that name it. They are emptied when a card is declined or lapses and when a reminder is
-//!   cancelled, and no event holds them. Those of a done one stay until a forget.
+//!   lists that name it. They are emptied when a card is declined or lapses, when a reminder is
+//!   cancelled and when a deletion can no longer be taken back, and no event holds them. Those of a
+//!   done one stay until a forget.
 
 use super::answer::{self, StopCount};
 use super::approval::random_hex;
@@ -26,9 +35,10 @@ use super::awaited::escape_cut;
 use super::config::TimeWords;
 use super::decision_answer;
 use super::history::{self, Asked};
-use super::layout::{Dm, said};
+use super::layout::{Dm, remembered, said};
 use super::mark::{Dropped, Mark, Taken, Word};
 use super::outbox::{Made, Notice, NoticeKind};
+use super::pin;
 use super::remind_read::{self, Due, Missing, Proposal, Read};
 use super::stop::{self, Ack, Origin};
 use super::text::{Text, laid};
@@ -42,7 +52,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 /// The event of every step of a reminder; its ref is `reminder@<id>`, its detail the new state and
 /// the time, never the words.
@@ -58,6 +70,22 @@ const DONE_PREFIX: &str = "kureha:remind:done:";
 /// Before `<when>:<name>`, where when is `1h`, `t1700` (today) or `n0900` (the next day): the clock
 /// time that the button shows, whatever the settings are by the press.
 const LATER_PREFIX: &str = "kureha:remind:+";
+/// Before the name of a deletion, never of the reminder: the button of an earlier one takes back no
+/// later one.
+const BACK_PREFIX: &str = "kureha:remind:back:";
+/// Before `<what>:<page>:<name>`: a button of the list (kureha#379).
+const LIST_PREFIX: &str = "kureha:remind:list:";
+/// Before the ticket of an open form.
+const FORM_PREFIX: &str = "kureha:remind:form:";
+
+/// How many reminders a page of the list has.
+const PAGE: usize = 5;
+/// How long a deletion can be taken back.
+const BACK_FOR: SignedDuration = SignedDuration::from_hours(24);
+/// How many opened forms are remembered: the newest.
+const FORMS: usize = 32;
+/// How long Discord has to take the first answer to a press on the list, or to its form.
+const ACK_WAIT: Duration = Duration::from_secs(3);
 
 /// How long a card waits for a press.
 const CARD_AGE: SignedDuration = SignedDuration::from_hours(24);
@@ -88,6 +116,53 @@ pub(super) enum Press {
     Cancel,
     Done,
     Later(Later),
+    /// Takes a deletion back; the name is that of the deletion.
+    Back,
+}
+
+/// What a button of the list does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OnList {
+    /// Shows that page.
+    Page,
+    Fix,
+    Do(Deed),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Deed {
+    Done,
+    Delete,
+}
+
+impl OnList {
+    const ALL: [OnList; 4] = [
+        OnList::Page,
+        OnList::Fix,
+        OnList::Do(Deed::Done),
+        OnList::Do(Deed::Delete),
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            OnList::Page => "page",
+            OnList::Fix => "fix",
+            OnList::Do(Deed::Done) => "done",
+            OnList::Do(Deed::Delete) => "delete",
+        }
+    }
+
+    /// The id of its button on the page `page`, for the reminder called `name`.
+    fn id(self, page: usize, name: &str) -> String {
+        format!("{LIST_PREFIX}{}:{page}:{name}", self.key())
+    }
+
+    fn parse(custom_id: &str) -> Option<(OnList, usize, &str)> {
+        let mut parts = custom_id.strip_prefix(LIST_PREFIX)?.splitn(3, ':');
+        let key = parts.next()?;
+        let on = OnList::ALL.into_iter().find(|on| on.key() == key)?;
+        Some((on, parts.next()?.parse().ok()?, parts.next()?))
+    }
 }
 
 /// When one that was told is told again.
@@ -177,6 +252,9 @@ fn parse(custom_id: &str) -> Option<(Press, &str)> {
     if let Some(name) = custom_id.strip_prefix(DONE_PREFIX) {
         return Some((Press::Done, name));
     }
+    if let Some(name) = custom_id.strip_prefix(BACK_PREFIX) {
+        return Some((Press::Back, name));
+    }
     if let Some(rest) = custom_id.strip_prefix(TAKE_PREFIX) {
         let (n, name) = rest.split_once(':')?;
         return Some((Press::Take(n.parse().ok()?), name));
@@ -185,8 +263,90 @@ fn parse(custom_id: &str) -> Option<(Press, &str)> {
     no.or_else(|| Some((Press::Cancel, custom_id.strip_prefix(CANCEL_PREFIX)?)))
 }
 
-/// A message that asks to be reminded, or a press on a reminder's button.
+/// A form that corrects a reminder, until it comes back. Kept in memory alone: one of an earlier run,
+/// or from before an older record was put back, finds nothing.
+pub(super) struct Opened {
+    ticket: String,
+    /// Of the reminder.
+    name: String,
+    page: usize,
+    /// The time and the words as they were filled in: a field that comes back so was not touched, and
+    /// changes nothing, whatever another form has changed meanwhile.
+    when: String,
+    what: String,
+}
+
+fn take_form<D, M>(inner: &Inner<D, M>, ticket: &str) -> Option<Opened> {
+    let mut forms = inner.remind_forms.lock().unwrap();
+    let at = forms.iter().position(|f| f.ticket == ticket)?;
+    forms.remove(at)
+}
+
+/// The time in a form that came back.
+enum NewTime {
+    /// It stands as it was filled in.
+    Kept,
+    At(Due),
+    /// To be asked about.
+    Asks(Proposal),
+    NoDate,
+    Unread,
+}
+
+/// A form that came back, as it was read.
+pub(super) struct Fix {
+    opened: Opened,
+    time: NewTime,
+    what: String,
+}
+
+/// The matter that the time of a form is read with. A time that brings another one holds words of its own.
+const THIS: &str = "これ";
+
+/// The time `when` of a form that showed `before`, by the reader of the requests.
+fn new_time(when: &str, before: &str, read: impl FnOnce(&str) -> Read) -> NewTime {
+    let when = when.trim();
+    if when == before {
+        return NewTime::Kept;
+    }
+    let when = when.trim_end_matches(['に', '、', ' ', '\u{3000}']);
+    match read(&format!("{when}に、{THIS}のこと言って")) {
+        Read::Clear(body, due) if body == THIS => NewTime::At(due),
+        Read::Card(p) if p.body == THIS => NewTime::Asks(p),
+        Read::Ask(Missing::Date) => NewTime::NoDate,
+        _ => NewTime::Unread,
+    }
+}
+
+/// A message that asks to be reminded or for the list, a press on a reminder's button, or a form that
+/// corrects one.
 pub(super) enum Arrived {
+    List {
+        channel: u64,
+    },
+    /// A press on the list that opens a form.
+    OpenForm {
+        channel: u64,
+        interaction: InteractionRef,
+        page: usize,
+        name: String,
+        stops: Option<StopCount>,
+    },
+    /// Any other press on the list, which works whatever the gate is. With no `deed` it turns to `page`.
+    OnList {
+        channel: u64,
+        interaction: InteractionRef,
+        deed: Option<Deed>,
+        page: usize,
+        name: String,
+    },
+    Words {
+        channel: u64,
+        interaction: InteractionRef,
+        /// `None`: no form that is open.
+        fix: Option<Fix>,
+        stops: Option<StopCount>,
+    },
     Message {
         channel: u64,
         text: String,
@@ -203,20 +363,27 @@ pub(super) enum Arrived {
     },
 }
 
-/// What of a reminder's `ev` is; `None` for any other event. `stops` are those of a message, counted
-/// as it arrived; those of a press are read here, before the clock or anything else that can wait.
+/// What of a reminder's `ev` is; `None` for any other event. `stops` are those of a message or a form,
+/// counted as it arrived; those of a press are read here, before the clock or anything else that can
+/// wait.
 pub(super) fn at_arrival<D: Discord, M: Model>(
     inner: &Inner<D, M>,
     ev: &Incoming,
     stops: Option<StopCount>,
 ) -> Option<Arrived> {
+    let read = |text: &str| {
+        let words = *inner.time_words.lock().unwrap();
+        remind_read::read(text, inner.now(), &inner.zone(), &words)
+    };
     match ev {
         Incoming::Message { channel, text, .. } => {
+            if super::text::is_reminder_word(text) {
+                return Some(Arrived::List { channel: *channel });
+            }
             if !remind_read::may_be(text) {
                 return None;
             }
-            let words = *inner.time_words.lock().unwrap();
-            match remind_read::read(text, inner.now(), &inner.zone(), &words) {
+            match read(text) {
                 Read::Talk => None,
                 read => Some(Arrived::Message {
                     channel: *channel,
@@ -232,10 +399,34 @@ pub(super) fn at_arrival<D: Discord, M: Model>(
             custom_id,
             ..
         } => {
+            if let Some((on, page, name)) = OnList::parse(custom_id) {
+                let (channel, interaction, name) =
+                    (*channel, interaction.clone(), name.to_string());
+                let deed = match on {
+                    OnList::Fix => {
+                        return Some(Arrived::OpenForm {
+                            channel,
+                            interaction,
+                            page,
+                            name,
+                            stops: answer::stops_on_arrival(inner),
+                        });
+                    }
+                    OnList::Page => None,
+                    OnList::Do(deed) => Some(deed),
+                };
+                return Some(Arrived::OnList {
+                    channel,
+                    interaction,
+                    deed,
+                    page,
+                    name,
+                });
+            }
             let (press, name) = parse(custom_id)?;
             let stops = match press {
                 Press::Take(_) => answer::stops_on_arrival(inner),
-                Press::No | Press::Cancel | Press::Done | Press::Later(_) => None,
+                Press::No | Press::Cancel | Press::Done | Press::Later(_) | Press::Back => None,
             };
             Some(Arrived::Press {
                 channel: *channel,
@@ -245,14 +436,64 @@ pub(super) fn at_arrival<D: Discord, M: Model>(
                 stops,
             })
         }
+        Incoming::Words {
+            channel,
+            interaction,
+            custom_id,
+            when,
+            what,
+            ..
+        } => {
+            // Taken out at once: however often Discord delivers the form, it counts once.
+            let opened = take_form(inner, custom_id.strip_prefix(FORM_PREFIX)?);
+            Some(Arrived::Words {
+                channel: *channel,
+                interaction: interaction.clone(),
+                fix: opened.map(|opened| Fix {
+                    time: new_time(when, &opened.when, read),
+                    opened,
+                    what: what.trim().to_string(),
+                }),
+                stops,
+            })
+        }
         Incoming::Form { .. } => None,
     }
 }
 
-/// The step of a request or a press. Its task is not in `inner.work`: a stop does not abort it, it
-/// ends by itself.
+/// The step of a request, a press or a form. Its task is not in `inner.work`: a stop does not abort it,
+/// it ends by itself.
 pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, arrived: Arrived) {
     match arrived {
+        Arrived::List { channel } => {
+            let dm = list_page(&inner, 0).await.unwrap_or_else(|e| {
+                inner
+                    .log
+                    .line(&format!("the reminders could not be read: {e}"));
+                said::reminder_line("remind_list_unread", None)
+            });
+            say(&inner, channel, dm).await;
+        }
+        Arrived::OpenForm {
+            channel,
+            interaction,
+            page,
+            name,
+            stops,
+        } => open_form(inner, channel, interaction, page, name, stops).await,
+        Arrived::OnList {
+            channel,
+            interaction,
+            deed,
+            page,
+            name,
+        } => on_list(inner, channel, interaction, deed, page, name).await,
+        Arrived::Words {
+            channel,
+            interaction,
+            fix,
+            stops,
+        } => corrected(inner, channel, interaction, fix, stops).await,
         Arrived::Message {
             channel,
             text,
@@ -581,6 +822,7 @@ fn propose_read(
         past: None,
         both: false,
         ai: true,
+        replaces: None,
     };
     let choices = serde_json::to_string(&choices)?;
     insert(conn, &what, "asked", &choices, None, asked.at(), now)?;
@@ -606,6 +848,21 @@ async fn write<D: Discord, M: Model, T: Send + 'static>(
         let done = f(&tx, now)?;
         tx.commit()?;
         Ok(Some(done))
+    })
+    .await
+}
+
+/// Writes with `f` in one transaction, whatever the gate is.
+async fn write_now<D: Discord, M: Model, T: Send + 'static>(
+    inner: &Inner<D, M>,
+    f: impl FnOnce(&Connection, Timestamp) -> Result<T, Error> + Send + 'static,
+) -> Result<T, String> {
+    let now = inner.now();
+    blocking(inner, move |c| {
+        let tx = begin(c)?;
+        let done = f(&tx, now)?;
+        tx.commit()?;
+        Ok(done)
     })
     .await
 }
@@ -686,6 +943,18 @@ struct Choices {
     /// The model read it (kureha#373); a row of before has no such field.
     #[serde(default)]
     ai: bool,
+    /// The reminder that it corrects (kureha#379), kept when the card ends: a forget of that one takes
+    /// the card too. Absent for any other card, and in a row of before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaces: Option<i64>,
+}
+
+/// The reminder that a card with these `choices` corrects.
+fn replaced(choices: &str) -> Result<Option<i64>, Error> {
+    if choices.is_empty() {
+        return Ok(None);
+    }
+    Ok(serde_json::from_str::<Choices>(choices)?.replaces)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -746,6 +1015,30 @@ impl Row {
         now.duration_since(self.made_at) >= CARD_AGE
     }
 
+    /// What holds of one that is not waiting, told or put off, so that nothing is done to it.
+    fn closed(&self) -> Option<Held> {
+        match self.state.as_str() {
+            "waiting" | "told" | "later" => None,
+            "done" => Some(Held::DoneBefore),
+            "deleted" => Some(Held::DeletedBefore),
+            "cancelled" => Some(Held::CancelledBefore),
+            _ => Some(Held::Unknown),
+        }
+    }
+
+    /// What holds after a press that came too late to change it.
+    fn holds(&self, zone: &TimeZone, now: Timestamp) -> Result<Held, Error> {
+        if let Some(held) = self.closed() {
+            return Ok(held);
+        }
+        let at = self.time()?;
+        Ok(match self.state.as_str() {
+            "later" => Held::Later(at),
+            "waiting" if instant(at, zone)? > now => Held::Before(at),
+            _ => Held::TakenBefore,
+        })
+    }
+
     /// Its DM, as its state is now.
     fn dm(&self, now: Timestamp, zone: &TimeZone, words: &TimeWords) -> Result<Dm, Error> {
         if self.state != "asked" {
@@ -770,6 +1063,10 @@ impl Row {
         let past = choices.past.as_deref().map(parse_local).transpose()?;
         let past = past.map(|past| shown(past, now, zone));
         let asks = match &past {
+            _ if choices.replaces.is_some() => said::Asks::Fix {
+                past: past.as_deref(),
+                many: buttons.len() > 1,
+            },
             _ if choices.ai => said::Asks::Ai {
                 many: buttons.len() > 1,
             },
@@ -815,6 +1112,11 @@ fn rows(conn: &Connection, which: &str, values: impl rusqlite::Params) -> Result
         out.push(row);
     }
     Ok(out)
+}
+
+/// The reminder called `name`.
+fn named(conn: &Connection, name: &str) -> Result<Option<Row>, Error> {
+    Ok(rows(conn, "r.name = ?1", [name])?.into_iter().next())
 }
 
 /// The states that owe a DM, without one of that kind and time that Discord took.
@@ -913,6 +1215,7 @@ fn propose(
         past: p.past.map(|p| p.to_string()),
         both,
         ai: false,
+        replaces: None,
     };
     let choices = serde_json::to_string(&choices)?;
     insert(conn, &p.body, "asked", &choices, None, now, now)?;
@@ -982,8 +1285,32 @@ fn empty_notices(conn: &Connection, id: i64, now: Timestamp) -> Result<(), Error
     Ok(())
 }
 
-/// Ends reminder `id` untold, and empties its words. A card that gave way to an equal reminder keeps
-/// the time `at` that one waits for.
+/// Takes back what of reminder `id` is on its way: its DMs, the morning lists that name it, and the
+/// open cards that would correct it. For a change of its words: a DM of the same kind and time made
+/// after this waits for none of the dropped ones.
+fn withdraw(conn: &Connection, id: i64, now: Timestamp) -> Result<(), Error> {
+    conn.execute(
+        "UPDATE reminder_notice SET what = 'past' WHERE reminder_id = ?1
+             AND notice_id IN (SELECT id FROM notice WHERE state = 'queued')",
+        [id],
+    )?;
+    drop_queued(conn, id, "", now)?;
+    drop_lists(conn, id, "the reminder changed", now)?;
+    end_cards(conn, id, now)
+}
+
+/// Ends the open cards that would correct reminder `id`.
+fn end_cards(conn: &Connection, id: i64, now: Timestamp) -> Result<(), Error> {
+    for card in rows(conn, "r.state = 'asked'", [])? {
+        if replaced(&card.choices)? == Some(id) {
+            end(conn, card.id, "lapsed", None, now)?;
+        }
+    }
+    Ok(())
+}
+
+/// Ends reminder `id` untold, and empties its words; of a card that corrects another one the link to
+/// that stays. A card that gave way to an equal reminder keeps the time `at` that one waits for.
 fn end(
     conn: &Connection,
     id: i64,
@@ -992,29 +1319,48 @@ fn end(
     now: Timestamp,
 ) -> Result<(), Error> {
     empty_notices(conn, id, now)?;
+    let choices: String =
+        conn.query_row("SELECT choices FROM reminder WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })?;
+    let link = match replaced(&choices)? {
+        Some(target) => serde_json::to_string(&Choices {
+            times: Vec::new(),
+            past: None,
+            both: false,
+            ai: false,
+            replaces: Some(target),
+        })?,
+        None => String::new(),
+    };
     conn.execute(
-        "UPDATE reminder SET state = ?2, body = '', choices = '',
+        "UPDATE reminder SET state = ?2, body = '', choices = ?5,
              due_at = coalesce(?3, due_at), due_local = coalesce(?4, due_local) WHERE id = ?1",
         params![
             id,
             state,
             at.map(|a| a.0.to_string()),
-            at.and_then(|a| a.1).map(|l| l.to_string())
+            at.and_then(|a| a.1).map(|l| l.to_string()),
+            link
         ],
     )?;
     note(conn, now, id, state, "")
 }
 
-/// Empties every morning list that names reminder `id`, as the forget of a mail does. One still
-/// `queued` is dropped, and its slot is open again, so that the list is made anew. Returns how many
-/// of these there were.
-fn empty_lists(conn: &Connection, id: i64, now: Timestamp) -> Result<usize, Error> {
-    let lists: Vec<i64> = conn
+/// The morning lists that name reminder `id`.
+fn lists_of(conn: &Connection, id: i64) -> Result<Vec<i64>, Error> {
+    let lists = conn
         .prepare("SELECT DISTINCT notice_id FROM reminder_listed WHERE reminder_id = ?1")?
         .query_map([id], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
+    Ok(lists)
+}
+
+/// Drops every morning list that names reminder `id` and is still `queued`. Its slot is open again, so
+/// that the list is made anew. Returns how many there were.
+fn drop_lists(conn: &Connection, id: i64, why: &str, now: Timestamp) -> Result<usize, Error> {
     let mut back = 0;
-    for list in lists {
+    for list in lists_of(conn, id)? {
         let dropped = conn.execute(
             "UPDATE notice SET state = 'dropped' WHERE id = ?1 AND state = 'queued'",
             [list],
@@ -1027,9 +1373,18 @@ fn empty_lists(conn: &Connection, id: i64, now: Timestamp) -> Result<usize, Erro
                 now,
                 store::kind::NOTICE_DROPPED,
                 &format!("notice@{list}"),
-                "withdrawn by forget",
+                why,
             )?;
         }
+    }
+    Ok(back)
+}
+
+/// Empties every morning list that names reminder `id`, as the forget of a mail does, and drops those
+/// still `queued` ([`drop_lists`]), whose count it returns.
+fn empty_lists(conn: &Connection, id: i64, why: &str, now: Timestamp) -> Result<usize, Error> {
+    let back = drop_lists(conn, id, why, now)?;
+    for list in lists_of(conn, id)? {
         conn.execute(
             "UPDATE notice SET body = '', layout = NULL WHERE id = ?1",
             [list],
@@ -1045,7 +1400,7 @@ fn empty_lists(conn: &Connection, id: i64, now: Timestamp) -> Result<usize, Erro
 /// What a forget took.
 #[derive(Default)]
 pub(crate) struct Forgotten {
-    /// The reminders that waited for their time, or were told or done.
+    /// The reminders that waited for their time, or were told, done or deleted a short time ago.
     pub count: usize,
     /// Those of them whose time had not come.
     pub to_come: usize,
@@ -1054,28 +1409,32 @@ pub(crate) struct Forgotten {
 }
 
 /// Deletes every reminder made before `before`, in any state, with the words in the rows of its DMs
-/// and of the morning lists that name it.
+/// and of the morning lists that name it, and with every card that corrects it, whenever that was
+/// made.
 pub(crate) fn forget_before(
     conn: &Connection,
     before: Timestamp,
     now: Timestamp,
 ) -> Result<Forgotten, Error> {
     let mut out = Forgotten::default();
-    let made: Vec<(i64, String, Option<String>, String)> = conn
-        .prepare("SELECT id, state, due_at, made_at FROM reminder ORDER BY id")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-        .collect::<Result<_, _>>()?;
-    for (id, state, due_at, made_at) in made {
-        if parse_time(&made_at)? >= before {
+    let mut gone = HashSet::new();
+    // By id: a card is made after the reminder that it corrects.
+    for row in rows(conn, "true", [])? {
+        let target = replaced(&row.choices)?;
+        if row.made_at >= before && !target.is_some_and(|t| gone.contains(&t)) {
             continue;
         }
-        let waiting = matches!(state.as_str(), "waiting" | "later");
-        out.count += usize::from(waiting || matches!(state.as_str(), "told" | "done"));
-        if waiting && due_at.as_deref().map(parse_time).transpose()? > Some(now) {
+        let id = row.id;
+        gone.insert(id);
+        let waiting = matches!(row.state.as_str(), "waiting" | "later");
+        let kept = matches!(row.state.as_str(), "told" | "done" | "deleted");
+        out.count += usize::from(waiting || kept);
+        if waiting && row.at.map(|a| a.0) > Some(now) {
             out.to_come += 1;
         }
         empty_notices(conn, id, now)?;
-        out.lists += empty_lists(conn, id, now)?;
+        out.lists += empty_lists(conn, id, "withdrawn by forget", now)?;
+        conn.execute("DELETE FROM reminder_deleted WHERE reminder_id = ?1", [id])?;
         conn.execute(
             "DELETE FROM reminder_notice WHERE reminder_id = ?1",
             params![id],
@@ -1174,9 +1533,18 @@ pub(super) fn section(open: &[Open], budget: usize) -> String {
 
 // ---- the presses
 
-/// What holds after a press.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What holds after a press or a form.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Held {
+    /// Of the reminder's time, with the name of the deletion.
+    Deleted(At, String),
+    DeletedBefore,
+    /// Taken back.
+    Back(At),
+    /// Corrected; it is told at that time.
+    Fixed(At),
+    /// What this entry of the text table says.
+    Line(&'static str),
     Took(At),
     Before(At),
     Past,
@@ -1196,11 +1564,23 @@ enum Held {
     TakenBefore,
 }
 
-/// The press `id` on "done" (`later` is `None`) or on a time, on the DM that told the reminder called
-/// `name`; in its transaction.
+/// Whether the press or form `id` is newer than every one that changed `reminder` so far, which it is
+/// then written down as.
 ///
 /// The last press holds. Discord's ids grow with time, so one that is not newer than the newest of
 /// this reminder came before it, or is the same one delivered again: it changes nothing.
+fn newer(conn: &Connection, reminder: i64, id: u64) -> Result<bool, Error> {
+    let newest = conn.execute(
+        "INSERT INTO reminder_press (reminder_id, account, newest) VALUES (?1, ?2, ?3)
+         ON CONFLICT (reminder_id) DO UPDATE SET newest = excluded.newest
+             WHERE excluded.newest > newest",
+        params![reminder, ACCOUNT, id as i64],
+    )?;
+    Ok(newest > 0)
+}
+
+/// The press `id` on "done" (`later` is `None`) or on a time, on the DM that told the reminder called
+/// `name` or on the list; in its transaction.
 fn settle(
     conn: &Connection,
     later: Option<Later>,
@@ -1209,30 +1589,22 @@ fn settle(
     zone: &TimeZone,
     now: Timestamp,
 ) -> Result<Held, Error> {
-    let Some(row) = rows(conn, "r.name = ?1", [name])?.into_iter().next() else {
+    let Some(row) = named(conn, name)? else {
         return Ok(Held::Unknown);
     };
     if !matches!(row.state.as_str(), "told" | "later" | "done") {
-        return Ok(Held::Unknown);
+        return Ok(row.closed().unwrap_or(Held::Unknown));
     }
-    let newest = conn.execute(
-        "INSERT INTO reminder_press (reminder_id, account, newest) VALUES (?1, ?2, ?3)
-         ON CONFLICT (reminder_id) DO UPDATE SET newest = excluded.newest
-             WHERE excluded.newest > newest",
-        params![row.id, ACCOUNT, id as i64],
-    )?;
-    if newest == 0 {
-        return Ok(match row.state.as_str() {
-            "done" => Held::DoneBefore,
-            "later" => Held::Later(row.time()?),
-            _ => Held::TakenBefore,
-        });
+    if !newer(conn, row.id, id)? {
+        return row.holds(zone, now);
     }
     let Some(later) = later else {
         if row.state == "done" {
             return Ok(Held::DoneBefore);
         }
         drop_queued(conn, row.id, "due", now)?;
+        drop_lists(conn, row.id, "the reminder changed", now)?;
+        end_cards(conn, row.id, now)?;
         conn.execute("UPDATE reminder SET state = 'done' WHERE id = ?1", [row.id])?;
         note(conn, now, row.id, "done", "")?;
         return Ok(Held::Done);
@@ -1246,6 +1618,14 @@ fn settle(
         return Ok(Held::Over(clock));
     }
     drop_queued(conn, row.id, "due", now)?;
+    drop_lists(conn, row.id, "the reminder changed", now)?;
+    again(conn, &row, at)?;
+    note(conn, now, row.id, "later", &format!("due={}", at.0))?;
+    Ok(Held::Later(at))
+}
+
+/// Writes that the reminder `row`, which was told, is told again at `at`.
+fn again(conn: &Connection, row: &Row, at: At) -> Result<(), Error> {
     // What told it so far is never taken for the DM of the new time, whatever instant that is.
     conn.execute(
         "UPDATE reminder_notice SET what = 'past'
@@ -1256,8 +1636,272 @@ fn settle(
         "UPDATE reminder SET state = 'later', due_at = ?2, due_local = ?3, late = 0 WHERE id = ?1",
         params![row.id, at.0.to_string(), at.1.map(|l| l.to_string())],
     )?;
-    note(conn, now, row.id, "later", &format!("due={}", at.0))?;
-    Ok(Held::Later(at))
+    Ok(())
+}
+
+/// The press `id` that deletes the reminder called `name`, for 24 hours to be taken back.
+fn delete(
+    conn: &Connection,
+    name: &str,
+    id: u64,
+    zone: &TimeZone,
+    now: Timestamp,
+) -> Result<Held, Error> {
+    let Some(row) = named(conn, name)? else {
+        return Ok(Held::Unknown);
+    };
+    if let Some(held) = row.closed() {
+        return Ok(held);
+    }
+    if !newer(conn, row.id, id)? {
+        return row.holds(zone, now);
+    }
+    withdraw(conn, row.id, now)?;
+    let until = now
+        .checked_add(BACK_FOR)
+        .map_err(|e| Error::Command(format!("no such time: {e}")))?;
+    let deletion = random_hex();
+    conn.execute(
+        "INSERT INTO reminder_deleted (reminder_id, account, name, was, until)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![row.id, ACCOUNT, deletion, row.state, until.to_string()],
+    )?;
+    conn.execute(
+        "UPDATE reminder SET state = 'deleted' WHERE id = ?1",
+        [row.id],
+    )?;
+    note(conn, now, row.id, "deleted", &format!("until={until}"))?;
+    Ok(Held::Deleted(row.time()?, deletion))
+}
+
+/// The press `id` that takes back the deletion called `deletion`: the reminder is as it was, and the
+/// loop finds what it is owed.
+fn take_back(
+    conn: &Connection,
+    deletion: &str,
+    id: u64,
+    zone: &TimeZone,
+    now: Timestamp,
+) -> Result<Held, Error> {
+    let found: Option<(i64, String, String)> = conn
+        .query_row(
+            "SELECT reminder_id, was, until FROM reminder_deleted WHERE name = ?1",
+            [deletion],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((reminder, was, until)) = found else {
+        return Ok(Held::Line("remind_back_used"));
+    };
+    let Some(row) = rows(conn, "r.id = ?1", [reminder])?.into_iter().next() else {
+        return Ok(Held::Unknown);
+    };
+    if row.state != "deleted" || now >= parse_time(&until)? {
+        return Ok(Held::Line("remind_back_over"));
+    }
+    if !newer(conn, row.id, id)? {
+        return row.holds(zone, now);
+    }
+    conn.execute(
+        "DELETE FROM reminder_deleted WHERE reminder_id = ?1",
+        [row.id],
+    )?;
+    conn.execute(
+        "UPDATE reminder SET state = ?2 WHERE id = ?1",
+        params![row.id, was],
+    )?;
+    note(conn, now, row.id, &was, "taken back")?;
+    Ok(Held::Back(row.time()?))
+}
+
+/// The words `raw` of a form that opened with `shown`, for a reminder whose words are `there` now; or
+/// the line that says what is wrong with them. When they were not touched those there stay, whatever
+/// they are.
+fn new_words(raw: &str, shown: &str, there: &str) -> Result<String, &'static str> {
+    if raw == shown.trim() {
+        return Ok(there.to_string());
+    }
+    if raw.contains(['\n', '\r']) {
+        return Err("remind_fix_lines");
+    }
+    let Some(words) = said::reminder_words(raw) else {
+        return Err("remind_fix_hidden");
+    };
+    if !words.chars().any(char::is_alphanumeric) {
+        return Err("remind_fix_no_words");
+    }
+    if words.chars().count() > LONGEST_WORDS {
+        return Err("remind_fix_long");
+    }
+    if pin::may_be_one(&words) {
+        return Err("remind_fix_digits");
+    }
+    Ok(words)
+}
+
+/// The form `id` that corrects a reminder. A time that is not settled writes a card, and changes
+/// nothing yet; it is written only while the reminder is there and open, so that no word of a form that
+/// came too late is kept.
+fn correct(
+    conn: &Connection,
+    fix: &Fix,
+    id: u64,
+    zone: &TimeZone,
+    now: Timestamp,
+) -> Result<Held, Error> {
+    let Some(row) = named(conn, &fix.opened.name)? else {
+        return Ok(Held::Unknown);
+    };
+    if let Some(held) = row.closed() {
+        return Ok(held);
+    }
+    let body = match new_words(&fix.what, &fix.opened.what, &row.body) {
+        Ok(body) => body,
+        Err(why) => return Ok(Held::Line(why)),
+    };
+    let (at, asks) = match &fix.time {
+        NewTime::NoDate => return Ok(Held::Line("remind_fix_no_date")),
+        NewTime::Unread => return Ok(Held::Line("remind_fix_unread")),
+        NewTime::Kept if body == row.body => return Ok(Held::Line("remind_fix_same")),
+        NewTime::Kept => (None, None),
+        NewTime::At(due) => (Some((due.at, due.local)), None),
+        NewTime::Asks(p) => (None, Some(p)),
+    };
+    if !newer(conn, row.id, id)? {
+        return row.holds(zone, now);
+    }
+    let Some(p) = asks else {
+        return replace(conn, &row, &body, at, now);
+    };
+    end_cards(conn, row.id, now)?;
+    let choices = serde_json::to_string(&Choices {
+        times: p.times.iter().map(Choice::of).collect(),
+        past: p.past.map(|p| p.to_string()),
+        both: false,
+        ai: false,
+        replaces: Some(row.id),
+    })?;
+    insert(conn, &body, "asked", &choices, None, now, now)?;
+    Ok(Held::Line("remind_fix_asked"))
+}
+
+/// Gives the open reminder `row` the words `body` and, unless it is `None`, the time `at`. Its name and
+/// the time it was asked at stay: the buttons of its older DMs work on it, and a forget reaches it as
+/// before.
+fn replace(
+    conn: &Connection,
+    row: &Row,
+    body: &str,
+    at: Option<At>,
+    now: Timestamp,
+) -> Result<Held, Error> {
+    withdraw(conn, row.id, now)?;
+    conn.execute(
+        "UPDATE reminder SET body = ?2 WHERE id = ?1",
+        params![row.id, body],
+    )?;
+    let Some(at) = at else {
+        note(conn, now, row.id, &row.state, "corrected")?;
+        return Ok(Held::Line("remind_fixed_words"));
+    };
+    let state = if row.state == "waiting" {
+        let (due, was) = (at.0.to_string(), row.time()?.0.to_string());
+        conn.execute(
+            "UPDATE reminder SET due_at = ?2, due_local = ?3, late = 0 WHERE id = ?1",
+            params![row.id, due, at.1.map(|l| l.to_string())],
+        )?;
+        // The receipt that went goes with it, so that no second one is owed.
+        conn.execute(
+            "UPDATE reminder_notice SET due_at = ?2
+             WHERE reminder_id = ?1 AND what = 'receipt' AND due_at = ?3",
+            params![row.id, due, was],
+        )?;
+        "waiting"
+    } else {
+        again(conn, row, at)?;
+        "later"
+    };
+    note(conn, now, row.id, state, &format!("corrected due={}", at.0))?;
+    Ok(Held::Fixed(at))
+}
+
+/// The press `id` on the receipt of the reminder called `name` that cancels it.
+fn cancel(
+    conn: &Connection,
+    name: &str,
+    id: u64,
+    zone: &TimeZone,
+    now: Timestamp,
+) -> Result<Held, Error> {
+    let row = named(conn, name)?.filter(|r| r.state == "waiting");
+    if let Some(row) = &row
+        && !newer(conn, row.id, id)?
+    {
+        return row.holds(zone, now);
+    }
+    let held = act(conn, Press::Cancel, name, zone, now)?;
+    if let (Some(row), Held::Cancelled(_)) = (row, &held) {
+        end_cards(conn, row.id, now)?;
+    }
+    Ok(held)
+}
+
+/// The press `press`, whose id is `id`, on the card called `name`: one that would correct a reminder
+/// changes that one, and never becomes one itself.
+fn on_card(
+    conn: &Connection,
+    press: Press,
+    name: &str,
+    id: u64,
+    zone: &TimeZone,
+    now: Timestamp,
+) -> Result<Held, Error> {
+    let Some(card) = named(conn, name)? else {
+        return Ok(Held::Unknown);
+    };
+    let Some(target) = replaced(&card.choices)? else {
+        return act(conn, press, name, zone, now);
+    };
+    let ended = Held::Line("remind_fix_ended");
+    match (press, card.state.as_str()) {
+        (Press::No, "asked") => {
+            end(conn, card.id, "declined", None, now)?;
+            Ok(Held::Line("remind_fix_declined"))
+        }
+        (Press::Take(n), "asked") => {
+            let choices: Choices = serde_json::from_str(&card.choices)?;
+            let Some(choice) = choices.times.get(n) else {
+                return Ok(Held::Unknown);
+            };
+            let chosen = choice.at()?;
+            let at = (instant(chosen, zone)?, chosen.1);
+            let row = rows(conn, "r.id = ?1", [target])?.into_iter().next();
+            let Some(row) = row else {
+                end(conn, card.id, "lapsed", None, now)?;
+                return Ok(Held::Unknown);
+            };
+            if let Some(held) = row.closed() {
+                end(conn, card.id, "lapsed", None, now)?;
+                return Ok(held);
+            }
+            if !newer(conn, row.id, id)? {
+                return row.holds(zone, now);
+            }
+            // Refused only now: a refused press is the last one too.
+            if card.old(now) {
+                end(conn, card.id, "lapsed", None, now)?;
+                return Ok(ended);
+            }
+            if at.0 <= now {
+                return Ok(Held::Line("remind_fix_past"));
+            }
+            end(conn, card.id, "lapsed", Some(at), now)?;
+            replace(conn, &row, &card.body, Some(at), now)
+        }
+        (_, "declined") => Ok(Held::Line("remind_fix_declined")),
+        (_, "lapsed") if card.at.is_some() => Ok(Held::Line("remind_fixed_before")),
+        _ => Ok(ended),
+    }
 }
 
 /// The press `press` on a card or a receipt of the reminder called `name`, in its transaction.
@@ -1268,7 +1912,7 @@ fn act(
     zone: &TimeZone,
     now: Timestamp,
 ) -> Result<Held, Error> {
-    let Some(row) = rows(conn, "r.name = ?1", [name])?.into_iter().next() else {
+    let Some(row) = named(conn, name)? else {
         return Ok(Held::Unknown);
     };
     let still = |at: At| {
@@ -1320,6 +1964,7 @@ fn act(
         }
         (Press::Cancel, "told" | "later" | "done") => Held::TooLate,
         (_, "cancelled") => Held::CancelledBefore,
+        (_, "deleted") => Held::DeletedBefore,
         (_, "declined") => Held::Declined,
         // One that is done is told no more, also when it was put off to a time to come.
         (_, "done") => Held::DoneBefore,
@@ -1338,6 +1983,16 @@ fn act(
 impl Held {
     fn said<D: Discord, M: Model>(self, inner: &Inner<D, M>) -> Dm {
         let (name, at) = match self {
+            Held::Deleted(at, deletion) => {
+                let label = laid("remind_back_label", &[]);
+                let back = button(format!("{BACK_PREFIX}{deletion}"), label);
+                let at = shown_at(&at, inner);
+                return said::reminder_line_with("remind_deleted", Some(&at), vec![back]);
+            }
+            Held::DeletedBefore => ("remind_deleted_before", None),
+            Held::Back(at) => ("remind_back", Some(at)),
+            Held::Fixed(at) => ("remind_fixed", Some(at)),
+            Held::Line(name) => (name, None),
             Held::Took(at) => ("remind_took", Some(at)),
             Held::Before(at) => ("remind_took_before", Some(at)),
             Held::Past => ("remind_past", None),
@@ -1360,6 +2015,24 @@ impl Held {
     }
 }
 
+/// What the person reads of a press or a form that was `done`; `stopped` when a stop held it back.
+fn outcome<D: Discord, M: Model>(
+    inner: &Inner<D, M>,
+    done: Result<Option<Held>, String>,
+    stopped: &str,
+) -> Dm {
+    match done {
+        Ok(Some(held)) => held.said(inner),
+        Ok(None) => said::reminder_line(stopped, None),
+        Err(e) => {
+            inner.log.line(&format!(
+                "a reminder's press could not be written down: {e}"
+            ));
+            said::reminder_line("remind_press_unwritten", None)
+        }
+    }
+}
+
 async fn pressed<D: Discord, M: Model>(
     inner: Arc<Inner<D, M>>,
     channel: u64,
@@ -1378,32 +2051,18 @@ async fn pressed<D: Discord, M: Model>(
     let act = move |c: &Connection, now| match press {
         Press::Done => settle(c, None, &name, id, &zone, now),
         Press::Later(later) => settle(c, Some(later), &name, id, &zone, now),
-        Press::Take(_) | Press::No | Press::Cancel => act(c, press, &name, &zone, now),
+        Press::Back => take_back(c, &name, id, &zone, now),
+        Press::Cancel => cancel(c, &name, id, &zone, now),
+        Press::Take(_) | Press::No => on_card(c, press, &name, id, &zone, now),
     };
     let done = match press {
         Press::Take(_) => write(&inner, stops, act).await,
         // These work at a closed gate, as a put-off does.
-        Press::No | Press::Cancel | Press::Done | Press::Later(_) => {
-            let now = inner.now();
-            let done = blocking(&inner, move |c| {
-                let tx = begin(c)?;
-                let done = act(&tx, now)?;
-                tx.commit()?;
-                Ok(done)
-            });
-            done.await.map(Some)
+        Press::No | Press::Cancel | Press::Done | Press::Later(_) | Press::Back => {
+            write_now(&inner, act).await.map(Some)
         }
     };
-    let dm = match done {
-        Ok(Some(held)) => held.said(&inner),
-        Ok(None) => said::reminder_line("remind_stopped", None),
-        Err(e) => {
-            inner.log.line(&format!(
-                "a reminder's press could not be written down: {e}"
-            ));
-            said::reminder_line("remind_press_unwritten", None)
-        }
-    };
+    let dm = outcome(&inner, done, "remind_stopped");
     let ack = ack.await.unwrap_or(Ack::Refused);
     // In the place of the acknowledgement when Discord took it, else in the DM.
     let to = match ack {
@@ -1420,12 +2079,291 @@ async fn pressed<D: Discord, M: Model>(
     inner.promise_wake.notify_one();
 }
 
+// ---- the list (kureha#379)
+
+/// The page `page` of the list, or the last one when there are fewer: the reminders that wait, were
+/// told or were put off, the earliest first.
+fn page_of(conn: &Connection, page: usize, zone: &TimeZone, now: Timestamp) -> Result<Dm, Error> {
+    let mut open = Vec::new();
+    for row in rows(conn, "r.state IN ('waiting', 'told', 'later')", [])? {
+        open.push((instant(row.time()?, zone)?, row));
+    }
+    open.sort_by_key(|(at, row)| (*at, row.id));
+    let total = open.len();
+    let page = page.min(total.saturating_sub(1) / PAGE);
+    let mut entries = Vec::new();
+    for (n, (_, row)) in open.into_iter().enumerate().skip(page * PAGE).take(PAGE) {
+        let number = n + 1;
+        let when = match row.state.as_str() {
+            "waiting" => "remind_kept_at",
+            "later" => "laid_open_again",
+            _ => "remind_list_told",
+        };
+        let at = shown(local(row.time()?, zone), now, zone);
+        let one = |on: OnList, label: &str| {
+            let label = laid(label, &[("n", number.to_string())]);
+            button(on.id(page, &row.name), label)
+        };
+        let mut buttons = Vec::new();
+        if row.state != "waiting" {
+            buttons.push(one(OnList::Do(Deed::Done), "remind_list_done_label"));
+        }
+        buttons.push(one(OnList::Fix, "remind_list_fix_label"));
+        buttons.push(one(OnList::Do(Deed::Delete), "remind_list_delete_label"));
+        entries.push(remembered::Entry {
+            number,
+            when: laid(when, &[("at", at)]),
+            body: row.body,
+            buttons,
+        });
+    }
+    let turn = |to: usize, label: &str| button(OnList::Page.id(to, ""), laid(label, &[]));
+    let mut pages = Vec::new();
+    if page > 0 {
+        pages.push(turn(page - 1, "remind_list_before_label"));
+    }
+    if (page + 1) * PAGE < total {
+        pages.push(turn(page + 1, "remind_list_after_label"));
+    }
+    Ok(remembered::list(total, &entries, pages))
+}
+
+async fn list_page<D: Discord, M: Model>(inner: &Inner<D, M>, page: usize) -> Result<Dm, String> {
+    let (zone, now) = (inner.zone(), inner.now());
+    blocking(inner, move |c| page_of(c, page, &zone, now)).await
+}
+
+/// Acknowledges a press on the list, or its form, whose list is then edited in its place; whether
+/// Discord took it.
+fn acknowledge<D: Discord, M: Model>(
+    inner: &Arc<Inner<D, M>>,
+    interaction: &InteractionRef,
+) -> JoinHandle<bool> {
+    let (inner, interaction) = (inner.clone(), interaction.clone());
+    tokio::spawn(async move {
+        let ack = inner.discord.acknowledge(&interaction);
+        let why = match tokio::time::timeout(ACK_WAIT, ack).await {
+            Ok(Ok(())) => return true,
+            Ok(Err(e)) => e,
+            Err(_) => "no answer in time".to_string(),
+        };
+        inner.log.line(&format!("acknowledge failed: {why}"));
+        false
+    })
+}
+
+/// Draws the list anew, as the record is now, in the place of the one that was pressed.
+async fn redraw<D: Discord, M: Model>(
+    inner: &Inner<D, M>,
+    interaction: &InteractionRef,
+    page: usize,
+) {
+    // One at a time, each read within: so the last to be drawn is never the older one.
+    let _drawing = inner.remind_drawing.lock().await;
+    let dm = match list_page(inner, page).await {
+        Ok(dm) => dm,
+        Err(e) => {
+            return inner
+                .log
+                .line(&format!("the reminders could not be read: {e}"));
+        }
+    };
+    let Some(laid) = dm.laying.laid(dm.plain.clone()) else {
+        return;
+    };
+    let edit = inner.discord.answer_deferred(interaction, laid);
+    let why = match tokio::time::timeout(super::LAID_WAIT, edit).await {
+        Ok(Ok(())) => return,
+        Ok(Err(super::LaidError::Refused(e))) => {
+            // It took nothing: the list comes as a new DM, in its plain form.
+            let sent = inner.discord.followup(interaction, dm.plain).await;
+            match sent {
+                Ok(()) => format!("refused, sent as plain text: {e}"),
+                Err(other) => format!("refused: {e}; as plain text: {other}"),
+            }
+        }
+        Ok(Err(super::LaidError::Failed(e))) => e,
+        Err(_) => "no answer in time".to_string(),
+    };
+    inner
+        .log
+        .line(&format!("the list of the reminders was not edited: {why}"));
+}
+
+/// Ends a press on the list or its form: once it is acknowledged (`ack`), draws the page `page` in its
+/// place and says `line`. Where Discord did not take the acknowledgement the line goes to the DM.
+async fn finish<D: Discord, M: Model>(
+    inner: &Inner<D, M>,
+    channel: u64,
+    interaction: &InteractionRef,
+    ack: JoinHandle<bool>,
+    page: Option<usize>,
+    line: Option<Dm>,
+) {
+    let taken = ack.await.unwrap_or(false);
+    if let Some(page) = page
+        && taken
+    {
+        redraw(inner, interaction, page).await;
+    }
+    let Some(line) = line else {
+        return;
+    };
+    let to = match taken {
+        true => Origin::Interaction(interaction.clone(), channel),
+        false => Origin::Channel(channel),
+    };
+    if let Err(e) = super::answer_past_stop(inner, &to, line).await {
+        inner.log.line(&format!("reply to the press failed: {e}"));
+    }
+}
+
+/// A press on the list: does `deed` to the reminder called `name`, and shows the page `page`.
+async fn on_list<D: Discord, M: Model>(
+    inner: Arc<Inner<D, M>>,
+    channel: u64,
+    interaction: InteractionRef,
+    deed: Option<Deed>,
+    page: usize,
+    name: String,
+) {
+    // Beside the write, which waits for nothing of Discord.
+    let ack = acknowledge(&inner, &interaction);
+    let (zone, id) = (inner.zone(), interaction.id);
+    let line = match deed {
+        None => None,
+        Some(deed) => {
+            let act = move |c: &Connection, now| match deed {
+                Deed::Done => settle(c, None, &name, id, &zone, now),
+                Deed::Delete => delete(c, &name, id, &zone, now),
+            };
+            let done = write_now(&inner, act).await.map(Some);
+            Some(outcome(&inner, done, "remind_stopped"))
+        }
+    };
+    finish(&inner, channel, &interaction, ack, Some(page), line).await;
+    inner.promise_wake.notify_one();
+}
+
+/// The time of `row` as a form shows it, in words that the reader reads.
+fn filled_in(row: &Row, zone: &TimeZone) -> Result<String, Error> {
+    let at = local(row.time()?, zone);
+    let (month, day) = (at.month(), at.day());
+    Ok(format!("{month}月{day}日{}", clock(at.time())))
+}
+
+/// A press that opens the form of the reminder called `name`. The form is the first answer to it, so
+/// nothing is acknowledged before.
+async fn open_form<D: Discord, M: Model>(
+    inner: Arc<Inner<D, M>>,
+    channel: u64,
+    interaction: InteractionRef,
+    page: usize,
+    name: String,
+    stops: Option<StopCount>,
+) {
+    let found = if answer::stopped_since(&inner, stops) {
+        Ok(None)
+    } else {
+        let row = blocking(&inner, move |c| named(c, &name)).await;
+        row.map(|row| Some(row.ok_or(Held::Unknown)))
+    };
+    let done = match found {
+        Ok(Some(Ok(row))) => match (row.closed(), filled_in(&row, &inner.zone())) {
+            (Some(held), _) => Ok(Some(held)),
+            (None, Err(e)) => Err(e.to_string()),
+            (None, Ok(when)) => return ask(&inner, channel, &interaction, page, row, when).await,
+        },
+        Ok(Some(Err(held))) => Ok(Some(held)),
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
+    };
+    let line = outcome(&inner, done, "remind_fix_stopped");
+    let ack = acknowledge(&inner, &interaction);
+    finish(&inner, channel, &interaction, ack, Some(page), Some(line)).await;
+}
+
+/// Opens the form for `row`, whose time it shows as `when`.
+async fn ask<D: Discord, M: Model>(
+    inner: &Inner<D, M>,
+    channel: u64,
+    interaction: &InteractionRef,
+    page: usize,
+    row: Row,
+    when: String,
+) {
+    let ticket = random_hex();
+    let field = |label: &str, value: String, most: usize| super::Field {
+        label: laid(label, &[]),
+        value,
+        most: most as u16,
+    };
+    let form = super::WordsForm {
+        custom_id: format!("{FORM_PREFIX}{ticket}"),
+        title: laid("remind_fix_title", &[]),
+        when: field("remind_fix_when", when.clone(), 100),
+        // Discord may count a character as two; the program itself says when there are too many.
+        what: field("remind_fix_what", row.body.clone(), 2 * LONGEST_WORDS),
+    };
+    {
+        let mut forms = inner.remind_forms.lock().unwrap();
+        if forms.len() == FORMS {
+            forms.pop_front();
+        }
+        forms.push_back(Opened {
+            ticket,
+            name: row.name,
+            page,
+            when,
+            what: row.body,
+        });
+    }
+    let asked = inner.discord.ask_words(interaction, form);
+    match tokio::time::timeout(ACK_WAIT, asked).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            inner.log.line(&format!("a form was not opened: {e}"));
+            say(
+                inner,
+                channel,
+                said::reminder_line("remind_fix_unopened", None),
+            )
+            .await;
+        }
+        // It may be open, and then it works.
+        Err(_) => inner.log.line("a form was not opened: no answer in time"),
+    }
+}
+
+/// A form that came back. It is held to the stops counted as it arrived, as a request is.
+async fn corrected<D: Discord, M: Model>(
+    inner: Arc<Inner<D, M>>,
+    channel: u64,
+    interaction: InteractionRef,
+    fix: Option<Fix>,
+    stops: Option<StopCount>,
+) {
+    let ack = acknowledge(&inner, &interaction);
+    let (page, line) = match fix {
+        None => (None, said::reminder_line("remind_fix_gone", None)),
+        Some(fix) => {
+            let (page, zone, id) = (fix.opened.page, inner.zone(), interaction.id);
+            let act = move |c: &Connection, now| correct(c, &fix, id, &zone, now);
+            let done = write(&inner, stops, act).await;
+            (Some(page), outcome(&inner, done, "remind_fix_stopped"))
+        }
+    };
+    finish(&inner, channel, &interaction, ack, page, Some(line)).await;
+    // After the answer, which so comes before the card.
+    inner.promise_wake.notify_one();
+}
+
 // ---- the loop
 
 /// What one look at the record found.
 #[derive(Default)]
 struct Look {
-    /// When the next one is due or a card gets old.
+    /// When the next one is due, a card gets old or a deletion can be taken back no more.
     next: Option<Timestamp>,
     /// Whether a DM is owed that the outbox does not hold.
     owed: bool,
@@ -1447,7 +2385,8 @@ fn look(
     let mut look = Look::default();
     let any: bool = conn.query_row(
         &format!(
-            "SELECT EXISTS (SELECT 1 FROM reminder WHERE state IN ('asked', 'waiting', 'later'))
+            "SELECT EXISTS (SELECT 1 FROM reminder
+                            WHERE state IN ('asked', 'waiting', 'later', 'deleted'))
                  OR EXISTS (SELECT 1 FROM reminder r WHERE {OWED})"
         ),
         [],
@@ -1497,6 +2436,23 @@ fn look(
         )?;
         drop_queued(&tx, row.id, "receipt", now)?;
         note(&tx, now, row.id, "told", if late { "late" } else { "" })?;
+    }
+    let deleted: Vec<(i64, String)> = tx
+        .prepare(
+            "SELECT r.id, d.until FROM reminder r JOIN reminder_deleted d ON d.reminder_id = r.id
+             WHERE r.state = 'deleted' ORDER BY r.id",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (id, until) in deleted {
+        let until = parse_time(&until)?;
+        if until > now {
+            soonest(until);
+            continue;
+        }
+        // It can be taken back no more, and its words go.
+        end(&tx, id, "cancelled", None, now)?;
+        empty_lists(&tx, id, "the reminder was deleted", now)?;
     }
     for mut row in rows(&tx, OWED, [])? {
         let (what, at) = row.owed();
@@ -1871,6 +2827,133 @@ mod tests {
         std::fs::remove_file(&mark).unwrap();
         assert_ne!(start(), life);
         assert_eq!(handed(&conn, now), receipt);
+    }
+
+    /// A form of reminder 1 that opened with `shown` as its words and came back with `what`.
+    fn fix(conn: &Connection, shown: &str, what: &str, time: NewTime) -> Fix {
+        let row = rows(conn, "r.id = 1", []).unwrap().remove(0);
+        Fix {
+            opened: Opened {
+                ticket: String::new(),
+                name: row.name,
+                page: 0,
+                when: String::new(),
+                what: shown.to_string(),
+            },
+            time,
+            what: what.to_string(),
+        }
+    }
+
+    /// Two forms were open: the field that one leaves alone does not undo what the other changed.
+    #[test]
+    fn a_form_changes_only_the_field_that_was_touched() {
+        let conn = db("remind-two-forms");
+        let now = at("2026-12-26T10:00");
+        let request = "15:00に、振込のこと言って";
+        ask(&conn, request, now, &TimeWords::default());
+        let words = fix(&conn, "振込", "家賃", NewTime::Kept);
+        correct(&conn, &words, 1, &zone(9), now).unwrap();
+        let five = (at("2026-12-26T17:00"), None);
+        let due = Due {
+            at: five.0,
+            local: five.1,
+        };
+        let time = fix(&conn, "振込", "振込", NewTime::At(due));
+        let held = correct(&conn, &time, 2, &zone(9), now).unwrap();
+        assert_eq!(held, Held::Fixed(five));
+        let row = rows(&conn, "r.id = 1", []).unwrap().remove(0);
+        assert_eq!((&*row.body, row.at), ("家賃", Some(five)));
+    }
+
+    /// "Done" ends the open card that would correct the reminder, whose words go; the queued DM too.
+    #[test]
+    fn done_ends_the_card_of_a_correction() {
+        let conn = db("remind-done-card");
+        let words = TimeWords::default();
+        let now = at("2026-12-26T10:00");
+        ask(&conn, "10:01に、振込のこと言って", now, &words);
+        let then = at("2026-12-26T10:01");
+        assert_eq!(handed(&conn, then), [(1, "due".to_string())]);
+        sent(&conn);
+        ask(&conn, "夕方に、家賃のこと言って", then, &words);
+        let link = r#"{"times":[],"past":null,"both":false,"replaces":1}"#;
+        conn.execute("UPDATE reminder SET choices = ?1 WHERE id = 2", [link])
+            .unwrap();
+        let row = rows(&conn, "r.id = 1", []).unwrap().remove(0);
+        let held = settle(&conn, None, &row.name, 1, &zone(9), then).unwrap();
+        assert_eq!(held, Held::Done);
+        let card = rows(&conn, "r.id = 2", []).unwrap().remove(0);
+        assert_eq!((&*card.state, &*card.body), ("lapsed", ""));
+        assert_eq!(handed(&conn, then), []);
+    }
+
+    /// The last press holds, a refused one too: after one on a time that is over, an older one of the
+    /// same card that comes later changes nothing.
+    #[test]
+    fn a_refused_press_on_the_card_of_a_correction_is_the_last_one_too() {
+        let conn = db("remind-card-order");
+        let words = TimeWords::default();
+        let asked = at("2026-12-26T10:00");
+        ask(&conn, "15:00に、振込のこと言って", asked, &words);
+        ask(&conn, "夕方に、家賃のこと言って", asked, &words);
+        let (over, five) = (at("2026-12-26T10:30"), at("2026-12-26T17:00"));
+        let time = |at: Timestamp| Choice {
+            at: at.to_string(),
+            local: None,
+        };
+        let choices = Choices {
+            times: vec![time(over), time(five)],
+            past: None,
+            both: false,
+            ai: false,
+            replaces: Some(1),
+        };
+        let choices = serde_json::to_string(&choices).unwrap();
+        conn.execute("UPDATE reminder SET choices = ?1 WHERE id = 2", [choices])
+            .unwrap();
+        let name = rows(&conn, "r.id = 2", []).unwrap().remove(0).name;
+        let now = at("2026-12-26T11:00");
+        let press = |n, id| on_card(&conn, Press::Take(n), &name, id, &zone(9), now).unwrap();
+        assert_eq!(press(0, 5), Held::Line("remind_fix_past"));
+        assert!(matches!(press(1, 4), Held::Before(_)));
+        let row = rows(&conn, "r.id = 1", []).unwrap().remove(0);
+        assert_eq!(row.at.unwrap().0, at("2026-12-26T15:00"));
+        // A newer one is taken.
+        assert_eq!(press(1, 6), Held::Fixed((five, None)));
+    }
+
+    /// A told one that comes once more after an older record was put back (kureha#480): new words do
+    /// not make it a late one, and a new time leaves none of its earlier DMs to be taken for the new.
+    #[test]
+    fn a_correction_after_a_renewal_keeps_and_then_ends_what_told_it_before() {
+        let conn = db("remind-renew-fix");
+        let words = TimeWords::default();
+        let now = at("2026-12-26T10:00");
+        ask(&conn, "10:01に、振込のこと言って", now, &words);
+        let due = [(1, "due".to_string())];
+        assert_eq!(handed(&conn, at("2026-12-26T10:01")), due);
+        sent(&conn);
+        let now = at("2026-12-26T14:00");
+        renew(&conn, now).unwrap();
+        assert_eq!(handed(&conn, now), due);
+        // Still queued as the words change.
+        let form = fix(&conn, "振込", "家賃", NewTime::Kept);
+        correct(&conn, &form, 1, &zone(9), now).unwrap();
+        assert_eq!(handed(&conn, now), due);
+        assert!(!rows(&conn, "r.id = 1", []).unwrap().remove(0).late);
+        sent(&conn);
+        let five = Due {
+            at: at("2026-12-26T17:00"),
+            local: None,
+        };
+        let form = fix(&conn, "家賃", "家賃", NewTime::At(five));
+        correct(&conn, &form, 2, &zone(9), now).unwrap();
+        let sql = "SELECT count(*) FROM reminder_notice WHERE what IN ('due', 'due_before')";
+        let left: i64 = conn.query_row(sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+        assert_eq!(handed(&conn, now), []);
+        assert_eq!(handed(&conn, at("2026-12-26T17:00")), due);
     }
 
     /// Takes nothing while `down`; counts the tries.

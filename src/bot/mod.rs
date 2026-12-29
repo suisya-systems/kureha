@@ -109,7 +109,7 @@ pub mod why;
 mod workroot;
 
 pub use desk_folder::ForBot;
-pub use event::{Button, Form, Incoming, InteractionRef, Outgoing};
+pub use event::{Button, Field, Form, Incoming, InteractionRef, Outgoing, WordsForm};
 pub use filter::{Ignored, filter};
 pub use later::{Clock, SystemClock};
 pub use layout::{Laid, LaidError};
@@ -217,6 +217,15 @@ pub trait Discord: Send + Sync + 'static {
         &self,
         _interaction: &InteractionRef,
         _form: Form,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        async { Err("this Discord cannot open a form".to_string()) }
+    }
+    /// As [`Discord::ask_pin`], with a form for words, which comes back as [`Incoming::Words`]
+    /// (kureha#379).
+    fn ask_words(
+        &self,
+        _interaction: &InteractionRef,
+        _form: WordsForm,
     ) -> impl Future<Output = Result<(), String>> + Send {
         async { Err("this Discord cannot open a form".to_string()) }
     }
@@ -363,6 +372,10 @@ struct Inner<D, M> {
     answers_ended: tokio::sync::Mutex<bool>,
     /// The forms for the PIN that are open, oldest first (kureha#277).
     pin_forms: Mutex<std::collections::VecDeque<answer::Opened>>,
+    /// The forms that correct a reminder that are open, oldest first (kureha#379).
+    remind_forms: Mutex<std::collections::VecDeque<remind::Opened>>,
+    /// Held while a list of the reminders is read and drawn in its place.
+    remind_drawing: tokio::sync::Mutex<()>,
     /// Held while one PIN is tried, so that each try is counted and answered before the next.
     pin_try: tokio::sync::Mutex<()>,
     /// A fifth wrong PIN may be on disk without its lock, which could not be written; no press is
@@ -700,6 +713,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 redrawing: Mutex::new(None),
                 answers_ended: tokio::sync::Mutex::new(answers_ended),
                 pin_forms: Mutex::default(),
+                remind_forms: Mutex::default(),
+                remind_drawing: tokio::sync::Mutex::new(()),
                 pin_try: tokio::sync::Mutex::new(()),
                 pin_left: pin_left.into(),
                 pin_wake: tokio::sync::Notify::new(),
@@ -821,7 +836,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let held = gate::held_at_press(&inner, &ev);
         let stops = answer::stops_at_press(&inner, &ev);
         // The same for a message, once: it may be a request to be reminded, or its answer may bring a
-        // card (kureha#373).
+        // card (kureha#373). And for a form that corrects a reminder (kureha#379).
         let talk_stops = match held_to_stops(&ev) {
             true => answer::stops_on_arrival(&inner),
             false => None,
@@ -886,17 +901,17 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 let (when, notice) = later::parse(&custom_id).expect("checked by the guard");
                 tokio::spawn(later::run(inner, interaction, when, notice))
             }
-            Incoming::Button { interaction, .. } | Incoming::Form { interaction, .. } => {
-                tokio::spawn(async move {
-                    if let Err(e) = inner
-                        .discord
-                        .respond(&interaction, Outgoing::fixed(Text::UnknownButton))
-                        .await
-                    {
-                        inner.log.line(&format!("respond failed: {e}"));
-                    }
-                })
-            }
+            Incoming::Button { interaction, .. }
+            | Incoming::Form { interaction, .. }
+            | Incoming::Words { interaction, .. } => tokio::spawn(async move {
+                if let Err(e) = inner
+                    .discord
+                    .respond(&interaction, Outgoing::fixed(Text::UnknownButton))
+                    .await
+                {
+                    inner.log.line(&format!("respond failed: {e}"));
+                }
+            }),
             Incoming::Message { channel, text, .. } => {
                 let offer = if inner.events.is_some() {
                     let (told, heard) = tokio::sync::oneshot::channel();
@@ -948,7 +963,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
 /// Whether the stops are counted as `ev` arrives, for its work and a card it may bring. Never for a stop itself: that
 /// look can wait for a model process that is starting, and a stop is counted before anything waits.
 fn held_to_stops(ev: &Incoming) -> bool {
-    matches!(ev, Incoming::Message { text, .. } if !is_stop_word(text))
+    match ev {
+        Incoming::Message { text, .. } => !is_stop_word(text),
+        // Its count is made here too: a form is no press, which counts for itself.
+        Incoming::Words { .. } => true,
+        Incoming::Button { .. } | Incoming::Form { .. } => false,
+    }
 }
 
 /// Records that the person used kureha, whatever becomes of `ev` (a closed gate, an old button).
@@ -956,7 +976,7 @@ fn acted<D, M>(inner: &Inner<D, M>, ev: &Incoming) {
     if let Some(events) = &inner.events {
         let what = match ev {
             Incoming::Message { .. } => "message",
-            Incoming::Button { .. } | Incoming::Form { .. } => "button",
+            Incoming::Button { .. } | Incoming::Form { .. } | Incoming::Words { .. } => "button",
         };
         weekly::acted(events.clone(), what, inner.now());
     }

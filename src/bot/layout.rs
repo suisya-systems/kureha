@@ -11,8 +11,8 @@
 //!
 //! The DMs of drafts, sends and the partner are drawn from the same pieces in `layout/sheet.rs`.
 //! What kureha says itself, notices and replies, is laid out in [`said`], the card of a request for
-//! new work in [`request`], the card of a look-up in [`look_up`], and that of a decision in
-//! [`decision`].
+//! new work in [`request`], the card of a look-up in [`look_up`], that of a decision in
+//! [`decision`], and the list of the reminders in [`remembered`].
 
 mod sheet;
 
@@ -38,6 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) mod decision;
 pub(super) mod look_up;
+pub(super) mod remembered;
 pub(super) mod request;
 pub(super) mod said;
 
@@ -46,7 +47,7 @@ const TEXT_LIMIT: usize = 4000;
 const COMPONENT_LIMIT: usize = 40;
 const LABEL_LIMIT: usize = 100;
 const BUTTON_LIMIT: usize = 80;
-const ROW_LIMIT: usize = 5;
+pub(super) const ROW_LIMIT: usize = 5;
 const FOLD_LIMIT: usize = 10;
 /// Discord's limit of a message without components.
 const PLAIN_LIMIT: usize = 2000;
@@ -672,6 +673,8 @@ pub(super) enum Laying {
     Sheet(Box<Sheet>),
     /// What kureha says itself (kureha#275).
     Said(Box<said::Said>),
+    /// These components, whose plain message is the stand-in (kureha#379). Never queued.
+    Drawn(Box<Value>),
     /// As the plain stand-in of a layout that Discord refused or that does not read.
     StandIn,
     /// The same, of a [`Sheet`] whose words are kept nowhere (see [`Sheet::page`]).
@@ -688,18 +691,24 @@ impl Laying {
             Laying::Laid(layout) => Some(layout.laid(plain)),
             Laying::Sheet(sheet) => Some(sheet.laid(plain)),
             Laying::Said(said) => Some(said.laid(plain)),
+            Laying::Drawn(components) => Some(Laid {
+                components: (**components).clone(),
+                plain,
+            }),
             Laying::Plain | Laying::StandIn | Laying::StandInUnkept | Laying::Aging(_) => None,
         }
     }
 
     /// The plain message that goes in place of a layout Discord refused. `None` also for a
-    /// [`Sheet`], whose stand-in can be its plain text itself: see [`Laying::refused`].
+    /// [`Sheet`], whose stand-in can be its plain text itself, as that of [`Laying::Drawn`] is: see
+    /// [`Laying::refused`].
     pub(super) fn stand_in(&self, buttons: Vec<Button>) -> Option<Outgoing> {
         match self {
             Laying::Laid(layout) => Some(layout.stand_in(buttons)),
             Laying::Said(said) => Some(said.stand_in(buttons)),
             Laying::Plain
             | Laying::Sheet(_)
+            | Laying::Drawn(_)
             | Laying::StandIn
             | Laying::StandInUnkept
             | Laying::Aging(_) => None,
@@ -722,6 +731,7 @@ impl Laying {
                 layout.stand_in(plain.buttons),
                 Laying::Aging(layout.clone()),
             )),
+            Laying::Drawn(_) => Some((plain, Laying::StandIn)),
             _ => Some((self.stand_in(plain.buttons)?, Laying::StandIn)),
         }
     }
@@ -734,6 +744,7 @@ impl Laying {
             Laying::Plain
             | Laying::Laid(_)
             | Laying::Said(_)
+            | Laying::Drawn(_)
             | Laying::StandIn
             | Laying::Aging(_) => true,
         }

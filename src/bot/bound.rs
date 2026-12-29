@@ -3,7 +3,7 @@
 //! whatever built it. Without it a message Discord refuses is refused again at every retry, and
 //! the person is not told.
 
-use super::{Discord, Form, InteractionRef, Laid, LaidError, Outgoing};
+use super::{Discord, Form, InteractionRef, Laid, LaidError, Outgoing, WordsForm};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -130,6 +130,13 @@ impl<D: Discord> Discord for Bounded<D> {
         form: Form,
     ) -> impl Future<Output = Result<(), String>> + Send {
         self.0.ask_pin(interaction, form)
+    }
+    fn ask_words(
+        &self,
+        interaction: &InteractionRef,
+        form: WordsForm,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        self.0.ask_words(interaction, form)
     }
     fn followup(
         &self,
