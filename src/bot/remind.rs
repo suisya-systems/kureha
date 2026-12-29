@@ -945,20 +945,26 @@ fn drop_queued(conn: &Connection, id: i64, what: &str, now: Timestamp) -> Result
     Ok(())
 }
 
-/// Takes the DMs of the reminders and cards that wait as not sent, at a start that found an older
-/// record (kureha#460): their buttons are refused from now on, and asking again would bring none. The
-/// loop then owes each its DM, and sends it once more.
+/// Takes the DMs of the reminders and cards that wait, and of the told ones that are open, as not
+/// sent, at a start that found an older record (kureha#460): their buttons are refused from now on,
+/// and nothing else would bring new ones. The loop then owes each its DM, and sends it once more.
 pub(super) fn renew(conn: &Connection, now: Timestamp) -> Result<(), Error> {
-    for row in rows(conn, "r.state IN ('asked', 'waiting')", [])? {
+    for row in rows(conn, "r.state IN ('asked', 'waiting', 'told')", [])? {
         drop_queued(conn, row.id, "", now)?;
+        // `due_before` still says when it was told ([`listed`], [`TOLD_BEFORE`]).
         conn.execute(
-            "UPDATE reminder_notice SET what = 'before'
-             WHERE reminder_id = ?1 AND what IN ('card', 'receipt')",
+            "UPDATE reminder_notice SET what = iif(what = 'due', 'due_before', 'before')
+             WHERE reminder_id = ?1 AND what IN ('card', 'receipt', 'due')",
             params![row.id],
         )?;
     }
     Ok(())
 }
+
+/// Whether the DM of the time `r.due_at` of reminder `r` was taken before an older record was put
+/// back: the one sent once more was not missed, and so is not a late one for going now.
+const TOLD_BEFORE: &str = "EXISTS (SELECT 1 FROM reminder_notice b JOIN notice m ON m.id = b.notice_id
+    WHERE b.reminder_id = r.id AND b.what = 'due_before' AND b.due_at = r.due_at AND m.state = 'sent')";
 
 /// Takes the words of reminder `id` out of the rows of its DMs.
 fn empty_notices(conn: &Connection, id: i64, now: Timestamp) -> Result<(), Error> {
@@ -1109,7 +1115,8 @@ pub(super) fn listed(
 ) -> Result<Vec<Open>, Error> {
     let mut told_at = conn.prepare(
         "SELECT n.created_at FROM reminder_notice k JOIN notice n ON n.id = k.notice_id
-         WHERE k.reminder_id = ?1 AND k.what = 'due' AND k.due_at = ?2 AND n.state = 'sent'",
+         WHERE k.reminder_id = ?1 AND k.what IN ('due', 'due_before') AND k.due_at = ?2
+           AND n.state = 'sent'",
     )?;
     let mut out = Vec::new();
     for row in rows(conn, "r.state IN ('told', 'later')", [])? {
@@ -1241,7 +1248,8 @@ fn settle(
     drop_queued(conn, row.id, "due", now)?;
     // What told it so far is never taken for the DM of the new time, whatever instant that is.
     conn.execute(
-        "UPDATE reminder_notice SET what = 'past' WHERE reminder_id = ?1 AND what = 'due'",
+        "UPDATE reminder_notice SET what = 'past'
+         WHERE reminder_id = ?1 AND what IN ('due', 'due_before')",
         [row.id],
     )?;
     conn.execute(
@@ -1507,7 +1515,15 @@ fn look(
             continue;
         }
         drop_queued(&tx, row.id, what, now)?;
-        if row.state == "told" && !row.late && now.duration_since(row.time()?.0) > LATE {
+        let told_before = || {
+            let sql = format!("SELECT {TOLD_BEFORE} FROM reminder r WHERE r.id = ?1");
+            tx.query_row(&sql, [row.id], |r| r.get::<_, bool>(0))
+        };
+        if row.state == "told"
+            && !row.late
+            && now.duration_since(row.time()?.0) > LATE
+            && !told_before()?
+        {
             row.late = true;
             tx.execute(
                 "UPDATE reminder SET late = 1 WHERE id = ?1",
@@ -1553,8 +1569,10 @@ pub(super) fn in_time(
 ) -> Result<bool, Error> {
     let due: Option<String> = conn
         .query_row(
-            "SELECT r.due_at FROM reminder r JOIN reminder_notice k ON k.reminder_id = r.id
-             WHERE k.notice_id = ?1 AND k.what = 'due' AND r.late = 0",
+            &format!(
+                "SELECT r.due_at FROM reminder r JOIN reminder_notice k ON k.reminder_id = r.id
+                 WHERE k.notice_id = ?1 AND k.what = 'due' AND r.late = 0 AND NOT {TOLD_BEFORE}"
+            ),
             params![id],
             |r| r.get(0),
         )
