@@ -1868,10 +1868,6 @@ fn on_card(
             end(conn, card.id, "declined", None, now)?;
             Ok(Held::Line("remind_fix_declined"))
         }
-        (Press::Take(_), "asked") if card.old(now) => {
-            end(conn, card.id, "lapsed", None, now)?;
-            Ok(ended)
-        }
         (Press::Take(n), "asked") => {
             let choices: Choices = serde_json::from_str(&card.choices)?;
             let Some(choice) = choices.times.get(n) else {
@@ -1879,9 +1875,6 @@ fn on_card(
             };
             let chosen = choice.at()?;
             let at = (instant(chosen, zone)?, chosen.1);
-            if at.0 <= now {
-                return Ok(Held::Line("remind_fix_past"));
-            }
             let row = rows(conn, "r.id = ?1", [target])?.into_iter().next();
             let Some(row) = row else {
                 end(conn, card.id, "lapsed", None, now)?;
@@ -1893,6 +1886,14 @@ fn on_card(
             }
             if !newer(conn, row.id, id)? {
                 return row.holds(zone, now);
+            }
+            // Refused only now: a refused press is the last one too.
+            if card.old(now) {
+                end(conn, card.id, "lapsed", None, now)?;
+                return Ok(ended);
+            }
+            if at.0 <= now {
+                return Ok(Held::Line("remind_fix_past"));
             }
             end(conn, card.id, "lapsed", Some(at), now)?;
             replace(conn, &row, &card.body, Some(at), now)
@@ -2885,6 +2886,74 @@ mod tests {
         let card = rows(&conn, "r.id = 2", []).unwrap().remove(0);
         assert_eq!((&*card.state, &*card.body), ("lapsed", ""));
         assert_eq!(handed(&conn, then), []);
+    }
+
+    /// The last press holds, a refused one too: after one on a time that is over, an older one of the
+    /// same card that comes later changes nothing.
+    #[test]
+    fn a_refused_press_on_the_card_of_a_correction_is_the_last_one_too() {
+        let conn = db("remind-card-order");
+        let words = TimeWords::default();
+        let asked = at("2026-12-26T10:00");
+        ask(&conn, "15:00に、振込のこと言って", asked, &words);
+        ask(&conn, "夕方に、家賃のこと言って", asked, &words);
+        let (over, five) = (at("2026-12-26T10:30"), at("2026-12-26T17:00"));
+        let time = |at: Timestamp| Choice {
+            at: at.to_string(),
+            local: None,
+        };
+        let choices = Choices {
+            times: vec![time(over), time(five)],
+            past: None,
+            both: false,
+            ai: false,
+            replaces: Some(1),
+        };
+        let choices = serde_json::to_string(&choices).unwrap();
+        conn.execute("UPDATE reminder SET choices = ?1 WHERE id = 2", [choices])
+            .unwrap();
+        let name = rows(&conn, "r.id = 2", []).unwrap().remove(0).name;
+        let now = at("2026-12-26T11:00");
+        let press = |n, id| on_card(&conn, Press::Take(n), &name, id, &zone(9), now).unwrap();
+        assert_eq!(press(0, 5), Held::Line("remind_fix_past"));
+        assert!(matches!(press(1, 4), Held::Before(_)));
+        let row = rows(&conn, "r.id = 1", []).unwrap().remove(0);
+        assert_eq!(row.at.unwrap().0, at("2026-12-26T15:00"));
+        // A newer one is taken.
+        assert_eq!(press(1, 6), Held::Fixed((five, None)));
+    }
+
+    /// A told one that comes once more after an older record was put back (kureha#480): new words do
+    /// not make it a late one, and a new time leaves none of its earlier DMs to be taken for the new.
+    #[test]
+    fn a_correction_after_a_renewal_keeps_and_then_ends_what_told_it_before() {
+        let conn = db("remind-renew-fix");
+        let words = TimeWords::default();
+        let now = at("2026-12-26T10:00");
+        ask(&conn, "10:01に、振込のこと言って", now, &words);
+        let due = [(1, "due".to_string())];
+        assert_eq!(handed(&conn, at("2026-12-26T10:01")), due);
+        sent(&conn);
+        let now = at("2026-12-26T14:00");
+        renew(&conn, now).unwrap();
+        assert_eq!(handed(&conn, now), due);
+        // Still queued as the words change.
+        let form = fix(&conn, "振込", "家賃", NewTime::Kept);
+        correct(&conn, &form, 1, &zone(9), now).unwrap();
+        assert_eq!(handed(&conn, now), due);
+        assert!(!rows(&conn, "r.id = 1", []).unwrap().remove(0).late);
+        sent(&conn);
+        let five = Due {
+            at: at("2026-12-26T17:00"),
+            local: None,
+        };
+        let form = fix(&conn, "家賃", "家賃", NewTime::At(five));
+        correct(&conn, &form, 2, &zone(9), now).unwrap();
+        let sql = "SELECT count(*) FROM reminder_notice WHERE what IN ('due', 'due_before')";
+        let left: i64 = conn.query_row(sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+        assert_eq!(handed(&conn, now), []);
+        assert_eq!(handed(&conn, at("2026-12-26T17:00")), due);
     }
 
     /// Takes nothing while `down`; counts the tries.
