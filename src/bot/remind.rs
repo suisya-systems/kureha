@@ -41,10 +41,8 @@ use super::outbox::{Made, Notice, NoticeKind};
 use super::pin;
 use super::remind_read::{self, Due, Missing, Proposal, Read};
 use super::stop::{self, Ack, Origin};
-use super::text::{Text, is_reminder_word, laid};
-use super::{
-    Bot, Button, Discord, Field, Incoming, Inner, InteractionRef, LaidError, Model, WordsForm,
-};
+use super::text::{Text, laid};
+use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model};
 use crate::Error;
 use crate::store::{self, Sent, parse_time};
 use jiff::civil::{DateTime, Time};
@@ -379,7 +377,7 @@ pub(super) fn at_arrival<D: Discord, M: Model>(
     };
     match ev {
         Incoming::Message { channel, text, .. } => {
-            if is_reminder_word(text) {
+            if super::text::is_reminder_word(text) {
                 return Some(Arrived::List { channel: *channel });
             }
             if !remind_read::may_be(text) {
@@ -2165,7 +2163,7 @@ async fn redraw<D: Discord, M: Model>(
     let edit = inner.discord.answer_deferred(interaction, laid);
     let why = match tokio::time::timeout(super::LAID_WAIT, edit).await {
         Ok(Ok(())) => return,
-        Ok(Err(LaidError::Refused(e))) => {
+        Ok(Err(super::LaidError::Refused(e))) => {
             // It took nothing: the list comes as a new DM, in its plain form.
             let sent = inner.discord.followup(interaction, dm.plain).await;
             match sent {
@@ -2173,7 +2171,7 @@ async fn redraw<D: Discord, M: Model>(
                 Err(other) => format!("refused: {e}; as plain text: {other}"),
             }
         }
-        Ok(Err(LaidError::Failed(e))) => e,
+        Ok(Err(super::LaidError::Failed(e))) => e,
         Err(_) => "no answer in time".to_string(),
     };
     inner
@@ -2284,12 +2282,12 @@ async fn ask<D: Discord, M: Model>(
     when: String,
 ) {
     let ticket = random_hex();
-    let field = |label: &str, value: String, most: usize| Field {
+    let field = |label: &str, value: String, most: usize| super::Field {
         label: laid(label, &[]),
         value,
         most: most as u16,
     };
-    let form = WordsForm {
+    let form = super::WordsForm {
         custom_id: format!("{FORM_PREFIX}{ticket}"),
         title: laid("remind_fix_title", &[]),
         when: field("remind_fix_when", when.clone(), 100),
