@@ -436,8 +436,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let Some(events) = self.inner.events.clone() else {
             return Ok(Pass::NotAsked);
         };
-        let children = &self.inner.children;
-        if !children.is_open() || children.no_model().is_some() {
+        let began = self.inner.timer_began();
+        if began.is_none() || self.inner.children.no_model().is_some() {
             return Ok(Pass::NotAsked);
         }
         let now = self.inner.now();
@@ -448,7 +448,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         let answer = match self
             .inner
-            .ask_model("about_you", handed.prompt.clone(), Some(LIMIT))
+            .ask_model("about_you", began, handed.prompt.clone(), Some(LIMIT))
             .await
         {
             Ok(a) => a,

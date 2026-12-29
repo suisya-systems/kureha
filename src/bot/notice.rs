@@ -22,13 +22,12 @@
 use super::layout::{self, Dm, Kept, LaidError, Sentence, Sheet, SheetState};
 use super::outbox::{Notice, NoticeKind};
 use super::text::fixed;
+use super::{Began, Source, morning, why};
 use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, ModelError, Outgoing};
-use super::{Source, morning, why};
 use crate::proposal::{self, ObservationId, Proposal, Reason};
 use crate::store::{self, DayCap};
 use crate::{Error, order, screen};
 use jiff::Timestamp;
-use jiff::tz::TimeZone;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -681,14 +680,14 @@ impl<D: Discord, M: Model> Bot<D, M> {
             // it does with makiba not connected, whose entries are all a notice rests on
             // (kureha#360), and until the first read after it was turned off is recorded
             // (kureha#411).
-            if self.inner.children.is_open()
+            if let Some(began) = self.inner.timer_began()
                 && self.inner.children.no_model().is_none()
                 && self.has_makiba()
                 && !self.entries_are_old(&events).await
                 && let Some(t) = times.iter().filter(|t| **t <= local.time()).max()
             {
                 let slot = format!("notice {date} {}", t.strftime("%H:%M"));
-                self.deal_with_notice_slot(&source, &events, &conn, &slot, now, &zone)
+                self.deal_with_notice_slot(&source, &events, &conn, &slot, now, began)
                     .await;
             }
             let mut wait = MAX_WAIT;
@@ -728,8 +727,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
         conn: &Arc<Mutex<Connection>>,
         slot: &str,
         now: Timestamp,
-        zone: &TimeZone,
+        began: Began,
     ) {
+        let zone = self.inner.zone();
         let (c, s) = (conn.clone(), slot.to_string());
         match tokio::task::spawn_blocking(move || slot_done(&c.lock().unwrap(), &s)).await {
             Ok(Ok(false)) => {}
@@ -737,7 +737,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             Ok(Err(e)) => return self.log_notice("read the slot", &e.to_string()),
             Err(e) => return self.log_notice("read the slot", &e.to_string()),
         }
-        let cap = match morning::day_cap(now, zone, *self.inner.non_urgent_cap.lock().unwrap()) {
+        let cap = match morning::day_cap(now, &zone, *self.inner.non_urgent_cap.lock().unwrap()) {
             Ok(cap) => cap,
             Err(e) => return self.log_notice("compute the day", &e.to_string()),
         };
@@ -775,7 +775,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         let answer = match self
             .inner
-            .ask_model("notice", handed.prompt.clone(), Some(LIMIT))
+            .ask_model("notice", Some(began), handed.prompt.clone(), Some(LIMIT))
             .await
         {
             Ok(answer) => answer,
