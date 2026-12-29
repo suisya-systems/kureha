@@ -1572,20 +1572,6 @@ fn newer(conn: &Connection, reminder: i64, id: u64) -> Result<bool, Error> {
     Ok(newest > 0)
 }
 
-/// Writes that reminder `id`, which was told, is told again at `at`. What told it so far is never taken
-/// for the DM of the new time, whatever instant that is.
-fn again(conn: &Connection, id: i64, at: At) -> Result<(), Error> {
-    conn.execute(
-        "UPDATE reminder_notice SET what = 'past' WHERE reminder_id = ?1 AND what = 'due'",
-        [id],
-    )?;
-    conn.execute(
-        "UPDATE reminder SET state = 'later', due_at = ?2, due_local = ?3, late = 0 WHERE id = ?1",
-        params![id, at.0.to_string(), at.1.map(|l| l.to_string())],
-    )?;
-    Ok(())
-}
-
 /// The press `id` on "done" (`later` is `None`) or on a time, on the DM that told the reminder called
 /// `name` or on the list; in its transaction.
 fn settle(
@@ -1626,9 +1612,23 @@ fn settle(
     }
     drop_queued(conn, row.id, "due", now)?;
     drop_lists(conn, row.id, "the reminder changed", now)?;
-    again(conn, row.id, at)?;
+    again(conn, &row, at)?;
     note(conn, now, row.id, "later", &format!("due={}", at.0))?;
     Ok(Held::Later(at))
+}
+
+/// Writes that the reminder `row`, which was told, is told again at `at`.
+fn again(conn: &Connection, row: &Row, at: At) -> Result<(), Error> {
+    // What told it so far is never taken for the DM of the new time, whatever instant that is.
+    conn.execute(
+        "UPDATE reminder_notice SET what = 'past' WHERE reminder_id = ?1 AND what = 'due'",
+        [row.id],
+    )?;
+    conn.execute(
+        "UPDATE reminder SET state = 'later', due_at = ?2, due_local = ?3, late = 0 WHERE id = ?1",
+        params![row.id, at.0.to_string(), at.1.map(|l| l.to_string())],
+    )?;
+    Ok(())
 }
 
 /// The press `id` that deletes the reminder called `name`, for 24 hours to be taken back.
@@ -1810,7 +1810,7 @@ fn replace(
         )?;
         "waiting"
     } else {
-        again(conn, row.id, at)?;
+        again(conn, row, at)?;
         "later"
     };
     note(conn, now, row.id, state, &format!("corrected due={}", at.0))?;
