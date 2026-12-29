@@ -272,8 +272,10 @@ pub(super) struct Opened {
     /// Of the reminder.
     name: String,
     page: usize,
-    /// The time as it was filled in.
+    /// The time and the words as they were filled in: a field that comes back so was not touched, and
+    /// changes nothing, whatever another form has changed meanwhile.
     when: String,
+    what: String,
 }
 
 fn take_form<D, M>(inner: &Inner<D, M>, ticket: &str) -> Option<Opened> {
@@ -1609,6 +1611,7 @@ fn settle(
         }
         drop_queued(conn, row.id, "due", now)?;
         drop_lists(conn, row.id, "the reminder changed", now)?;
+        end_cards(conn, row.id, now)?;
         conn.execute("UPDATE reminder SET state = 'done' WHERE id = ?1", [row.id])?;
         note(conn, now, row.id, "done", "")?;
         return Ok(Held::Done);
@@ -1703,10 +1706,11 @@ fn take_back(
     Ok(Held::Back(row.time()?))
 }
 
-/// The words `raw` of a form for a reminder whose words are `there`, or the line that says what is
-/// wrong with them. Those that were not touched stay, whatever they are.
-fn new_words(raw: &str, there: &str) -> Result<String, &'static str> {
-    if raw == there.trim() {
+/// The words `raw` of a form that opened with `shown`, for a reminder whose words are `there` now; or
+/// the line that says what is wrong with them. When they were not touched those there stay, whatever
+/// they are.
+fn new_words(raw: &str, shown: &str, there: &str) -> Result<String, &'static str> {
+    if raw == shown.trim() {
         return Ok(there.to_string());
     }
     if raw.contains(['\n', '\r']) {
@@ -1743,7 +1747,7 @@ fn correct(
     if let Some(held) = row.closed() {
         return Ok(held);
     }
-    let body = match new_words(&fix.what, &row.body) {
+    let body = match new_words(&fix.what, &fix.opened.what, &row.body) {
         Ok(body) => body,
         Err(why) => return Ok(Held::Line(why)),
     };
@@ -2290,7 +2294,7 @@ async fn ask<D: Discord, M: Model>(
         title: laid("remind_fix_title", &[]),
         when: field("remind_fix_when", when.clone(), 100),
         // Discord may count a character as two; the program itself says when there are too many.
-        what: field("remind_fix_what", row.body, 2 * LONGEST_WORDS),
+        what: field("remind_fix_what", row.body.clone(), 2 * LONGEST_WORDS),
     };
     {
         let mut forms = inner.remind_forms.lock().unwrap();
@@ -2302,6 +2306,7 @@ async fn ask<D: Discord, M: Model>(
             name: row.name,
             page,
             when,
+            what: row.body,
         });
     }
     let asked = inner.discord.ask_words(interaction, form);
@@ -2803,6 +2808,65 @@ mod tests {
         std::fs::remove_file(&mark).unwrap();
         assert_ne!(start(), life);
         assert_eq!(handed(&conn, now), receipt);
+    }
+
+    /// A form of reminder 1 that opened with `shown` as its words and came back with `what`.
+    fn fix(conn: &Connection, shown: &str, what: &str, time: NewTime) -> Fix {
+        let row = rows(conn, "r.id = 1", []).unwrap().remove(0);
+        Fix {
+            opened: Opened {
+                ticket: String::new(),
+                name: row.name,
+                page: 0,
+                when: String::new(),
+                what: shown.to_string(),
+            },
+            time,
+            what: what.to_string(),
+        }
+    }
+
+    /// Two forms were open: the field that one leaves alone does not undo what the other changed.
+    #[test]
+    fn a_form_changes_only_the_field_that_was_touched() {
+        let conn = db("remind-two-forms");
+        let now = at("2026-12-26T10:00");
+        let request = "15:00に、振込のこと言って";
+        ask(&conn, request, now, &TimeWords::default());
+        let words = fix(&conn, "振込", "家賃", NewTime::Kept);
+        correct(&conn, &words, 1, &zone(9), now).unwrap();
+        let five = (at("2026-12-26T17:00"), None);
+        let due = Due {
+            at: five.0,
+            local: five.1,
+        };
+        let time = fix(&conn, "振込", "振込", NewTime::At(due));
+        let held = correct(&conn, &time, 2, &zone(9), now).unwrap();
+        assert_eq!(held, Held::Fixed(five));
+        let row = rows(&conn, "r.id = 1", []).unwrap().remove(0);
+        assert_eq!((&*row.body, row.at), ("家賃", Some(five)));
+    }
+
+    /// "Done" ends the open card that would correct the reminder, whose words go; the queued DM too.
+    #[test]
+    fn done_ends_the_card_of_a_correction() {
+        let conn = db("remind-done-card");
+        let words = TimeWords::default();
+        let now = at("2026-12-26T10:00");
+        ask(&conn, "10:01に、振込のこと言って", now, &words);
+        let then = at("2026-12-26T10:01");
+        assert_eq!(handed(&conn, then), [(1, "due".to_string())]);
+        sent(&conn);
+        ask(&conn, "夕方に、家賃のこと言って", then, &words);
+        let link = r#"{"times":[],"past":null,"both":false,"replaces":1}"#;
+        conn.execute("UPDATE reminder SET choices = ?1 WHERE id = 2", [link])
+            .unwrap();
+        let row = rows(&conn, "r.id = 1", []).unwrap().remove(0);
+        let held = settle(&conn, None, &row.name, 1, &zone(9), then).unwrap();
+        assert_eq!(held, Held::Done);
+        let card = rows(&conn, "r.id = 2", []).unwrap().remove(0);
+        assert_eq!((&*card.state, &*card.body), ("lapsed", ""));
+        assert_eq!(handed(&conn, then), []);
     }
 
     /// Takes nothing while `down`; counts the tries.

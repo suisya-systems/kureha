@@ -410,8 +410,10 @@ mail away after kureha has read some, the mail it recorded can still be listed.
     stopped.
   - `消す` deletes it: you are not told of it any more. `元に戻す` on the answer brings it back
     for 24 hours, and a time that passed meanwhile is told at once. After them kureha takes the words
-    out of its record; if it is stopped then, once you resume it. The DMs you already got stay in
-    Discord, and the daily copies keep the words until they are replaced.
+    out of the reminder and of its DMs in the record; if it is stopped then, once you resume it. The
+    DMs you already got stay in Discord, and the daily copies keep the words until they are replaced.
+    What you also said to the AI, such as a request it had to read, stays with your conversation
+    until `kureha forget --before`.
 - **Pages.** DM `画面` or `screen` for a one-time link to a page of what is pending, put off and
   told today. A link to "about you" comes too once it has lines, and one to the proposed ways of
   writing while one waits. The links open only on the machine kureha runs on, unless you follow
