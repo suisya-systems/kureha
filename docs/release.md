@@ -184,6 +184,11 @@ this design. They are read in a design round of their own before they go into th
   Once, at the first start of a kureha that has kureha#460, the buttons already in Discord, except stop,
   answer that they can no longer be used, and each reminder that waits, or was told and is still open,
   comes once more with buttons that work. The same happens after an older record was put back.
+
+  A start that finds an older record put back, or cannot tell, also holds what would go out by itself once
+  the kureha has kureha#475: it cancels every waiting send, voids every approval not sent yet, closes the
+  gate and says so in one DM. `resume` opens the gate, and each draft that waits is shown again. An update
+  from a kureha without kureha#460 to one with both starts so once.
 - **The mark.** `kureha.db.mark` stands beside the record from that start on. By it the bot sees at its
   start that an older record was put back (`src/gate/life.rs`). Where `KUREHA_DB` names a link, or a link
   is on its path, the mark stands beside the real file: `realpath <the record>` prints that file, and the
@@ -219,10 +224,11 @@ this design. They are read in a design round of their own before they go into th
      `kureha.db.before-update` to `kureha.db`, put `kureha.previous` back, start, send `resume`.
 - **Once the new kureha has been used, there is no way back over a change of form**, and README says so
   before the update. A kureha that has kureha#460 (slice F) refuses the buttons from before, but the older
-  one gone back to may not have it. And the older record itself acts at its start: it offers again an
-  approval that was sent since, and sends what waited in the copy. What was forgotten would be back too,
-  and stops and PIN locks undone. This stays so until an older record does none of that by itself (the
-  follow-up of kureha#460) and both versions, the new one and the one gone back to, have kureha#460.
+  one gone back to may not have it. And under a kureha without kureha#475 the older record itself acts at
+  its start: it offers again an approval that was sent since, sends what waited in the copy, and undoes a
+  stop. With kureha#475 it does none of that. What was forgotten is back under either, and a PIN lock
+  undone; kureha#475 says so in its DM. So this stays closed unless both versions, the new one and the one
+  gone back to, have kureha#460 and kureha#475.
   A fault found later is mended by a newer release. A release that changes the form says so in its
   notes.
 

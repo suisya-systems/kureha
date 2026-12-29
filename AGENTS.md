@@ -945,16 +945,32 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   an older one can stand in a record that was used at another path.
 - What cannot be told counts as put back: no mark, one that does not read as expected, a kill between the
   two writes. A mark that cannot be read or written at all ends the start, and so does anything in its
-  place that is no mark of kureha: it is never replaced.
+  place that is no mark of kureha. A plain file of at most 200 bytes there that begins as a mark does, or
+  is empty or holds only a beginning of that word, counts as a mark a kill cut off and may be replaced
+  (`life::read_mark`); anything else is never replaced.
 - An edit of a message from before (its id is not above the one in the event) gets `~before`, which no
   press passes with. A table with a new `message_id` column is added to `life::highest_message`.
 - That start also takes the receipts and cards of the waiting reminders as not sent (`remind::renew`), so
-  each comes once more with a button that works. Nothing else an older record does by itself is held here:
-  it offers a live approval again and sends what waited.
+  each comes once more with a button that works.
+- It holds everything that would go out without a new act of the person (`src/gate/put_back.rs`,
+  `bot::put_back`, kureha#475), in the transaction of `record_put_back`: every waiting send is cancelled
+  (`put_back`), every approval that could still lead to a send is revoked, and the gate is closed as a stop
+  closes it. An approval whose send went, may have gone, or was cancelled by the person or a stop stays: the
+  gate never numbers it again, and its draft must not look as if it waited. New work that goes out by
+  itself from what the record holds is ended there too.
+- Only a record that is plainly new starts open (`put_back::is_new`): no mark, no run before this one,
+  nothing of the person in it. A doubt closes the gate.
+- The person is told with one DM, past the closed gate, tried again until Discord took it
+  (`record_put_back_held`, then `record_put_back_told`). It can come after the reply to a resume, so it never
+  says how the gate stands now.
+- After it each draft that waits is shown once more: `approval::unoffered` counts only a DM accepted since
+  the newest `record_put_back`. `approval::run` hands them over once the gate is open, and only drafts from
+  before the run, since `draft_matters` offers a later one itself.
 - A custom id has 100 characters with these 21; `fits_sent` counts them in a list's bytes. No id of a
   button holds a `~` of its own.
 - `tests/put_back.rs` presses a button of every kind after each way of putting a copy back. A new kind
-  goes into its `every_kind`.
+  goes into its `every_kind`. `tests/put_back_approvals.rs` holds what such a start cancels, revokes, tells
+  and shows again.
 
 ## What was said in the DM
 

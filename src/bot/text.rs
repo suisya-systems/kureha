@@ -775,6 +775,41 @@ const TABLE: &[Entry] = &[
         "say_resumed_never",
         "取り消した送信は、停止のときに記録できなかったとお伝えしたものを除き、送りません。",
     ),
+    // A start on an older record that was put back (kureha#475). It can arrive after a resume, so none
+    // of it says how the gate stands now.
+    e("say_put_back", "止めた状態で始めました"),
+    e(
+        "say_put_back_why",
+        "古い記録が戻されたか、kureha が更新されたためです。",
+    ),
+    e(
+        "say_put_back_held",
+        "送信待ちを{sends}件取り消し、承認を{approvals}件無効にしました。送るには、もう一度承認してください。下書きは、再開したあとにお見せします。",
+    ),
+    e(
+        "say_put_back_since",
+        "この記録のあとにしたことを、kureha は覚えていません。",
+    ),
+    e(
+        "say_put_back_sent",
+        "すでに送ったものが、まだに見えることがあります。承認の前に確かめてください。",
+    ),
+    e(
+        "say_put_back_edited",
+        "画面で直した文は、直す前の下書きに戻っています。",
+    ),
+    e(
+        "say_put_back_forgotten",
+        "忘れさせたもの（`kureha forget`）が戻っていることがあります。もう一度忘れさせてください。再開の前なら、モデルには渡りません。",
+    ),
+    e(
+        "say_put_back_pin",
+        "PIN の間違いで止まった答えのボタンが、また使えることがあります。",
+    ),
+    e(
+        "say_put_back_next",
+        "まだ再開していなければ、確かめてから「再開」と送ってください。",
+    ),
     e("say_resume_failed", "再開できませんでした"),
     e("say_no_answer", "回答を作れませんでした"),
     e("say_cap_title", "今日は、もう回答できません"),

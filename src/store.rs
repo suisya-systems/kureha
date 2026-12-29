@@ -1270,6 +1270,19 @@ pub(crate) fn end_spell(conn: &Connection, now: Timestamp) -> Result<(), Error> 
     Ok(())
 }
 
+/// Writes the gate row closed and ends what waits behind it for a press: one on an answer button that
+/// has not reached makiba's command yet, and each card of a request. The waiting sends are the
+/// caller's, in the same transaction.
+pub(crate) fn close_gate(conn: &Connection, now: Timestamp) -> Result<(), Error> {
+    let n = conn.execute("UPDATE gate SET open = 0 WHERE id = 1", [])?;
+    if n != 1 {
+        return Err(Error::Command("no gate row".into()));
+    }
+    crate::bot::answer::end_pressed(conn, now)?;
+    crate::bot::request::end_offered(conn, now)?;
+    Ok(())
+}
+
 impl EventLog {
     pub fn open(path: &Path) -> Result<Self, Error> {
         Ok(EventLog {
@@ -1397,13 +1410,8 @@ impl EventLog {
     pub fn gate_closed(&self) -> Result<usize, Error> {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn.transaction()?;
-        let n = tx.execute("UPDATE gate SET open = 0 WHERE id = 1", [])?;
-        if n != 1 {
-            return Err(Error::Command("no gate row".into()));
-        }
+        close_gate(&tx, Timestamp::now())?;
         let cancelled = crate::bot::gate::cancel_waiting(&tx, Timestamp::now())?;
-        crate::bot::answer::end_pressed(&tx, Timestamp::now())?;
-        crate::bot::request::end_offered(&tx, Timestamp::now())?;
         tx.execute(
             "UPDATE gate SET dropped_sends = dropped_sends + ?1 WHERE id = 1",
             params![cancelled as i64],

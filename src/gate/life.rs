@@ -204,6 +204,14 @@ fn current(conn: &Connection) -> Result<Option<Life>, Error> {
     }))
 }
 
+/// Whether the record at `db` was ever marked: a mark stands beside it, whole or cut off, also when it is
+/// of another record that stood there, or the record holds the event of one.
+pub(super) fn ever_marked(conn: &Connection, db: &Path) -> Result<bool, Error> {
+    let beside = paths(db).and_then(|(_, mark)| read_mark(&mark));
+    let beside = beside.map_err(|e| unusable(db, &e))?;
+    Ok(beside.is_some() || newest(conn, MARKED)?.is_some())
+}
+
 /// Whether the record is the one that was marked last, in the same file.
 fn goes_on(conn: &Connection, db: &Path) -> Result<bool, Error> {
     let (record, mark) = paths(db).map_err(|e| unusable(db, &e))?;

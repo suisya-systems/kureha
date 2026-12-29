@@ -363,6 +363,25 @@ fn of(text: &Text) -> Option<Said> {
     })
 }
 
+/// What a start on an older record that was put back did, and what the person is to look at; `pin`: one is
+/// set (kureha#475).
+pub(in crate::bot) fn put_back(sends: usize, approvals: usize, pin: bool) -> Dm {
+    let counts = vec![("sends", Hole::N(sends)), ("approvals", Hole::N(approvals))];
+    let said = Said::new(Tone::Caution, about("say_check", n("kureha")))
+        .title(Md::word("say_put_back"))
+        .word("say_put_back_why")
+        .line(Md::fixed("say_put_back_held", counts))
+        .word("say_put_back_since")
+        .item(Md::word("say_put_back_sent"))
+        .item(Md::word("say_put_back_edited"))
+        .item(Md::word("say_put_back_forgotten"));
+    let said = match pin {
+        true => said.item(Md::word("say_put_back_pin")),
+        false => said,
+    };
+    said.word("say_put_back_next").alone()
+}
+
 /// A connector not read for too long.
 pub(in crate::bot) fn stale(stale: &Stale, zone: &TimeZone, plain: Outgoing) -> Dm {
     let connector = || name(&stale.connector, NAME);

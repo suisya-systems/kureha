@@ -332,6 +332,20 @@ file's path, not one that begins with `file:`). This is not guarded, so keep to 
 - When you update kureha, stop the old bot: a version from before this does not hold the file.
 - Two records with one Discord token are still two bots that both answer.
 
+**After an older copy of the record was put back**, kureha starts stopped. It cancels every send that
+waited in the copy and voids every approval not sent yet, and says so in one DM with the number of each.
+Nothing goes out and no model is asked until you send `resume`; then it shows you each draft that waits
+again, and a reply goes only after you approved it again. kureha does not know what you did after the copy
+was made, so look at this before you resume:
+
+- A reply that was sent since can look as if it still waits.
+- What you deleted with `kureha forget` can be back. Run it again.
+- A lock after wrong PINs can be gone.
+
+kureha starts the same way when it cannot tell that the record is the one it used last: at the first start
+after an update from a version that did not look, and when `kureha pin set` ran before the very first
+start.
+
 ## What leaves your machine
 
 kureha sends no mail and posts to no outside service. The only sender built in is a dry run: it

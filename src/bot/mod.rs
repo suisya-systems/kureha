@@ -86,6 +86,8 @@ mod outbox;
 #[path = "../page.rs"]
 pub mod page;
 pub mod pin;
+#[path = "../gate/put_back.rs"]
+mod put_back;
 pub mod readiness;
 pub(crate) mod remind;
 mod remind_read;
@@ -377,6 +379,8 @@ struct Inner<D, M> {
     look_ups: job_card::LookUps,
     /// What the person decided (kureha#355).
     decisions: decision::Decisions,
+    /// The highest number of a draft from before this run, as [`start`] read it (kureha#475).
+    last_draft: std::sync::OnceLock<i64>,
 }
 
 impl<D, M> Inner<D, M> {
@@ -707,6 +711,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 requests: request::Requests::default(),
                 look_ups: job_card::LookUps::default(),
                 decisions: decision::Decisions::default(),
+                last_draft: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -1245,7 +1250,9 @@ pub fn start<D: Discord>(
     let priced = money::Priced::from_env(model, db)?;
     // Before the bot, and so before the connection to Discord: whether an older record was put back
     // (kureha#460).
-    let life = events.with_conn(|c| life::settle(c, db, jiff::Timestamp::now(), remind::renew))?;
+    let renew = |c: &rusqlite::Connection, now| put_back::renew(c, db, now);
+    let life = events.with_conn(|c| life::settle(c, db, jiff::Timestamp::now(), renew))?;
+    let last_draft = events.with_conn(approval::last_draft)?;
     let bot = Bot::build(
         config,
         discord,
@@ -1254,6 +1261,7 @@ pub fn start<D: Discord>(
         Some(events.clone()),
         Some(life),
     );
+    let _ = bot.inner.last_draft.set(last_draft);
     if let Some(why) = why {
         bot.children().set_no_model(why);
     }
