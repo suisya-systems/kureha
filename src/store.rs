@@ -508,6 +508,18 @@ const MIGRATIONS: &[&str] = &[
         at        TEXT NOT NULL,
         decisions TEXT NOT NULL
     );",
+    // kureha#379: what a deletion of a reminder can be taken back by. `name`: of the deletion, in its
+    // button; `was`: the reminder's state before it; `until`: when its words go. The row, which holds no
+    // word, stays after that, so that the button can still say why, and goes with a forget. A reminder
+    // that is deleted is `deleted` until then, and `cancelled` after. As above, `account` is in no key and
+    // a database put back to an older version may have the table.
+    "CREATE TABLE IF NOT EXISTS reminder_deleted (
+        reminder_id INTEGER PRIMARY KEY,
+        account     INTEGER NOT NULL,
+        name        TEXT NOT NULL UNIQUE,
+        was         TEXT NOT NULL,
+        until       TEXT NOT NULL
+    );",
 ];
 
 /// The version whose migration adds `answer_card.yes_no`.

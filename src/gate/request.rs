@@ -571,7 +571,7 @@ pub(super) fn at_arrival<D: Discord, M: Model>(
                 stops: answer::stops_on_arrival(inner),
             })
         }
-        Incoming::Form { .. } => None,
+        Incoming::Form { .. } | Incoming::Words { .. } => None,
     }
 }
 

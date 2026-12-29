@@ -814,8 +814,9 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   (`10時間後`) has none and keeps its instant.
 - A told one is open until the person marks it done (kureha#375). `later`: told, and put off to
   `due_at`; it owes nothing until `look` makes it `told` again, and counts as waiting wherever `waiting`
-  does. `done` owes nothing and keeps its words until a forget. `remind::settle` alone writes both, for
-  the buttons of the DM that tells; a time there can bring back a done one. It writes at a closed gate.
+  does. `done` owes nothing and keeps its words until a forget. `remind::settle` writes both, for
+  the buttons of the DM that tells and `済んだ` in the list; a time there can bring back a done one. It
+  writes at a closed gate. A corrected time of a told one writes `later` too.
 - The last press holds, by Discord's interaction ids: `reminder_press` keeps the greatest per reminder,
   of a refused press too, and one that is not greater changes nothing. A put-off turns the `due` rows of
   `reminder_notice` into `past`, so that an earlier telling is never taken for that of the new time.
@@ -824,6 +825,24 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   reads it before that goes through `remind::instant`, or compares `due_local`.
 - `kureha forget --before` deletes the reminders made before the time, in any state
   (`store::forget_all_before`), and empties each morning list that names one, by `reminder_listed`.
+
+### The list of what is remembered (kureha#379)
+
+- One word (`text::REMINDER_WORDS`) brings it, with no model call and past the outbox: it has no row, so
+  a forget has no further place to reach. A press on it is acknowledged with `Discord::acknowledge`,
+  never `defer`, and `answer_deferred` edits the list in its place, read anew under `remind_drawing`.
+- Every press or form that changes a reminder asks `remind::newer`, in the transaction that writes. A
+  new one must too.
+- `deleted` owes nothing. Its row in `reminder_deleted` has a name of its own, new for each deletion,
+  the state it had and the time until which it comes back. `look` then makes it `cancelled` and empties
+  its words; the row stays until a forget, so that its button can say why it does nothing.
+- A change of a reminder's words or its deletion goes through `remind::withdraw`: queued DMs and morning
+  lists that hold the old words are dropped, and what is owed is written anew.
+- The form of a correction comes back as `Incoming::Words`, never as `Form`, which is the PIN's alone.
+  It is held to the stops as a message is. Its ticket is in memory, taken out at the first arrival.
+- A time in it that is not settled writes an `asked` row that `replaces` the reminder, only while that is
+  open. A press on it changes that reminder and never makes one (`remind::on_card`). The link stays when
+  the card ends, so that a forget of the reminder takes the card too, whenever it was made.
 
 ### What the model may hand in with its answer (kureha#373)
 
