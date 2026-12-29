@@ -32,7 +32,7 @@ use super::outbox::{Made, Notice, NoticeKind};
 use super::remind_read::{self, Due, Missing, Proposal, Read};
 use super::stop::{self, Ack, Origin};
 use super::text::{Text, laid};
-use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model};
+use super::{Began, Bot, Button, Discord, Incoming, Inner, InteractionRef, Model};
 use crate::Error;
 use crate::store::{self, Sent, parse_time};
 use jiff::civil::{DateTime, Time};
@@ -343,7 +343,9 @@ async fn message<D: Discord, M: Model>(
             None
         } else {
             work.retain(|h| !h.is_finished());
-            let task = tokio::spawn(super::run_work(inner.clone(), channel, text, offer));
+            let began = stops.map(Began::from);
+            let task = super::run_work(inner.clone(), channel, text, offer, began);
+            let task = tokio::spawn(task);
             work.push(task.abort_handle());
             Some(task)
         }

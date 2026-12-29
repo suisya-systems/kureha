@@ -979,7 +979,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
     /// One pass over the new mail, while the gate is open; its calls go through the bot's model
     /// path. A failure is a log line.
     pub(super) async fn judge_mail(&self, events: &Arc<EventLog>) {
-        if !self.inner.children.is_open() {
+        let began = self.inner.timer_began();
+        if began.is_none() {
             return;
         }
         let settings = Settings {
@@ -992,7 +993,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             let inner = inner.clone();
             async move {
                 inner
-                    .ask_about_mail("needs_reply", call, prompt, LIMIT)
+                    .ask_about_mail("needs_reply", began, call, prompt, LIMIT)
                     .await
             }
         })

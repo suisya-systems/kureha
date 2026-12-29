@@ -8,7 +8,7 @@
 
 use super::layout::{Dm, Sheet, said};
 use super::text::{Text, stop_reply_naming};
-use super::{Discord, Inner, InteractionRef, Model, Outgoing};
+use super::{Children, Discord, Inner, InteractionRef, Model, Outgoing};
 use crate::store::{Dropped, kind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -134,13 +134,21 @@ pub(super) async fn acknowledge<D: Discord, M: Model>(
 /// The stops asked for and those that have closed the gate. An answer to makiba cannot be taken
 /// back, so a press on its buttons ends with the stop's arrival, before Discord takes the stop's
 /// acknowledgement (kureha#9).
-#[derive(Default)]
 pub(super) struct Stops {
-    asked: AtomicU64,
+    /// Shared with the registry of the model processes, which asks it where a child would start
+    /// (kureha#483).
+    asked: Arc<AtomicU64>,
     closed: AtomicU64,
 }
 
 impl Stops {
+    pub(super) fn of(children: &Children) -> Self {
+        Stops {
+            asked: children.stops_asked(),
+            closed: AtomicU64::new(0),
+        }
+    }
+
     pub(super) fn asked(&self) -> u64 {
         self.asked.load(Ordering::SeqCst)
     }
