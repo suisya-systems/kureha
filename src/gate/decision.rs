@@ -851,12 +851,16 @@ impl<D: Discord, M: Model> Bot<D, M> {
     async fn show_decision(&self, id: i64) -> Result<(), String> {
         let inner = &self.inner;
         // Read right before Discord.
-        let Some(row) = blocking(inner, move |c| row(c, id)).await? else {
+        let read = blocking(inner, move |c| {
+            let tx = begin(c)?;
+            Ok((row(&tx, id)?, put_back::holds(&tx)?))
+        });
+        let (Some(row), holds) = read.await? else {
             return Ok(());
         };
         if row.drawn != row.state.name() {
             match row.message {
-                Some(_) if row.state.has_text() && blocking(inner, put_back::holds).await? => {}
+                Some(_) if holds && row.state.has_text() => {}
                 Some(message) => self.edit_decision(&row, message).await?,
                 None if row.state.has_text() => self.send_decision(id).await?,
                 // There is no card to take the words off.

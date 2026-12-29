@@ -1270,7 +1270,8 @@ pub fn start<D: Discord>(
     let priced = money::Priced::from_env(model, db)?;
     // Before the bot, and so before the connection to Discord: whether an older record was put back
     // (kureha#460).
-    let renew = |c: &rusqlite::Connection, now| put_back::renew(c, db, now);
+    let started = events.started();
+    let renew = |c: &rusqlite::Connection, now| put_back::renew(c, db, started, now);
     let life = events.with_conn(|c| life::settle(c, db, jiff::Timestamp::now(), renew))?;
     let last_draft = events.with_conn(approval::last_draft)?;
     let bot = Bot::build(

@@ -1080,13 +1080,15 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 })
                 .optional()?;
             let row = row(&tx, id)?;
+            let holds = put_back::holds(&tx)?;
             tx.commit()?;
-            Ok(row.zip(drawn))
+            Ok(row.zip(drawn).map(|(row, drawn)| (row, drawn, holds)))
         });
-        let Some((row, was)) = fresh.await? else {
+        let Some((row, was, holds)) = fresh.await? else {
             return Ok(());
         };
-        let drawn = match was == row.shows() {
+        let held = holds && !row.text.is_empty();
+        let drawn = match held || was == row.shows() {
             true => Ok(()),
             false => self.draw(&row, words).await,
         };
@@ -1102,9 +1104,6 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let inner = &self.inner;
         let view = inner.view(row, words);
         if row.message.is_none() && !inner.may_send() {
-            return Ok(());
-        }
-        if !row.text.is_empty() && blocking(inner, put_back::holds).await? {
             return Ok(());
         }
         let made = match row.form.as_str() {

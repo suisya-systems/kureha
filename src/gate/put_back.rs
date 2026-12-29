@@ -17,7 +17,7 @@ use super::layout::said;
 use super::{Bot, Discord, Model, answer_past_stop, approval, gate, life, pin, remind, stop};
 use crate::Error;
 use crate::store::{self, EventLog};
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use rusqlite::Connection;
 use std::path::Path;
 use std::time::Duration;
@@ -27,15 +27,19 @@ const HELD: &str = "record_put_back_held";
 /// The event that the person was told of every [`HELD`] before it.
 const TOLD: &str = "record_put_back_told";
 
-/// How long after its `start` event a run may come to look at the record.
-const STARTING: SignedDuration = SignedDuration::from_mins(10);
 /// The longest one try to tell the person takes, and the time between two.
 const TRY: Duration = Duration::from_secs(30);
 const BETWEEN: Duration = Duration::from_secs(15);
 
-/// What a start on an older record writes, in the transaction that finds it so.
-pub(super) fn renew(conn: &Connection, db: &Path, now: Timestamp) -> Result<(), Error> {
-    let new = is_new(conn, db, now)?;
+/// What a start on an older record writes, in the transaction that finds it so. `started`: this run's own
+/// `start` event ([`EventLog::started`]).
+pub(super) fn renew(
+    conn: &Connection,
+    db: &Path,
+    started: Option<i64>,
+    now: Timestamp,
+) -> Result<(), Error> {
+    let new = is_new(conn, db, started)?;
     remind::renew(conn, now)?;
     let sends = gate::cancel_put_back(conn, now)?;
     let approvals = approval::revoke_unsent(conn, now)?;
@@ -49,7 +53,8 @@ pub(super) fn renew(conn: &Connection, db: &Path, now: Timestamp) -> Result<(), 
     store::append(conn, now, HELD, "bot", &detail)
 }
 
-/// Whether such a start still waits for the person's resume word. Until then no card gets words of the
+/// Whether such a start still waits for the person's resume word; to be read in one transaction with the
+/// card, so that no forget and resume come between the two. Until then no card gets words of the
 /// record in place of what it shows (`request.rs`, `decision.rs`): a forget since the copy may have taken
 /// them off it, and the person can have them forgotten again first.
 pub(super) fn holds(conn: &Connection) -> Result<bool, Error> {
@@ -61,10 +66,10 @@ pub(super) fn holds(conn: &Connection) -> Result<bool, Error> {
     )?)
 }
 
-/// Whether the record was never used: it was never marked, no run but this one started on it, and it
-/// holds nothing of the person that could go out. An older kureha did not mark, and the write of this
-/// run's `start` event may have failed, so none of these is enough alone.
-fn is_new(conn: &Connection, db: &Path, now: Timestamp) -> Result<bool, Error> {
+/// Whether the record was never used: it was never marked, it holds nothing of the person that could go
+/// out, and its log begins with `started`, this run's own `start` event, or is empty where that could not
+/// be written. An older kureha did not mark, so none of these is enough alone.
+fn is_new(conn: &Connection, db: &Path, started: Option<i64>) -> Result<bool, Error> {
     if life::ever_marked(conn, db)? {
         return Ok(false);
     }
@@ -80,20 +85,8 @@ fn is_new(conn: &Connection, db: &Path, now: Timestamp) -> Result<bool, Error> {
     if holds {
         return Ok(false);
     }
-    let events: Vec<(String, String)> = conn
-        .prepare(
-            "SELECT kind, at FROM event
-             WHERE kind = ?1 OR id = (SELECT min(id) FROM event) ORDER BY id LIMIT 2",
-        )?
-        .query_map([store::kind::START], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<_, _>>()?;
-    Ok(match events.as_slice() {
-        [] => true,
-        [(kind, at)] if kind == store::kind::START => at
-            .parse::<Timestamp>()
-            .is_ok_and(|at| now.duration_since(at).abs() < STARTING),
-        _ => false,
-    })
+    let first: Option<i64> = conn.query_row("SELECT min(id) FROM event", [], |r| r.get(0))?;
+    Ok(first == started)
 }
 
 /// The sends and the approvals of every such start the person was not told of; `None` with none.
@@ -190,20 +183,32 @@ mod tests {
             [],
         )
         .unwrap();
-        renew(&conn, &db, Timestamp::now()).unwrap();
+        renew(&conn, &db, None, Timestamp::now()).unwrap();
         assert_eq!(one(&conn, "SELECT open || '' FROM gate"), "0");
         assert_eq!(one(&conn, "SELECT state FROM request"), "offered");
         EventLog::open(&db).unwrap().gate_opened().unwrap();
         assert_eq!(one(&conn, "SELECT state FROM request"), "dismissed");
     }
 
-    /// The `start` event in it is of an earlier run that did not mark; this run's could not be written.
+    /// An earlier run that did not mark wrote its `start` a moment ago; this run's could not be written, or
+    /// came after it.
+    #[test]
+    fn only_this_runs_own_start_begins_a_new_record() {
+        let (db, conn) = record("start");
+        assert!(is_new(&conn, &db, None).unwrap());
+        let earlier = EventLog::open(&db).unwrap();
+        earlier.record(store::kind::START, "bot", "");
+        assert!(is_new(&conn, &db, earlier.started()).unwrap());
+        let this = EventLog::open(&db).unwrap();
+        assert!(!is_new(&conn, &db, this.started()).unwrap());
+        this.record(store::kind::START, "bot", "");
+        assert!(!is_new(&conn, &db, this.started()).unwrap());
+    }
+
     #[test]
     fn a_record_that_holds_a_mail_is_not_new() {
         let (db, conn) = record("mail");
-        let now = Timestamp::now();
-        store::append(&conn, now, store::kind::START, "bot", "").unwrap();
-        assert!(is_new(&conn, &db, now).unwrap());
+        assert!(is_new(&conn, &db, None).unwrap());
         conn.execute(
             "INSERT INTO source_observation
                  (account, source, source_ref, version, body, detail, observed_at)
@@ -211,6 +216,6 @@ mod tests {
             [],
         )
         .unwrap();
-        assert!(!is_new(&conn, &db, now).unwrap());
+        assert!(!is_new(&conn, &db, None).unwrap());
     }
 }

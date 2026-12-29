@@ -1256,6 +1256,8 @@ pub fn events(conn: &Connection, since: Option<Timestamp>) -> Result<Vec<Event>,
 /// for [`EventLog::source_off`], which only a start calls.
 pub struct EventLog {
     conn: std::sync::Mutex<Connection>,
+    /// The number of the `start` event this log wrote.
+    started: std::sync::OnceLock<i64>,
 }
 
 /// Whether the log last said that the source is unreadable.
@@ -1297,7 +1299,13 @@ impl EventLog {
     pub fn open(path: &Path) -> Result<Self, Error> {
         Ok(EventLog {
             conn: std::sync::Mutex::new(open(path)?),
+            started: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The number of this run's own `start` event; `None` when it could not be written.
+    pub(crate) fn started(&self) -> Option<i64> {
+        self.started.get().copied()
     }
 
     /// Runs `f` on the connection (kureha#101: the mail read and the awaited list of the morning
@@ -1309,8 +1317,12 @@ impl EventLog {
 
     pub fn record(&self, kind: &str, reference: &str, detail: &str) {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        if let Err(e) = append(&conn, Timestamp::now(), kind, reference, detail) {
-            eprintln!("kureha: could not write the {kind} event: {e}");
+        match append(&conn, Timestamp::now(), kind, reference, detail) {
+            Ok(()) if kind == kind::START => {
+                let _ = self.started.set(conn.last_insert_rowid());
+            }
+            Ok(()) => {}
+            Err(e) => eprintln!("kureha: could not write the {kind} event: {e}"),
         }
     }
 
