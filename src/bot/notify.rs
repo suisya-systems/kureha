@@ -312,9 +312,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
 
     /// Reads the source once, records the observations, and when any is new queues one DM to the
     /// person with the ordered list. Returns how many observations were new. Nothing is read or
-    /// recorded while the gate is closed, or with makiba not connected. Once a stop came since it
-    /// began, nothing is asked, recorded or queued, also after a resume: the next read announces the
-    /// entries (kureha#483).
+    /// recorded while the gate is closed, or with makiba not connected. When a stop came between its
+    /// beginning and the look after the "why now", also with a resume since, nothing is asked, recorded
+    /// or queued: the next read announces the entries (kureha#483). A stop after that look is held by the
+    /// gate alone, so with a resume before the DM is queued the DM still goes.
     pub async fn announce_pending<S: Source>(
         &self,
         source: &Arc<S>,
