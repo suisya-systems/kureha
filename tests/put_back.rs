@@ -38,6 +38,9 @@ const CAPTURE: &str = include_str!("fixtures/screen_model_answers.json");
 
 const OLD: &str = "このボタンは、古い記録を戻す前か、kureha を更新する前のものなので、もう使えません。何もしていません。いまの状態を見るには「screen」か「画面」と送ってください。";
 
+/// Opens the gate, which a start on a record that was put back closes (kureha#475).
+const RESUME: &str = "再開";
+
 const TODAY: &str = "18:00に、振り込みのこと言って";
 const LATER: &str = "10時間後に、電話のこと言って";
 const THIRD: &str = "19:00に、家賃のこと言って";
@@ -934,6 +937,7 @@ async fn a_number_given_out_again_is_only_numbered_by_its_own_button() {
     let older = world.copy("older.db");
     let offered = async |n: u32, body: &str| {
         let mut run = world.start();
+        run.say(RESUME).await;
         assert_eq!(approved(&run.conn(), n, body), 1);
         run.loops.spawn(gate::run(run.bot.clone()));
         settle(5).await;
@@ -972,6 +976,7 @@ async fn an_older_record_that_grew_and_the_newer_one_put_back_after_it_are_both_
     }
     let mut run = world.start();
     assert_eq!(said(&run.press(&first).await), [OLD], "the older one");
+    run.say(RESUME).await;
     run.loops();
     let second = run.remembered(THIRD).await;
     run.end().await;
@@ -1003,6 +1008,7 @@ async fn a_card_from_before_that_is_drawn_again_gets_no_working_button() {
     world.discord.edited.lock().unwrap().clear();
 
     let mut run = world.start();
+    run.say(RESUME).await;
     // With no room in the month the card is drawn without its first button.
     run.look_ups(1);
     run.loops();
@@ -1038,6 +1044,7 @@ async fn after_an_ordinary_restart_every_button_works_as_before() {
     let conn = store::open(&world.db).unwrap();
     pin::set_with(&conn, &Typed::new("482913"), 1000, Timestamp::now()).unwrap();
     let mut run = world.start();
+    run.say(RESUME).await;
     run.loops();
     let first = run.remembered(TODAY).await;
     let second = run.remembered(LATER).await;
@@ -1084,6 +1091,7 @@ async fn after_an_ordinary_restart_every_button_works_as_before() {
     assert_eq!(replies.len(), 1, "{replies:#?}");
     assert!(!said(&replies).contains(&OLD), "{replies:#?}");
     assert_eq!(world.makiba.calls.lock().unwrap().len(), 1);
+    run.say(RESUME).await;
     run.loops();
     let new = run.remembered("21:00に、宿題のこと言って").await;
     run.end().await;
@@ -1122,6 +1130,7 @@ async fn reminders_come_again(world: &World, old: &[String]) -> Vec<String> {
         assert_eq!(said(&run.press(button).await), [OLD], "{button}");
     }
     assert_eq!(run.count(states), 4);
+    run.say(RESUME).await;
     let (receipts, cards) = (run.taken(RECEIPT), run.taken(CARD));
     let there = run.buttons(CANCEL).len();
     run.loops();
@@ -1172,6 +1181,7 @@ async fn a_record_used_in_another_place_and_moved_back_is_seen() {
     std::fs::rename(&first, &there).unwrap();
     world.db = there.clone();
     let mut run = world.start();
+    run.say(RESUME).await;
     run.loops();
     let button = run.remembered(TODAY).await;
     run.loops.shutdown().await;

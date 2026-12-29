@@ -643,6 +643,8 @@ async fn a_list_an_earlier_run_left_queued_no_longer_says_so_either() {
             assert_eq!(said("body"), Vec::<String>::new());
             assert_eq!(files.list("SELECT state FROM notice"), ["dropped"]);
         }
+        // The first run left no mark, so the record counts as put back and the gate is closed.
+        bot.handle(dm("resume")).await.unwrap();
         list(&bot).await;
         let lists = usize::from(more);
         assert_eq!(discord.count(LUNCH), lists, "{name}: {:?}", discord.dms());
