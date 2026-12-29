@@ -34,13 +34,7 @@ pub(in crate::bot) fn list(total: usize, entries: &[Entry], pages: Vec<Button>) 
         0 => Md::word("remind_list_none"),
         n => Md::fixed("remind_list", vec![("n", Hole::N(n))]),
     };
-    let numbered = |e: &Entry| {
-        let holes = vec![
-            ("n", Hole::N(e.number)),
-            ("when", Hole::Md(Md(e.when.clone()))),
-        ];
-        Md::fixed("remind_list_entry", holes).0
-    };
+    let numbered = |e: &Entry| format!("**{}.** {}", e.number, e.when);
     let parts = |most: usize| {
         let mut parts = vec![text_display(title.clone().after("### "))];
         for e in entries {

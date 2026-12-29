@@ -1469,7 +1469,6 @@ const TABLE: &[Entry] = &[
     // kureha#379: the list of the reminders, and what is done from it.
     e("remind_list", "🔔 お知らせ {n}件"),
     e("remind_list_none", "覚えているお知らせはありません。"),
-    e("remind_list_entry", "**{n}.** {when}"),
     e("remind_list_told", "{at} のお知らせ ・ まだ済んでいません"),
     e("remind_list_done_label", "{n} 済んだ"),
     e("remind_list_fix_label", "{n} 直す"),
