@@ -7,9 +7,11 @@
 //!   in the block of a match arm of `Incoming::Button` alone, or after a
 //!   `let Incoming::Button .. else`. A press counts for itself.
 //! - [`LOOK`], the count behind it, is only compared, never kept, outside [`COUNT`].
-//! - The count of the gate's closings, [`CLOSINGS`], is read only where a count is made.
-//! - No function is handed a [`TYPE`] under a name that starts with `_`, and no pattern drops one
-//!   with `stops: _`.
+//! - The count of the gate's closings, [`CLOSINGS`], is read only in the places of [`COUNTERS`].
+//! - [`TIMER`], the count of a timer's own work, is named only where that work begins, in the places
+//!   of [`TIMERS`]: a message's work there would take a count later than its arrival (kureha#483).
+//! - No function is handed a [`TYPE`] or a [`BEGAN`] under a name that starts with `_`, and no pattern
+//!   drops one with `stops: _`.
 //! - No file that takes the count lets an unused value pass ([`SILENCERS`]).
 //!
 //! **A reader that is handed the count and does not use it is held by Clippy, not by this test**:
@@ -17,8 +19,9 @@
 //! also where another binding takes the same name, which words alone do not tell. The last two
 //! rules above keep that warning from being switched off unseen.
 //!
-//! A new reader is covered as it is: no file and no reader is named here. It reads words and braces,
-//! not types, so it is there against a slip or a merge, not against hiding.
+//! A new reader of a message is covered as it is: none is named here. A new timer that asks the model
+//! goes into [`TIMERS`]. It reads words and braces, not types, so it is there against a slip or a
+//! merge, not against hiding.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -27,6 +30,24 @@ const COUNT: &str = "stops_on_arrival";
 const LOOK: &str = "stops_now";
 const CLOSINGS: &str = "open_since";
 const TYPE: &str = "StopCount";
+const TIMER: &str = "timer_began";
+/// What a model call is held to: the count of a message or of a timer's work.
+const BEGAN: &str = "Began";
+/// Where the closings are read: the file and the function.
+const COUNTERS: &[(&str, &str)] = &[
+    ("src/bot/answer.rs", LOOK),
+    ("src/bot/mod.rs", TIMER),
+    ("src/gate/gate.rs", "held_now"),
+];
+/// Where a timer's work that asks the model begins.
+const TIMERS: &[(&str, &str)] = &[
+    ("src/bot/about_you_ask.rs", "about_you_pass"),
+    ("src/bot/draft.rs", "draft_matters"),
+    ("src/bot/methods.rs", "method_pass"),
+    ("src/bot/needs_reply.rs", "judge_mail"),
+    ("src/bot/notice.rs", "notice_loop"),
+    ("src/bot/notify.rs", "announce_pending"),
+];
 /// The lints that, allowed, would let an unused count pass.
 const SILENCERS: &[&str] = &["unused_variables", "unused", "warnings"];
 /// The one function that counts for a message, and the file it is in.
@@ -270,7 +291,7 @@ fn walk(list: &[Tree], mut place: Place, found: &mut Found) {
                     let name = word(list.get(i + 1));
                     if let Some((parameters, body, end)) = function(list, i) {
                         for p in at_commas(parameters) {
-                            if !names(p, TYPE) {
+                            if !names(p, TYPE) && !names(p, BEGAN) {
                                 continue;
                             }
                             let colon = p.iter().position(|t| word(Some(t)) == ":");
@@ -349,9 +370,16 @@ fn walk(list: &[Tree], mut place: Place, found: &mut Found) {
                         ));
                     }
                 }
-                CLOSINGS if ![LOOK, "held_now"].contains(&place.function) => {
+                CLOSINGS if !COUNTERS.contains(&(place.file, place.function)) => {
                     found.faults.push(format!(
                         "{}:{line}: `{}` reads `{CLOSINGS}`, a count of its own",
+                        place.file, place.function
+                    ));
+                }
+                TIMER if !TIMERS.contains(&(place.file, place.function)) => {
+                    found.faults.push(format!(
+                        "{}:{line}: `{}` begins with `{TIMER}`, which is for the start of a timer's \
+                         work alone: a message's work is held to the count that `handle` passes",
                         place.file, place.function
                     ));
                 }
@@ -374,7 +402,8 @@ fn faults(files: &BTreeMap<String, String>) -> Vec<String> {
         let trees = trees(text);
         walk(&trees, place, &mut found);
         // Where the count is taken, and the crate's root, which speaks for all of it.
-        if file == "src/lib.rs" || names(&trees, TYPE) || names(&trees, COUNT) {
+        let takes = [TYPE, COUNT, BEGAN, TIMER];
+        if file == "src/lib.rs" || takes.iter().any(|name| names(&trees, name)) {
             let mut lines = Vec::new();
             silenced(&trees, &mut lines);
             for line in lines {
@@ -571,6 +600,43 @@ fn another_way_to_a_count_is_found() {
     }
     let compared = "fn f() { if stops_now(inner) != then {} }";
     assert_eq!(found(compared), Vec::<String>::new());
+}
+
+#[test]
+fn a_timers_count_is_let_be_only_where_a_timers_work_begins() {
+    let begins = |function: &str| {
+        format!("fn {function}(&self) {{ let began = self.inner.timer_began(); ask(began); }}")
+    };
+    let at = |file: &str, text: String| {
+        let files = [(file, text), ("src/bot/mod.rs", MOD.to_string())];
+        faults(&files.map(|(p, t)| (p.to_string(), t)).into())
+    };
+    for (file, function) in TIMERS {
+        assert_eq!(at(file, begins(function)), Vec::<String>::new());
+        // The same name elsewhere is another function.
+        assert_eq!(at("src/gate/new.rs", begins(function)).len(), 1);
+    }
+    // What a message comes to, and what a timer's work goes through later.
+    for (file, function) in [
+        ("src/gate/decision.rs", "message"),
+        ("src/bot/notify.rs", "why_now"),
+    ] {
+        let said = at(file, begins(function)).join("\n");
+        assert!(said.contains("the start of a timer's work alone"), "{said}");
+    }
+    let closings = "fn stops_now() { let c = inner.children.open_since(); }";
+    let own = at("src/bot/answer.rs", closings.to_string());
+    assert_eq!(own, Vec::<String>::new());
+    assert_eq!(at("src/gate/new.rs", closings.to_string()).len(), 1);
+}
+
+#[test]
+fn a_beginning_that_the_compiler_would_not_miss_is_found() {
+    let said = found("fn run(text: String, _began: Option<Began>) { ask(text); }").join("\n");
+    let says = "is handed the stop count as `_began`";
+    assert!(said.contains(says), "{said}");
+    let read = "fn run(text: String, began: Option<Began>) { ask(began, text); }";
+    assert_eq!(found(read), Vec::<String>::new());
 }
 
 #[test]
