@@ -585,6 +585,12 @@ pub(in crate::bot) enum Asks<'a> {
     Ai {
         many: bool,
     },
+    /// Whether one that is there gets this time (kureha#379): one of several (`many`), or the next one
+    /// of a time that is over.
+    Fix {
+        past: Option<&'a str>,
+        many: bool,
+    },
 }
 
 /// `raw` as the DMs of a reminder show it, on one line. `None` when it is not one line, or when it
@@ -645,6 +651,14 @@ pub(in crate::bot) fn reminder_card(asks: Asks, body: &str, buttons: Vec<Button>
                 "remind_ask_one"
             };
             (ask(Md::word(title)), "remind_ask_ai_means")
+        }
+        Asks::Fix { past, many } => {
+            let title = match past {
+                Some(at) => Md::fixed("remind_ask_past", vec![("at", n(at))]),
+                None if many => Md::word("remind_ask_many"),
+                None => Md::word("remind_ask_one"),
+            };
+            (ask(title), "remind_fix_means")
         }
     };
     said.reminded(body).word(means).with(buttons)
@@ -785,18 +799,21 @@ fn named(said: Said, d: &Found, zone: &TimeZone) -> Said {
 /// An answer about a reminder that is one line, its state in it: the entry `name`, with a time when
 /// it names one.
 pub(in crate::bot) fn reminder_line(name: &str, at: Option<&str>) -> Dm {
-    let tone = match name {
-        "remind_stopped" | "remind_press_unwritten" | "remind_failing" => Tone::Trouble,
-        "remind_past" | "remind_old" | "remind_evening_over" => Tone::Caution,
-        "remind_took" | "remind_took_before" | "remind_later" => Tone::Now,
+    reminder_line_with(name, at, Vec::new())
+}
+
+/// The same, with `buttons`.
+pub(in crate::bot) fn reminder_line_with(name: &str, at: Option<&str>, buttons: Vec<Button>) -> Dm {
+    let line = Md::fixed(name, at.map(|at| ("at", n(at))).into_iter().collect());
+    // The mark each of these lines begins with is of its frame's colour.
+    let tone = match line.0.chars().next() {
+        Some('🔴') => Tone::Trouble,
+        Some('🟡') => Tone::Caution,
+        Some('🔵') => Tone::Now,
         _ => Tone::Over,
     };
-    let at = at.map(|at| ("at", n(at)));
-    Said {
-        tone,
-        lines: vec![Md::fixed(name, at.into_iter().collect())],
-    }
-    .alone()
+    let lines = vec![line];
+    Said { tone, lines }.with(buttons)
 }
 
 /// A check that is not in use, or is again (`in_use`); the row's text names it and says why.

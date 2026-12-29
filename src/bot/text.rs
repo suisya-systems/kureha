@@ -409,7 +409,7 @@ const TABLE: &[Entry] = &[
     e("laid_open", "🔔 済んでいないお知らせ {n}件"),
     e(
         "laid_open_about",
-        "済んだら、そのお知らせの DM で「済んだ」を押してください。",
+        "済んだら、そのお知らせの DM で「済んだ」を押してください。「お知らせ」と送ると出る一覧からも押せます。",
     ),
     e("laid_open_told", "{at} のお知らせ"),
     e("laid_open_again", "{at} に、もう一度お知らせします"),
@@ -1466,6 +1466,105 @@ const TABLE: &[Entry] = &[
         "remind_failing",
         "🔴 頼まれていたお知らせを、いまお届けできません。kureha の記録を読み書きできないためです。直りしだいお届けします。詳細は kureha のログにあります。",
     ),
+    // kureha#379: the list of the reminders, and what is done from it.
+    e("remind_list", "🔔 お知らせ {n}件"),
+    e("remind_list_none", "覚えているお知らせはありません。"),
+    e("remind_list_entry", "**{n}.** {when}"),
+    e("remind_list_told", "{at} のお知らせ ・ まだ済んでいません"),
+    e("remind_list_done_label", "{n} 済んだ"),
+    e("remind_list_fix_label", "{n} 直す"),
+    e("remind_list_delete_label", "{n} 消す"),
+    e("remind_list_before_label", "前の5件"),
+    e("remind_list_after_label", "次の5件"),
+    e(
+        "remind_list_unread",
+        "🔴 記録を読めなかったため、お知らせの一覧を出せません。詳細は kureha のログにあります。",
+    ),
+    e(
+        "remind_deleted",
+        "⚪ 消しました：{at} のお知らせ。24時間は元に戻せます。",
+    ),
+    e("remind_back_label", "元に戻す"),
+    e(
+        "remind_deleted_before",
+        "⚪ このお知らせは、もう消してあります。",
+    ),
+    e("remind_back", "🔵 元に戻しました：{at} のお知らせ"),
+    e(
+        "remind_back_over",
+        "🟡 24時間を過ぎたため、元に戻せません。",
+    ),
+    e("remind_back_used", "⚪ このボタンは、もう使えません。"),
+    e("remind_fix_title", "お知らせを直す"),
+    e("remind_fix_when", "いつ"),
+    e("remind_fix_what", "何を"),
+    e("remind_fixed", "🔵 直しました：{at} にお知らせします"),
+    e("remind_fixed_words", "🔵 直しました。日時はそのままです。"),
+    e(
+        "remind_fixed_before",
+        "⚪ この確認の日時には、もう直してあります。",
+    ),
+    e("remind_fix_same", "⚪ 変わったところはありません。"),
+    e(
+        "remind_fix_asked",
+        "🟡 まだ何も変えていません。日時を確かめるカードを送ります。",
+    ),
+    e(
+        "remind_fix_means",
+        "まだ何も変えていません。日時のボタンを押すと、このお知らせに直します。",
+    ),
+    e(
+        "remind_fix_declined",
+        "⚪ 直していません。お知らせは、もとのままです。",
+    ),
+    e(
+        "remind_fix_ended",
+        "🟡 この確認は、もう使えません。これでは何も変えていません。",
+    ),
+    e(
+        "remind_fix_past",
+        "🟡 この時刻はもう過ぎています。何も変えていません。",
+    ),
+    e(
+        "remind_fix_unread",
+        "🟡 日時を読み取れなかったため、何も変えていません。「1月5日9:00」や「金曜の夕方」のように書いてください。",
+    ),
+    e(
+        "remind_fix_no_date",
+        "🟡 その日付はないため、何も変えていません。",
+    ),
+    e(
+        "remind_fix_no_words",
+        "🟡 お知らせする言葉がないため、何も変えていません。",
+    ),
+    e(
+        "remind_fix_long",
+        "🟡 お知らせする言葉が300文字を超えているため、何も変えていません。",
+    ),
+    e(
+        "remind_fix_lines",
+        "🟡 お知らせする言葉が2行以上あるため、何も変えていません。1行にしてください。",
+    ),
+    e(
+        "remind_fix_hidden",
+        "🟡 お知らせする言葉に見えない文字があるため、何も変えていません。",
+    ),
+    e(
+        "remind_fix_digits",
+        "🟡 数字だけの言葉は PIN かもしれないため、何も変えていません。",
+    ),
+    e(
+        "remind_fix_gone",
+        "⚪ この入力欄は、もう使えません。何も変えていません。一覧の「直す」からやり直してください。",
+    ),
+    e(
+        "remind_fix_unopened",
+        "🔴 入力欄を開けませんでした。もう一度「直す」を押してください。詳細は kureha のログにあります。",
+    ),
+    e(
+        "remind_fix_stopped",
+        "🔴 直していません。kureha は停止していました。「再開」と送ったあとで、もう一度お願いします。",
+    ),
     e("request_title", "頼みごと {id}"),
     e("request_open", "🟡 まだ渡していません"),
     e("request_calling", "🟠 渡しています"),
@@ -1980,6 +2079,16 @@ pub(super) fn resume_words_quoted() -> String {
 /// after trimming (ASCII case is ignored). No model is asked. English `screen`, then Japanese
 /// gamen.
 pub const PAGE_WORDS: &[&str] = &["screen", "画面"];
+
+/// The words that bring the list of the reminders (kureha#379), matched as the page words are. No
+/// model is asked. English `reminders`, then Japanese oshirase, which the morning list names.
+pub const REMINDER_WORDS: &[&str] = &["reminders", "お知らせ"];
+
+/// Whether a message is, as a whole after trimming, one of the words for the list of the reminders.
+pub fn is_reminder_word(text: &str) -> bool {
+    let text = text.trim();
+    REMINDER_WORDS.iter().any(|w| text.eq_ignore_ascii_case(w))
+}
 
 /// Whether a message is, as a whole after trimming, one of the page words.
 pub fn is_page_word(text: &str) -> bool {

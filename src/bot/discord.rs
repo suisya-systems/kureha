@@ -5,7 +5,10 @@
 //! the privileged MESSAGE_CONTENT intent, and no guild event is wanted.
 
 use super::pin::Typed;
-use super::{Bot, Discord, Form, Incoming, InteractionRef, Laid, LaidError, Model, Outgoing};
+use super::{
+    Bot, Discord, Field, Form, Incoming, InteractionRef, Laid, LaidError, Model, Outgoing,
+    WordsForm,
+};
 use crate::Error;
 use crate::bot::config::Token;
 use serenity::all::{
@@ -61,20 +64,16 @@ impl SerenityDiscord {
 }
 
 fn rows(msg: &Outgoing) -> Vec<CreateActionRow> {
-    if msg.buttons.is_empty() {
-        return Vec::new();
-    }
-    let buttons = msg
-        .buttons
-        .iter()
-        .map(|b| {
-            let style = ButtonStyle::from(super::layout::button_style(&b.custom_id));
-            CreateButton::new(b.custom_id.clone())
-                .label(b.label.clone())
-                .style(style)
-        })
-        .collect();
-    vec![CreateActionRow::Buttons(buttons)]
+    let button = |b: &super::Button| {
+        let style = ButtonStyle::from(super::layout::button_style(&b.custom_id));
+        CreateButton::new(b.custom_id.clone())
+            .label(b.label.clone())
+            .style(style)
+    };
+    msg.buttons
+        .chunks(super::layout::ROW_LIMIT)
+        .map(|row| CreateActionRow::Buttons(row.iter().map(button).collect()))
+        .collect()
 }
 
 /// The flag of a message laid out in components; Discord then takes no plain content.
@@ -227,6 +226,16 @@ impl Discord for SerenityDiscord {
             .map_err(|e| e.to_string())
     }
 
+    async fn ask_words(&self, interaction: &InteractionRef, form: WordsForm) -> Result<(), String> {
+        words_modal(form)
+            .execute(
+                &*self.http,
+                (InteractionId::new(interaction.id), &interaction.token),
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     async fn followup(&self, interaction: &InteractionRef, msg: Outgoing) -> Result<(), String> {
         self.ensure_application_id().await?;
         followup_body(&msg)
@@ -283,28 +292,65 @@ fn modal(form: Form) -> CreateInteractionResponse {
     )
 }
 
-/// A form that came back. What was typed goes into [`Typed`] at once and is printed nowhere.
+/// The custom ids of the two fields of a [`WordsForm`].
+const WHEN: &str = "when";
+const WHAT: &str = "what";
+
+fn words_modal(form: WordsForm) -> CreateInteractionResponse {
+    let row = |field: Field, id: &str| {
+        CreateActionRow::InputText(
+            CreateInputText::new(InputTextStyle::Short, field.label, id)
+                .value(field.value)
+                .min_length(1)
+                .max_length(field.most)
+                .required(true),
+        )
+    };
+    CreateInteractionResponse::Modal(
+        CreateModal::new(form.custom_id, form.title)
+            .components(vec![row(form.when, WHEN), row(form.what, WHAT)]),
+    )
+}
+
+/// A form that came back. What was typed for a PIN goes into [`Typed`] at once and is printed nowhere;
+/// a form with that field is never taken for one of words.
 fn submitted(m: ModalInteraction) -> Incoming {
-    let typed = m
-        .data
-        .components
-        .into_iter()
-        .flat_map(|row| row.components)
-        .find_map(|c| match c {
-            ActionRowComponent::InputText(t) if t.custom_id == FIELD => t.value,
-            _ => None,
-        })
-        .unwrap_or_default();
+    let (mut typed, mut when, mut what) = (None, None, None);
+    for part in m.data.components.into_iter().flat_map(|row| row.components) {
+        if let ActionRowComponent::InputText(t) = part {
+            let value = t.value.unwrap_or_default();
+            match t.custom_id.as_str() {
+                FIELD => typed = Some(Typed::new(&value)),
+                WHEN => when = Some(value),
+                WHAT => what = Some(value),
+                _ => {}
+            }
+        }
+    }
+    let (author, guild) = (m.user.id.get(), m.guild_id.map(|g| g.get()));
+    let (channel, custom_id) = (m.channel_id.get(), m.data.custom_id);
+    let interaction = InteractionRef {
+        id: m.id.get(),
+        token: m.token,
+    };
+    if typed.is_none() && (when.is_some() || what.is_some()) {
+        return Incoming::Words {
+            author,
+            guild,
+            channel,
+            interaction,
+            custom_id,
+            when: when.unwrap_or_default(),
+            what: what.unwrap_or_default(),
+        };
+    }
     Incoming::Form {
-        author: m.user.id.get(),
-        guild: m.guild_id.map(|g| g.get()),
-        channel: m.channel_id.get(),
-        interaction: InteractionRef {
-            id: m.id.get(),
-            token: m.token,
-        },
-        custom_id: m.data.custom_id,
-        typed: Typed::new(&typed),
+        author,
+        guild,
+        channel,
+        interaction,
+        custom_id,
+        typed: typed.unwrap_or_else(|| Typed::new("")),
     }
 }
 
@@ -429,6 +475,92 @@ mod tests {
             typed: Typed::new("482913"),
         };
         assert!(ev == want);
+    }
+
+    /// A form sent back with `fields`, by the ids and what stands in them.
+    fn back(fields: &[(&str, &str)]) -> Incoming {
+        let user = serde_json::json!({"id": "1", "username": "person", "discriminator": "0",
+                                      "avatar": null});
+        let field = |(id, value): &(&str, &str)| {
+            serde_json::json!({"type": 1, "components": [
+                {"type": 4, "custom_id": id, "value": value}]})
+        };
+        let raw = serde_json::json!({
+            "id": "901", "application_id": "5", "type": 5, "token": "interaction-token",
+            "version": 1, "channel_id": "1001", "user": user, "locale": "ja",
+            "app_permissions": "0", "entitlements": [], "attachment_size_limit": 1,
+            "channel": {"id": "1001", "type": 1},
+            "data": {"custom_id": "kureha:remind:form:t",
+                     "components": fields.iter().map(field).collect::<Vec<_>>()}});
+        let Interaction::Modal(m) = serde_json::from_str(&raw.to_string()).unwrap() else {
+            panic!("not read as a form");
+        };
+        submitted(m)
+    }
+
+    #[test]
+    fn a_form_for_words_opens_filled_in_and_comes_back_as_one() {
+        let field = |label: &str, value: &str, most| Field {
+            label: label.into(),
+            value: value.into(),
+            most,
+        };
+        let form = WordsForm {
+            custom_id: "kureha:remind:form:t".into(),
+            title: "x".into(),
+            when: field("a", "1月5日9:00", 100),
+            what: field("b", "振込", 600),
+        };
+        let body = serde_json::to_value(words_modal(form)).unwrap();
+        assert_eq!(body["type"], 9, "{body}");
+        let rows = body["data"]["components"].as_array().unwrap();
+        let fields = [("when", "1月5日9:00", 100), ("what", "振込", 600)];
+        assert_eq!(rows.len(), 2, "{body}");
+        for (row, (id, value, most)) in rows.iter().zip(fields) {
+            let input = &row["components"][0];
+            assert_eq!(input["custom_id"], id);
+            assert_eq!(input["value"], value);
+            assert_eq!(input["max_length"], most);
+        }
+        let want = Incoming::Words {
+            author: 1,
+            guild: None,
+            channel: 1001,
+            interaction: InteractionRef {
+                id: 901,
+                token: "interaction-token".into(),
+            },
+            custom_id: "kureha:remind:form:t".into(),
+            when: "明日9:00".into(),
+            what: "振込".into(),
+        };
+        assert!(back(&[("when", "明日9:00"), ("what", "振込")]) == want);
+        // The field of a PIN makes it a form for one, whatever else is there.
+        let both = back(&[("when", "482913"), ("typed", "482913"), ("what", "482913")]);
+        assert!(matches!(both, Incoming::Form { .. }));
+        assert!(!format!("{both:?}").contains("482913"));
+    }
+
+    /// Discord takes five buttons in one row.
+    #[test]
+    fn many_buttons_of_a_plain_message_stand_in_rows() {
+        let button = |n: usize| super::super::Button {
+            custom_id: format!("kureha:x:{n}"),
+            label: n.to_string(),
+        };
+        let row_lengths = |n: usize| {
+            let msg = Outgoing {
+                text: "x".into(),
+                buttons: (0..n).map(button).collect(),
+            };
+            let body = serde_json::to_value(followup_body(&msg)).unwrap();
+            let rows = body["components"].as_array().unwrap().clone();
+            let length = |r: &serde_json::Value| r["components"].as_array().unwrap().len();
+            rows.iter().map(length).collect::<Vec<_>>()
+        };
+        assert_eq!(row_lengths(17), [5, 5, 5, 2]);
+        assert_eq!(row_lengths(5), [5]);
+        assert_eq!(row_lengths(0), [0; 0]);
     }
 
     /// A warning can name a mail's subject, and that a stranger's address.

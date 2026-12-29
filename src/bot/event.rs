@@ -31,6 +31,18 @@ pub enum Incoming {
         /// What was typed into it; it prints as `<redacted>`.
         typed: Typed,
     },
+    /// A form for words that a button press opened, sent back (kureha#379): never one with the field of
+    /// a PIN. `guild` is `None` for a DM.
+    Words {
+        author: u64,
+        guild: Option<u64>,
+        channel: u64,
+        interaction: InteractionRef,
+        custom_id: String,
+        /// The two fields of a [`WordsForm`], as they came back.
+        when: String,
+        what: String,
+    },
 }
 
 impl Incoming {
@@ -38,7 +50,8 @@ impl Incoming {
         match self {
             Incoming::Message { author, .. }
             | Incoming::Button { author, .. }
-            | Incoming::Form { author, .. } => *author,
+            | Incoming::Form { author, .. }
+            | Incoming::Words { author, .. } => *author,
         }
     }
 
@@ -46,7 +59,8 @@ impl Incoming {
         match self {
             Incoming::Message { guild, .. }
             | Incoming::Button { guild, .. }
-            | Incoming::Form { guild, .. } => *guild,
+            | Incoming::Form { guild, .. }
+            | Incoming::Words { guild, .. } => *guild,
         }
     }
 
@@ -54,9 +68,29 @@ impl Incoming {
         match self {
             Incoming::Message { channel, .. }
             | Incoming::Button { channel, .. }
-            | Incoming::Form { channel, .. } => *channel,
+            | Incoming::Form { channel, .. }
+            | Incoming::Words { channel, .. } => *channel,
         }
     }
+}
+
+/// A form with two filled-in fields that a button press opens (kureha#379): a time, and words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WordsForm {
+    pub custom_id: String,
+    pub title: String,
+    pub when: Field,
+    pub what: Field,
+}
+
+/// A field of a [`WordsForm`], on one line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Field {
+    pub label: String,
+    /// What stands in it as it opens.
+    pub value: String,
+    /// The most characters it takes.
+    pub most: u16,
 }
 
 /// A form with one field that a button press opens. Its words are kureha's own.

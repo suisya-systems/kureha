@@ -400,6 +400,18 @@ mail away after kureha has read some, the mail it recorded can still be listed.
   when it comes again. Until you press `済んだ` it stands in each morning list, also while it is put
   off. Your last press holds: a time brings back one you marked done. These buttons work also while
   kureha is stopped. What you were told of before this version had them counts as done.
+- **What is remembered.** DM `お知らせ` or `reminders`, that word alone, for the list of your
+  reminders: those to come, those you were told of and have not marked done, and those put off, by
+  time, 5 a page. No AI is asked, and it comes also while kureha is stopped. Under each:
+  - `済んだ`, once you were told of it, does what it does on the DM that told you.
+  - `直す` opens a form with its time and its words. The program reads the time as it reads a
+    request. When it is plain the reminder is changed at once. When it is not, a card asks with
+    buttons, and nothing is changed until you press a time. Nothing is corrected while kureha is
+    stopped.
+  - `消す` deletes it: you are not told of it any more. `元に戻す` on the answer brings it back
+    for 24 hours, and a time that passed meanwhile is told at once. After them kureha takes the words
+    out of its record; if it is stopped then, once you resume it. The DMs you already got stay in
+    Discord, and the daily copies keep the words until they are replaced.
 - **Pages.** DM `画面` or `screen` for a one-time link to a page of what is pending, put off and
   told today. A link to "about you" comes too once it has lines, and one to the proposed ways of
   writing while one waits. The links open only on the machine kureha runs on, unless you follow
@@ -631,7 +643,8 @@ under that name with a suffix. No command shows it, so the bare name deletes the
 
 The second command deletes your DM conversation said before that time, and every reminder you asked
 for before it, also one whose time has not come, which is not told any more, and one you marked done,
-whose words kureha keeps until then. A morning list that names one is emptied in the record, and made
+whose words kureha keeps until then. One you deleted in the list goes too, and every card that would
+correct one of them, whenever you asked for that. A morning list that names one is emptied in the record, and made
 again without it if it was still to be sent; one being sent at that moment can still arrive, and the
 answer says so. It also empties the "about
 you" proposals that wait for your confirmation when a message they were made from is deleted, or when

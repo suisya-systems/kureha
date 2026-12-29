@@ -20,7 +20,8 @@
 
 use super::text::Text;
 use super::{
-    Button, Discord, Form, Incoming, InteractionRef, Laid, LaidError, Outgoing, STOP_ID, approval,
+    Button, Discord, Form, Incoming, InteractionRef, Laid, LaidError, Outgoing, STOP_ID, WordsForm,
+    approval,
 };
 use crate::{Error, service, store};
 use jiff::Timestamp;
@@ -390,6 +391,13 @@ impl<D: Discord> Discord for Lived<D> {
         form: Form,
     ) -> impl Future<Output = Result<(), String>> + Send {
         self.inner.ask_pin(interaction, form)
+    }
+    fn ask_words(
+        &self,
+        interaction: &InteractionRef,
+        form: WordsForm,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        self.inner.ask_words(interaction, form)
     }
     fn followup(
         &self,
