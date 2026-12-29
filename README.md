@@ -340,6 +340,8 @@ was made, so look at this before you resume:
 
 - A reply that was sent since can look as if it still waits.
 - What you deleted with `kureha forget` can be back. Run it again.
+- A reminder you deleted, corrected or marked done since is as it was in the copy, and you are told of it
+  after `resume`. DM `お知らせ` lists them before that; `済んだ` and `消す` work there while kureha is stopped.
 - A lock after wrong PINs can be gone.
 
 kureha starts the same way when it cannot tell that the record is the one it used last: at the first start
