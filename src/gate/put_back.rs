@@ -42,14 +42,16 @@ pub(super) fn renew(conn: &Connection, db: &Path, now: Timestamp) -> Result<(), 
     if new {
         return Ok(());
     }
+    // The cards of requests stay as they are, and end with the resume (`EventLog::gate_opened`): one that
+    // ends is edited, with its text, which the person may have had forgotten since.
     store::close_gate(conn, now)?;
     let detail = format!("sends={sends} approvals={approvals}");
     store::append(conn, now, HELD, "bot", &detail)
 }
 
 /// Whether the record was never used: it was never marked, no run but this one started on it, and it
-/// holds nothing of the person. An older kureha did not mark, and the write of this run's `start` event
-/// may have failed, so none of these is enough alone.
+/// holds nothing of the person, a mail included. An older kureha did not mark, and the write of this run's
+/// `start` event may have failed, so none of these is enough alone.
 fn is_new(conn: &Connection, db: &Path, now: Timestamp) -> Result<bool, Error> {
     if life::ever_marked(conn, db)? {
         return Ok(false);
@@ -57,7 +59,7 @@ fn is_new(conn: &Connection, db: &Path, now: Timestamp) -> Result<bool, Error> {
     let holds: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM utterance) OR EXISTS (SELECT 1 FROM notice)
              OR EXISTS (SELECT 1 FROM approval) OR EXISTS (SELECT 1 FROM send)
-             OR EXISTS (SELECT 1 FROM answer_pin)",
+             OR EXISTS (SELECT 1 FROM answer_pin) OR EXISTS (SELECT 1 FROM source_observation)",
         [],
         |r| r.get(0),
     )?;
@@ -141,4 +143,60 @@ async fn once<D: Discord, M: Model>(
     let now = bot.inner.now();
     let written = events.with_conn(|c| store::append(c, now, TOLD, "bot", ""));
     written.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(name: &str) -> (std::path::PathBuf, Connection) {
+        let file = format!("kureha-held-{name}-{}.db", std::process::id());
+        let db = std::env::temp_dir().join(file);
+        let _ = std::fs::remove_file(&db);
+        let conn = store::open(&db).unwrap();
+        (db, conn)
+    }
+
+    fn one(conn: &Connection, sql: &str) -> String {
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// The card of a request is edited when its state changes, with its text, which may be one that was
+    /// forgotten since: so it changes with the resume, before which the person can forget it again.
+    #[test]
+    fn a_card_of_a_request_stays_as_it_is_until_the_resume() {
+        let (db, conn) = record("request");
+        store::append(&conn, Timestamp::now(), "used", "", "").unwrap();
+        conn.execute(
+            "INSERT INTO request
+                 (account, receiver, key, text, taken_out, state, why, state_at, run, made_at, name,
+                  channel, message_id, form, drawn)
+             VALUES (1, 'r', 'k', 'made up', 0, 'offered', '', '2026-12-26T00:00:00Z', '',
+                     '2026-12-26T00:00:00Z', 'a.b', 1, 2, 'laid', 'offered::text')",
+            [],
+        )
+        .unwrap();
+        renew(&conn, &db, Timestamp::now()).unwrap();
+        assert_eq!(one(&conn, "SELECT open || '' FROM gate"), "0");
+        assert_eq!(one(&conn, "SELECT state FROM request"), "offered");
+        EventLog::open(&db).unwrap().gate_opened().unwrap();
+        assert_eq!(one(&conn, "SELECT state FROM request"), "dismissed");
+    }
+
+    /// The `start` event in it is of an earlier run that did not mark; this run's could not be written.
+    #[test]
+    fn a_record_that_holds_a_mail_is_not_new() {
+        let (db, conn) = record("mail");
+        let now = Timestamp::now();
+        store::append(&conn, now, store::kind::START, "bot", "").unwrap();
+        assert!(is_new(&conn, &db, now).unwrap());
+        conn.execute(
+            "INSERT INTO source_observation
+                 (account, source, source_ref, version, body, detail, observed_at)
+             VALUES (1, 'mail', 'm', 'v1', 'made up', '{}', '2026-12-26T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        assert!(!is_new(&conn, &db, now).unwrap());
+    }
 }

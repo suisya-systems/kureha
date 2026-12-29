@@ -186,8 +186,8 @@ this design. They are read in a design round of their own before they go into th
   comes once more with buttons that work. The same happens after an older record was put back.
 
   A start that finds an older record put back, or cannot tell, also holds what would go out by itself once
-  the kureha has kureha#475: it cancels every waiting send, voids every approval not sent yet, closes the
-  gate and says so in one DM. `resume` opens the gate, and each draft that waits is shown again. An update
+  the kureha has kureha#475: it cancels every waiting send, voids every approval that could still lead to a
+  send, closes the gate and says so in one DM. `resume` opens the gate, and each draft that waits is shown again. An update
   from a kureha without kureha#460 to one with both starts so once.
 - **The mark.** `kureha.db.mark` stands beside the record from that start on. By it the bot sees at its
   start that an older record was put back (`src/gate/life.rs`). Where `KUREHA_DB` names a link, or a link

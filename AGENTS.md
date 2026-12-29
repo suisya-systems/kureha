@@ -975,7 +975,8 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   `bot::put_back`, kureha#475), in the transaction of `record_put_back`: every waiting send is cancelled
   (`put_back`), every approval that could still lead to a send is revoked, and the gate is closed as a stop
   closes it. An approval whose send went, may have gone, or was cancelled by the person or a stop stays: the
-  gate never numbers it again, and its draft must not look as if it waited. New work that goes out by
+  gate never numbers it again, and its draft must not look as if it waited. Unlike a stop it leaves the
+  cards of requests to the resume: a card that ends is edited, and its text may be a forgotten one. New work that goes out by
   itself from what the record holds is ended there too.
 - Only a record that is plainly new starts open (`put_back::is_new`): no mark, no run before this one,
   nothing of the person in it. A doubt closes the gate.

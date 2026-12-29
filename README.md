@@ -333,16 +333,22 @@ file's path, not one that begins with `file:`). This is not guarded, so keep to 
 - Two records with one Discord token are still two bots that both answer.
 
 **After an older copy of the record was put back**, kureha starts stopped. It cancels every send that
-waited in the copy and voids every approval not sent yet, and says so in one DM with the number of each.
-Nothing goes out and no model is asked until you send `resume`; then it shows you each draft that waits
-again, and a reply goes only after you approved it again. kureha does not know what you did after the copy
-was made, so look at this before you resume:
+waited in the copy and voids every approval that could still lead to a send, and says so in one DM with the
+number of each. No reply, draft or reminder goes out and no model is asked until you send `resume`; then it
+shows you each draft that waits again, and a reply goes only after you approved it again. A look-up that was
+already handed over is still asked about, and ended by its limits, as after a stop. kureha does not know
+what you did after the copy was made, so look at this before you resume:
 
 - A reply that was sent since can look as if it still waits.
 - What you deleted with `kureha forget` can be back. Run it again.
 - A reminder you deleted, corrected or marked done since is as it was in the copy, and you are told of it
   after `resume`. DM `お知らせ` lists them before that; `済んだ` and `消す` work there while kureha is stopped.
 - A lock after wrong PINs can be gone.
+
+kureha sees that a copy was put back by the file `<record>.mark` beside the record. It cannot see it when a
+whole folder, disk or machine was put back, when the copy was made while kureha ran, or when an older
+kureha that does not look was used on the record in between. Then delete `<record>.mark` before you start
+kureha: without it, a start always takes the record as an older one.
 
 kureha starts the same way when it cannot tell that the record is the one it used last: at the first start
 after an update from a version that did not look, and when `kureha pin set` ran before the very first
