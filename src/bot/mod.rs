@@ -113,6 +113,7 @@ pub use event::{Button, Field, Form, Incoming, InteractionRef, Outgoing, WordsFo
 pub use filter::{Ignored, filter};
 pub use later::{Clock, SystemClock};
 pub use layout::{Laid, LaidError};
+use model::Began;
 pub use model::{ChildModel, Children, Model, ModelError, Stopped};
 pub use notify::{MakibaSource, Source, message as pending_message};
 pub use outbox::{AtStart, NoticeKind, Outbox};
@@ -448,6 +449,7 @@ impl<D: Discord, M: Model> Inner<D, M> {
     async fn ask_about_mail(
         &self,
         what: &'static str,
+        began: Option<Began>,
         call: cap::MailCall,
         prompt: String,
         deadline: Duration,
@@ -455,28 +457,41 @@ impl<D: Discord, M: Model> Inner<D, M> {
         if self.children.no_model().is_some() {
             return Err(ModelError::NoModel);
         }
-        if !self.children.is_open() {
-            return Err(ModelError::GateClosed);
-        }
+        let children = self.children.held_to(began)?;
         call.start(self.events.as_deref(), jiff::Timestamp::now())?;
-        self.run_call(what, prompt, Some(deadline)).await
+        self.run_call(what, &children, prompt, Some(deadline)).await
+    }
+
+    /// The stops as a timer's work begins, in place of a look at the gate; `None` while it is closed
+    /// or a stop is on its way. For the start of a timer's pass alone: a message's work began as it
+    /// arrived, and is held to the count that [`Bot::handle`] made then (kureha#470, kureha#483).
+    fn timer_began(&self) -> Option<Began> {
+        // In the order of `answer::stops_on_arrival`: a stop that comes during the look at the gate,
+        // which can wait, reads as a change to every later comparison.
+        let asked = self.stops.asked();
+        if self.stops.on_the_way() {
+            return None;
+        }
+        let closings = self.children.open_since()?;
+        Some(Began { closings, asked })
     }
 
     /// Every model call goes through here, or [`Inner::ask_about_mail`] when it is about mail:
     /// in a run with no model nothing is counted, past the day's cap no child is started, and each
-    /// call is written to the event log with its duration. `what` says what it is for.
+    /// call is written to the event log with its duration. `what` says what it is for, and `began` is
+    /// the beginning of the work it is part of: no child starts once a stop came since, also when a
+    /// resume followed (kureha#483).
     async fn ask_model(
         &self,
         what: &'static str,
+        began: Option<Began>,
         prompt: String,
         deadline: Option<Duration>,
     ) -> Result<String, ModelError> {
         if self.children.no_model().is_some() {
             return Err(ModelError::NoModel);
         }
-        if !self.children.is_open() {
-            return Err(ModelError::GateClosed);
-        }
+        let children = self.children.held_to(began)?;
         let cap = {
             let mut cap = self.cap.lock().unwrap();
             if cap.take(cap::today()) {
@@ -502,20 +517,22 @@ impl<D: Discord, M: Model> Inner<D, M> {
         {
             return Err(ModelError::Failed(format!("could not count the call: {e}")));
         }
-        self.run_call(what, prompt, deadline).await
+        self.run_call(what, &children, prompt, deadline).await
     }
 
-    /// Runs a call already taken from the day's cap and written down.
+    /// Runs a call already taken from the day's cap and written down; `children` is the handle that
+    /// holds it to the beginning of its work ([`Children::held_to`]).
     async fn run_call(
         &self,
         what: &'static str,
+        children: &Arc<Children>,
         prompt: String,
         deadline: Option<Duration>,
     ) -> Result<String, ModelError> {
         let mut record = cap::CallRecord::start(self.events.clone(), what);
         let result = match deadline {
-            Some(d) => self.model.ask_within(&self.children, prompt, d).await,
-            None => self.model.ask(&self.children, prompt).await,
+            Some(d) => self.model.ask_within(children, prompt, d).await,
+            None => self.model.ask(children, prompt).await,
         };
         record.finish(match &result {
             Ok(_) => "ok",
@@ -649,6 +666,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let outbox = Arc::new(Outbox::new(children.clone()));
         let health = Arc::new(Mutex::new(health::Health::new()));
         let dm = outbox::DmChannel::default();
+        let stops = stop::Stops::of(&children);
         outbox::spawn_sender(
             outbox.clone(),
             discord.clone(),
@@ -700,7 +718,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 pin_try: tokio::sync::Mutex::new(()),
                 pin_left: pin_left.into(),
                 pin_wake: tokio::sync::Notify::new(),
-                stops: stop::Stops::default(),
+                stops,
                 requests: request::Requests::default(),
                 look_ups: job_card::LookUps::default(),
                 decisions: decision::Decisions::default(),
@@ -790,6 +808,27 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 });
             }
         };
+        // A stop comes first: it is counted before the clock or anything else that can wait is asked,
+        // so that no work from before it starts a model child meanwhile (kureha#483).
+        let stop = match &ev {
+            Incoming::Message { channel, text, .. } if is_stop_word(text) => {
+                Some(stop::Origin::Channel(*channel))
+            }
+            Incoming::Button {
+                interaction,
+                custom_id,
+                channel,
+                ..
+            } if custom_id == STOP_ID => {
+                Some(stop::Origin::Interaction(interaction.clone(), *channel))
+            }
+            _ => None,
+        };
+        if let Some(origin) = stop {
+            let task = stop::start(inner.clone(), origin);
+            acted(&inner, &ev);
+            return task;
+        }
         // What a stop holds a send or an answer press by is read as the press arrives, before
         // anything that can wait: a resume there would pass a press made while stopped
         // (kureha#330). At most one of the two reads anything. The presses' tasks start below,
@@ -822,16 +861,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             (None, None) => remind::at_arrival(&inner, &ev, talk_stops),
             _ => None,
         };
-        // Whatever becomes of it (a closed gate, an old button): the person used kureha.
-        if let Some(events) = &inner.events {
-            let what = match &ev {
-                Incoming::Message { .. } => "message",
-                Incoming::Button { .. } | Incoming::Form { .. } | Incoming::Words { .. } => {
-                    "button"
-                }
-            };
-            weekly::acted(events.clone(), what, inner.now());
-        }
+        acted(&inner, &ev);
         if let Some(arrived) = request {
             return tokio::spawn(request::run(inner, arrived));
         }
@@ -853,9 +883,6 @@ impl<D: Discord, M: Model> Bot<D, M> {
             return task;
         }
         match ev {
-            Incoming::Message { channel, text, .. } if is_stop_word(&text) => {
-                stop::start(inner, stop::Origin::Channel(channel))
-            }
             Incoming::Message { channel, text, .. } if is_resume_word(&text) => {
                 tokio::spawn(resume::run(inner, channel))
             }
@@ -865,14 +892,6 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     about_you::send_link(&inner, channel).await;
                     methods::send_link(&inner, channel).await;
                 })
-            }
-            Incoming::Button {
-                interaction,
-                custom_id,
-                channel,
-                ..
-            } if custom_id == STOP_ID => {
-                stop::start(inner, stop::Origin::Interaction(interaction, channel))
             }
             Incoming::Button {
                 interaction,
@@ -922,7 +941,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
                         }
                     })
                 } else {
-                    tokio::spawn(run_work(inner, channel, text, offer))
+                    let began = talk_stops.map(Began::from);
+                    tokio::spawn(run_work(inner, channel, text, offer, began))
                 };
                 work.push(task.abort_handle());
                 task
@@ -951,13 +971,26 @@ fn held_to_stops(ev: &Incoming) -> bool {
     }
 }
 
+/// Records that the person used kureha, whatever becomes of `ev` (a closed gate, an old button).
+fn acted<D, M>(inner: &Inner<D, M>, ev: &Incoming) {
+    if let Some(events) = &inner.events {
+        let what = match ev {
+            Incoming::Message { .. } => "message",
+            Incoming::Button { .. } | Incoming::Form { .. } | Incoming::Words { .. } => "button",
+        };
+        weekly::acted(events.clone(), what, inner.now());
+    }
+}
+
 /// Answers a message with the model. `offer` is what the model is told of reminders; what it hands in
 /// of one goes there, once the answer is queued. Ended by a stop, this task tells nothing there.
+/// `began` is the arrival of the message.
 async fn run_work<D: Discord, M: Model>(
     inner: Arc<Inner<D, M>>,
     channel: u64,
     text: String,
     offer: remind::Offer,
+    began: Option<Began>,
 ) {
     let answered = matches!(offer, remind::Offer::Answered);
     let told = match offer {
@@ -1060,7 +1093,7 @@ async fn run_work<D: Discord, M: Model>(
     if answered {
         prompt.push_str(remind::PROMPT_NOTE);
     }
-    let ask = inner.ask_model("dm", prompt, None);
+    let ask = inner.ask_model("dm", began, prompt, None);
     tokio::pin!(ask);
     let mut note = None;
     let result = tokio::select! {

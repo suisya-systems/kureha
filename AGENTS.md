@@ -999,6 +999,20 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   `forget` event (`count=<n> before=<time>`) in the same transaction. The event's `before` is read
   again by `about_you_ask::forget_waiting`.
 
+## A stop and a call of the model (kureha#483)
+
+- **Work that asks the model says when it began** (`Began`): a message as it arrived, with the count that
+  `Bot::handle` made, and a timer's work as its pass starts (`Inner::timer_began`). `Inner::ask_model` and
+  `Inner::ask_about_mail` take it, and `Children` compares it under the lock that a stop takes, right
+  before the child would start. Once a stop came since, no child starts, also when a resume followed.
+- Never count again further down: `tests/stop_count_at_arrival.rs` names where a timer's work begins, and a
+  new one goes into its list.
+- The same look comes first in both functions, so such work is not counted against a cap. A stop between that
+  look and the start costs one of the day's calls and its price, at most.
+- From the second look on the call runs: a stop then kills its child, which may have read the prompt.
+- A stop is counted in `Bot::handle` before anything that can wait, the clock included. Put nothing before it
+  there but the look at who sent it and whether its button is of this record.
+
 ## The money caps
 
 - `bot::money::Priced` (`src/bot/money.rs`) wraps the model. Before each call it works out the

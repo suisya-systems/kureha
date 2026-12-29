@@ -661,7 +661,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let Some(events) = self.inner.events.clone() else {
             return Ok(pass);
         };
-        if !self.inner.children.is_open() {
+        let began = self.inner.timer_began();
+        if began.is_none() {
             return Ok(pass);
         }
         let model = self.inner.handover_model.lock().unwrap().clone();
@@ -685,7 +686,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
             let mut rows = Vec::new();
             let result = write_handing(&events, ACCOUNT, m, provider, now, &mut rows, |prompt| {
                 asked = true;
-                async move { inner.ask_about_mail("draft", call, prompt, LIMIT).await }
+                async move {
+                    inner
+                        .ask_about_mail("draft", began, call, prompt, LIMIT)
+                        .await
+                }
             })
             .await;
             pass.asked += usize::from(asked);

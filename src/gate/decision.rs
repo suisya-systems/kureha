@@ -33,8 +33,8 @@ use super::layout::{LaidError, Place, hidden_in, said};
 use super::stop::Origin;
 use super::text::{Text, laid};
 use super::{
-    Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, ModelError, Outgoing, history,
-    pin,
+    Began, Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, ModelError, Outgoing,
+    history, pin,
 };
 use crate::Error;
 use crate::store::{self, Utterance, parse_time};
@@ -377,7 +377,8 @@ async fn message<D: Discord, M: Model>(
             return tell("decision_unwritten").await;
         }
     };
-    let asked = inner.ask_model("decision", prompt(&turns, day), Some(LIMIT));
+    let began = stops.map(Began::from);
+    let asked = inner.ask_model("decision", began, prompt(&turns, day), Some(LIMIT));
     let answer = match asked.await {
         Ok(answer) => answer,
         // The stop answers for itself.

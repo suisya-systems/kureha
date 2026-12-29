@@ -12,7 +12,7 @@ use super::layout::{self, Dm, LaidError, Laying, Layout, said};
 use super::mail_fetch::{self, Unknown};
 use super::outbox::{Notice, NoticeKind};
 use super::text::{Text, pending_line, with_why};
-use super::{Bot, Discord, Model, ModelError, Outgoing, later, why};
+use super::{Began, Bot, Discord, Model, ModelError, Outgoing, later, why};
 use super::{awaited, needs_reply, remind};
 use crate::{Error, order, screen, store};
 use jiff::Timestamp;
@@ -312,13 +312,19 @@ impl<D: Discord, M: Model> Bot<D, M> {
 
     /// Reads the source once, records the observations, and when any is new queues one DM to the
     /// person with the ordered list. Returns how many observations were new. Nothing is read or
-    /// recorded while the gate is closed, or with makiba not connected.
+    /// recorded while the gate is closed, or with makiba not connected. When a stop came between its
+    /// beginning and the look after the "why now", also with a resume since, nothing is asked, recorded
+    /// or queued: the next read announces the entries (kureha#483). A stop after that look is held by the
+    /// gate alone, so with a resume before the DM is queued the DM still goes.
     pub async fn announce_pending<S: Source>(
         &self,
         source: &Arc<S>,
         conn: &mut Connection,
     ) -> Result<usize, Error> {
-        if !self.inner.children.is_open() || !self.has_makiba() {
+        let Some(began) = self.inner.timer_began() else {
+            return Ok(0);
+        };
+        if !self.has_makiba() {
             return Ok(0);
         }
         let read = self.read_screen(source).await;
@@ -343,18 +349,18 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let Some(channel) = self.dm_channel().await else {
             return Ok(0);
         };
-        // Stop may have closed the gate while the read was running: record nothing then.
-        if !self.inner.children.is_open() {
+        // A stop may have come while the read was running: record nothing then.
+        if !self.inner.children.unstopped_since(began) {
             return Ok(0);
         }
         // The "why now" is asked before anything is written: the model call cannot sit inside
         // the transaction that records the observations and queues their notice.
         let why = if store::would_record(conn, &view.entries, Timestamp::now())? > 0 {
-            self.why_now(source, &view).await
+            self.why_now(source, &view, began).await
         } else {
             BTreeMap::new()
         };
-        if !self.inner.children.is_open() {
+        if !self.inner.children.unstopped_since(began) {
             return Ok(0);
         }
         // The observations and their notice are written in one transaction. Only a bot with an
@@ -798,14 +804,16 @@ impl<D: Discord, M: Model> Bot<D, M> {
         &self,
         source: &Arc<S>,
         view: &screen::View,
+        began: Began,
     ) -> BTreeMap<i64, String> {
         let Some(handed) = why::handed(view) else {
             return BTreeMap::new();
         };
         // The deadline ends the model's child too, not only this wait.
+        let prompt = handed.prompt.clone();
         let ask = self
             .inner
-            .ask_model("why_now", handed.prompt.clone(), Some(why::LIMIT));
+            .ask_model("why_now", Some(began), prompt, Some(why::LIMIT));
         let answer = match ask.await {
             Ok(answer) => answer,
             Err(ModelError::Failed(reason)) => {

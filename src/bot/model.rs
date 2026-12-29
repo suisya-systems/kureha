@@ -12,7 +12,7 @@ use super::no_model::Why;
 use std::collections::HashMap;
 use std::future::Future;
 use std::process::Stdio;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -200,13 +200,40 @@ struct State {
     entries: HashMap<u64, Entry>,
 }
 
-/// The running model processes and the gate, under one lock.
+/// The stops as a piece of work began (kureha#483): how often the gate was closed by then, and how
+/// many stops were asked for. A stop moves the second as it arrives and the first as it closes the
+/// gate, and no resume moves either back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Began {
+    pub(super) closings: u64,
+    pub(super) asked: u64,
+}
+
+/// What a message is held to since its arrival (`answer::StopCount`). The cancels in it are the
+/// outbox's and say nothing about a child.
+impl From<(u64, u64, u64)> for Began {
+    fn from((closings, asked, _cancels): (u64, u64, u64)) -> Self {
+        Began { closings, asked }
+    }
+}
+
+/// The running model processes and the gate, under one lock. A handle: [`Children::held_to`] makes
+/// another one on the same processes and the same gate.
 pub struct Children {
+    shared: Arc<Shared>,
+    env_allow: Vec<String>,
+    /// The beginning of the work this handle is for; no child starts through it once a stop came
+    /// since. `None` looks at the gate alone.
+    began: Option<Began>,
+}
+
+struct Shared {
     state: Mutex<State>,
+    /// How many stops were asked for (`stop::Stops`, which counts them).
+    stops_asked: Arc<AtomicU64>,
     /// Why this run has no model (kureha#335). Not the gate: a resume lifts nothing of it.
     no_model: OnceLock<Why>,
     count: watch::Sender<usize>,
-    env_allow: Vec<String>,
     /// How many relays of bounded children are alive (kureha#155).
     relays: watch::Sender<usize>,
     /// What the relays refused, each once, in the order first refused: a host name, or `None`
@@ -216,6 +243,13 @@ pub struct Children {
     /// failed had refused, or one noted with [`Children::note_refused`]. A target refused in a
     /// call that still ended ok is listed in `refused` only: nothing is asked of the person.
     to_tell: watch::Sender<Vec<Option<String>>>,
+}
+
+impl Shared {
+    /// Whether a stop came since `began`; `state` is this one's, locked by the caller.
+    fn stopped_since(&self, state: &State, began: Began) -> bool {
+        state.closings != began.closings || self.stops_asked.load(Ordering::SeqCst) != began.asked
+    }
 }
 
 /// The most refused targets listed in a bot run (and in one call's failure): a child that names
@@ -286,7 +320,10 @@ struct RelayAlive(Arc<Children>);
 
 impl Drop for RelayAlive {
     fn drop(&mut self) {
-        self.0.relays.send_modify(|n| *n = n.saturating_sub(1));
+        self.0
+            .shared
+            .relays
+            .send_modify(|n| *n = n.saturating_sub(1));
     }
 }
 
@@ -302,37 +339,69 @@ impl Default for Children {
 impl Children {
     pub fn new() -> Self {
         Children {
-            state: Mutex::new(State {
-                open: true,
-                closings: 0,
-                next_id: 0,
-                spawned: 0,
-                entries: HashMap::new(),
+            shared: Arc::new(Shared {
+                state: Mutex::new(State {
+                    open: true,
+                    closings: 0,
+                    next_id: 0,
+                    spawned: 0,
+                    entries: HashMap::new(),
+                }),
+                stops_asked: Arc::default(),
+                no_model: OnceLock::new(),
+                count: watch::Sender::new(0),
+                relays: watch::Sender::new(0),
+                refused: watch::Sender::new(Vec::new()),
+                to_tell: watch::Sender::new(Vec::new()),
             }),
-            no_model: OnceLock::new(),
-            count: watch::Sender::new(0),
             env_allow: DEFAULT_ENV_ALLOW.iter().map(|s| s.to_string()).collect(),
-            relays: watch::Sender::new(0),
-            refused: watch::Sender::new(Vec::new()),
-            to_tell: watch::Sender::new(Vec::new()),
+            began: None,
         }
+    }
+
+    /// The count of the stops asked for, for the one that counts them.
+    pub(super) fn stops_asked(&self) -> Arc<AtomicU64> {
+        self.shared.stops_asked.clone()
+    }
+
+    /// The handle for a call of the work that began at `began`: a child starts through it only
+    /// while no stop has come since, also when a resume followed (kureha#483). Refused at once when
+    /// one has, so that such a call is not counted; `None` is work that a stop met as it began.
+    pub(super) fn held_to(&self, began: Option<Began>) -> Result<Arc<Self>, ModelError> {
+        let state = self.shared.state.lock().unwrap();
+        match began {
+            Some(began) if self.shared.stopped_since(&state, began) => Err(ModelError::Stopped),
+            _ if !state.open => Err(ModelError::GateClosed),
+            None => Err(ModelError::Stopped),
+            Some(_) => Ok(Arc::new(Children {
+                shared: self.shared.clone(),
+                env_allow: self.env_allow.clone(),
+                began,
+            })),
+        }
+    }
+
+    /// Whether the gate is open and no stop has come since `began`.
+    pub(super) fn unstopped_since(&self, began: Began) -> bool {
+        let state = self.shared.state.lock().unwrap();
+        state.open && !self.shared.stopped_since(&state, began)
     }
 
     /// How many relays of bounded children are alive now.
     pub fn relays(&self) -> usize {
-        *self.relays.borrow()
+        *self.shared.relays.borrow()
     }
 
     /// Waits until exactly `n` relays are alive.
     pub async fn wait_relays(&self, n: usize) {
-        let mut rx = self.relays.subscribe();
+        let mut rx = self.shared.relays.subscribe();
         let _ = rx.wait_for(|alive| *alive == n).await;
     }
 
     /// What the relays refused in this run, each once, in the order first refused: a host name,
     /// or `None` for a target that does not read as one.
     pub fn refused(&self) -> Vec<Option<String>> {
-        self.refused.borrow().clone()
+        self.shared.refused.borrow().clone()
     }
 
     /// Notes a target a relay refused (it is listed once, and only while fewer than
@@ -344,17 +413,17 @@ impl Children {
 
     /// Lists a refused target without asking anything of the person.
     fn list_refused(&self, target: Option<String>) {
-        push_once(&self.refused, target);
+        push_once(&self.shared.refused, target);
     }
 
     /// Marks a refused target as one the person is to be told about.
     fn tell_refused(&self, target: Option<String>) {
-        push_once(&self.to_tell, target);
+        push_once(&self.shared.to_tell, target);
     }
 
     /// Wakes on each new refused target the person is to be told about.
     pub fn watch_refused(&self) -> watch::Receiver<Vec<Option<String>>> {
-        self.to_tell.subscribe()
+        self.shared.to_tell.subscribe()
     }
 
     /// Replaces the allow-list of variables a model child inherits.
@@ -365,21 +434,21 @@ impl Children {
 
     /// Whether the gate is open.
     pub fn is_open(&self) -> bool {
-        self.state.lock().unwrap().open
+        self.shared.state.lock().unwrap().open
     }
 
     /// `None` while the gate is closed, else how many times it was closed before, both read at
     /// once. The same answer later means that it has not been closed in between, also when a
     /// resume followed a close (kureha#309).
     pub(super) fn open_since(&self) -> Option<u64> {
-        let state = self.state.lock().unwrap();
+        let state = self.shared.state.lock().unwrap();
         state.open.then_some(state.closings)
     }
 
     /// Sets the gate without touching any process: closed at a start whose stored gate is
     /// closed, open on the person's resume word. Returns whether it was open before.
     pub fn set_open(&self, open: bool) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.shared.state.lock().unwrap();
         if !open {
             state.closings += 1;
         }
@@ -389,24 +458,24 @@ impl Children {
     /// Marks this run as one with no model, for good: no child starts in it, whatever the gate is.
     /// To be set before anything can ask the model; a second mark changes nothing.
     pub fn set_no_model(&self, why: Why) {
-        let _ = self.no_model.set(why);
+        let _ = self.shared.no_model.set(why);
     }
 
     /// Why this run has no model; `None` in a run with one. Whoever asks the model, or hands a text
     /// out, asks this first: before a call is counted, a cost or a `handover` row is written, or a
     /// slot is used up.
     pub fn no_model(&self) -> Option<Why> {
-        self.no_model.get().copied()
+        self.shared.no_model.get().copied()
     }
 
     /// How many model processes were started in all.
     pub fn spawned(&self) -> u64 {
-        self.state.lock().unwrap().spawned
+        self.shared.state.lock().unwrap().spawned
     }
 
     /// The pids (each also its process group id) of the model processes not yet reaped.
     pub fn pids(&self) -> Vec<i32> {
-        let state = self.state.lock().unwrap();
+        let state = self.shared.state.lock().unwrap();
         let mut pids: Vec<i32> = state.entries.values().map(|e| e.pgid).collect();
         pids.sort_unstable();
         pids
@@ -478,9 +547,17 @@ impl Children {
             .then(NoInherited::prepare)
             .transpose()
             .map_err(|e| ModelError::Failed(format!("no isolation for {program}: {e}")))?;
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.shared.state.lock().unwrap();
         if self.no_model().is_some() {
             return Err(ModelError::NoModel);
+        }
+        // From this look on the call runs: a stop that comes later waits for the lock, finds the
+        // child and kills it. One that came since the work began starts none, whatever the gate is.
+        if self
+            .began
+            .is_some_and(|began| self.shared.stopped_since(&state, began))
+        {
+            return Err(ModelError::Stopped);
         }
         if !state.open {
             return Err(ModelError::GateClosed);
@@ -559,7 +636,7 @@ impl Children {
         };
         let refused_here: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
         let relay = relay.map(|(bound, listener, door)| {
-            self.relays.send_modify(|n| *n += 1);
+            self.shared.relays.send_modify(|n| *n += 1);
             let alive = RelayAlive(self.clone());
             let children = self.clone();
             let here = refused_here.clone();
@@ -591,7 +668,7 @@ impl Children {
                 kill: Some(kill_tx),
             },
         );
-        self.count.send_replace(state.entries.len());
+        self.shared.count.send_replace(state.entries.len());
         drop(state);
 
         let (tx, rx) = oneshot::channel();
@@ -619,7 +696,7 @@ impl Children {
     /// until every child is reaped.
     pub async fn stop_all(&self, limit: Duration) -> Stopped {
         let (was_open, asked) = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.shared.state.lock().unwrap();
             let was_open = state.open;
             state.open = false;
             state.closings += 1;
@@ -633,7 +710,7 @@ impl Children {
             (was_open, asked)
         };
         // The watch channel holds the count, so a removal before this wait is not missed.
-        let mut count = self.count.subscribe();
+        let mut count = self.shared.count.subscribe();
         let reaped = tokio::time::timeout(limit, count.wait_for(|n| *n == 0))
             .await
             .is_ok();
@@ -646,9 +723,9 @@ impl Children {
     }
 
     fn remove(&self, id: u64) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.shared.state.lock().unwrap();
         state.entries.remove(&id);
-        self.count.send_replace(state.entries.len());
+        self.shared.count.send_replace(state.entries.len());
     }
 }
 
