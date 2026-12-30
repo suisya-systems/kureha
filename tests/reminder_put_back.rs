@@ -287,6 +287,19 @@ impl<M: Model> Run<M> {
         settle(130).await;
     }
 
+    /// The person's word after a start on a record that was put back, which begins stopped
+    /// (kureha#475). No time passes.
+    async fn resume(&self) {
+        let said = Incoming::Message {
+            channel: DM,
+            guild: None,
+            author: PERSON,
+            text: "再開".to_string(),
+        };
+        self.bot.handle(said).await.unwrap();
+        assert!(self.bot.children().is_open());
+    }
+
     /// The morning lists, from here on.
     fn start_lists(&mut self) {
         let b = self.bot.clone();
@@ -387,6 +400,7 @@ async fn comes_once_more<M: Model>(world: &World, old: &Run<M>) {
     let done: Vec<String> = ["振り込み", "電話"].map(|w| old.button(w, DONE)).to_vec();
     let later = old.button("電話", TOMORROW);
     let mut run = world.start("2026-12-26T14:00");
+    run.resume().await;
     settle(130).await;
     for button in done.iter().chain([&later]) {
         assert_eq!(run.press(button).await, OLD);
@@ -419,6 +433,7 @@ async fn comes_once_more<M: Model>(world: &World, old: &Run<M>) {
     let sent = run.messages().len();
     run.end().await;
     let run = world.start("2026-12-27T09:30");
+    assert!(run.bot.children().is_open(), "nothing holds a DM back");
     settle(130).await;
     assert_eq!(run.messages().len(), sent, "{:#?}", run.messages());
 }
@@ -432,6 +447,7 @@ async fn a_told_reminder_that_is_open_comes_once_more_after_an_older_record_was_
     let older = world.copy();
     // An ordinary restart sends nothing.
     let mut run = world.start("2026-12-26T13:00");
+    assert!(run.bot.children().is_open(), "nothing holds a DM back");
     let sent = run.messages().len();
     settle(130).await;
     assert_eq!(run.messages().len(), sent, "{:#?}", run.messages());
@@ -462,6 +478,7 @@ async fn the_morning_list_of_that_start_names_the_open_reminder() {
     world.start("2026-12-26T13:00").end().await;
     world.put_back(&older);
     let mut run = world.start("2026-12-27T08:00");
+    run.resume().await;
     run.start_lists();
     settle(130).await;
     assert_eq!(run.told("電話").len(), 2, "{:#?}", run.messages());

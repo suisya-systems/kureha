@@ -69,6 +69,9 @@ pub const OFFER_SENT: &str = "approval_offer_sent";
 /// The largest request the page reads, head and body; a longer one is refused whole.
 pub const REQUEST_MAX: usize = 1024 * 1024;
 
+/// How often a start that has drafts to offer looks whether the gate is open yet.
+const OPEN_LOOK: Duration = Duration::from_secs(15);
+
 /// Discord refuses message content over this many characters.
 const MESSAGE_LIMIT: usize = 2000;
 
@@ -268,6 +271,37 @@ pub(super) fn revoke_matter(
         )?;
     }
     Ok(ids)
+}
+
+/// Writes `revoked_at` on every approval that could still lead to a send: it has none, or only ones that
+/// ended so that the gate may offer it again. Returns how many of them held. Called by a start that found
+/// an older record put back alone (kureha#475), in its transaction and after the waiting sends were
+/// cancelled. One whose send went, may have gone or was cancelled by the person stays: the gate never
+/// numbers it again, and its draft is not to be shown as if it waited.
+pub(super) fn revoke_unsent(conn: &Connection, now: Timestamp) -> Result<usize, Error> {
+    let ids: Vec<i64> = conn
+        .prepare(
+            "SELECT a.id FROM approval a WHERE a.revoked_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM send s
+                               WHERE s.account = a.account AND s.approval_id = a.id
+                                 AND NOT (s.state = 'cancelled'
+                                          AND coalesce(s.result, '') IN (?1, ?2)))
+             ORDER BY a.id",
+        )?
+        .query_map(
+            [super::gate::CHECK_RESULT, super::gate::PUT_BACK_RESULT],
+            |r| r.get(0),
+        )?
+        .collect::<Result<_, _>>()?;
+    let mut held = 0;
+    for id in ids {
+        held += usize::from(live(conn, id)?);
+        conn.execute(
+            "UPDATE approval SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+            params![id, now.to_string()],
+        )?;
+    }
+    Ok(held)
 }
 
 /// Who approved.
@@ -770,25 +804,42 @@ fn waits(conn: &Connection, draft_id: i64) -> Result<bool, Error> {
     Ok(cur.open_and_newest && cur.current_version() && live_approval(conn, draft_id)?.is_none())
 }
 
-/// The drafts to offer at a start: those that wait and no DM of which Discord accepted.
-fn unoffered(conn: &Connection) -> Result<Vec<i64>, Error> {
+/// Whether draft `draft_id` waits and Discord accepted no DM of it in this life of the record: the
+/// buttons of one from before are refused (kureha#475).
+fn not_shown(conn: &Connection, draft_id: i64) -> Result<bool, Error> {
+    let life: i64 = conn.query_row(
+        "SELECT coalesce(max(id), 0) FROM event WHERE kind = ?1",
+        [super::life::PUT_BACK],
+        |r| r.get(0),
+    )?;
+    Ok(waits(conn, draft_id)? && !accepted(conn, draft_id, life)?)
+}
+
+/// The drafts to offer at a start, of those up to number `last`: a later one is offered by the pass
+/// that writes it.
+fn unoffered(conn: &Connection, last: i64) -> Result<Vec<i64>, Error> {
     let ids: Vec<i64> = conn
         .prepare(
             "SELECT d.id FROM draft d JOIN matter m ON m.id = d.matter_id AND m.account = d.account
-             WHERE d.account = ?1 AND m.state = 'open'
+             WHERE d.account = ?1 AND m.state = 'open' AND d.id <= ?2
                AND d.id = (SELECT max(d2.id) FROM draft d2
                            WHERE d2.account = d.account AND d2.matter_id = d.matter_id)
              ORDER BY d.id",
         )?
-        .query_map(params![ACCOUNT], |r| r.get(0))?
+        .query_map(params![ACCOUNT, last], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     let mut out = Vec::new();
     for id in ids {
-        if waits(conn, id)? && !accepted(conn, id, 0)? {
+        if not_shown(conn, id)? {
             out.push(id);
         }
     }
     Ok(out)
+}
+
+/// The highest number of a draft there is; 0 with none.
+pub(super) fn last_draft(conn: &Connection) -> Result<i64, Error> {
+    Ok(conn.query_row("SELECT coalesce(max(id), 0) FROM draft", [], |r| r.get(0))?)
 }
 
 /// The body of the approval of `draft_id` that holds, if one does.
@@ -1582,8 +1633,8 @@ pub(crate) fn refusal() -> String {
 
 /// Runs the approval page for a bot: binds the loopback interface, makes the page reachable from
 /// the DM's page button, voids the approvals that no longer hold, offers each draft that waits
-/// and whose DM Discord has not accepted, and serves until dropped. A page that cannot bind is
-/// told by `page::open`; the voiding and the offers go on without it.
+/// and whose DM Discord has not accepted, once the gate is open, and serves until dropped. A page
+/// that cannot bind is told by `page::open`; the voiding and the offers go on without it.
 pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
     let Some(events) = bot.inner.events.clone() else {
         return;
@@ -1603,13 +1654,22 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
     // In a task of its own, so that a wait for the database or for Discord holds no request up.
     tokio::spawn(async move {
         let now = bot.inner.now();
+        let last = bot.inner.last_draft.get().copied().unwrap_or(i64::MAX);
         let ready = events.with_conn(|c| {
             void_stale(c, now)?;
-            unoffered(c)
+            unoffered(c, last)
         });
         match ready {
             Ok(ids) => {
+                // A closed gate would drop them until the next start.
+                while !ids.is_empty() && !bot.inner.children.is_open() {
+                    tokio::time::sleep(OPEN_LOOK).await;
+                }
                 for id in ids {
+                    // Approved on the page, dismissed or forgotten meanwhile.
+                    if let Ok(false) = events.with_conn(|c| not_shown(c, id)) {
+                        continue;
+                    }
                     if let Err(e) = offer(&bot, id).await {
                         bot.inner
                             .log

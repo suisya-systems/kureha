@@ -133,7 +133,11 @@ pub enum Refused {
 
 /// The `result` of a send a check cancelled at the claim: the one end of a send after which its
 /// approval may be numbered again.
-const CHECK_RESULT: &str = "refused:check";
+pub(super) const CHECK_RESULT: &str = "refused:check";
+
+/// The `result` of a send cancelled by a start that found an older record put back (kureha#475). The
+/// person is told of these with one DM (`put_back.rs`), not one by one.
+pub(super) const PUT_BACK_RESULT: &str = "put_back";
 
 impl Refused {
     /// The reason in the person's words.
@@ -670,17 +674,28 @@ pub(super) fn cancel_matter(
 /// Cancels every waiting send; returns how many. `EventLog::gate_closed` calls it in the
 /// transaction that writes the gate closed, so that no send waits behind a closed gate.
 pub fn cancel_waiting(conn: &Connection, now: Timestamp) -> Result<usize, Error> {
+    cancel_all(conn, "stopped", "stop", now)
+}
+
+/// Cancels every send that waits in an older record that was put back (kureha#475), in the transaction
+/// that finds it so; returns how many. The person may have cancelled it since, or it was sent.
+pub(super) fn cancel_put_back(conn: &Connection, now: Timestamp) -> Result<usize, Error> {
+    cancel_all(conn, PUT_BACK_RESULT, "put_back", now)
+}
+
+fn cancel_all(conn: &Connection, result: &str, by: &str, now: Timestamp) -> Result<usize, Error> {
     let numbers: Vec<i64> = conn
         .prepare("SELECT number FROM send WHERE state = 'waiting' ORDER BY number")?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     for number in &numbers {
         conn.execute(
-            "UPDATE send SET state = 'cancelled', done_at = ?2, result = 'stopped'
+            "UPDATE send SET state = 'cancelled', done_at = ?2, result = ?3
              WHERE number = ?1 AND state = 'waiting'",
-            params![number, now.to_string()],
+            params![number, now.to_string(), result],
         )?;
-        store::append(conn, now, CANCELLED_EVENT, &send_ref(*number), "by=stop")?;
+        let detail = format!("by={by}");
+        store::append(conn, now, CANCELLED_EVENT, &send_ref(*number), &detail)?;
     }
     Ok(numbers.len())
 }
@@ -1297,15 +1312,20 @@ async fn tell_checks<D: Discord, M: Model>(bot: &Bot<D, M>) {
 
 /// Runs the gate for a bot: a pass every 15 seconds while the gate is open. A run's first pass
 /// stays first until one does its work. After it, and every [`PASSES_PER_LOOK`] passes, the
-/// person is told which checks are not in use.
+/// person is told which checks are not in use. Beside the passes, and also while the gate is closed,
+/// the person is told what a start on an older record did (`put_back.rs`); neither waits for the other.
 pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>) {
+    tokio::join!(super::put_back::tell(&bot), passes(&bot));
+}
+
+async fn passes<D: Discord, M: Model>(bot: &Bot<D, M>) {
     let mut first = true;
     let mut passes: u32 = 0;
     loop {
-        if bot.inner.children.is_open() && pass(&bot, first).await {
+        if bot.inner.children.is_open() && pass(bot, first).await {
             first = false;
             if passes.is_multiple_of(PASSES_PER_LOOK) {
-                tell_checks(&bot).await;
+                tell_checks(bot).await;
             }
             passes = passes.wrapping_add(1);
         }
