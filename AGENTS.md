@@ -675,6 +675,8 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 - What a job counts with is in `counted` alone. The figures are the desk's word.
 - Which ends are still to be told is the condition `DUE` alone, and only `Jobs::told` writes `told_at`, once
   Discord took every part; `save` writes neither. `progress` is what the desk last said of an open row.
+- `passed_sum` and `passed_month` are written once, with the answer that brings the real cost: the card says
+  how the month stood then, not how it stands when the card is drawn.
 - `Jobs::used` is only shown: with look-ups off it says the month's amount too, and turns nothing on.
 - The events `job_state` and `job_cost` and the log hold numbers, states and reasons from closed lists.
 

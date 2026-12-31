@@ -825,13 +825,13 @@ impl<D: Discord, M: Model> Bot<D, M> {
             if let Some(jobs) = self.inner.look_ups.jobs() {
                 // First, so that the card says at once that the page came.
                 self.tell_ends(&jobs, &mut tellings).await;
-                self.show_look_ups(&jobs, &mut waits).await;
+                self.show_look_ups(&jobs, &mut waits, &mut tellings).await;
             }
             let _ = tokio::time::timeout(WAKE, self.inner.look_ups.wake.notified()).await;
         }
     }
 
-    async fn show_look_ups(&self, jobs: &Arc<Jobs>, waits: &mut Waits) {
+    async fn show_look_ups(&self, jobs: &Arc<Jobs>, waits: &mut Waits, tellings: &mut Tellings) {
         let inner = &self.inner;
         if inner.events.is_none() {
             return;
@@ -869,7 +869,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         for id in cards {
             let lost = to_give_up.lock().unwrap().lost.contains_key(&id);
             if !lost {
-                match self.show_look_up(jobs, id, waits).await {
+                match self.show_look_up(jobs, id, waits, tellings).await {
                     Ok(Went::Well) => continue,
                     Ok(Went::Badly(look, e)) => {
                         inner.log.line(&format!("look-up {id}: not shown yet: {e}"));
@@ -944,6 +944,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         jobs: &Arc<Jobs>,
         id: i64,
         waits: &mut Waits,
+        tellings: &mut Tellings,
     ) -> Result<Went, String> {
         let inner = &self.inner;
         // One after the other: the jobs and the events each have a lock of their own, and neither is
@@ -1015,6 +1016,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
             false => Made::Laid(laid),
         };
         let edits = card.message.is_some();
+        if !edits {
+            tellings.new_card();
+        }
         let message = match put(inner, card.channel, card.message, made).await {
             Ok(Some(message)) => message,
             // Without its id no press on it counts.

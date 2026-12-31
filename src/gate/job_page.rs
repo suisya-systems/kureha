@@ -30,8 +30,15 @@ use std::sync::Arc;
 pub(super) struct Tellings {
     begun: HashMap<i64, Begun>,
     waits: Waits,
-    /// The job of which a message was handed to Discord last.
+    /// The job of which a message was handed to Discord last, unless a new card was since.
     last: Option<i64>,
+}
+
+impl Tellings {
+    /// A new card is on its way: a part of a page would stand below it.
+    pub(super) fn new_card(&mut self) {
+        self.last = None;
+    }
 }
 
 /// How far the telling of one end came.

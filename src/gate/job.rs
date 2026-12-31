@@ -236,6 +236,8 @@ struct Row {
     /// The desk's last word on the job while it was under way and unmarked, once a `show` brought one.
     progress: Option<String>,
     told_at: Option<Timestamp>,
+    /// The month's sum and its amount as the real cost came to be known, where it had passed it.
+    passed: Option<(i64, i64)>,
 }
 
 /// The id of a row, and the row where it reads.
@@ -244,7 +246,8 @@ type Numbered = (i64, Result<Row, Error>);
 const COLUMNS: &str =
     "id, key, state, minutes, cost_limit_micros, currency, wait_hours, desk, folder,
     command, called_at, wait_from, taken, worked_seconds, cost_micros, cost_final, reason, ended_at,
-    cancel_asked_at, cancel_why, forgotten_at, asked_no, asked_at, progress, told_at";
+    cancel_asked_at, cancel_why, forgotten_at, asked_no, asked_at, progress, told_at,
+    passed_sum, passed_month";
 
 impl Row {
     /// The rows of which `which`, a condition, is true, each with its id.
@@ -299,6 +302,7 @@ impl Row {
             asked_at: time(22)?,
             progress: r.get(23)?,
             told_at: time(24)?,
+            passed: r.get::<_, Option<i64>>(25)?.zip(r.get(26)?),
         })
     }
 
@@ -306,8 +310,8 @@ impl Row {
         Ok(Row::all(conn, &format!("id = {id}"))?.pop())
     }
 
-    /// Writes what may change after the row was made, but for `forgotten_at` and `told_at`, which have
-    /// writers of their own. `page` is written with `done` alone.
+    /// Writes what may change after the row was made, but for `forgotten_at`, `told_at` and `passed`, which
+    /// have writers of their own. `page` is written with `done` alone.
     fn save(&self, tx: &Transaction, page: Option<&str>) -> Result<(), Error> {
         let time = |at: Option<Timestamp>| at.map(|t| t.to_string());
         tx.execute(
@@ -569,7 +573,7 @@ pub struct Shown {
     pub cost_final: bool,
     /// The person was told of its end.
     pub told: bool,
-    /// The sum and the amount of this month, where this job's real cost is in it and passed it.
+    /// The month's sum and its amount as this job's real cost came to be known, where it had passed it.
     pub passed: Option<(i64, i64)>,
 }
 
@@ -822,16 +826,6 @@ impl Jobs {
             return Ok(None);
         };
         let text = conn.query_row("SELECT request FROM job WHERE id = ?1", [id], |r| r.get(0))?;
-        let mut passed = None;
-        if row.state.ended() && row.cost_final {
-            let (since, _) = money::month_of(&self.zone, self.now())?;
-            // Of a month whose rows do not all read nothing is said.
-            if row.called_at.is_some_and(|at| at >= since)
-                && let Ok(used) = self.used_since(&conn, &row.currency, since)
-            {
-                passed = used.passed();
-            }
-        }
         Ok(Some(Shown {
             id,
             text,
@@ -848,7 +842,7 @@ impl Jobs {
             spent_micros: row.cost,
             cost_final: row.cost_final,
             told: row.told_at.is_some(),
-            passed,
+            passed: row.passed,
         }))
     }
 
@@ -1049,6 +1043,7 @@ impl Jobs {
                 return Ok(None);
             };
             row.asked_at = None;
+            let was_known = row.state.ended() && row.cost_final;
             let mut page = None;
             match word {
                 Word::Refused(why) => {
@@ -1064,6 +1059,9 @@ impl Jobs {
                 }
             }
             row.save(tx, page)?;
+            if !was_known && row.state.ended() && row.cost_final {
+                self.keep_passed(tx, &row, now)?;
+            }
             Ok::<_, Error>(Some(opens && row.marked() && row.state.under_way()))
         });
         match wrote {
@@ -1079,6 +1077,24 @@ impl Jobs {
                 Err(e)
             }
         }
+    }
+
+    /// Writes whether the month is passed now that the real cost of `row`, which is saved, is known. Kept,
+    /// since its card may be drawn later, after other jobs or with other settings.
+    fn keep_passed(&self, tx: &Transaction, row: &Row, now: Timestamp) -> Result<(), Error> {
+        let (since, _) = money::month_of(&self.zone, now)?;
+        if row.called_at.is_none_or(|at| at < since) {
+            return Ok(());
+        }
+        // Of a month whose rows do not all read nothing is said; the answer is kept all the same.
+        let used = self.used_since(tx, &row.currency, since).ok();
+        if let Some((sum, month)) = used.and_then(|u| u.passed()) {
+            tx.execute(
+                "UPDATE job SET passed_sum = ?2, passed_month = ?3 WHERE id = ?1",
+                params![row.id, sum, month],
+            )?;
+        }
+        Ok(())
     }
 
     fn failed(&self, id: i64, e: &Error) {
@@ -1575,6 +1591,49 @@ mod tests {
             let mut made = Arc::try_unwrap(made).ok().unwrap().with_month(read);
             made.settings = settings;
             assert_eq!(made.used("USD").unwrap().month, amount, "{set:?}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_card_says_how_the_month_stood_as_the_real_cost_came() {
+        for (month, passed) in [(1_000_000, Some((1_500_000, 1_000_000))), (1_500_000, None)] {
+            let (made, _, dir) = jobs("passed");
+            let amount = |cost_micros| desk::Month {
+                cost_micros,
+                currency: "USD".to_string(),
+            };
+            let now = || store::parse_time("2026-03-15T12:01:00Z").unwrap();
+            let made = Arc::try_unwrap(made).ok().unwrap().with_clock(now);
+            let mut jobs = made.with_month(Some(amount(month)));
+            sql(&jobs, "UPDATE job SET state = 'done', forgotten_at = NULL;");
+            assert_eq!(jobs.shown(1).unwrap().unwrap().passed, None);
+            let known = desk::Job {
+                state: State::Done,
+                taken: true,
+                answered: None,
+                worked_seconds: 7,
+                cost_micros: 1_500_000,
+                cost_final: true,
+                runner_seen_at: None,
+                question: None,
+                page: Some("a page".to_string()),
+                reason: None,
+            };
+            let question = jobs.claim_due(1, true).unwrap().unwrap();
+            let word = Word::Job(&known, &question.command);
+            jobs.settle(1, question.no, question.began, word, true)
+                .unwrap();
+            assert_eq!(jobs.shown(1).unwrap().unwrap().passed, passed, "{month}");
+            // Neither another job nor another amount changes what was so then.
+            sql(
+                &jobs,
+                "CREATE TEMP TABLE other AS SELECT * FROM job;
+                 UPDATE other SET id = 2, key = 'k2', cost_micros = 5000000;
+                 INSERT INTO job SELECT * FROM other;",
+            );
+            jobs.month = Some(amount(1));
+            assert_eq!(jobs.shown(1).unwrap().unwrap().passed, passed, "{month}");
             std::fs::remove_dir_all(dir).unwrap();
         }
     }
