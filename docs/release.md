@@ -1,9 +1,10 @@
 # kureha from a prebuilt executable
 
 Status: the design of kureha#362, approved by the person on 2026-12-28. NOT a description of what is
-built. Built with this document is slice A alone: `kureha --version` and the check that starts a
-finished file (section 4, point 2). There is no release yet, and the steps of section 5 are not in the
-README yet. The later slices are Issues of their own (section 7).
+built. Built are slice A, `kureha --version` and the check that starts a finished file (section 4,
+point 2), slice B, the script that makes the archive (section 6), and slice F. There is no release yet,
+and the steps of section 5 are not in the README yet. The other slices are Issues of their own
+(section 7).
 
 What rests on a page that could not be read, or on a run that only GitHub can do, is marked
 **unproven**. The rehearsal (section 6) settles it before anything is published.
@@ -41,7 +42,10 @@ Four files, each built and tested on a machine of its own kind:
 - Ubuntu 24.04 holds unprivileged user namespaces back by default, so the network bound fails there
   until the person allows it. The Linux archive holds an AppArmor profile, `apparmor-kureha`, that
   allows it for `~/.local/bin/kureha` alone, rather than the switch for the whole machine that CI
-  uses. The start check loads it from the archive, and README names that file. **Unproven:** its text
+  uses. It is for one person's file: their home folder is written in it before it is loaded, by the
+  command in its comment, since a rule for every home folder would let each user of the machine put a
+  program of their own there. The start check loads it from the archive in the same way, and README
+  names that file. **Unproven:** its text
   comes from Ubuntu's example for Chrome. A wrong one fails the rehearsal. If no such profile works,
   the person is asked before README gives the switch for the whole machine. Its limit: whoever can
   write that file as the person can use what the profile allows.
@@ -239,8 +243,9 @@ this design. They are read in a design round of their own before they go into th
 - `kureha-<version>-<system>.tar.gz` holds `kureha`, `LICENSE` and `THIRD-PARTY-LICENSES.txt`, and on
   Linux `apparmor-kureha`. Handing out an executable means handing out the 155 libraries built into the
   Linux x86-64 one (counted on 2026-12-28), and most of their licences ask that their text goes along.
-  All 155 carry a licence file in their source, so the third file is put together from those by a
-  script, for each system.
+  All 155 carry a licence file in their source, so the third file is put together from those by
+  `scripts/release-pack.sh`, for each system, with the notices of Rust's own library, which the
+  compiler comes with. `<system>` is `macos-arm64`, `macos-x86_64`, `linux-x86_64` or `linux-arm64`.
 - Before the first tag, the workflow is run once by hand and its log is read: four suites, eight
   starts, four archives. The workflow can be started by hand only once it is on `main`.
 
@@ -249,7 +254,7 @@ this design. They are read in a design round of their own before they go into th
 | Slice | What |
 | --- | --- |
 | A, built with this document | `kureha --version`; `scripts/release-check.sh` |
-| B | `scripts/release-pack.sh`: the archive, the licences and the AppArmor profile |
+| B, built (kureha#458) | `scripts/release-pack.sh`: the archive, the licences and the AppArmor profile |
 | C, after A and B | `.github/workflows/release.yml`, landed by the person's own hand; its proof is the rehearsal |
 | D, after C and the first draft release | README: install, check, update, go back, each command run as written on the draft release |
 | E | `kureha doctor` tries Landlock on Linux |
