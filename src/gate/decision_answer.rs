@@ -104,8 +104,17 @@ impl Found {
             last_day: Some("2026-12-27".to_string()),
             ended: true,
             replaces: Some((i64::MAX, "2026-12-26".to_string())),
-            replaced: Some(Some(i64::MAX)),
+            replaced: None,
             said_at: Some(Timestamp::now()),
+        }
+    }
+
+    /// As [`Found::longest`], of one that was replaced itself, by `now`: that stands in place of its last
+    /// day.
+    pub(super) fn longest_replaced(id: i64, title: &str, now: Option<i64>) -> Found {
+        Found {
+            replaced: Some(now),
+            ..Found::longest(id, title)
         }
     }
 }

@@ -1113,6 +1113,28 @@ mod tests {
         }
     }
 
+    /// kureha#455: the same for decisions that were replaced.
+    #[test]
+    fn replaced_decisions_keep_discords_limits() {
+        let zone = TimeZone::UTC;
+        for title in ["𠮷".repeat(80), "*".repeat(80)] {
+            for now in [None, Some(i64::MAX)] {
+                let ten = (0..10).map(|n| Found::longest_replaced(i64::MAX - n, &title, now));
+                let ten: Vec<Found> = ten.collect();
+                let two = decisions(Some(About::NotSaid), true, &ten, &zone);
+                assert_eq!(two.len(), 2);
+                for dm in two {
+                    let text = text_of(&dm);
+                    assert!(units(&text) <= PLAIN_LIMIT, "{text}");
+                    let stand_in = dm.laying.stand_in(Vec::new()).unwrap().text;
+                    assert_eq!(stand_in, text);
+                    assert!(text.contains("⚪ 置き換え済み（いまは"), "{text}");
+                    assert!(!text.contains('{'), "an unfilled hole: {text}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_code_block_is_not_left() {
         for raw in ["a```b", "````", "`````x", "```\n# a\n```", "``", "x``\n`"] {
