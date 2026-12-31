@@ -31,6 +31,8 @@ const ADDR: &str = "127.0.0.1:4000";
 const PRICE: i64 = 1_000;
 /// The person's next day.
 const TOMORROW: &str = "2026-12-27T05:05:00Z";
+/// What a talk that a stop left unanswered is told, behind the stop's reply (kureha#488).
+const NOT_ANSWERED: &str = "停止したので、答えていません。もう一度送ってください。";
 
 /// A real child, with something done right before it is started, once.
 #[derive(Clone)]
@@ -208,15 +210,18 @@ async fn a_stop_and_a_resume_let_no_talk_from_before_through_and_the_next_is_ans
     assert!(s.acted(), "no stop came between");
     assert!(s.bot.children().is_open());
     assert_eq!(s.spawned(), 0, "a child started: {sent:?}");
-    assert_eq!(sent.len(), 2, "more than the two replies: {sent:?}");
+    assert_eq!(sent.len(), 3, "the two replies and the word: {sent:?}");
+    assert!(sent[0].contains("停止しました。"), "{sent:?}");
+    let words = sent.iter().filter(|t| *t == NOT_ANSWERED).count();
+    assert_eq!(words, 1, "{sent:?}");
     assert_eq!(s.turns(), ended());
 
     // What begins after the resume is new work.
     s.bot.handle(dm("もう一度")).await.unwrap();
     let sent = s.sent().await;
     assert_eq!(s.spawned(), 1);
-    assert_eq!(sent.len(), 3, "{sent:?}");
-    assert!(sent[2].contains("an answer"), "{sent:?}");
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert!(sent[3].contains("an answer"), "{sent:?}");
 }
 
 /// On one thread, so that the stop's own task cannot run before the child would start.
@@ -232,7 +237,8 @@ async fn a_stop_that_has_arrived_and_not_closed_the_gate_yet_lets_no_child_start
     let sent = s.sent().await;
     assert!(s.acted(), "no stop came between");
     assert_eq!(s.spawned(), 0, "a child started: {sent:?}");
-    assert_eq!(sent.len(), 1, "more than the stop's reply: {sent:?}");
+    assert_eq!(sent.len(), 2, "the stop's reply and the word: {sent:?}");
+    assert_eq!(sent[1], NOT_ANSWERED);
 }
 
 /// The stop's `handle` waits in the clock, which writes down that the person used kureha.
@@ -272,7 +278,8 @@ async fn a_stop_counts_before_it_waits_for_anything() {
     let _ = talk.await;
     let sent = s.sent().await;
     assert_eq!(spawned, 0, "a child started: {sent:?}");
-    assert_eq!(sent.len(), 1, "more than the stop's reply: {sent:?}");
+    assert_eq!(sent.len(), 2, "the stop's reply and the word: {sent:?}");
+    assert_eq!(sent[1], NOT_ANSWERED);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -284,7 +291,8 @@ async fn a_stop_with_no_resume_answers_for_itself_alone() {
     assert!(s.acted(), "no stop came between");
     assert!(!s.bot.children().is_open());
     assert_eq!(s.spawned(), 0, "a child started: {sent:?}");
-    assert_eq!(sent.len(), 1, "more than the stop's reply: {sent:?}");
+    assert_eq!(sent.len(), 2, "the stop's reply and the word: {sent:?}");
+    assert_eq!(sent[1], NOT_ANSWERED);
     assert_eq!(s.turns(), ended());
 }
 
@@ -301,7 +309,8 @@ async fn a_stop_and_a_resume_before_the_model_is_asked_cost_no_call() {
     assert!(s.wall.act.lock().unwrap().is_none(), "no stop came between");
     assert_eq!(s.spawned(), 0, "a child started: {sent:?}");
     assert_eq!(s.paid(), (0, 0));
-    assert_eq!(sent, Vec::<String>::new());
+    // No stop was asked for here, so the word is all there is.
+    assert_eq!(sent, [NOT_ANSWERED]);
     assert_eq!(s.turns(), ended());
 }
 

@@ -36,7 +36,7 @@ async fn a_question_from_before_a_stop_does_not_reach_the_model_after_the_resume
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_word_on_a_question_not_answered_is_not_sent_while_kureha_is_stopped() {
+async fn the_word_on_a_question_not_answered_is_sent_once_also_while_kureha_is_stopped() {
     let r = rig("question-again");
     r.confirmed().await;
     let (prompts, messages) = (r.prompts().len(), r.messages().len());
@@ -49,7 +49,8 @@ async fn the_word_on_a_question_not_answered_is_not_sent_while_kureha_is_stopped
     }));
     r.say(ASK).await;
     assert_eq!(r.texts()[messages..], [NOT_ANSWERED]);
-    // A stop, a resume and a stop: it is told that kureha is stopped, and no more after the resume.
+    // It arrives at an open gate; a stop, a resume and a stop: it is told so at once (kureha#488), and
+    // no more after the resume.
     let twice = gate.clone();
     *r.wall.act.lock().unwrap() = Some(Box::new(move || {
         twice.set_open(false);
@@ -57,12 +58,14 @@ async fn the_word_on_a_question_not_answered_is_not_sent_while_kureha_is_stopped
         twice.set_open(false);
     }));
     r.say(ASK).await;
+    settle(3).await;
+    assert!(!gate.is_open());
+    assert_eq!(r.texts()[messages..], [NOT_ANSWERED, NOT_ANSWERED]);
     gate.set_open(true);
     settle(3).await;
     assert!(r.wall.act.lock().unwrap().is_none());
     let texts = r.texts();
     assert_eq!(texts.len(), messages + 2, "{texts:?}");
-    assert!(texts[messages + 1].contains("いまは回答できません"));
     assert_eq!(r.prompts().len(), prompts);
 }
 
