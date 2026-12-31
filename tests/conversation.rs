@@ -151,9 +151,12 @@ fn second_message_prompt_carries_the_first_exchange_after_a_restart() {
     let path = fresh_db("restart");
     let prompts = Arc::new(Mutex::new(Vec::new()));
 
+    // The row is written after the send returned, and the runtime's end does not wait for it.
+    let p = path.clone();
     let first = run_bot(&path, false, &prompts, |bot, d| async move {
         bot.handle(message("first question")).await.unwrap();
         until("the first answer", || !d.sent.lock().unwrap().is_empty()).await;
+        until("the first answer's row", || utterances(&p).len() >= 2).await;
     });
     assert_eq!(first, ["answer to first question"]);
     assert_eq!(
@@ -163,9 +166,11 @@ fn second_message_prompt_carries_the_first_exchange_after_a_restart() {
     );
 
     // A new process: only the database carries the first exchange.
+    let p = path.clone();
     let second = run_bot(&path, false, &prompts, |bot, d| async move {
         bot.handle(message("second question")).await.unwrap();
         until("the second answer", || !d.sent.lock().unwrap().is_empty()).await;
+        until("the second answer's row", || utterances(&p).len() >= 4).await;
     });
     assert_eq!(second, ["answer to second question"]);
 
@@ -231,9 +236,11 @@ fn an_answer_a_stop_ended_is_recorded_as_stopped() {
 fn forget_before_deletes_the_older_rows_and_writes_one_event_with_the_count() {
     let path = fresh_db("forget");
     let prompts = Arc::new(Mutex::new(Vec::new()));
+    let p = path.clone();
     run_bot(&path, false, &prompts, |bot, d| async move {
         bot.handle(message("one")).await.unwrap();
         until("the answer", || !d.sent.lock().unwrap().is_empty()).await;
+        until("the answer's row", || utterances(&p).len() >= 2).await;
     });
     // Everything recorded so far is older than a time in the future.
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_kureha"))
