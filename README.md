@@ -593,6 +593,20 @@ card shows all of that. Press `残す` to confirm it or `残さない` to drop i
 - A stop ends a draft that is still being written, but no card: you can press one while kureha is stopped.
 - Read the card before you press: confirming makes the AI's words yours.
 
+When you decide something again, kureha hands the AI the few confirmed decisions still in force that fit your
+message, and the AI may say that the new one takes the place of one of them. The card then shows both whole
+and has three buttons: `置き換える` keeps the new one and puts the old one out of force, `両方残す` keeps both,
+`残さない` drops the new one and leaves the old one as it is. Nothing is replaced without that press.
+
+- If the old one changed after the card was sent, or one of the two has passed its last day, a press on either
+  of the first two changes nothing: the card is made anew and you choose again.
+- A replaced decision stays readable, on its card and in `kureha decisions`, and does not come back by itself:
+  not when the new one ends, and not when you forget the new one. To use it again, say it again.
+- An answer is given from the new one, also when you ask in the old one's words, and the lines beneath it say
+  which decision it replaced.
+- One decision replaces one. When the AI names none, or both do not fit into one message, the card has the two
+  usual buttons and both decisions stand.
+
 Ask in the DM what you decided, in your own words, for example `ごみっていつ出すんだっけ`. kureha searches your
 decisions for each message, hands the AI the few that fit best, and writes beneath the answer, under
 `決めごとの記録から`, which of them it rests on: number, title, the day you decided, the DM it was made from,
@@ -721,7 +735,8 @@ hand, or with such an answer in the conversation before it: each may hold its wo
 written then is sent, says so, and is not recorded. A later decision made from a conversation with such an
 answer may hold the words too. If you confirmed one like that, nothing is deleted yet: the command names them
 and gives two ways to go on, each with a code. `--and-those` deletes them as well; `--keep-those` keeps them
-and deletes the rest, and the answer then names the ones kept, which may still hold what you forgot.
+and deletes the rest, and the answer then names the ones kept, which may still hold what you forgot. The same
+goes for a later decision that was drafted with the forgotten one at hand, so for one that replaced it.
 
 What neither command reaches: the daily copies and those made before a change of the record's form, your
 messages and kureha's answers in Discord, what you wrote of the decision yourself in the DM (until

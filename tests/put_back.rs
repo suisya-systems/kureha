@@ -725,6 +725,19 @@ async fn every_kind<M: Model>(run: &mut Run<M>) -> Vec<Button> {
     let (matter, _) = drafted(&conn, 5, "No reply.");
     let keep = decided(&conn, "aaaa.bbbb");
     let dropped = decided(&conn, "cccc.dddd");
+    let old = decided(&conn, "eeee.ffff");
+    conn.execute(
+        "UPDATE decision SET state = 'confirmed', confirmed_at = made_at, drawn = 'confirmed'
+         WHERE id = ?1",
+        [old],
+    )
+    .unwrap();
+    let swap = decided(&conn, "gggg.hhhh");
+    conn.execute(
+        "INSERT INTO decision_replace (new_id, account, old_id) VALUES (?1, 1, ?2)",
+        params![swap, old],
+    )
+    .unwrap();
     let yes = run.buttons("kureha:answer:yes:");
     let no = run.buttons("kureha:answer:no:");
     assert_eq!((yes.len(), no.len()), (2, 2), "{:#?}", run.messages());
@@ -782,6 +795,11 @@ async fn every_kind<M: Model>(run: &mut Run<M>) -> Vec<Button> {
             "drop a decision",
             own(format!("kureha:decision:drop:{dropped}:cccc.dddd")),
             Some("decision"),
+        ),
+        (
+            "replace a decision",
+            own(format!("kureha:decision:swap:{swap}:gggg.hhhh")),
+            Some("decision_replace"),
         ),
         ("take a look-up", sent("kureha:lookup:take:"), None),
         ("no look-up", sent("kureha:lookup:no:"), Some("job")),
