@@ -803,7 +803,13 @@ fn named(said: Said, d: &Found, zone: &TimeZone) -> Said {
         true => "beneath_confirmed",
         false => "decision_draft",
     });
-    if let Some(day) = &d.last_day {
+    if let Some(now) = d.replaced {
+        // Its last day says nothing any more.
+        state = match now {
+            Some(now) => Md::fixed("beneath_replaced_now", vec![("now", n(now))]),
+            None => Md::word("beneath_replaced"),
+        };
+    } else if let Some(day) = &d.last_day {
         let holes = vec![("state", Hole::Md(state)), ("day", n(day))];
         state = match d.ended {
             true => Md::fixed("beneath_ended", holes),
@@ -815,8 +821,16 @@ fn named(said: Said, d: &Found, zone: &TimeZone) -> Said {
         ("source", Hole::Md(source)),
         ("state", Hole::Md(state)),
     ];
-    said.line(Md::fixed("decision_title", title))
-        .line(Md::fixed("beneath_from", from))
+    let said = said
+        .line(Md::fixed("decision_title", title))
+        .line(Md::fixed("beneath_from", from));
+    match &d.replaces {
+        Some((old, day)) => {
+            let holes = vec![("old", n(old)), ("day", n(day))];
+            said.line(Md::fixed("beneath_replaces", holes))
+        }
+        None => said,
+    }
 }
 
 /// An answer about a reminder that is one line, its state in it: the entry `name`, with a time when
@@ -1096,6 +1110,28 @@ mod tests {
             assert!(text.starts_with("-# "), "a state first: {text}");
             assert!(!text.contains('{'), "an unfilled hole: {text}");
             assert!(!text.contains("保留"), "{text}");
+        }
+    }
+
+    /// kureha#455: the same for decisions that were replaced.
+    #[test]
+    fn replaced_decisions_keep_discords_limits() {
+        let zone = TimeZone::UTC;
+        for title in ["𠮷".repeat(80), "*".repeat(80)] {
+            for now in [None, Some(i64::MAX)] {
+                let ten = (0..10).map(|n| Found::longest_replaced(i64::MAX - n, &title, now));
+                let ten: Vec<Found> = ten.collect();
+                let two = decisions(Some(About::NotSaid), true, &ten, &zone);
+                assert_eq!(two.len(), 2);
+                for dm in two {
+                    let text = text_of(&dm);
+                    assert!(units(&text) <= PLAIN_LIMIT, "{text}");
+                    let stand_in = dm.laying.stand_in(Vec::new()).unwrap().text;
+                    assert_eq!(stand_in, text);
+                    assert!(text.contains("⚪ 置き換え済み（いまは"), "{text}");
+                    assert!(!text.contains('{'), "an unfilled hole: {text}");
+                }
+            }
         }
     }
 

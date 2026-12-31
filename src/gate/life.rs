@@ -481,6 +481,7 @@ mod tests {
             "request:no",
             "decision:keep",
             "decision:drop",
+            "decision:swap",
         ];
         all.extend(named.map(|own| format!("kureha:{own}:{n}:{halves}")));
         for own in [

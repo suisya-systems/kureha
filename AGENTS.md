@@ -906,18 +906,20 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 
 ## What the person decided (kureha#355)
 
-- `src/gate/decision.rs` (`bot::decision`) alone writes the tables `decision` and `decision_source`. A DM
-  that begins with `決めた：` or `決定：` is recorded, one model call (`decision`, 60 s) drafts the parts, and
-  a card shows all of them. Neither table has a column for makiba, and nothing here names it.
+- `src/gate/decision.rs` (`bot::decision`) alone writes the tables `decision`, `decision_source` and
+  `decision_replace`. A DM that begins with `決めた：` or `決定：` is recorded, one model call (`decision`, 60 s)
+  drafts the parts, and a card shows all of them. No table has a column for makiba, and nothing here names it.
 - The text columns are written by the one INSERT and afterwards only emptied (`empty`): never add an
-  UPDATE of a text. Only `press` writes `confirmed`. The AI's answer is refused with any key beyond its five.
+  UPDATE of a text. Only `press` writes `confirmed` and `replaced`. The AI's answer is refused with any key
+  beyond its six; `replaces` alone may be left out.
 - No model is asked unless the message and every turn handed with it have their rows
   (`history::record_all_handed`): the source rows are these turns, by id and time. The INSERT looks once
   more that each is there with the same words.
 - The look at the stops right before the INSERT, under `gate_op`, is the moment the draft is taken. Unlike
   a request's card, a stop ends no card, and a press counts at a closed gate: it hands nothing out.
 - `Bot::decision_loop` is the only sender and editor. `drawn` is the state the card shows. `adrift` counts
-  the sends whose message is not known, written before the call. `failed_since` is when an edit began to
+  the sends whose message is not known, written before the call, and a known card that no edit can change
+  while its row has a text (`form` `stuck`), until one does. `failed_since` is when an edit began to
   fail, so a restart does not begin the 24 hours anew. `owed` is the one DM still to be sent: `refused` (the
   first card was refused for good; the row is `declined`) or `left` (a card may still show words). A
   `forgotten` row is deleted once its card is empty or that DM went out. `owed` is cleared after Discord
@@ -927,8 +929,29 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   one is among them it deletes nothing (`store::Before::Asks`) unless it is given the code of exactly the
   confirmed ones, worked out again under its write lock (`decision::reached`). Whatever else comes to go
   along with a forget extends this one mechanism.
-- The call that drafts a decision is handed no other one; the answers in its conversation may hold their
-  words, so `decision_source` also has a row (`decision`) for each decision that such an answer names.
+- `decision_source` also has a row (`decision`) for each decision whose words were in the call that drafted
+  it: those handed over, those that these were drafted from, and those that the answers in its conversation
+  name. The INSERT looks once more that each has its text.
+
+### A new decision in the place of an old one (kureha#455)
+
+- The call that drafts a decision is handed those in force that the search finds (`decision_answer::For`),
+  and may name one. That alone replaces nothing: it writes a row of `decision_replace` whose `pressed_at` is
+  null, which is what the card asks. Whoever asks what replaced a decision reads rows with `pressed_at` only.
+- `press` writes `confirmed`, `replaced` and `pressed_at` in one transaction, only for a card that showed both
+  whole (`layout::decision::asking`), and only while the old one is in force and the new one has not ended,
+  on the person's day as the press arrived. Otherwise, also for `両方残す`, the card is made anew
+  (`made_anew`): a new button name and an empty `drawn`. What comes back from Discord for a card with the name
+  from before (`settle`, `decision_refused`, `not_adrift`) must not touch the one made anew.
+- A `replaced` decision keeps its text and is never in force again. A forget of the new one leaves the row of
+  `decision_replace`; a forget of the old one takes it away; one in the middle joins nothing. Each place that
+  lists the states with a text names `replaced` too.
+- In the search a replaced decision gives its place to the last one after it that has its text
+  (`last_with_text`). The prompt and the frame say what a decision replaced, and that one is out of force, out
+  of the rows, and never with the text of the older one.
+- A card that asked shows the words of the old one too. So `empty` marks (`owed` `left`), at a forget of it,
+  each later decision whose card kureha cannot change or has not yet; the loop tells of it also while the
+  edit still fails.
 
 ### A question answered from the decisions (kureha#453)
 

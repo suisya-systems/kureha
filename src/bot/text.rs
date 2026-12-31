@@ -1961,6 +1961,44 @@ const TABLE: &[Entry] = &[
     ),
     e("decision_keep_label", "残す"),
     e("decision_drop_label", "残さない"),
+    // The card that asks whether the draft takes the place of the confirmed decision `old`.
+    e("decision_before", "🟢 前からある、確認済みの決めごと"),
+    e(
+        "decision_asks",
+        "決めごと {id} は、決めごと {old} の代わりですか。",
+    ),
+    e(
+        "decision_asks_swap",
+        "- 「置き換える」：決めごと {id} を残します。決めごと {old} は、もう使いません。",
+    ),
+    e(
+        "decision_asks_keep",
+        "- 「両方残す」：決めごと {id} を残します。決めごと {old} も、そのまま使います。",
+    ),
+    e(
+        "decision_asks_drop",
+        "- 「残さない」：決めごと {id} は残しません。決めごと {old} は、そのまま使います。",
+    ),
+    e(
+        "decision_asks_end",
+        "決めごと {id} は {day} で終わります。置き換えると、そのあとも決めごと {old} には戻りません。",
+    ),
+    e(
+        "decision_unasked",
+        "決めごと {old} の代わりかもしれませんが、両方を1枚に出せないため、置き換えは選べません。「残す」を押すと、両方が残ります。",
+    ),
+    e("decision_swap_label", "置き換える"),
+    e("decision_both_label", "両方残す"),
+    e("decision_replaces", "決めごと {old} を置き換えました。"),
+    e("decision_replaced", "⚪ 置き換え済み"),
+    e(
+        "decision_replaced_by",
+        "⚪ 置き換え済み ・ 決めごと {by} に置き換えました",
+    ),
+    e(
+        "decision_short_replaced",
+        "決めごと {id}：置き換え済みです。",
+    ),
     e(
         "decision_short_draft",
         "決めごと {id}：まだ確認していません。",
@@ -2000,6 +2038,10 @@ const TABLE: &[Entry] = &[
         "もとになる会話が記録から消されたため、決めごとは何も残していません。",
     ),
     e(
+        "decision_other_gone",
+        "下書きに使った決めごとが記録から消されたため、決めごとは何も残していません。もう一度書いてください。",
+    ),
+    e(
         "decision_failed",
         "AI が下書きを作れませんでした。決めごとは何も残していません。もう一度書いてください。詳細は kureha のログにあります。",
     ),
@@ -2011,6 +2053,10 @@ const TABLE: &[Entry] = &[
     e(
         "decision_old",
         "このボタンはもう使えません。決めごと {id} は、いちばん新しいカードのボタンを押してください。",
+    ),
+    e(
+        "decision_anew",
+        "カードを出したあとで決めごとの状態が変わったため、決めごと {id} のカードを作り直しました。まだ何も変えていません。カードを見て、もう一度選んでください。",
     ),
     e(
         "decision_already_kept",
@@ -2048,6 +2094,15 @@ const TABLE: &[Entry] = &[
     e("beneath_confirmed", "🟢 確認済み"),
     e("beneath_until", "{state} ・ {day} まで"),
     e("beneath_ended", "{state} ・ ⚪ {day} で終わっています"),
+    e("beneath_replaced", "⚪ 置き換え済み（いまは使いません）"),
+    e(
+        "beneath_replaced_now",
+        "⚪ 置き換え済み（いまは決めごと {now} を使います）",
+    ),
+    e(
+        "beneath_replaces",
+        "決めごと {old}（決めた日 {day}）を置き換えました",
+    ),
 ];
 
 /// The table's text `name`, found while the program is built: a name that is not in the table
