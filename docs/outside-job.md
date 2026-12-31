@@ -19,6 +19,9 @@ Changed on the same day (kureha#336), as the person approved it with the design 
 `suisya-systems/shirabe`): `desk ask` and `desk answer` carry the desk's folder F beside its name D, and
 the forms of the two programs' interface are made exact (section 4).
 
+Changed on 2026-12-31 (kureha#508): the person set when a first trial begins, and the order in which
+the rest is built (section 14, "The first trial, and the order after it").
+
 "The desk" is the outside system. The program is shirabe, in the repository `suisya-systems/shirabe`.
 `desk` in a command below stands for what `KUREHA_DESK` holds.
 
@@ -647,6 +650,11 @@ names the setting in the DM and in `kureha doctor`, and leaves the rest running.
 handed out without its limits. A job already outside can still be followed, stopped and forgotten by the
 command in its row when the set one is gone or does not work; no text goes that way.
 
+Decided on 2026-12-31 (kureha#508): a first trial begins once a job's page comes back and the job can be
+cancelled and stopped. Forget, expiry, kureha's own backstops, the words of forget by mail, the warnings
+and the question are built after the trial has begun (section 14, "The first trial, and the order after
+it").
+
 ## 13. On paper: the same form for makiba
 
 Fits: a card with the exact text, one press, a key made before the call, states read by kureha, a
@@ -668,9 +676,10 @@ sets the most a day.
 
 ## 14. Slices
 
-In the order of building; each waits for the ones named. The numbers are those of this table, not of
-Issues. 01 is this document with the concept's entries. **02 to 04 belong to `suisya-systems/shirabe`**,
-05 to 16 to this one, and 17 is a run of both. `KUREHA_DESK` stays unset until 16 has landed.
+Numbered in the order first planned; each waits for the ones named. From 09 on the order of building is
+the one under "The first trial, and the order after it" below, not that of the numbers. The numbers are
+those of this table, not of Issues. 01 is this document with the concept's entries. **02 to 04 belong to
+`suisya-systems/shirabe`**, 05 to 16 to this one, and 17 is a run of both.
 
 | Slice | Scope | Declared test | After |
 | --- | --- | --- | --- |
@@ -684,15 +693,15 @@ Issues. 01 is this document with the concept's entries. **02 to 04 belong to `su
 | 06 kureha | What 06a leaves. The caller with stdin and bounds, in the forms of section 4, with D and F on `ask`; the `job` table and its states, which desk, the one write before a hand-over, `handover` rows, `unknown` to its end; the seven settings and when look-ups are off, with README and doctor; which command is run for a row; how a job counts in the month, and asking until `cost_final`. Nothing in the DM calls it yet | `tests/job_record.rs`: the desk gets the row's limits, at two values of each setting; one unset, unreadable, zero, negative or too large, each pair that does not fit, and a `KUREHA_DESK` that cannot be read: the bot starts, no `ask` is started, and doctor names the setting; the row keeps each value but the month's amount; for a row under way `show`, `cancel` and `forget` are started by the set command, and by the row's when that is unreadable or unset, and when the set one does not start, exits with an error, hangs, prints what does not read or answers as another desk, but only once where both are the same; also after the setting changed between card and hand-over and after the desk was moved; a month's amount or currency that was wrong for a while loses no row of the sum; each row of the counting table; a final cost below the limit makes room for a job that did not fit; a job under way keeps its whole limit reserved; the month at two values; after a change of currency the old rows do not count, and after the change back they do; exact bytes; one call for one row; a restart in each state; `none`, then a late `ask`, never two jobs; `taken` true and false are told apart; the refusal `desk` to an `ask` is `refused`, another desk's other answer to it `unknown`; `ask` carries the card's D and its F byte for byte as `who` printed it, and a desk moved between the two refuses it: `refused`; `show`, `cancel` and `forget` carry D alone and reach a moved desk; an `ask` that exits 1 is `unknown`; a refusal printed with exit 0 is `refused` also when the desk closed stdin before the text was written; a `cost` not in its form is a failed read; another desk's `none` or yes to a cancel changes nothing; an endless output and a child that reads no stdin end by the deadline; one file alone starts the command | 02, 05, 05b |
 | 07 kureha | The word, the card, the press; README "What leaves your machine" | `tests/job_card.rs`: the card shows the set values, at two values of each; a setting changed after the card: the press hands over the values shown; a month lowered since, another currency, or a limit above the desk's ceiling: nothing goes out and the reason is said; while a limit is wrong or `KUREHA_DESK` cannot be read, the word gets the reason and is in no prompt and no `utterance`, a press hands nothing over, and the same card hands its values over after the repair; with it unset the word is an ordinary message and an old card says so; `やめる` on such a card works in all three, and the card stays dismissed after the repair; no `ask` without a press, at a closed gate, with a stop on its way, after a stop and a resume, over the month, or for another desk or folder; a desk moved between the press's `who` and its `ask`, which carries the card's D and F, refuses it before it reads the text, and the card says why; two presses, one `ask`; a card Discord took without an answer has dead buttons; a text not shown whole makes no job | 06 |
 | 08 kureha | Polling, card states, the page with its cost and the month's sum, a lost or failed job | `tests/job_page.rs`: the cost and the month as set, a cost not known yet, a month passed; with a wrong limit, an unreadable `KUREHA_DESK` and none, a job under way is still followed and its page and final cost arrive; the cost line without the month's amount; told once over a restart and a resume; the first page stays; the page is in no prompt and no `utterance`; `停止` and a hidden link in it do nothing | 03, 07 |
-| 09 kureha | Warnings: `show` fails, the service does not run, both are back; look-ups are off, and work again | `tests/job_health.rs`: once each, at two values of `KUREHA_UNREADABLE_MINUTES`; two jobs far apart give no false warning; each cause is named, all in one DM; none at a second start with the same causes, one when they change, one when look-ups work again; one that a stop dropped comes after the resume; one still queued at a restart is not sent after a repair, another fault or `KUREHA_DESK` taken away; none with `KUREHA_DESK` unset; no value that cannot be read is repeated | 08 |
+| 09 kureha | Warnings: `show` fails, the service does not run, both are back; look-ups are off, and work again | `tests/job_health.rs`: once each, at two values of `KUREHA_UNREADABLE_MINUTES`; two jobs far apart give no false warning; each cause is named, all in one DM; none at a second start with the same causes, one when they change, one when look-ups work again; one that a stop dropped comes after the resume; one still queued at a restart is not sent after a repair, another fault or `KUREHA_DESK` taken away; none with `KUREHA_DESK` unset; no value that cannot be read is repeated | 08, 15 |
 | 10 kureha | `中止`, `withheld_at` | `tests/job_cancel.rs`: in `calling`, `unknown`, `open` and `done`; between two parts, at a retry, while Discord answers, and over a restart; with a wrong limit, an unreadable `KUREHA_DESK` and none; a late success opens nothing | 08 |
-| 11 kureha | Both backstops, as the job's row holds them, and "lost", by the cancel of 10 | `tests/job_backstop.rs`: just before and after each, at two values of each setting; a job keeps the backstops of its row when the settings change, are wrong or are gone, and is not cut within its own limits; a desk that reports no time meets the second one; a lost job frees the place, counts with its limit, or its last reported cost when that was higher, and then with its final cost, 0 when it was never taken, and its cancel is still asked for | 10 |
+| 11 kureha | Both backstops, as the job's row holds them, and "lost", by the cancel of 10 | `tests/job_backstop.rs`: just before and after each, at two values of each setting; a job keeps the backstops of its row when the settings change, are wrong or are gone, and is not cut within its own limits; a desk that reports no time meets the second one; a lost job frees the place, counts with its limit, or its last reported cost when that was higher, and then with its final cost, 0 when it was never taken, and its cancel is still asked for | 10, 16 |
 | 12 kureha | Stop and resume | `tests/job_stop.rs`: in `calling`, `unknown`, `open`, and with an untold page; a stop with a wrong limit, an unreadable `KUREHA_DESK` and none; a gate write that fails, then a resume, then a restart: no text goes out; a hanging desk does not delay the reply | 10 |
-| 13 kureha | The question's DM, the form on its own way, the answer and its repeats | `tests/job_question.rs`: the wait at two values; an answer goes out while a limit is wrong; none with `KUREHA_DESK` unreadable or unset, and the same button counts again after the repair; none to a desk that was moved while the question waited; `answer` carries the card's D and F, and a desk moved between a try's `who` and its `answer` refuses it before it reads the text; that refusal is read as such also when the desk closed stdin before the answer was written; a new command that answers `who` and fails at `answer` leaves the row's command, and a cancel still reaches the job by it; spaces and full-width digits unchanged; a second form after a hanging call is not taken and the repeat has the same bytes; no repeat after a stop, a failed gate write or a restart without a press; the first acknowledgement lost, then the job ended; an old form; a masked link and too long a question; the PIN's tests as they are | 04, 11, 12 |
-| 14 kureha | `forget --job`, the erasing function, `desk forget` until yes | `tests/job_forget.rs`: no text in any table; an erasure just before and just after the one write, from another process; an old button, an old form and a late page do nothing; forgotten while `unknown` still ends and counts, first with its limit and then with its final cost; a desk that is down is asked again after a restart; forgotten with a wrong limit, an unreadable `KUREHA_DESK` and none | 13 |
-| 15 kureha | What `forget --source` and `--before` say about jobs | `tests/job_forget_words.rs`: the jobs handed over just before and after the mail was read; `--before` says it does not reach jobs, and only when there are any | 14 |
-| 16 kureha | Expiry by the function of 14 | `tests/job_expire.rs`: just before and after the age, for a card never pressed and for each way a job ends, with an answer in it and with an untold page; an expiry against the one write; a job under way is left | 14 |
-| 17 | The real key is made inside the desk's folder, not moved in, and only after both signs of `README.md`, "The outside program's folder", with one number (kureha#341); one real job goes out and comes back; one is stopped, one forgotten; the desk's figure is compared with the provider's bill; a limit is changed by its setting alone | The runs | 15, 16 |
+| 13 kureha | The question's DM, the form on its own way, the answer and its repeats; what forget, expiry and the words of forget by mail owe to them (below) | `tests/job_question.rs`: the wait at two values; an answer goes out while a limit is wrong; none with `KUREHA_DESK` unreadable or unset, and the same button counts again after the repair; none to a desk that was moved while the question waited; `answer` carries the card's D and F, and a desk moved between a try's `who` and its `answer` refuses it before it reads the text; that refusal is read as such also when the desk closed stdin before the answer was written; a new command that answers `who` and fails at `answer` leaves the row's command, and a cancel still reaches the job by it; spaces and full-width digits unchanged; a second form after a hanging call is not taken and the repeat has the same bytes; no repeat after a stop, a failed gate write or a restart without a press; the first acknowledgement lost, then the job ended; an old form; a masked link and too long a question; the PIN's tests as they are; after a forget, no question and no answer in any table, a forget just before and just after the write that hands the answer over, from another process, and no question's DM, button or form does anything; an expiry with an answer in it; `forget --source` names a job whose answer alone went out since the mail was read | 04, 09 |
+| 14 kureha | `forget --job`, the erasing function, `desk forget` until yes | `tests/job_forget.rs`: no text in any table; an erasure just before and just after the one write, from another process; an old button and a late page do nothing; forgotten while `unknown` still ends and counts, first with its limit and then with its final cost; a desk that is down is asked again after a restart; forgotten with a wrong limit, an unreadable `KUREHA_DESK` and none | 12 |
+| 15 kureha | What `forget --source` and `--before` say about jobs | `tests/job_forget_words.rs`: the jobs handed over just before and after the mail was read; `--before` says it does not reach jobs, and only when there are any | 11 |
+| 16 kureha | Expiry by the function of 14 | `tests/job_expire.rs`: just before and after the age, for a card never pressed and for each way a job ends, with an untold page; an expiry against the one write; a job under way is left | 14 |
+| 17 | The real key is made inside the desk's folder, not moved in, and only after both signs of `README.md`, "The outside program's folder", with one number (kureha#341); one real job goes out and comes back; one is stopped, one forgotten; the desk's figure is compared with the provider's bill; a limit is changed by its setting alone | The runs | 13 |
 
 - kureha's stand-in for the desk answers with captures of the real output (as `tests/screen_shape.rs`
   does for makiba), so 02 comes before 06, and 04 before 13.
@@ -710,6 +719,64 @@ button (10); the backstops and the stop use it. Forget and expiry share one eras
 two triggers. 06 is not useful alone, but it holds the one thing that cannot be taken back, so it is
 reviewed alone, with nothing that calls it. 02 stays one slice: no command is of use without the record
 and the service, and kureha's slices need the captured output of all six commands from one built desk.
+
+### The first trial, and the order after it
+
+Decided by the person on 2026-12-31 (kureha#508). Until then `KUREHA_DESK` was to stay unset until 16
+had landed.
+
+**`KUREHA_DESK` may be set for a first trial once all of these are there:**
+
+- the look-up (suisya-systems/shirabe#2; slice 03);
+- the workspace at the model provider, with its key and its monthly spend limit (section 7);
+- one or two real jobs of suisya-systems/shirabe#8;
+- the page comes back (slice 08, kureha#320);
+- `中止` (slice 10, kureha#322);
+- "stop" ends outside jobs too (slice 12, kureha#324).
+
+The key and the amounts are asked of the person on their own, when they are needed.
+
+**Built after the trial has begun, in this order:**
+
+1. forget a job (14, kureha#326);
+2. texts emptied after their days (16, kureha#328), landed within 30 days of the begin of the trial, so
+   that with the first value of `KUREHA_BODY_DAYS` no text stays longer than section 9 says;
+3. kureha's own backstops (11, kureha#323);
+4. what a forget by mail does not reach (15, kureha#327);
+5. the warnings (09, kureha#321);
+6. one question back (04, suisya-systems/shirabe#3, with 13, kureha#325);
+7. the rest of suisya-systems/shirabe#8.
+
+The run of 17 (kureha#313) comes after the slices, as before.
+
+**Until each of these is built, the guard it brings is not there:**
+
+| Not there yet | What it means for the person | Until |
+| --- | --- | --- |
+| `forget --job` | No command deletes what was asked, or its page | kureha#326 |
+| Expiry | No text of a job is emptied by its age | kureha#328 |
+| kureha's backstops | kureha itself ends no job that takes too long. The desk's own limits hold; a job whose desk never answers keeps the one place and counts with its limit, or the last reported cost if higher. Both backstop settings are still needed, and are written into each job's row | kureha#323 |
+| The words of forget by mail | `forget --source` and `--before` do not name jobs, nor say that they do not reach them | kureha#327 |
+| Warnings | No DM says that the desk cannot be read, that its service does not run, or that look-ups are off. `kureha doctor` names why they are off | kureha#321 |
+
+**Meanwhile the person** puts nothing private into what they ask, keeps the amounts low, and ends a job
+that nothing else ends by stopping shirabe's service. That stops the work: a job that was being worked on
+ends as `interrupted` when the service starts again (section 8). A job still waiting would start then, so
+`中止` is pressed on it first.
+
+**Forget before the question.** kureha#326 was to come after kureha#325. It can go first, since nothing of
+the approved design is lost: each rule about a question or an answer is held by the later of the two.
+
+- kureha#326 holds `forget --job` for what a job has without a question: the request and the page are
+  emptied, `forgotten_at` is set, a card never pressed is dismissed, a job under way is asked to be
+  cancelled, `desk forget` is called until yes, and no press, DM or late answer of the desk does anything
+  with the job afterwards. The command lists every `handover` row of the job.
+- kureha#325 holds, with the question and its answer: the same forget empties both; the write that hands
+  an answer over compares `forgotten_at` in its own transaction and adds its `handover` row; a forgotten
+  job sends no question's DM, and its button and form do nothing; expiry empties both; `forget --source`
+  also names a job whose answer alone went out since the mail was read.
+
+The desk asks no question before suisya-systems/shirabe#3, which comes with kureha#325.
 
 ## 15. Checked and assumed
 

@@ -450,9 +450,18 @@ mail away after kureha has read some, the mail it recorded can still be listed.
 
 ### Asking to look something up
 
-Leave this off for now: a look-up's text stays in kureha's record, since neither the days after which a
-mail's body is emptied nor `kureha forget` reaches it yet. The page an outside program brings back is not
-shown yet either.
+Leave this off until a first trial can begin. It needs all of these, and not all are there yet: the
+outside program can look a question up; its workspace at the model provider has its key and a monthly
+spend limit; one or two real jobs of it have been run (suisya-systems/shirabe#8); and kureha shows the
+page that comes back, ends a job with `中止`, and ends it with `stop`
+(`docs/outside-job.md`, "The first trial, and the order after it").
+
+Some guards are built only after the trial has begun. Until then `kureha forget` deletes neither what you
+asked nor its page, no text of a job is emptied by its age, kureha itself ends no job that takes too long,
+`kureha forget` for a mail does not name jobs, and no DM says that the outside program cannot be read or
+does not run. So put nothing private into what you ask, keep the amounts low, and stop the outside
+program's service to end a job that nothing else ends (press `中止` first on one that has not started, or
+it starts with the service).
 
 With `KUREHA_DESK` and its limits set, a DM that begins with `調べて：` (or with a first line of `調べて`
 alone) brings a card with your exact text and the limits of time and cost. Nothing goes out before you
@@ -748,7 +757,7 @@ All are optional.
 | `KUREHA_MAKIBA` | decided at each start | `on` connects makiba, `off` turns it off; see "makiba (optional)" |
 | `KUREHA_ANSWER_BUTTONS` | off | `on` puts yes and no buttons on the DM of a makiba entry; see "Answering makiba from the DM" |
 | `KUREHA_MAKIBA_REQUESTS` | off | The most requests a day the DM may hand to makiba, a whole number from 1; see "Asking makiba for new work from the DM" |
-| `KUREHA_DESK` | none | The command of the outside program that looks into questions, as a JSON array of texts. Leave it unset for now; see "Asking to look something up", "The outside program's folder" and "The limits of a look-up" |
+| `KUREHA_DESK` | none | The command of the outside program that looks into questions, as a JSON array of texts. Leave it unset until a first trial can begin; see "Asking to look something up", "The outside program's folder" and "The limits of a look-up" |
 | `KUREHA_DESK_DIR` | none | That program's own folder and no other, a full path; the model's process cannot read it. Needed with `KUREHA_DESK`. A folder named here once stays closed to the model, also after the setting is gone. When kureha cannot keep the folder closed it runs without a model; see "When kureha runs without a model". Put no key in it before the steps of "The outside program's folder" |
 | `KUREHA_LIST_TIMES` | `09:00` | Morning list times, `HH:MM` separated by commas |
 | `KUREHA_TIME_MORNING` | `09:00` | What `朝` means when you ask to be told of something, `HH:MM`. A change counts for what you ask from then on. Each of these four must be later than the one before |

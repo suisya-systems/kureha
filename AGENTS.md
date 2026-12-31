@@ -694,7 +694,9 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   message is given up under `gate_op` and the card goes anew.
 - `src/gate/card.rs` holds what this card and a request's share: how a card is sent, edited and tried again,
   and how a press is acknowledged. It writes no table and knows no state of a card.
-- `kureha forget` and expiry do not reach the text yet; `KUREHA_DESK` stays unset until they do.
+- `kureha forget` and expiry do not reach the text yet. The person decided that a first trial begins
+  before they do (kureha#508): when `KUREHA_DESK` may be set, and what is missing meanwhile, is in
+  `docs/outside-job.md`, "The first trial, and the order after it".
 
 ## The model child on macOS (kureha#111, kureha#221)
 
