@@ -40,7 +40,7 @@ use super::decision_answer;
 use super::history::{self, Asked};
 use super::layout::{Dm, remembered, said};
 use super::mark::{Dropped, Mark, Taken, Word};
-use super::outbox::{Made, Notice, NoticeKind};
+use super::outbox::{Hold, Made, Notice, NoticeKind};
 use super::pin;
 use super::remind_read::{self, Due, Missing, Proposal, Read};
 use super::stop::{self, Ack, Origin};
@@ -750,21 +750,30 @@ async fn hear_out<D: Discord, M: Model>(
     heard: oneshot::Receiver<Heard>,
 ) -> bool {
     // To whoever's request was seen alone.
+    let line = || said::reminder_line("remind_stopped", None);
     let stopped = async || {
         if seen {
-            let line = said::reminder_line("remind_stopped", None);
-            say(inner, channel, line).await;
+            say(inner, channel, line()).await;
         }
         seen
     };
+    // What went wrong, past the outbox; whether a stop came. The stops are compared as its place among
+    // the replies is taken: once one came since the message, also with a resume since, whoever's request
+    // was seen is told of the stop instead, and nobody else is told anything here (kureha#487).
+    let unless_stopped = async |dm: Dm| {
+        let mut stop = false;
+        let decide = || {
+            stop = answer::stopped_since(inner, stops);
+            if stop { seen.then(line) } else { Some(dm) }
+        };
+        if let Some((turn, dm)) = inner.outbox.replies.turn_for(decide) {
+            super::send_direct(inner, turn, channel, dm).await;
+        }
+        stop
+    };
     let (taken, turns, decisions, question) = match heard.await {
         Ok(Heard::Answer(taken, turns, decisions, question)) => (taken, turns, decisions, question),
-        Ok(Heard::NoAnswer) => {
-            if seen {
-                say(inner, channel, said::reminder_unread()).await;
-            }
-            return false;
-        }
+        Ok(Heard::NoAnswer) => return seen && unless_stopped(said::reminder_unread()).await,
         Ok(Heard::NotAsked) => return false,
         Err(_) => return stopped().await,
     };
@@ -781,15 +790,16 @@ async fn hear_out<D: Discord, M: Model>(
             .log
             .line("a reminder the model handed in does not read");
     }
-    // Behind the answer, in the outbox. A stop can drop it there: whoever's request was seen is then
-    // told past the outbox.
+    // Behind the answer, in the outbox. A stop can refuse or drop it there: whoever's request was seen
+    // is then told past the outbox.
+    let hold = Hold::Work(stops.map(Began::from));
     let not_yet = async |question: Option<Box<stop::Question>>| {
         let (told, over) = oneshot::channel();
         let line = said::reminder_line("remind_not_yet", None);
         let delivery = Arc::new(history::Delivery::line(told).to(question.map(|q| *q)));
         inner
             .outbox
-            .enqueue_answer(channel, vec![line], Vec::new(), delivery);
+            .enqueue_answer_of(hold, channel, vec![line], Vec::new(), delivery);
         seen && over.await.is_err() && stopped().await
     };
     let Some((what, times)) = read else {
@@ -822,7 +832,10 @@ async fn hear_out<D: Discord, M: Model>(
             inner
                 .log
                 .line(&format!("a reminder could not be written down: {e}"));
-            say(inner, channel, said::reminder_unwritten()).await;
+            if unless_stopped(said::reminder_unwritten()).await {
+                // The question goes with it, as above.
+                return seen;
+            }
         }
     }
     // The card comes also after a stop, and the others are no matter of a stop's.

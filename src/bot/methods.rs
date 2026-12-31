@@ -31,7 +31,7 @@ use super::approval::{
 use super::kind::{Audience, Connector, Kind, Operation, SendContent, kind_of};
 use super::layout::Dm;
 use super::layout::said::{self, Waits};
-use super::outbox::Made;
+use super::outbox::{Hold, Made};
 use super::page::Response;
 use super::{Bot, Discord, Inner, Model};
 use crate::Error;
@@ -509,15 +509,16 @@ impl<D: Discord, M: Model> Bot<D, M> {
             return Ok(Pass::Refused);
         }
         let n = events.with_conn(waiting)?;
-        self.send_method_link(tokens, addr, n).await;
+        let hold = Hold::Work(began);
+        self.send_method_link(hold, tokens, addr, n).await;
         Ok(Pass::Proposed)
     }
 
-    async fn send_method_link(&self, tokens: &Tokens, addr: impl Display, n: i64) {
+    async fn send_method_link(&self, hold: Hold, tokens: &Tokens, addr: impl Display, n: i64) {
         let forwarded = super::page::forwarded(&self.inner);
         let msg = link_dm(tokens, addr, n, forwarded);
         let turn = self.inner.outbox.supersede("methods");
-        self.send_once(Some(turn), Made::dm(move || Some(msg.clone())))
+        self.send_once_of(hold, Some(turn), Made::dm(move || Some(msg.clone())))
             .await;
     }
 }
@@ -1023,7 +1024,11 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
     tokio::spawn(async move {
         match events.with_conn(waiting) {
             Ok(0) => {}
-            Ok(n) => passer.send_method_link(&pass_tokens, addr, n).await,
+            Ok(n) => {
+                passer
+                    .send_method_link(Hold::Gate, &pass_tokens, addr, n)
+                    .await
+            }
             Err(e) => passer
                 .inner
                 .log

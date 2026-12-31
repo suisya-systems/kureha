@@ -35,6 +35,7 @@
 //! The texts shown to the person are this module's own, in the person's language (Japanese).
 
 use super::layout::{self, About, Dm, Place, Sentence, Sheet, SheetHole, SheetState};
+use super::outbox::Hold;
 use super::page::Response;
 use super::text::fixed;
 use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, Outgoing};
@@ -736,6 +737,15 @@ fn accepted(conn: &Connection, draft_id: i64, after: i64) -> Result<bool, Error>
 /// draft is not one that may be approved now (gone, not the newest, or its source moved on), or
 /// the gate is closed.
 pub async fn offer<D: Discord, M: Model>(bot: &Bot<D, M>, draft_id: i64) -> Result<bool, Error> {
+    offer_of(bot, Hold::Gate, draft_id).await
+}
+
+/// [`offer`] of a draft that the model has just written: `hold` may refuse its DM.
+pub(super) async fn offer_of<D: Discord, M: Model>(
+    bot: &Bot<D, M>,
+    hold: Hold,
+    draft_id: i64,
+) -> Result<bool, Error> {
     let Some(events) = bot.inner.events.clone() else {
         return Ok(false);
     };
@@ -792,7 +802,8 @@ pub async fn offer<D: Discord, M: Model>(bot: &Bot<D, M>, draft_id: i64) -> Resu
         return Ok(false);
     };
     let channel = bot.dm_channel().await;
-    Ok(bot.inner.outbox.enqueue_offer(channel, msg, offer))
+    let outbox = &bot.inner.outbox;
+    Ok(outbox.enqueue_offer(hold, channel, msg, offer))
 }
 
 /// Whether draft `draft_id` waits for the person: the newest draft of its open matter, its

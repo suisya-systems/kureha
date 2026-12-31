@@ -1032,6 +1032,13 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 - The same look comes first in both functions, so such work is not counted against a cap. A stop between that
   look and the start costs one of the day's calls and its price, at most.
 - From the second look on the call runs: a stop then kills its child, which may have read the prompt.
+- **What such work has ready is queued with the same `Began`** (`outbox::Hold::Work`, kureha#487), compared
+  under the queue's lock, which a stop's cancel takes. Once a stop came since, nothing is queued, also when
+  a resume followed. A new caller that queues after a model call passes it too; `Hold::Gate`, the look at
+  the gate alone, is for what asked no model.
+- A row that a replay would send is held as it is written: the list of new entries is rolled back and
+  announced by the next read, a draft's refusal is written `dropped`. `queued_notices_dropped` takes the
+  write lock before it looks, so a stop finds a row that was just being written.
 - A stop is counted in `Bot::handle` before anything that can wait, the clock included. Put nothing before it
   there but the look at who sent it and whether its button is of this record.
 - **A question that a stop left unanswered is told so, once** (kureha#488, `stop::Question`). It goes along

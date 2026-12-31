@@ -1577,16 +1577,20 @@ impl EventLog {
     }
 
     /// Marks the queued notices a stop cancelled `dropped`, each with a `notice_dropped` event,
-    /// in one transaction. On an error nothing is marked and the error is returned.
+    /// in one transaction; one that is no longer `queued` is left as it is, with no second event. On
+    /// an error nothing is marked and the error is returned.
     pub fn notices_dropped(&self, dropped: &[(i64, String)]) -> Result<(), Error> {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn.transaction()?;
         let now = Timestamp::now();
         for (id, reference) in dropped {
-            tx.execute(
+            let marked = tx.execute(
                 "UPDATE notice SET state = 'dropped' WHERE id = ?1 AND state = 'queued'",
                 params![id],
             )?;
+            if marked == 0 {
+                continue;
+            }
             append(
                 &tx,
                 now,
@@ -1606,7 +1610,9 @@ impl EventLog {
     /// it over) is cancelled too, so no restart and no resume sends it (kureha#166).
     pub fn queued_notices_dropped(&self, sending: &[i64]) -> Result<usize, Error> {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        let tx = conn.transaction()?;
+        // The write lock before the look: a row that is just being written, by work that asked for
+        // the stops before this one came, is waited for and found (kureha#487).
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = Timestamp::now();
         let mut ids: Vec<i64> = tx
             .prepare("SELECT id FROM notice WHERE state = 'queued' ORDER BY id")?
@@ -2777,8 +2783,9 @@ pub fn record_and_queue_laid(
         body,
         &[],
         |_| None,
+        || true,
     )?;
-    Ok((done.new, done.announced))
+    Ok(done.map_or((0, None), |done| (done.new, done.announced)))
 }
 
 /// What one read recorded, and the notices queued with it.
@@ -2797,7 +2804,8 @@ pub struct Recorded {
 /// when the request it answers was made. One that a press asked for, and that no notice brought yet, gets a
 /// notice of its own from `explained`, whether its version is new or not. A new version of it is
 /// then left out of the notice of `body`: the person gets the entry once (kureha#276). `now` is the
-/// bot's clock, by which a put-off entry is due.
+/// bot's clock, by which a put-off entry is due. `still` is asked last, with everything written: when
+/// it says no, nothing is kept and the answer is `None` (kureha#487).
 #[allow(clippy::too_many_arguments)]
 pub fn record_and_queue_explained(
     conn: &mut Connection,
@@ -2809,7 +2817,8 @@ pub fn record_and_queue_explained(
     body: impl FnOnce(&[Observed]) -> NoticeBody,
     held: &[(i64, Timestamp)],
     mut explained: impl FnMut(&Observed) -> Option<NoticeBody>,
-) -> Result<Recorded, Error> {
+    still: impl FnOnce() -> bool,
+) -> Result<Option<Recorded>, Error> {
     // One that reads before it writes is refused at once while a DM is drawn again, and the screen
     // of this read may be the last that holds the explanation. This one waits.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2866,13 +2875,17 @@ pub fn record_and_queue_explained(
         }
         queued.push(q);
     }
+    if !still() {
+        tx.rollback()?;
+        return Ok(None);
+    }
     tx.commit()?;
-    Ok(Recorded {
+    Ok(Some(Recorded {
         new: added,
         announced,
         explained: queued,
         back,
-    })
+    }))
 }
 
 fn observed(tx: &Connection, observation: i64) -> Result<Observed, Error> {

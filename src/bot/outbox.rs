@@ -15,7 +15,7 @@ use super::layout::{self, Dm, LaidError, Laying, said};
 use super::mail_fetch::Unknown;
 use super::replies::Replies;
 use super::text::Text;
-use super::{Children, Clock, Discord, Log, Outgoing};
+use super::{Began, Children, Clock, Discord, Log, Outgoing};
 use crate::store::{EventLog, Sent, Took, kind};
 use jiff::Timestamp;
 use std::collections::{HashMap, VecDeque};
@@ -323,6 +323,16 @@ pub(super) struct Notice {
     pub(super) reference: String,
 }
 
+/// What a message is held to as it is queued.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Hold {
+    /// The gate as it is now.
+    Gate,
+    /// The beginning of work that asked the model (kureha#487): it queues nothing once a stop came
+    /// since, also when a resume followed. `None` is work that a stop met as it began.
+    Work(Option<Began>),
+}
+
 #[derive(Default)]
 struct Notes {
     next: NoteToken,
@@ -380,6 +390,16 @@ impl Outbox {
             replies: Replies::default(),
             answers: AtomicBool::new(false),
             clock: Mutex::new(Arc::new(super::SystemClock)),
+        }
+    }
+
+    /// Whether a message held to `hold` may be queued now. To be asked under the queue's lock, which
+    /// stop's cancel takes too: a stop is counted before it cancels, so what is queued before the
+    /// count is dropped by the cancel, and what comes after it is refused here.
+    fn may_queue(&self, hold: Hold) -> bool {
+        match hold {
+            Hold::Gate => self.gate.is_open(),
+            Hold::Work(began) => began.is_some_and(|began| self.gate.unstopped_since(began)),
         }
     }
 
@@ -644,19 +664,20 @@ impl Outbox {
         true
     }
 
-    /// Queues a draft's approval DM; returns false, dropping it, when the gate is closed. The
+    /// Queues a draft's approval DM; returns false, dropping it, when `hold` refuses it. The
     /// sender asks [`approval::offer_due`] before each try, sends it again after a failed one,
     /// and writes [`approval::OFFER_SENT`] once Discord took it. With no `channel` (the DM could
     /// not be opened) the sender opens it at each try.
     pub(super) fn enqueue_offer(
         &self,
+        hold: Hold,
         channel: Option<u64>,
         msg: impl Into<Dm>,
         offer: Offer,
     ) -> bool {
         let Dm { plain: msg, laying } = msg.into();
         let mut queue = self.queue.lock().unwrap();
-        if !self.gate.is_open() {
+        if !self.may_queue(hold) {
             return false;
         }
         queue.push_back(Item {
@@ -698,10 +719,25 @@ impl Outbox {
         notice: Option<Notice>,
         made: Made,
     ) -> bool {
+        self.enqueue_made_of(Hold::Gate, since, waits, turn, person, notice, made)
+    }
+
+    /// [`Outbox::enqueue_made`] for a message that `hold` may refuse too.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn enqueue_made_of(
+        &self,
+        hold: Hold,
+        since: u64,
+        waits: bool,
+        turn: Option<Turn>,
+        person: u64,
+        notice: Option<Notice>,
+        made: Made,
+    ) -> bool {
         let Made { build, dm } = made;
         let mut queue = self.queue.lock().unwrap();
         // All checked under the queue's lock, which stop's cancel and `supersede` take too.
-        if !self.gate.is_open()
+        if !self.may_queue(hold)
             || self.generation.load(Ordering::SeqCst) != since
             || self.superseded(turn)
         {
@@ -803,11 +839,12 @@ impl Outbox {
 
     /// Queues the parts of a model's answer, and `beneath` them the program's own word on it, in one
     /// step, so that no part of another answer comes between them (kureha#453); false, dropping them
-    /// all, when the gate is closed. The answer's row is written by the sender once every part was
-    /// accepted (see [`Delivery`]); a part dropped from the queue by a stop's cancel records it as
-    /// stopped. What is `beneath` is not sent once a part of its answer failed.
-    pub(super) fn enqueue_answer(
+    /// all, when `hold` refuses them. The answer's row is written by the sender once every part was
+    /// accepted (see [`Delivery`]); a part dropped here, or from the queue by a stop's cancel, records
+    /// it as stopped. What is `beneath` is not sent once a part of its answer failed.
+    pub(super) fn enqueue_answer_of(
         &self,
+        hold: Hold,
         channel: u64,
         parts: Vec<Dm>,
         beneath: Vec<Dm>,
@@ -816,7 +853,7 @@ impl Outbox {
         let parts = parts.into_iter().map(|dm| (dm, false));
         let beneath = beneath.into_iter().map(|dm| (dm, true));
         let mut queue = self.queue.lock().unwrap();
-        if !self.gate.is_open() {
+        if !self.may_queue(hold) {
             return false;
         }
         for (Dm { plain: msg, laying }, beneath) in parts.chain(beneath) {
@@ -846,10 +883,33 @@ impl Outbox {
         true
     }
 
+    /// [`Outbox::enqueue_answer_of`] held to the gate alone, as the tests below queue it.
+    #[cfg(test)]
+    fn enqueue_answer(
+        &self,
+        channel: u64,
+        parts: Vec<Dm>,
+        beneath: Vec<Dm>,
+        answer: Arc<Delivery>,
+    ) -> bool {
+        self.enqueue_answer_of(Hold::Gate, channel, parts, beneath, answer)
+    }
+
     /// Queues a notice whose queueing is already written down. Returns false, leaving it out,
     /// when the gate is closed; its row, if it has one, is then still `queued`, and the caller
     /// marks it `dropped` (`Bot::enqueue_or_drop`), as a stop does for the ones it finds.
     pub(super) fn enqueue_notice(&self, channel: u64, msg: impl Into<Dm>, notice: Notice) -> bool {
+        self.enqueue_notice_of(Hold::Gate, channel, msg, notice)
+    }
+
+    /// [`Outbox::enqueue_notice`] for a notice that `hold` may refuse.
+    pub(super) fn enqueue_notice_of(
+        &self,
+        hold: Hold,
+        channel: u64,
+        msg: impl Into<Dm>,
+        notice: Notice,
+    ) -> bool {
         let Dm { plain: msg, laying } = msg.into();
         // A bot with no event log writes no row, so a kind may lack one; a row-less kind never
         // has one.
@@ -860,7 +920,7 @@ impl Outbox {
         );
         let mut queue = self.queue.lock().unwrap();
         // Checked under the queue's lock, which stop's cancel takes too.
-        if !self.gate.is_open() {
+        if !self.may_queue(hold) {
             return false;
         }
         queue.push_back(Item {
@@ -886,13 +946,18 @@ impl Outbox {
     }
 
     /// Queues a note whose buttons are to be removed when its work ends; `None`, dropping it,
-    /// when the gate is closed.
-    pub(super) fn enqueue_note(&self, channel: u64, msg: impl Into<Dm>) -> Option<NoteToken> {
+    /// when `hold` refuses it.
+    pub(super) fn enqueue_note(
+        &self,
+        hold: Hold,
+        channel: u64,
+        msg: impl Into<Dm>,
+    ) -> Option<NoteToken> {
         let Dm { plain: msg, laying } = msg.into();
         // The queue's lock first, then the notes', as stop's cancel takes them; the gate is
         // checked under both.
         let mut queue = self.queue.lock().unwrap();
-        if !self.gate.is_open() {
+        if !self.may_queue(hold) {
             return None;
         }
         let token = {

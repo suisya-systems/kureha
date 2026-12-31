@@ -20,7 +20,7 @@
 //! the notice) and the event log.
 
 use super::layout::{self, Dm, Kept, LaidError, Sentence, Sheet, SheetState};
-use super::outbox::{Notice, NoticeKind};
+use super::outbox::{Hold, Notice, NoticeKind};
 use super::text::fixed;
 use super::{Began, Source, morning, why};
 use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, ModelError, Outgoing};
@@ -834,23 +834,18 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 buttons: buttons(id),
             };
             let msg = Dm::drawn(msg, data.sheet());
-            // A gate closed since the check refuses it; the row is dropped, not left `queued`,
-            // for nothing would send it with its buttons later.
+            // A stop since the wake refuses it, also with a resume since (kureha#487); the row is
+            // dropped, not left `queued`, for nothing would send it with its buttons later.
             let reference = notice.reference.clone();
-            if !self.inner.outbox.enqueue_notice(channel, msg, notice) {
+            let (outbox, hold) = (&self.inner.outbox, Hold::Work(Some(began)));
+            if !outbox.enqueue_notice_of(hold, channel, msg, notice) {
                 let c = conn.clone();
                 let dropped = tokio::task::spawn_blocking(move || {
-                    drop_queued(
-                        &mut c.lock().unwrap(),
-                        id,
-                        &reference,
-                        "the gate is closed",
-                        now,
-                    )
+                    drop_queued(&mut c.lock().unwrap(), id, &reference, "a stop came", now)
                 })
                 .await;
                 if !matches!(dropped, Ok(Ok(_))) {
-                    self.log_notice("drop a notice the gate refused", "write failed");
+                    self.log_notice("drop a notice that a stop refused", "write failed");
                 }
             }
         }
