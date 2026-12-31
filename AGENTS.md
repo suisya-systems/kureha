@@ -42,6 +42,10 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   change of one of these changes the script with it.
 - `kureha --version` takes the release's name from `RELEASED_AS` when it is built. Only the release
   workflow sets it, and not for the tests.
+- `scripts/release-pack.sh` makes the archive (kureha#458). It stops at a library with no licence file
+  at the top of its source: a new dependency without one fails `tests/release_pack.rs`.
+  `scripts/apparmor-kureha` allows user namespaces for one person's `~/.local/bin/kureha` alone, whose
+  home folder is written in it before it is loaded; do not widen it without the person.
 
 ## What kureha reads from makiba
 
