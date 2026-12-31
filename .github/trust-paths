@@ -169,6 +169,7 @@ tests/put_back_cards.rs
 tests/reminder.rs
 tests/reminder_ai.rs
 tests/reminder_ai_edges.rs
+tests/reminder_deletion_put_back.rs
 tests/reminder_list.rs
 tests/reminder_open.rs
 tests/reminder_put_back.rs
@@ -253,6 +254,7 @@ tests/stop_before_child.rs
 tests/stop_before_slot.rs
 tests/stop_button_lifecycle.rs
 tests/stop_count_at_arrival.rs
+tests/stop_question_told.rs
 tests/stop_reply_order.rs
 tests/stop_restart.rs
 tests/stop_undo_window_107.rs
