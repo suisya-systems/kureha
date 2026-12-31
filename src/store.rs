@@ -539,6 +539,33 @@ const MIGRATIONS: &[&str] = &[
     // `job.passed_month`: the month's sum and its amount as the job's real cost came to be known, where
     // the one was above the other.
     "",
+    // kureha#354: the person's permission to ask an AI outside in a talk (`gate/talk_permission.rs` alone
+    // writes it). A row begins as an offer, which allows nothing; `given_at` is the person's press on the
+    // local page, `told_at` when Discord took the DM about it. `offer_until` and `until`: when the offer
+    // and the permission end. `ended_why`: day, word, command, newer, put_back. No word of the person is
+    // in it. A number is never given out again. As above, `account` is in no key and a database put back to
+    // an older version may have the table.
+    "CREATE TABLE IF NOT EXISTS talk_permission (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        account      INTEGER NOT NULL,
+        kind         TEXT NOT NULL,
+        terms        INTEGER NOT NULL,
+        desk         TEXT NOT NULL,
+        folder       TEXT NOT NULL,
+        currency     TEXT NOT NULL,
+        minutes      INTEGER NOT NULL,
+        cost_micros  INTEGER NOT NULL,
+        month_micros INTEGER NOT NULL,
+        chars        INTEGER NOT NULL,
+        last_day     TEXT NOT NULL,
+        made_at      TEXT NOT NULL,
+        offer_until  TEXT NOT NULL,
+        until        TEXT NOT NULL,
+        given_at     TEXT,
+        told_at      TEXT,
+        ended_at     TEXT,
+        ended_why    TEXT
+    );",
 ];
 
 /// The version whose migration adds the columns of [`add_telling_columns`].
@@ -2602,7 +2629,12 @@ fn migrate(conn: &mut Connection) -> Result<(), Error> {
             },
         )?;
     }
-    for (done, sql) in MIGRATIONS.iter().enumerate() {
+    apply(conn, current, MIGRATIONS)
+}
+
+/// Runs those of `migrations`, the first ones of [`MIGRATIONS`], that come after version `current`.
+fn apply(conn: &mut Connection, current: i64, migrations: &[&str]) -> Result<(), Error> {
+    for (done, sql) in migrations.iter().enumerate() {
         let version = done as i64 + 1;
         if version <= current {
             continue;
@@ -3279,6 +3311,29 @@ mod tests {
         drop(conn);
         std::fs::remove_file(&path).unwrap();
         let _ = std::fs::remove_file(crate::backup::before_path(&path, SCHEMA_VERSION));
+    }
+
+    /// A database in use, of the version before the permission to talk outside (kureha#354), gets its table.
+    /// The migration before it is named: when `main` brings another one, that one stays in front.
+    #[test]
+    fn a_database_from_before_the_talk_permission_gets_its_table() {
+        let path = std::env::temp_dir().join(format!("kureha-talk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        let db = path.join("kureha.db");
+        let own = MIGRATIONS
+            .iter()
+            .position(|sql| sql.contains("TABLE IF NOT EXISTS talk_permission"))
+            .unwrap();
+        assert_eq!(own as i64, TELLING_VERSION);
+        let mut old = Connection::open(&db).unwrap();
+        apply(&mut old, 0, &MIGRATIONS[..own]).unwrap();
+        let tables = "SELECT count(*) FROM sqlite_master WHERE name = 'talk_permission'";
+        let count = |conn: &Connection| conn.query_row(tables, [], |r| r.get::<_, i64>(0));
+        assert_eq!(count(&old).unwrap(), 0);
+        drop(old);
+        assert_eq!(count(&open(&db).unwrap()).unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&path);
     }
 
     #[test]

@@ -104,6 +104,8 @@ mod stalled;
 #[path = "../gate/stdin_run.rs"]
 pub mod stdin_run;
 mod stop;
+#[path = "../gate/talk_permission.rs"]
+pub mod talk_permission;
 pub mod text;
 #[path = "../gate/to_makiba.rs"]
 pub mod to_makiba;
@@ -737,6 +739,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         let told = stop::tell_unanswered(Arc::downgrade(&bot.inner), questions);
         tokio::spawn(told);
+        if bot.inner.events.is_some() {
+            tokio::spawn(talk_permission::tell(Arc::downgrade(&bot.inner)));
+        }
         bot
     }
 
@@ -842,6 +847,14 @@ impl<D: Discord, M: Model> Bot<D, M> {
             let task = stop::start(inner.clone(), origin);
             acted(&inner, &ev);
             return task;
+        }
+        // Before anything else, and whatever the gate: a withdrawal of the permission to ask outside waits
+        // for nothing (kureha#354).
+        if let Incoming::Message { channel, text, .. } = &ev
+            && let Some(word) = talk_permission::word(text)
+        {
+            acted(&inner, &ev);
+            return tokio::spawn(talk_permission::answer(inner, *channel, word));
         }
         // What a stop holds a send or an answer press by is read as the press arrives, before
         // anything that can wait: a resume there would pass a press made while stopped

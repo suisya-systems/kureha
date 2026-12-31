@@ -1230,6 +1230,63 @@ const TABLE: &[Entry] = &[
         "承認の画面です（1度だけ開けます。kureha が動いている端末か、そこへ SSH 転送をつないだ端末で開けます）：",
     ),
     e("approval_no_page", "承認の画面を開けません。"),
+    // The permission to ask an AI outside in a talk (`gate/talk_permission.rs`): its bounds, on the page
+    // and in the terminal too, and what is said of it.
+    e("talk_state", "🔵 許可について ・ 外に聞く"),
+    e("talk_state_given", "🟢 許可されています ・ 外に聞く"),
+    e(
+        "talk_title_given",
+        "外の AI に聞くことを、画面で許可しました",
+    ),
+    e("talk_last_day", "最後の日：{day}（この日の終わりまで）"),
+    e("talk_each", "1回の質問：{minutes}分、{cost}"),
+    e("talk_month", "1か月：{cost}"),
+    e("talk_chars", "1回に渡す文字数：{n}文字まで"),
+    e("talk_desk", "調べもの係：{desk}（{folder}）"),
+    e(
+        "talk_amounts",
+        "金額は、新しい質問を始めてよいかを決めるためのものです。始めた質問は1回の金額を超えることがあり、そのぶん、1か月の金額も超えることがあります。",
+    ),
+    e(
+        "talk_not_used",
+        "いまの kureha には、この許可を使う機能がまだありません。この許可では、何も外に出ません。使えるようになるときは、もう一度許可をお願いします。",
+    ),
+    e(
+        "talk_withdraw",
+        "覚えのない許可のときや、終わらせるときは、「外に聞かない」と送ってください。",
+    ),
+    e(
+        "talk_link_title",
+        "外に聞く許可の画面です。押すまで、何も許可しません",
+    ),
+    e(
+        "talk_no_offer",
+        "許可を待っている申し出はありません。kureha が動いている端末で `kureha talk offer` を実行してから、もう一度送ってください。",
+    ),
+    e(
+        "talk_no_page",
+        "許可の画面を開けないため、リンクを出せません。何も許可していません。",
+    ),
+    e(
+        "talk_unread",
+        "記録を読めなかったため、リンクを出せません。何も許可していません。",
+    ),
+    e(
+        "talk_ended",
+        "外に聞く許可を終わらせました。もう一度使うには、新しい許可が要ります。",
+    ),
+    e(
+        "talk_offer_ended",
+        "許可を待っていた申し出を取り消しました。有効な許可はありません。",
+    ),
+    e(
+        "talk_none_to_end",
+        "終わらせる許可はありません。外に聞く許可は、いま有効ではありません。",
+    ),
+    e(
+        "talk_not_ended",
+        "記録に書けなかったため、外に聞く許可を終わらせていません。kureha が動いている端末で `kureha talk end` を実行してください。",
+    ),
     // The DMs of the send gate (`gate.rs`), and the answers to their presses.
     e(
         "send_offer",

@@ -488,6 +488,28 @@ press.
 - kureha does not tell you yet when the outside program cannot be reached.
 - Whoever holds your Discord account can press the button too.
 
+### Permitting talk with an AI outside
+
+kureha is to answer questions of the DM with the help of an AI outside, under a permission you give once
+(`docs/talk.md`). **That is not built yet: the permission can be given and ended, nothing uses it, and nothing
+goes out under it.** You will be asked for a new one when it is.
+
+1. Where kureha runs, with `KUREHA_DESK` and its limits set:
+   `kureha talk offer --days 30 --minutes 3 --cost 0.50 --month 10.00 --chars 8000`. There are no default values.
+   This writes an offer, which allows nothing and lapses at the end of the day.
+2. DM `外に聞く許可`. The link that comes opens once, on the machine kureha runs on (or through the forwarding
+   below). The page shows every limit; `この内容で許可` there gives the permission.
+3. A DM tells you of it. Before Discord took that DM it is not in force. If you did not give it, end it.
+
+- To end it, DM `外に聞かない`, also while kureha is stopped, or run `kureha talk end`. A newer permission, its
+  last day and an older copy of the record put back end it too. A stop does not.
+- `kureha talk` says whether it is in force, or why not.
+- The amounts decide whether a new question may start. One that has started can cost more, and the month can
+  pass its amount by that.
+- The three commands use the service's record and settings where your shell sets none, and print which record.
+- kureha does not see every copy that was put back (see "After an older copy of the record was put back").
+  After one it did not see, a permission you ended since can hold again: run `kureha talk end` then.
+
 ### Answering makiba from the DM
 
 By default a makiba entry is answered only with `makiba answer` in your own shell. To get the
@@ -758,7 +780,8 @@ the command counts these calls), and a card that kureha cannot edit, of which on
 Commands you run by hand use your shell's environment, not the settings file (`kureha week` is the
 exception for `KUREHA_MAIL_SELF`, `KUREHA_TIME_ZONE`, `KUREHA_MAKIBA` and `KUREHA_MAIL_DIR`, and
 leaves out the lines of what is not connected unless the week holds something of it; `kureha decisions`
-and `kureha forget --decision` are for `KUREHA_TIME_ZONE`). If you set `KUREHA_DB` or anything else
+and `kureha forget --decision` are for `KUREHA_TIME_ZONE`; `kureha talk` takes the record and all it needs from
+there). If you set `KUREHA_DB` or anything else
 there that a command needs, load the file first, as in
 `(set -a; . "${XDG_CONFIG_HOME:-$HOME/.config}/kureha/env"; set +a; kureha spend)`.
 
@@ -770,6 +793,7 @@ there that a command needs, load the file first, as in
 | `kureha checks` | What each draft check refused, and how often you sent it unchanged anyway |
 | `kureha ready` | Whether kureha has run long and well enough on the targets below. It counts makiba's entries only |
 | `kureha decisions` | What you decided, confirmed or not; see "Keeping what you decided" |
+| `kureha talk` | Whether the permission to ask an AI outside is in force, or why not; see "Permitting talk with an AI outside" |
 | `kureha order` | makiba's pending entries, ranked by what they unblock |
 | `kureha events [--since <time>]` | What kureha did |
 
