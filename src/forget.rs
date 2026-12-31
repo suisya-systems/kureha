@@ -563,7 +563,7 @@ const DECISION_LEFT: &str = "決めごとの文は、次のところに残って
 
 /// What `forget --before` says of the decisions that went (kureha#355), and of what went with them;
 /// nothing when none did.
-pub fn decision_words(gone: &[Named], kept: &[Named], answers: usize) -> String {
+pub fn decision_words(gone: &[Named], kept: &[Named], replaced: &[i64], answers: usize) -> String {
     if gone.is_empty() {
         return String::new();
     }
@@ -582,8 +582,21 @@ pub fn decision_words(gone: &[Named], kept: &[Named], answers: usize) -> String 
         }
     }
     text.push_str(&along_words("消した", answers, kept));
+    text.push_str(&replaced_words(replaced));
     text.push_str(DECISION_LEFT);
     text
+}
+
+/// What becomes of the decisions that a forgotten one had replaced (kureha#455).
+fn replaced_words(replaced: &[i64]) -> String {
+    if replaced.is_empty() {
+        return String::new();
+    }
+    let ids: Vec<String> = replaced.iter().map(i64::to_string).collect();
+    format!(
+        "決めごと {} は、置き換え済みのままです。また使うときは、もう一度「決めた：」で書いてください。\n",
+        ids.join("、")
+    )
 }
 
 /// The answers that went with forgotten decisions, and the decisions that were kept.
@@ -744,9 +757,10 @@ pub fn run_decision(db: &Path, id: &str, others: Others, zone: &TimeZone) -> Res
         }
     };
     print!(
-        "決めごとを消しました：\n{}{}{}もとになった会話は消していません。消すときは `kureha forget --before <時刻>` を使ってください。\n{DECISION_LEFT}",
+        "決めごとを消しました：\n{}{}{}{}もとになった会話は消していません。消すときは `kureha forget --before <時刻>` を使ってください。\n{DECISION_LEFT}",
         decision_lines(gone.decisions.iter()),
         along_words("この", gone.answers, &gone.kept),
+        replaced_words(&gone.replaced),
         calls_words(&gone.handed, zone)?,
     );
     Ok(())

@@ -520,6 +520,19 @@ const MIGRATIONS: &[&str] = &[
         was         TEXT NOT NULL,
         until       TEXT NOT NULL
     );",
+    // kureha#455: which decision takes the place of which (`gate/decision.rs` alone writes it). While
+    // `pressed_at` is null, `new_id` is a draft whose card asks about `old_id`; from the person's press on
+    // it is what replaced it, and one alone can have. No word is in it. A decision's number is never given
+    // out again, so a row stays true when `new_id` was forgotten. As above, `account` is in no key and a
+    // database put back to an older version may have the table.
+    "CREATE TABLE IF NOT EXISTS decision_replace (
+        new_id     INTEGER PRIMARY KEY,
+        account    INTEGER NOT NULL,
+        old_id     INTEGER NOT NULL,
+        pressed_at TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS decision_replaced_once
+        ON decision_replace (old_id) WHERE pressed_at IS NOT NULL;",
 ];
 
 /// The version whose migration adds `answer_card.yes_no`.
@@ -1059,6 +1072,8 @@ pub struct Forgot {
     pub decisions: Vec<crate::bot::decision::Named>,
     /// The confirmed decisions among the last that the person kept (kureha#453).
     pub kept: Vec<crate::bot::decision::Named>,
+    /// The numbers of the decisions that one of `decisions` had replaced (kureha#455).
+    pub replaced: Vec<i64>,
     /// The later answers that may hold the words of one of `decisions`.
     pub answers: usize,
 }
@@ -1118,6 +1133,7 @@ pub fn forget_talk(
         waiting,
         decisions: gone.decisions,
         kept: gone.kept,
+        replaced: gone.replaced,
         answers: gone.answers,
     }))
 }
