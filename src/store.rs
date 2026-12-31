@@ -533,7 +533,37 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE UNIQUE INDEX IF NOT EXISTS decision_replaced_once
         ON decision_replace (old_id) WHERE pressed_at IS NOT NULL;",
+    // kureha#320: `add_telling_columns` adds `job.progress`, the program's last word on a job under way
+    // (waiting, working or question), and `job.told_at`, when Discord had taken the last part of what the
+    // person is told of the job's end. Written once and never taken back. `job.passed_sum` and
+    // `job.passed_month`: the month's sum and its amount as the job's real cost came to be known, where
+    // the one was above the other.
+    "",
 ];
+
+/// The version whose migration adds the columns of [`add_telling_columns`].
+const TELLING_VERSION: i64 = 33;
+
+/// Adds the four columns; one that is there already (a database put back to an older version) is left as
+/// it is.
+fn add_telling_columns(tx: &rusqlite::Transaction) -> Result<(), Error> {
+    for (column, kind) in [
+        ("progress", "TEXT"),
+        ("told_at", "TEXT"),
+        ("passed_sum", "INTEGER"),
+        ("passed_month", "INTEGER"),
+    ] {
+        let there: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('job') WHERE name = ?1)",
+            [column],
+            |r| r.get(0),
+        )?;
+        if !there {
+            tx.execute_batch(&format!("ALTER TABLE job ADD COLUMN {column} {kind};"))?;
+        }
+    }
+    Ok(())
+}
 
 /// The version whose migration adds `answer_card.yes_no`.
 const YES_NO_VERSION: i64 = 22;
@@ -2600,6 +2630,9 @@ fn migrate(conn: &mut Connection) -> Result<(), Error> {
         if version == YES_NO_VERSION {
             add_yes_no_column(&tx)?;
         }
+        if version == TELLING_VERSION {
+            add_telling_columns(&tx)?;
+        }
         tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;
     }
@@ -3212,6 +3245,40 @@ mod tests {
         assert_eq!(done.unwrap().0, 1);
         drop(conn);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A new database gets every column whatever number their migration has; one that is in use does not.
+    #[test]
+    fn a_database_from_before_the_telling_of_ends_gets_its_columns() {
+        const BEFORE: i64 = 32;
+        const NEW: [&str; 4] = ["progress", "told_at", "passed_sum", "passed_month"];
+        // The number is that of the last migration there was, so of the databases in use.
+        assert!(MIGRATIONS[BEFORE as usize - 1].contains("decision_replaced_once"));
+        assert!(MIGRATIONS[BEFORE as usize].is_empty());
+        let path = std::env::temp_dir().join(format!("kureha-telling-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = open(&path).unwrap();
+            for column in NEW {
+                conn.execute_batch(&format!("ALTER TABLE job DROP COLUMN {column};"))
+                    .unwrap();
+            }
+            conn.pragma_update(None, "user_version", BEFORE).unwrap();
+        }
+        let conn = open(&path).unwrap();
+        for column in NEW {
+            let there: bool = conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM pragma_table_info('job') WHERE name = ?1)",
+                    [column],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(there, "{column}");
+        }
+        drop(conn);
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_file(crate::backup::before_path(&path, SCHEMA_VERSION));
     }
 
     #[test]

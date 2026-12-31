@@ -102,12 +102,7 @@ pub fn read(get: &dyn Fn(&str) -> Option<OsString>, now: Timestamp) -> Settings 
     if command.is_none() {
         keep(COMMAND, Err(Wrong::Unreadable));
     }
-    let text = |setting: &'static str| -> Result<String, Wrong> {
-        let raw = get(setting).filter(|v| !v.to_string_lossy().trim().is_empty());
-        let raw = raw.ok_or(Wrong::Unset)?;
-        let text = raw.to_str().ok_or(Wrong::Unreadable)?;
-        Ok(text.trim().to_string())
-    };
+    let text = |setting| text(get, setting);
     let count = |setting, seconds| whole(&text(setting)?, seconds, now);
     let amount = |setting| amount(&text(setting)?);
     let job_minutes = keep(JOB_MINUTES, count(JOB_MINUTES, 60));
@@ -157,6 +152,35 @@ pub fn read(get: &dyn Fn(&str) -> Option<OsString>, now: Timestamp) -> Settings 
         (Some(command), Some(limits)) if causes.is_empty() => Settings::On { command, limits },
         (command, _) => Settings::Off { command, causes },
     }
+}
+
+/// The text of `setting`, without the white space around it.
+fn text(get: &dyn Fn(&str) -> Option<OsString>, setting: &str) -> Result<String, Wrong> {
+    let raw = get(setting).filter(|v| !v.to_string_lossy().trim().is_empty());
+    let raw = raw.ok_or(Wrong::Unset)?;
+    let text = raw.to_str().ok_or(Wrong::Unreadable)?;
+    Ok(text.trim().to_string())
+}
+
+/// The amount of a month, in micros, and its currency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Month {
+    pub cost_micros: i64,
+    pub currency: String,
+}
+
+/// The month's amount where it and the currency are in order, whatever the other settings are, also
+/// with `KUREHA_DESK` unreadable or not set. It is only shown (kureha#320): it turns nothing on.
+pub fn month(get: &dyn Fn(&str) -> Option<OsString>) -> Option<Month> {
+    Some(Month {
+        cost_micros: amount(&text(get, MONTH_COST).ok()?).ok()?,
+        currency: text(get, CURRENCY).ok().filter(|c| is_currency(c))?,
+    })
+}
+
+/// [`month`] of this start, from the environment.
+pub fn month_at_start() -> Option<Month> {
+    month(&|name| std::env::var_os(name))
 }
 
 /// `KUREHA_DESK` as words that can name a program.

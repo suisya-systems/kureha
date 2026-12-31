@@ -56,6 +56,8 @@ pub mod isolate;
 pub mod job;
 #[path = "../gate/job_card.rs"]
 mod job_card;
+#[path = "../gate/job_page.rs"]
+mod job_page;
 #[path = "../gate/kind.rs"]
 pub mod kind;
 pub mod ladder;
