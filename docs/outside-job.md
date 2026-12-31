@@ -728,7 +728,9 @@ had landed.
 **`KUREHA_DESK` may be set for a first trial once all of these are there:**
 
 - the look-up (suisya-systems/shirabe#2; slice 03);
-- the workspace at the model provider, with its key and its monthly spend limit (section 7);
+- the workspace at the model provider, with its key and its monthly spend limit (section 7); the key is
+  made inside the desk's folder, and only after the steps of `README.md`, "The outside program's folder"
+  (kureha#341);
 - one or two real jobs of suisya-systems/shirabe#8;
 - the page comes back (slice 08, kureha#320);
 - `中止` (slice 10, kureha#322);
@@ -772,8 +774,9 @@ the approved design is lost: each rule about a question or an answer is held by 
 
 - kureha#326 holds `forget --job` for what a job has without a question: the request and the page are
   emptied, `forgotten_at` is set, a card never pressed is dismissed, a job under way is asked to be
-  cancelled, `desk forget` is called until yes, and no press, DM or late answer of the desk does anything
-  with the job afterwards. The command lists every `handover` row of the job.
+  cancelled, and `desk forget` is called until yes. Afterwards no press hands anything over, no DM of the
+  job goes to Discord, and an answer of the desk can only end the job and write its numbers, never a text
+  (section 8). The command lists every `handover` row of the job.
 - kureha#325 holds, with the question and its answer: the same forget empties both; the write that hands
   an answer over compares `forgotten_at` in its own transaction and adds its `handover` row; a forgotten
   job sends no question's DM, and its button and form do nothing; expiry empties both; `forget --source`
