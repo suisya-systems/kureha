@@ -451,8 +451,8 @@ mail away after kureha has read some, the mail it recorded can still be listed.
 ### Asking to look something up
 
 Leave this off for now: a look-up's text stays in kureha's record, since neither the days after which a
-mail's body is emptied nor `kureha forget` reaches it yet. The page an outside program brings back is not
-shown yet either.
+mail's body is emptied nor `kureha forget` reaches it yet, and the same holds for the page that comes back.
+Nor can you cancel a look-up from the DM yet, or answer a question of the outside program.
 
 With `KUREHA_DESK` and its limits set, a DM that begins with `調べて：` (or with a first line of `調べて`
 alone) brings a card with your exact text and the limits of time and cost. Nothing goes out before you
@@ -466,6 +466,16 @@ press.
 - The card keeps the limits it shows, also when you change the settings after it.
 - kureha makes no card of a text it cannot show whole, so of more than about 1,500 characters, or of one
   with characters that show nothing. The reply says which.
+- Once the text is handed over, the card says where the look-up stands: waiting, at work, or with a question.
+  A question cannot be answered yet, so the look-up ends after the hours the card names.
+- The page comes in messages of its own, below a line of kureha's: at most two, so a long page is cut. An
+  outside program wrote it, so check it before you use it. A look-up that ends without a page is told
+  once, with the reason. kureha never hands the same text over again by itself.
+- That line also says what the look-up cost and how much of the month is used. A cost that is not known
+  yet comes on the card later.
+- A stop does not end a look-up that is under way. A page that comes back meanwhile is shown after the
+  resume.
+- kureha does not tell you yet when the outside program cannot be reached.
 - Whoever holds your Discord account can press the button too.
 
 ### Answering makiba from the DM

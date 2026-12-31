@@ -673,6 +673,9 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   page is kept and no row is opened. `save` writes no `forgotten_at` and no `request`.
 - `called_at` puts a job in its month and never changes once the text is out; waits run from `wait_from`.
 - What a job counts with is in `counted` alone. The figures are the desk's word.
+- Which ends are still to be told is the condition `DUE` alone, and only `Jobs::told` writes `told_at`, once
+  Discord took every part; `save` writes neither. `progress` is what the desk last said of an open row.
+- `Jobs::used` is only shown: with look-ups off it says the month's amount too, and turns nothing on.
 - The events `job_state` and `job_cost` and the log hold numbers, states and reasons from closed lists.
 
 ## The card of a look-up (kureha#319)
@@ -691,7 +694,14 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   restart. `やめる` asks for no setting, gate or stop.
 - `Bot::look_up_loop` is the only sender and editor. `drawn` is NULL from before a call to Discord until
   its answer is written. **An edit without a clear answer is not made again:** it may arrive later, so the
-  message is given up under `gate_op` and the card goes anew.
+  message is given up under `gate_op` and the card goes anew. A change of the card's words gives `ENDED`
+  and `GOES_ON`, the beginnings of `drawn`, a new number, or a card that is there keeps the old words.
+- `src/gate/job_page.rs` tells a job's end in messages of its own (kureha#320), from the same loop. What is
+  to be told stands in the row alone: nothing is queued in the outbox, and a page from before a stop is
+  told after the resume. Each new message goes through `Bot::hand_in`, which looks at the row, the gate
+  and the stops immediately before; what is cut off comes again whole, from the frame on.
+- The page is text from outside: it goes to Discord as plain text below kureha's own frame, with its links
+  written out, and into no prompt, event, log line, `utterance` or draft. Nothing in it is a command.
 - `src/gate/card.rs` holds what this card and a request's share: how a card is sent, edited and tried again,
   and how a press is acknowledged. It writes no table and knows no state of a card.
 - `kureha forget` and expiry do not reach the text yet; `KUREHA_DESK` stays unset until they do.

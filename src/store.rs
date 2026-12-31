@@ -533,7 +533,30 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE UNIQUE INDEX IF NOT EXISTS decision_replaced_once
         ON decision_replace (old_id) WHERE pressed_at IS NOT NULL;",
+    // kureha#320: `add_telling_columns` adds `job.progress`, the program's last word on a job under way
+    // (waiting, working or question), and `job.told_at`, when Discord had taken the last part of what the
+    // person is told of the job's end. Written once and never taken back.
+    "",
 ];
+
+/// The version whose migration adds `job.progress` and `job.told_at`.
+const TELLING_VERSION: i64 = 27;
+
+/// Adds the two columns; one that is there already (a database put back to an older version) is left as
+/// it is.
+fn add_telling_columns(tx: &rusqlite::Transaction) -> Result<(), Error> {
+    for column in ["progress", "told_at"] {
+        let there: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('job') WHERE name = ?1)",
+            [column],
+            |r| r.get(0),
+        )?;
+        if !there {
+            tx.execute_batch(&format!("ALTER TABLE job ADD COLUMN {column} TEXT;"))?;
+        }
+    }
+    Ok(())
+}
 
 /// The version whose migration adds `answer_card.yes_no`.
 const YES_NO_VERSION: i64 = 22;
@@ -2593,6 +2616,9 @@ fn migrate(conn: &mut Connection) -> Result<(), Error> {
         }
         if version == YES_NO_VERSION {
             add_yes_no_column(&tx)?;
+        }
+        if version == TELLING_VERSION {
+            add_telling_columns(&tx)?;
         }
         tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;
