@@ -37,7 +37,8 @@
 use super::layout::{self, About, Dm, Place, Sentence, Sheet, SheetHole, SheetState};
 use super::outbox::Hold;
 use super::page::Response;
-use super::text::fixed;
+use super::talk_permission::{self, Offer as TalkOffer};
+use super::text::{fixed, laid};
 use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, Outgoing};
 use crate::Error;
 use crate::store::{self, EventLog};
@@ -48,7 +49,7 @@ use rusqlite::{
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::task::JoinHandle;
 
@@ -1035,6 +1036,11 @@ async fn run_press<D: Discord, M: Model>(
 pub struct Tokens {
     pages: Mutex<HashSet<String>>,
     nonces: Mutex<HashMap<String, Drawn>>,
+    /// The nonces of the forms at [`TALK`], each with the offer its form showed.
+    offers: Mutex<HashMap<String, TalkOffer>>,
+    /// The store for [`TALK`] alone, as the running page has it: so a link or a nonce for that address
+    /// does nothing for the drafts, and one for the drafts gives no permission.
+    talk: Option<Box<Tokens>>,
 }
 
 /// What a form showed: what it approves, and beside it the subject, which no approval is bound
@@ -1056,6 +1062,19 @@ pub(super) fn random_hex() -> String {
 impl Tokens {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Those of a running page: the drafts and [`TALK`] have a store each.
+    fn of_page() -> Self {
+        Tokens {
+            talk: Some(Box::default()),
+            ..Self::default()
+        }
+    }
+
+    /// The store for [`TALK`].
+    fn talk(&self) -> &Tokens {
+        self.talk.as_deref().unwrap_or(self)
     }
 
     /// A new page token.
@@ -1095,6 +1114,13 @@ impl Tokens {
         } else {
             None
         }
+    }
+
+    /// A nonce for the form that shows `offer`.
+    fn nonce_for_offer(&self, offer: TalkOffer) -> String {
+        let n = random_hex();
+        self.offers.lock().unwrap().insert(n.clone(), offer);
+        n
     }
 }
 
@@ -1175,10 +1201,14 @@ fn to_copy(text: &str) -> String {
 /// `no-referrer` a browser posts them with `Origin: null`, which is refused. The address, with its
 /// token, still goes to no other site.
 fn html(body: &str) -> String {
+    titled(TITLE, body)
+}
+
+fn titled(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\">\
-         <meta name=\"referrer\" content=\"same-origin\"><title>{TITLE}</title></head>\
-         <body><h1>{TITLE}</h1>{body}</body></html>"
+         <meta name=\"referrer\" content=\"same-origin\"><title>{title}</title></head>\
+         <body><h1>{title}</h1>{body}</body></html>"
     )
 }
 
@@ -1264,7 +1294,8 @@ fn asks_to_take_out(form: &str) -> Option<bool> {
 /// Answers one request from a peer that is (`loopback`) or is not on the loopback: the peer,
 /// host and origin first; then `GET /?t=<token>` (the list, which writes nothing) or
 /// `POST /approve` with `id`, the form's nonce and, for an edit, `body`; with `take_out` it
-/// approves nothing and writes nothing.
+/// approves nothing and writes nothing. The same two at [`TALK`] show and give the permission to ask an
+/// AI outside in a talk (kureha#354), by links and nonces of their own.
 pub fn respond(
     db: &Path,
     tokens: &Tokens,
@@ -1281,13 +1312,7 @@ pub fn respond(
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     match (method, target.split('?').next().unwrap_or("")) {
         ("GET", "/") => {
-            let token = target
-                .split_once('?')
-                .map(|(_, q)| q)
-                .into_iter()
-                .flat_map(|q| q.split('&'))
-                .find_map(|kv| kv.strip_prefix("t="));
-            match token {
+            match token_of(target) {
                 Some(t) if tokens.redeem(t) => {}
                 _ => return text(403, REFUSED),
             }
@@ -1297,8 +1322,19 @@ pub fn respond(
             }
         }
         ("POST", "/approve") => post(db, tokens, request, now),
+        ("GET", TALK) => match token_of(target) {
+            Some(t) if tokens.talk().redeem(t) => talk_page(db, tokens.talk(), None, now),
+            _ => talk_text(403, TALK_REFUSED),
+        },
+        ("POST", TALK) => give_talk(db, tokens.talk(), request, now),
         _ => text(405, BAD_REQUEST),
     }
+}
+
+/// The page token in the address of a request.
+fn token_of(target: &str) -> Option<&str> {
+    let (_, query) = target.split_once('?')?;
+    query.split('&').find_map(|kv| kv.strip_prefix("t="))
 }
 
 /// The body of a POST as its `Content-Length` frames it, or the status that refuses it: 413 when
@@ -1381,6 +1417,128 @@ fn post(db: &Path, tokens: &Tokens, request: &str, now: Timestamp) -> Response {
         Ok(body) => Response { status, body },
         Err(_) => text(status, &lead),
     }
+}
+
+// ---- the permission to ask an AI outside in a talk (kureha#354)
+
+/// The address of its page, and of its form.
+const TALK: &str = "/talk";
+
+const TALK_TITLE: &str = "外に聞く許可";
+const TALK_INTRO: &str =
+    "DM の質問を外の AI に渡してよいか、ここで決めます。押すまで、何も許可しません。";
+const TALK_GIVE: &str = "この内容で許可";
+const TALK_NONE: &str = "許可を待っている申し出はありません。kureha が動いている端末で `kureha talk offer` を実行し、DM で「外に聞く許可」と送ってください。";
+const TALK_REPLACES: &str = "許可すると、いまの許可 #{id} は終わります。";
+const TALK_GIVEN: &str = "許可しました。DM でもお知らせします。終わらせるときは、DM で「外に聞かない」と送ってください。";
+const TALK_CHANGED: &str = "この申し出は、もう許可を待っていません。何も許可していません。";
+const TALK_REFUSED: &str = "このページは開けません。何も許可していません。DM で「外に聞く許可」と送って、新しいリンクを受け取ってください。";
+const TALK_NOT_WRITTEN: &str = "記録に書けなかったため、許可していません。";
+
+fn talk_text(status: u16, t: &str) -> Response {
+    Response {
+        status,
+        body: titled(TALK_TITLE, &format!("<p>{}</p>", escape(t))),
+    }
+}
+
+/// The offer that waits, whole, with the form that gives it; after `press`, what became of that one and
+/// its status, above it. Read through a read-only handle: a draw writes nothing. `tokens` is the store
+/// for [`TALK`].
+fn talk_page(db: &Path, tokens: &Tokens, press: Option<(u16, &str)>, now: Timestamp) -> Response {
+    let read = || -> Result<_, Error> {
+        let conn = Connection::open_with_flags(
+            db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let offer = talk_permission::waiting(&conn, now)?;
+        Ok((offer, talk_permission::given(&conn, now)?))
+    };
+    let (status, lead) = press.unwrap_or((200, ""));
+    let Ok((offer, given)) = read() else {
+        return match press {
+            Some((status, lead)) => talk_text(status, lead),
+            None => talk_text(500, NO_RECORD),
+        };
+    };
+    let paragraph = |t: &str| format!("<p>{}</p>", escape(t));
+    let mut out = String::new();
+    if !lead.is_empty() {
+        out.push_str(&paragraph(lead));
+    }
+    match offer {
+        Some(offer) => {
+            out.push_str(&paragraph(TALK_INTRO));
+            out.push_str("<ul>");
+            for line in offer.bounds.lines() {
+                out.push_str(&format!("<li>{}</li>", escape(&line)));
+            }
+            // The desk's own words, with each space and a mark for each character that does not show.
+            let desk = [
+                ("desk", marks(&offer.bounds.desk, Place::Line)),
+                ("folder", marks(&offer.bounds.folder, Place::Line)),
+            ];
+            out.push_str(&format!(
+                "<li style=\"white-space:pre-wrap\">{}</li></ul>",
+                laid("talk_desk", &desk)
+            ));
+            for word in ["talk_amounts", "talk_not_used"] {
+                out.push_str(&paragraph(&laid(word, &[])));
+            }
+            if let Some(id) = given {
+                out.push_str(&paragraph(&TALK_REPLACES.replace("{id}", &id.to_string())));
+            }
+            let n = tokens.nonce_for_offer(offer);
+            out.push_str(&format!(
+                "<form method=\"post\" action=\"{TALK}\" data-kind=\"talk\">\
+                 <input type=\"hidden\" name=\"n\" value=\"{n}\">\
+                 <p><button type=\"submit\">{TALK_GIVE}</button></p></form>"
+            ));
+        }
+        None if press.is_none() => out.push_str(&paragraph(TALK_NONE)),
+        None => {}
+    }
+    Response {
+        status,
+        body: titled(TALK_TITLE, &out),
+    }
+}
+
+/// The person's press on that form: it gives the offer the form showed, and nothing else. The form has
+/// no value of it, so none can be changed on the way. `now` is when the request came; a wait for the
+/// record counts on from there.
+fn give_talk(db: &Path, tokens: &Tokens, request: &str, now: Timestamp) -> Response {
+    let came = Instant::now();
+    let now = || now + came.elapsed();
+    let body = match framed_body(request) {
+        Ok(b) => b,
+        Err(status) => return talk_text(status, BAD_REQUEST),
+    };
+    let Some(nonce) = form_value(body, "n") else {
+        return talk_text(400, BAD_REQUEST);
+    };
+    let shown = tokens.offers.lock().unwrap().remove(&nonce);
+    let Some(shown) = shown else {
+        return talk_text(403, TALK_REFUSED);
+    };
+    let done = Connection::open(db).map_err(Error::from).and_then(|conn| {
+        conn.busy_timeout(Duration::from_secs(5))?;
+        talk_permission::give(&conn, &shown, now)
+    });
+    match done {
+        Ok(true) => talk_page(db, tokens, Some((200, TALK_GIVEN)), now()),
+        Ok(false) => talk_page(db, tokens, Some((409, TALK_CHANGED)), now()),
+        Err(_) => talk_text(500, TALK_NOT_WRITTEN),
+    }
+}
+
+/// A fresh one-time link to that page of the bot whose event log is `events`; `None` while it does not
+/// run.
+pub(super) fn talk_link(events: &Arc<EventLog>) -> Option<String> {
+    let k = key(events);
+    let pages = pages().lock().unwrap();
+    let (_, addr, tokens) = pages.iter().find(|(p, _, _)| *p == k)?;
+    Some(format!("http://{addr}{TALK}?t={}", tokens.talk().issue()))
 }
 
 /// The text the person wrote for a draft, which the page goes on showing.
@@ -1653,7 +1811,7 @@ pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>, db: PathBuf) {
     // The loopback listener is the read-only page's (`page::open`); this module only answers.
     let page = super::page::Page::Approval;
     let listener = super::page::open(&bot, page, "the approval page").await;
-    let tokens = Arc::new(Tokens::new());
+    let tokens = Arc::new(Tokens::of_page());
     {
         let mut pages = pages().lock().unwrap();
         let k = key(&events);

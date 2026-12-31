@@ -714,6 +714,25 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   before they do (kureha#508): when `KUREHA_DESK` may be set, and what is missing meanwhile, is in
   `docs/outside-job.md`, "The first trial, and the order after it".
 
+## The permission to ask an AI outside in a talk (kureha#354)
+
+- `docs/talk.md` is the design. Of it the permission alone is built, and nothing uses it: no text goes out.
+- `src/gate/talk_permission.rs` alone writes the table `talk_permission`. `give` makes an offer the permission
+  and is called by the approval page alone (`TALK` in `src/bot/approval.rs`), with the offer the form showed.
+  `tests/talk_permission.rs` scans for both. A command, a DM, a button of Discord or an answer of a model never
+  gives one.
+- The running page has a store of links and nonces for `/talk` apart from that of the drafts (`Tokens::of_page`).
+  Never let one address take the other's.
+- It is in force only when it was given, was told (`told_at`), has not ended, has the `TERMS` of today, and the
+  desk, its folder and its currency are those it holds. A change of what a permission lets out, or of what the
+  page says of that, takes a new number of `TERMS`: an older permission then counts for nothing.
+- `ended_at` is written once and never taken back. Whoever acts on a row writes the end by its day first
+  (`standing`), so a clock set back opens nothing. A start on an older record ends every row (`put_back::renew`).
+- The words `外に聞く許可` and `外に聞かない` are taken in `Bot::handle` right after the stop: no gate, model or
+  record of the talk comes before them. `kureha talk end` and that word need no setting of the desk.
+- The three commands take the record from the service's settings file unless the shell sets `KUREHA_DB`, and
+  do nothing when that file does not read: a withdrawal in another record would be worse than none.
+
 ## The model child on macOS (kureha#111, kureha#221)
 
 - `src/bot/mod.rs` picks the modules by system: `isolate.rs` and `netns.rs` on Linux,
