@@ -79,6 +79,10 @@ fn only_a_licence_file_counts_as_a_licence_text() {
     for file in [
         "licensed.json",
         "license-check.py",
+        "license-check",
+        "LICENSE-README.md",
+        "LICENSE-FAQ.txt",
+        "LICENSE-MITIGATION",
         "license.toml",
         "licenser",
         "copyingmachine.txt",
@@ -96,6 +100,8 @@ fn only_a_licence_file_counts_as_a_licence_text() {
         "LICENSE-Apache-2.0.txt",
         "LICENSE_MIT.md",
         "LICENSE.MIT",
+        "LICENSE-BSD-3-Clause",
+        "LICENSE-MIT-APACHE",
         "COPYING",
         "COPYING.txt",
         "UNLICENSE",
@@ -105,30 +111,54 @@ fn only_a_licence_file_counts_as_a_licence_text() {
     }
 }
 
-/// The home folder that was checked is the one that is written in the profile, also when a link on
-/// its path is turned to another folder meanwhile.
-#[test]
-fn the_profile_names_the_home_folder_that_was_checked() {
-    let folder = Folder::new("turned");
+/// The command in the profile's comment, with these shell functions in place of what it calls: the
+/// profile it wrote, if it wrote one, and all it said.
+fn installed(folder: &Folder, stand_ins: &str) -> (Option<String>, String) {
     let profile = std::fs::read_to_string(scripts().join("apparmor-kureha")).unwrap();
     let command: Vec<&str> = profile
         .lines()
         .filter_map(|line| line.strip_prefix("#   "))
         .collect();
-    // Each time it is asked, `pwd` says another folder: first a sound one, then a pattern.
-    let stand_ins = "sudo() { [ \"$1\" != tee ] || cat >\"$WRITTEN\"; }\n\
-         pwd() { if [ -e \"$TURNED\" ]; then echo '/home/*'; else : >\"$TURNED\"; echo /home/one; fi; }\n";
+    let sudo = "sudo() { [ \"$1\" != tee ] || cat >\"$WRITTEN\"; }";
     let written = folder.0.join("written");
     let (_, said) = run(Command::new("/bin/sh")
         .arg("-c")
-        .arg(format!("{stand_ins}{}", command.join("\n")))
+        .arg(format!("{sudo}\n{stand_ins}\n{}", command.join("\n")))
         .current_dir(scripts())
         .env("HOME", &folder.0)
         .env("WRITTEN", &written)
         .env("TURNED", folder.0.join("turned")));
-    let written = std::fs::read_to_string(&written).unwrap_or_else(|e| panic!("{e}: {said}"));
+    (std::fs::read_to_string(&written).ok(), said)
+}
+
+/// The home folder that was checked is the one that is written in the profile, also when a link on
+/// its path is turned to another folder meanwhile.
+#[test]
+fn the_profile_names_the_home_folder_that_was_checked() {
+    let folder = Folder::new("turned");
+    // Each time it is asked, `pwd` says another folder: first a sound one, then a pattern.
+    let (written, said) = installed(
+        &folder,
+        "pwd() { if [ -e \"$TURNED\" ]; then echo '/home/*'; else : >\"$TURNED\"; echo /home/one; fi; }",
+    );
+    let written = written.unwrap_or_else(|| panic!("{said}"));
     assert!(
         written.contains("\nprofile kureha /home/one/.local/bin/kureha flags=(unconfined) {\n"),
         "{written}"
     );
+}
+
+/// A check of the home folder that could not be made is not one that passed.
+#[test]
+fn a_check_that_fails_loads_nothing() {
+    for (name, broken) in [
+        ("tr", "tr() { return 1; }"),
+        ("printf", "printf() { return 1; }"),
+    ] {
+        let folder = Folder::new(name);
+        let pattern = "pwd() { echo '/home/*'; }";
+        let (written, said) = installed(&folder, &format!("{pattern}\n{broken}"));
+        assert_eq!(written, None, "{name}: {said}");
+        assert!(said.contains("nothing was loaded\n"), "{name}: {said}");
+    }
 }

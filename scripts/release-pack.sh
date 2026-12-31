@@ -95,11 +95,13 @@ def read(path):
         return f.read()
 
 
-# The whole name of a file that holds a licence: LICENSE, LICENSE-APACHE-2.0.txt, COPYING.md. One with
-# another ending is not taken for one. A library whose licence has a name this does not know stops the
-# script: read that file, and add its name here.
-LICENCE = re.compile(r"((un)?licen[cs]es?|copying)([-_][a-z0-9_+-]+(\.[0-9]+)*)?"
-                     r"(\.(md|txt|rst|html|mit|apache|bsd|isc|zlib))?", re.I)
+# The whole name of a file that holds a licence: LICENSE, COPYING.md, or with the licences' own names
+# and versions, LICENSE-APACHE-2.0.txt. A library whose licence has a name this does not know stops
+# the script: read that file, and add its name here.
+LICENCE = re.compile(r"((un)?licen[cs]es?|copying)"
+                     r"([-_.](mit|apache|0?bsd|isc|zlib|boost|bsl|mpl|unicode|unlicense|cc0)"
+                     r"([-_]?v?[0-9]+(\.[0-9]+)*([-_]clause)?)?)*"
+                     r"(\.(md|txt|rst|html))?", re.I)
 # What is handed out with it, by the start of the name: rather one file too many than a notice too few.
 NOTICE =re.compile(r"(un)?licen[cs]e|copying|notice|copyright", re.I)
 

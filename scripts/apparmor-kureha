@@ -5,14 +5,14 @@
 # written in it first. As it stands here it does not load. As the user kureha runs as:
 #
 #   home=$(cd && pwd -P && echo .) && home=${home%??} &&
-#     [ "$(printf '%s' "$home" | LC_ALL=C tr -d 'A-Za-z0-9/._-' | wc -c)" -eq 0 ] &&
+#     [ "$(printf '%s.' "$home" | LC_ALL=C tr -c 'A-Za-z0-9/._-' _)" = "$home." ] &&
 #     profile=$(sed "s|__HOME__|$home|" apparmor-kureha) &&
 #     printf '%s\n' "$profile" | sudo tee /etc/apparmor.d/kureha >/dev/null &&
 #     sudo apparmor_parser -r /etc/apparmor.d/kureha || echo "nothing was loaded"
 #
 # A home folder with any other character in its path is refused: AppArmor would read some of them as
-# a pattern for other folders too. (The dot keeps a line break at the end of the path, which is then
-# refused as well; it is taken off with the end of the line.)
+# a pattern for other folders too. The second line turns each of them into `_` and goes on only when
+# that changed nothing. The dots keep a line break at the end of the path, which is refused as well.
 #
 # It holds kureha back from nothing, and a program kureha starts keeps it. Whoever can write that
 # file can use what it allows.
