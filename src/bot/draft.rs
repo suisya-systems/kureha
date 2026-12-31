@@ -22,6 +22,7 @@
 //! queued notice.
 
 use super::layout::{Dm, Kept, NoDraft};
+use super::outbox::Hold;
 use super::{Bot, Discord};
 use crate::bot::mail_text;
 use crate::bot::model::{Children, Model, ModelError};
@@ -532,6 +533,10 @@ fn to_draft(conn: &Connection) -> Result<Vec<i64>, crate::Error> {
 /// recorded or told when the matter is no longer open (the person dismissed or answered it,
 /// kureha#229) or a forget deleted it meanwhile, nor is a [`REFUSED`], which ends the tries, when
 /// a forget deleted one of the `rows` handed: the next pass tries again without it (kureha#190).
+/// `stopped` is asked last before the row is written: once a stop came since the pass began, the row is
+/// `dropped` from the start, so that no replay sends it, and there is no DM (kureha#487). A stop after
+/// that finds the row.
+#[allow(clippy::too_many_arguments)]
 fn record_refusal(
     conn: &Connection,
     m: i64,
@@ -540,6 +545,7 @@ fn record_refusal(
     r: &Refused,
     detail: &str,
     now: Timestamp,
+    stopped: impl FnOnce() -> bool,
 ) -> Result<Option<(i64, Dm)>, crate::Error> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let open: bool = tx.query_row(
@@ -578,9 +584,11 @@ fn record_refusal(
     );
     let (why, named) = reason(r);
     let kept = Kept::no_draft(why, named, &summary);
+    let stopped = stopped();
+    let state = if stopped { "dropped" } else { "queued" };
     tx.execute(
-        "INSERT INTO notice (state, body, created_at, layout) VALUES ('queued', ?1, ?2, ?3)",
-        params![text, now.to_string(), kept.stored()],
+        "INSERT INTO notice (state, body, created_at, layout) VALUES (?1, ?2, ?3, ?4)",
+        params![state, text, now.to_string(), kept.stored()],
     )?;
     let notice = tx.last_insert_rowid();
     store_event(
@@ -590,8 +598,13 @@ fn record_refusal(
         &reference,
         &format!("outcome={o} notice={notice}"),
     )?;
+    if stopped {
+        let dropped = crate::store::kind::NOTICE_DROPPED;
+        let reference = format!("notice@{notice}");
+        store_event(&tx, now, dropped, &reference, "a stop came")?;
+    }
     tx.commit()?;
-    Ok(Some((notice, told_message(text, m, Some(&kept)))))
+    Ok((!stopped).then(|| (notice, told_message(text, m, Some(&kept)))))
 }
 
 /// The DM of the refusal told for matter `matter`: its text, laid out when its data is there, and
@@ -665,6 +678,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
         if began.is_none() {
             return Ok(pass);
         }
+        let hold = Hold::Work(began);
+        let stopped = || !began.is_some_and(|b| self.inner.children.unstopped_since(b));
         let model = self.inner.handover_model.lock().unwrap().clone();
         let provider = Provider {
             name: super::needs_reply::PROVIDER,
@@ -697,7 +712,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             let refusal = match result {
                 Ok(id) => {
                     pass.drafts += 1;
-                    if let Err(e) = super::approval::offer(self, id).await {
+                    if let Err(e) = super::approval::offer_of(self, hold, id).await {
                         self.inner
                             .log
                             .line(&format!("draft {id} could not be offered: {e}"));
@@ -715,11 +730,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 Refused::Model(e) => (FAILED, model_reason(e)),
                 r => (REFUSED, format!("outcome={}", outcome(r))),
             };
-            if let Some((notice, msg)) =
-                events.with_conn(|c| record_refusal(c, m, &rows, kind, &refusal, &detail, now))?
-            {
+            let told = events.with_conn(|c| {
+                record_refusal(c, m, &rows, kind, &refusal, &detail, now, stopped)
+            })?;
+            if let Some((notice, msg)) = told {
                 pass.told += 1;
-                self.tell(&events, notice, msg, now).await;
+                self.tell(&events, hold, notice, msg, now).await;
             }
             if kind == FAILED {
                 break;
@@ -729,14 +745,15 @@ impl<D: Discord, M: Model> Bot<D, M> {
     }
 
     /// Hands a queued refusal notice to the outbox. With no DM channel it stays `queued` for the
-    /// replay at the next start; refused by a closed gate (a stop), it is `dropped` as a stop
+    /// replay at the next start; refused because of a stop (`hold`), it is `dropped` as a stop
     /// drops the notices it finds queued.
-    async fn tell(&self, events: &EventLog, notice: i64, msg: Dm, now: Timestamp) {
+    async fn tell(&self, events: &EventLog, hold: Hold, notice: i64, msg: Dm, now: Timestamp) {
         let Some(channel) = self.dm_channel().await else {
             return;
         };
         let reference = crate::store::notice_ref(now);
-        let queued = self.inner.outbox.enqueue_notice(
+        let queued = self.inner.outbox.enqueue_notice_of(
+            hold,
             channel,
             msg,
             super::outbox::Notice {

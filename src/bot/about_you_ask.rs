@@ -22,7 +22,7 @@
 
 use super::about_you::{self, Tokens};
 use super::layout::said::{self, Waits};
-use super::outbox::Made;
+use super::outbox::{Hold, Made};
 use super::{Bot, Discord, Model, ModelError};
 use crate::Error;
 use crate::store::{self, EventLog};
@@ -496,8 +496,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
             let waits = Waits::AboutYou(usize::try_from(waiting).ok());
             let msg = said::link(waits, forwarded, &url, text);
             let turn = self.inner.outbox.supersede("about-you");
-            self.send_once(Some(turn), Made::dm(move || Some(msg.clone())))
-                .await;
+            let made = Made::dm(move || Some(msg.clone()));
+            self.send_once_of(Hold::Work(began), Some(turn), made).await;
         }
         Ok(Pass::Stored(stored))
     }
