@@ -164,10 +164,14 @@ tests/page_policy.rs
 tests/page_session.rs
 tests/page_session_link.rs
 tests/put_back.rs
+tests/put_back_approvals.rs
+tests/put_back_cards.rs
 tests/reminder.rs
 tests/reminder_ai.rs
 tests/reminder_ai_edges.rs
+tests/reminder_list.rs
 tests/reminder_open.rs
+tests/reminder_put_back.rs
 tests/textarea_line_breaks.rs
 tests/track.rs
 #
@@ -245,6 +249,8 @@ tests/press_before_stop.rs
 tests/question_at_arrival.rs
 tests/restart.rs
 tests/stop_ack.rs
+tests/stop_before_child.rs
+tests/stop_before_slot.rs
 tests/stop_button_lifecycle.rs
 tests/stop_count_at_arrival.rs
 tests/stop_reply_order.rs
