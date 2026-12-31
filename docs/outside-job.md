@@ -760,14 +760,16 @@ The run of 17 (kureha#313) comes after the slices, as before.
 | Expiry | No text of a job is emptied by its age | kureha#328 |
 | kureha's backstops | kureha itself ends no job that takes too long. The desk's own limits hold; a job whose desk never answers keeps the one place and counts with its limit, or the last reported cost if higher. Both backstop settings are still needed, and are written into each job's row | kureha#323 |
 | The words of forget by mail | `forget --source` and `--before` do not name jobs, nor say that they do not reach them | kureha#327 |
-| Warnings | No DM says that the desk cannot be read, that its service does not run, or that look-ups are off. `kureha doctor` names why they are off | kureha#321 |
+| Warnings | No DM comes by itself to say that the desk cannot be read, that its service does not run, or that look-ups are off. The reply to `調べて：` or to a press still says why they are off, as `kureha doctor` does | kureha#321 |
 
 **Meanwhile the person** puts nothing private into what they ask, keeps the amounts low, and ends a job
 that nothing else ends by stopping shirabe's service. That stops the work: a job that was being worked on
 ends as `interrupted` when the service starts again (section 8). A job still waiting would start then, so
 before the service is started again the person presses `中止` on it and waits until its card says that it
 has ended. The press alone only asks for it: the desk may not have answered yet. While the card does not
-say so, the service stays stopped.
+say so, the service stays stopped. Once kureha#326 is built, the card of a forgotten job no longer
+changes (section 9): for such a job the service stays stopped until the answer of `forget --job`, run
+again, no longer says that the desk's part is open.
 
 **Forget before the question.** kureha#326 was to come after kureha#325. It can go first, since nothing of
 the approved design is lost: each rule about a question or an answer is held by the later of the two.
