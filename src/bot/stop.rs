@@ -5,14 +5,18 @@
 //! button press is acknowledged beside it (kureha#288). The presses that cancel a send or dismiss a
 //! mail acknowledge and reply the same way (kureha#305): [`acknowledge`] and [`answer_press`]. A
 //! press that sends waits for the acknowledgement no longer than that (kureha#309).
+//!
+//! The person is told of each question that a stop left unanswered ([`Question`], kureha#488).
 
 use super::layout::{Dm, Sheet, said};
-use super::text::{Text, stop_reply_naming};
-use super::{Children, Discord, Inner, InteractionRef, Model, Outgoing};
+use super::pin;
+use super::text::{Text, laid, stop_reply_naming};
+use super::{Began, Children, Discord, Inner, InteractionRef, Model, Outgoing};
 use crate::store::{Dropped, kind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 pub(super) enum Origin {
@@ -138,14 +142,14 @@ pub(super) struct Stops {
     /// Shared with the registry of the model processes, which asks it where a child would start
     /// (kureha#483).
     asked: Arc<AtomicU64>,
-    closed: AtomicU64,
+    closed: watch::Sender<u64>,
 }
 
 impl Stops {
     pub(super) fn of(children: &Children) -> Self {
         Stops {
             asked: children.stops_asked(),
-            closed: AtomicU64::new(0),
+            closed: watch::Sender::new(0),
         }
     }
 
@@ -161,7 +165,131 @@ impl Stops {
 
     /// Whether a stop was asked for that has not closed the gate yet.
     pub(super) fn on_the_way(&self) -> bool {
-        self.closed.load(Ordering::SeqCst) != self.asked()
+        *self.closed.borrow() != self.asked()
+    }
+
+    /// Waits until every stop asked for by now has closed the gate; for good once the process ends.
+    async fn all_closed(&self) {
+        let asked = self.asked();
+        let mut closed = self.closed.subscribe();
+        // The sender is `self`, so it is there.
+        let _ = closed.wait_for(|closed| *closed >= asked).await;
+    }
+}
+
+/// A question of the person's in the DM, from its arrival until something said to it has reached
+/// Discord (kureha#488). It goes along with the work on it, and then with the reply in the outbox.
+/// Dropped before that, wherever a stop met it, the person is told that it was not answered: once, as
+/// there is one of it.
+pub(super) struct Question {
+    pub(super) channel: u64,
+    /// The stops as it arrived; `None` when one was on its way or over by then.
+    pub(super) began: Option<Began>,
+    /// Its text reads as a PIN typed in the wrong place, which nobody is to send again.
+    may_be_pin: bool,
+    children: Arc<Children>,
+    tell: Option<Tell>,
+}
+
+/// Who says that a question was not answered.
+enum Tell {
+    Line(Unanswered),
+    /// Who waits for what became of it, and may have said so in other words (`remind::hear`).
+    Asker(oneshot::Sender<()>),
+}
+
+impl Question {
+    /// To be made before anything of the work on it can wait or be aborted.
+    pub(super) fn new<D, M>(
+        inner: &Inner<D, M>,
+        channel: u64,
+        text: &str,
+        began: Option<Began>,
+    ) -> Self {
+        Question {
+            channel,
+            began,
+            may_be_pin: pin::may_be_one(text),
+            children: inner.children.clone(),
+            tell: Some(Tell::Line(inner.unanswered.clone())),
+        }
+    }
+
+    /// The same, of which the receiver hears in place of the person when a stop leaves it unanswered.
+    pub(super) fn heard(mut self) -> (Self, oneshot::Receiver<()>) {
+        let (asker, left) = oneshot::channel();
+        self.tell = Some(Tell::Asker(asker));
+        (self, left)
+    }
+
+    /// It has its answer, or needs none.
+    pub(super) fn settled(mut self) {
+        self.tell = None;
+    }
+
+    /// Whether a stop came since it arrived, also when a resume followed.
+    pub(super) fn stopped(&self) -> bool {
+        self.began
+            .is_none_or(|began| !self.children.unstopped_since(began))
+    }
+}
+
+impl Drop for Question {
+    fn drop(&mut self) {
+        // What fails with no stop is no matter of a stop's.
+        if self.tell.is_none() || !self.stopped() {
+            return;
+        }
+        match self.tell.take() {
+            Some(Tell::Line(line)) => line.tell(self.channel, self.may_be_pin),
+            Some(Tell::Asker(asker)) => drop(asker.send(())),
+            None => {}
+        }
+    }
+}
+
+/// The way to the DM for the word on a question that a stop left unanswered (kureha#488). It goes past
+/// the outbox, which a stop empties and closes, and stands in the line of those replies.
+#[derive(Clone)]
+pub(super) struct Unanswered(mpsc::UnboundedSender<(u64, bool)>);
+
+impl Unanswered {
+    /// To be handed to [`tell_unanswered`].
+    pub(super) fn new() -> (Self, mpsc::UnboundedReceiver<(u64, bool)>) {
+        let (line, questions) = mpsc::unbounded_channel();
+        (Unanswered(line), questions)
+    }
+
+    /// A question from `channel` was left unanswered; `may_be_pin` as in [`Question`].
+    pub(super) fn tell(&self, channel: u64, may_be_pin: bool) {
+        let _ = self.0.send((channel, may_be_pin));
+    }
+}
+
+/// Tells the person of each question that a stop left unanswered, one DM each in the order in which
+/// they were given up, and none before the reply of the stop: that one takes its place in the line
+/// before it lets go of `gate_op`. Ends with the bot.
+pub(super) async fn tell_unanswered<D: Discord, M: Model>(
+    bot: Weak<Inner<D, M>>,
+    mut questions: mpsc::UnboundedReceiver<(u64, bool)>,
+) {
+    while let Some((channel, may_be_pin)) = questions.recv().await {
+        let Some(inner) = bot.upgrade() else {
+            return;
+        };
+        // Asked here, as a stop can end the work before it asks.
+        if may_be_pin && pin::may_be_set(&inner).await {
+            continue;
+        }
+        inner.stops.all_closed().await;
+        let op = inner.gate_op.lock().await;
+        let turn = inner.outbox.replies.turn();
+        drop(op);
+        // A task of its own: one that Discord does not answer for holds up no other for good.
+        tokio::spawn(async move {
+            let said = Outgoing::composed(laid("talk_stopped", &[]));
+            super::send_direct(&inner, turn, channel, said.into()).await;
+        });
     }
 }
 
@@ -206,7 +334,7 @@ async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
     // The notices being sent now are noted with the cancel, under the queue's lock, and kept
     // through the sweep below, whatever Discord answers meanwhile.
     let (cancelled, notices, sending) = inner.outbox.cancel_noting_in_flight();
-    inner.stops.closed.fetch_add(1, Ordering::SeqCst);
+    inner.stops.closed.send_modify(|closed| *closed += 1);
     for work in inner.work.lock().unwrap().drain(..) {
         work.abort();
     }

@@ -577,15 +577,24 @@ async fn message<D: Discord, M: Model>(
     } else {
         Offer::Answered
     };
+    // Where a request was seen, `hear` says once what a stop left of it (kureha#488).
+    let question = stop::Question::new(&inner, channel, &text, stops.map(Began::from));
+    let (question, left) = if seen {
+        let (question, left) = question.heard();
+        (question, Some(left))
+    } else {
+        (question, None)
+    };
     let work = {
         // Compared under the lock that a stop aborts the work under, after it was counted.
         let mut work = inner.work.lock().unwrap();
         if answer::stopped_since(&inner, stops) {
+            // Given up here, it has the person told where no request was seen.
+            drop(question);
             None
         } else {
             work.retain(|h| !h.is_finished());
-            let began = stops.map(Began::from);
-            let task = super::run_work(inner.clone(), channel, text, offer, began);
+            let task = super::run_work(inner.clone(), text, offer, question);
             let task = tokio::spawn(task);
             work.push(task.abort_handle());
             Some(task)
@@ -597,8 +606,8 @@ async fn message<D: Discord, M: Model>(
         }
         return;
     };
-    if seen {
-        hear(inner, channel, true, stops, heard).await;
+    if left.is_some() {
+        hear(inner, channel, left, stops, heard).await;
     }
     let _ = work.await;
 }
@@ -618,8 +627,9 @@ pub(super) enum Offer {
 /// How a talk ended. One that a stop ended sends nothing.
 pub(super) enum Heard {
     /// The answer, whose parts are all queued by now, the turns the model was handed (none when the
-    /// message could not be recorded), and the decisions whose words may be in it.
-    Answer(Taken, Vec<Asked>, Vec<i64>),
+    /// message could not be recorded), and the decisions whose words may be in it. With the question
+    /// when the answer had no words: what comes of its lines is then all that is said to it.
+    Answer(Taken, Vec<Asked>, Vec<i64>, Option<Box<stop::Question>>),
     /// The model gave no answer, and the person was told so.
     NoAnswer,
     /// It was not asked, and there is nothing to say of a reminder.
@@ -700,22 +710,56 @@ pub(super) fn dropped_line(dropped: &Dropped) -> String {
 }
 
 /// Waits for the end of a talk, writes the card of what the model read, and says what the person must
-/// know. `seen`: the program itself saw a request in the message, so the person hears of it whatever
-/// comes. Its task is not in `inner.work`, so a stop does not abort it.
+/// know. `left` is there when the program itself saw a request in the message, so that the person hears
+/// of it whatever comes: it tells when a stop left the message unanswered. Its task is not in
+/// `inner.work`, so a stop does not abort it.
 pub(super) async fn hear<D: Discord, M: Model>(
     inner: Arc<Inner<D, M>>,
+    channel: u64,
+    left: Option<oneshot::Receiver<()>>,
+    stops: Option<StopCount>,
+    heard: oneshot::Receiver<Heard>,
+) {
+    let told = hear_out(&inner, channel, left.is_some(), stops, heard).await;
+    // Once: the word on the reminder says already that kureha was stopped, and to ask again. In a task
+    // of its own, as the answer may wait for Discord.
+    if let Some(left) = left.filter(|_| !told) {
+        tokio::spawn(async move {
+            if left.await.is_ok() {
+                // No request to be reminded is digits alone.
+                inner.unanswered.tell(channel, false);
+            }
+        });
+    }
+}
+
+/// [`hear`], up to what became of the message itself; whether it said that a stop came. `seen`: the
+/// program saw a request.
+async fn hear_out<D: Discord, M: Model>(
+    inner: &Arc<Inner<D, M>>,
     channel: u64,
     seen: bool,
     stops: Option<StopCount>,
     heard: oneshot::Receiver<Heard>,
-) {
-    let stopped = || said::reminder_line("remind_stopped", None);
-    let (taken, turns, decisions) = match heard.await {
-        Ok(Heard::Answer(taken, turns, decisions)) => (taken, turns, decisions),
-        Ok(Heard::NoAnswer) if seen => return say(&inner, channel, said::reminder_unread()).await,
-        Ok(Heard::NoAnswer | Heard::NotAsked) => return,
-        Err(_) if seen => return say(&inner, channel, stopped()).await,
-        Err(_) => return,
+) -> bool {
+    // To whoever's request was seen alone.
+    let stopped = async || {
+        if seen {
+            let line = said::reminder_line("remind_stopped", None);
+            say(inner, channel, line).await;
+        }
+        seen
+    };
+    let (taken, turns, decisions, question) = match heard.await {
+        Ok(Heard::Answer(taken, turns, decisions, question)) => (taken, turns, decisions, question),
+        Ok(Heard::NoAnswer) => {
+            if seen {
+                say(inner, channel, said::reminder_unread()).await;
+            }
+            return false;
+        }
+        Ok(Heard::NotAsked) => return false,
+        Err(_) => return stopped().await,
     };
     for dropped in &taken.dropped {
         inner.log.line(&dropped_line(dropped));
@@ -732,22 +776,17 @@ pub(super) async fn hear<D: Discord, M: Model>(
     }
     // Behind the answer, in the outbox. A stop can drop it there: whoever's request was seen is then
     // told past the outbox.
-    let not_yet = async || {
+    let not_yet = async |question: Option<Box<stop::Question>>| {
         let (told, over) = oneshot::channel();
         let line = said::reminder_line("remind_not_yet", None);
-        let delivery = Arc::new(history::Delivery::line(told));
+        let delivery = Arc::new(history::Delivery::line(told).to(question.map(|q| *q)));
         inner
             .outbox
             .enqueue_answer(channel, vec![line], Vec::new(), delivery);
-        if seen && over.await.is_err() {
-            say(&inner, channel, stopped()).await;
-        }
+        seen && over.await.is_err() && stopped().await
     };
     let Some((what, times)) = read else {
-        if seen || mark.is_some() || dropped {
-            not_yet().await;
-        }
-        return;
+        return (seen || mark.is_some() || dropped) && not_yet(question).await;
     };
     let written = if turns.is_empty() {
         Err("the message it came with is not in the record".to_string())
@@ -757,28 +796,33 @@ pub(super) async fn hear<D: Discord, M: Model>(
             true => propose_read(c, what, &times, &turns, &zone, now),
             false => Ok(Card::Forgotten),
         };
-        write(&inner, stops, card).await
+        write(inner, stops, card).await
     };
     match written {
-        Ok(Some(Card::Written)) => inner.promise_wake.notify_one(),
         Ok(Some(Card::Over)) => {
             inner
                 .log
                 .line("a reminder the model handed in was for a time that is over or never comes");
-            not_yet().await;
+            return not_yet(question).await;
         }
+        // The question goes with it.
+        Ok(None) => return stopped().await,
+        Ok(Some(Card::Written)) => inner.promise_wake.notify_one(),
         Ok(Some(Card::Forgotten)) => inner
             .log
             .line("a reminder the model handed in was dropped: what it was read from is forgotten"),
-        Ok(None) if seen => say(&inner, channel, stopped()).await,
-        Ok(None) => {}
         Err(e) => {
             inner
                 .log
                 .line(&format!("a reminder could not be written down: {e}"));
-            say(&inner, channel, said::reminder_unwritten()).await;
+            say(inner, channel, said::reminder_unwritten()).await;
         }
     }
+    // The card comes also after a stop, and the others are no matter of a stop's.
+    if let Some(question) = question {
+        question.settled();
+    }
+    false
 }
 
 /// Writes the card of what the model read out of `turns`, the last of which is the message that asked.
