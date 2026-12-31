@@ -1034,6 +1034,14 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 - From the second look on the call runs: a stop then kills its child, which may have read the prompt.
 - A stop is counted in `Bot::handle` before anything that can wait, the clock included. Put nothing before it
   there but the look at who sent it and whether its button is of this record.
+- **A question that a stop left unanswered is told so, once** (kureha#488, `stop::Question`). It goes along
+  with the work on a talk message and then with the reply in the outbox (`history::Delivery`), and is
+  settled when the first part has reached Discord or was refused. Dropped before that once a stop came, it
+  has one DM sent (`talk_stopped`), past the outbox and behind the reply to the stop. So what replies to a
+  talk message takes the question with it, and what ends such work with no stop settles it. What may be a
+  PIN is never asked for again.
+- The word is not kept: one that Discord does not take, or that the end of the process meets, is lost, as the
+  reply to the stop is. A request to be reminded has a word of its own in its place (`remind::hear`).
 
 ## The money caps
 

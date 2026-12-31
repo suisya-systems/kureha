@@ -462,11 +462,15 @@ async fn a_model_call_held_open() -> HeldOpen {
 }
 
 /// What both stops must leave: the child gone, nothing of the waiting sends nor of the killed
-/// call sent, and the gate closed.
+/// call sent but the word that its question was not answered (kureha#488), and the gate closed.
 async fn assert_stopped(h: &mut HeldOpen) {
     assert_eq!(h.bot.children().spawned(), 1, "stop made no model call");
     wait_for("the child's end", || gone(h.pid).then_some(())).await;
     assert!(h.bot.children().pids().is_empty());
+
+    let word = sent_text(next(&mut h.rx).await);
+    let not_answered = "停止したので、答えていません。もう一度送ってください。";
+    assert_eq!(word.text, not_answered);
 
     // The send that was already handed to Discord completes; nothing queued follows it.
     let release = std::mem::replace(&mut h.release, oneshot::channel().0);

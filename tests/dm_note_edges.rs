@@ -189,6 +189,8 @@ fn stops(path: &Path) -> i64 {
 
 /// Well within the time an edit may take.
 const SOON: Duration = Duration::from_secs(5);
+/// What a question that a stop left unanswered is told, behind the stop's reply (kureha#488).
+const NOT_ANSWERED: &str = "停止したので、答えていません。もう一度送ってください。";
 
 #[tokio::test(start_paused = true)]
 async fn one_edit_that_hangs_holds_up_no_other_edit_and_no_record_of_the_stop() {
@@ -211,7 +213,10 @@ async fn one_edit_that_hangs_holds_up_no_other_edit_and_no_record_of_the_stop() 
         "{:?}",
         r.discord.asked()
     );
-    assert_eq!(r.discord.count(|a| matches!(a, Asked::Send(_))), 1);
+    // The stop's reply, and the word on each of the two questions.
+    assert_eq!(r.discord.count(|a| matches!(a, Asked::Send(_))), 3);
+    let word = Asked::Send(NOT_ANSWERED.into());
+    assert_eq!(r.discord.count(|a| *a == word), 2);
     assert_eq!(stops(&path), 1);
     // An edit that never comes back is given up after a minute.
     let minute = Duration::from_secs(61);
@@ -322,9 +327,12 @@ async fn a_note_refused_after_its_work_ended_or_was_stopped_is_not_replaced() {
         r.discord.release.notify_one();
         tokio::time::sleep(SOON).await;
         let asked = r.discord.asked();
-        // The answer, or the reply to the stop, and no note.
-        assert_eq!(asked.len(), 2, "{asked:?}");
+        // The answer, or the reply to the stop and the word on the question, and no note.
         assert!(matches!(asked[1], Asked::Send(_)), "{asked:?}");
+        match word {
+            Some(_) => assert_eq!(asked[2..], [Asked::Send(NOT_ANSWERED.into())]),
+            None => assert_eq!(asked.len(), 2, "{asked:?}"),
+        }
     }
 }
 
