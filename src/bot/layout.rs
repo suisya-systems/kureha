@@ -384,6 +384,7 @@ pub(super) fn button_style(custom_id: &str) -> u8 {
         super::request::TAKE_PREFIX,
         super::job_card::TAKE_PREFIX,
         super::decision::KEEP_PREFIX,
+        super::decision::SWAP_PREFIX,
     ]) {
         3
     } else if custom_id == approval::PAGE_ID || answer::parse_explain(custom_id).is_some() {

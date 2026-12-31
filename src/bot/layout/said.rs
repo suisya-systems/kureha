@@ -803,7 +803,13 @@ fn named(said: Said, d: &Found, zone: &TimeZone) -> Said {
         true => "beneath_confirmed",
         false => "decision_draft",
     });
-    if let Some(day) = &d.last_day {
+    if let Some(now) = d.replaced {
+        // Its last day says nothing any more.
+        state = match now {
+            Some(now) => Md::fixed("beneath_replaced_now", vec![("now", n(now))]),
+            None => Md::word("beneath_replaced"),
+        };
+    } else if let Some(day) = &d.last_day {
         let holes = vec![("state", Hole::Md(state)), ("day", n(day))];
         state = match d.ended {
             true => Md::fixed("beneath_ended", holes),
@@ -815,8 +821,16 @@ fn named(said: Said, d: &Found, zone: &TimeZone) -> Said {
         ("source", Hole::Md(source)),
         ("state", Hole::Md(state)),
     ];
-    said.line(Md::fixed("decision_title", title))
-        .line(Md::fixed("beneath_from", from))
+    let said = said
+        .line(Md::fixed("decision_title", title))
+        .line(Md::fixed("beneath_from", from));
+    match &d.replaces {
+        Some((old, day)) => {
+            let holes = vec![("old", n(old)), ("day", n(day))];
+            said.line(Md::fixed("beneath_replaces", holes))
+        }
+        None => said,
+    }
 }
 
 /// An answer about a reminder that is one line, its state in it: the entry `name`, with a time when

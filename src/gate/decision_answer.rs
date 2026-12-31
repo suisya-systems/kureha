@@ -73,6 +73,10 @@ pub(super) struct Found {
     pub(super) last_day: Option<String>,
     /// Whether that day is over.
     pub(super) ended: bool,
+    /// The number and the day of the one it replaced (kureha#455).
+    pub(super) replaces: Option<(i64, String)>,
+    /// It was replaced itself: by the inner number, when that one is in force.
+    pub(super) replaced: Option<Option<i64>>,
     /// When the message was said that it was made from.
     said_at: Option<Timestamp>,
 }
@@ -99,6 +103,8 @@ impl Found {
             confirmed: false,
             last_day: Some("2026-12-27".to_string()),
             ended: true,
+            replaces: Some((i64::MAX, "2026-12-26".to_string())),
+            replaced: Some(Some(i64::MAX)),
             said_at: Some(Timestamp::now()),
         }
     }
@@ -117,6 +123,16 @@ pub struct Given {
 impl Given {
     pub(super) fn names(&self) -> &[i64] {
         &self.names
+    }
+
+    /// Whether decision `id` was handed over itself, and not only its words within another.
+    pub(super) fn holds(&self, id: i64) -> bool {
+        self.found.iter().any(|d| d.id == id)
+    }
+
+    /// What was handed over, one line each; empty when nothing was.
+    pub(super) fn lines(&self, zone: &TimeZone) -> String {
+        self.found.iter().map(|d| d.line(zone)).collect()
     }
 }
 
@@ -200,9 +216,11 @@ fn read(conn: &Connection, id: i64, today: Date) -> Result<Option<Found>, Error>
     let row = conn
         .query_row(
             "SELECT d.title, d.what, d.why, d.words, d.decided_on, d.until_day,
-                    d.made_at, d.state = 'confirmed', d.confirmed_at,
-                    (SELECT s.at FROM decision_source s WHERE s.decision_id = d.id AND s.main = 1)
-             FROM decision d WHERE d.id = ?1 AND d.state IN ('draft', 'confirmed')",
+                    d.made_at, d.state <> 'draft', d.confirmed_at,
+                    (SELECT s.at FROM decision_source s WHERE s.decision_id = d.id AND s.main = 1),
+                    d.state = 'replaced'
+             FROM decision d
+             WHERE d.id = ?1 AND d.state IN ('draft', 'confirmed', 'replaced')",
             [id],
             |r| {
                 let found = Found {
@@ -215,6 +233,8 @@ fn read(conn: &Connection, id: i64, today: Date) -> Result<Option<Found>, Error>
                     confirmed: r.get(7)?,
                     last_day: r.get(5)?,
                     ended: false,
+                    replaces: None,
+                    replaced: r.get::<_, bool>(10)?.then_some(None),
                     said_at: None,
                 };
                 let words: String = r.get(3)?;
@@ -236,31 +256,66 @@ fn read(conn: &Connection, id: i64, today: Date) -> Result<Option<Found>, Error>
             .map_err(|e| Error::Command(format!("stored day of a decision: {e}")))?;
         found.ended = day < today;
     }
+    found.replaces = decision::replaced_day(conn, id)?;
+    if found.replaced.is_some() {
+        found.replaced = Some(decision::in_force(conn, id, today)?);
+    }
     Ok(Some(found))
+}
+
+/// What a search is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum For {
+    /// An answer: all that is kept. One that was replaced gives its place to what replaced it.
+    Answer,
+    /// A draft, which may take the place of one found: those in force alone (kureha#455).
+    Draft,
 }
 
 /// The best decisions for `message`, each whole. The first that does not fit ends the list.
 fn find(
     conn: &Connection,
     search: &Search,
+    what: For,
     earlier: &[Utterance],
     message: &str,
 ) -> Result<Vec<Found>, Error> {
     let ids: Vec<i64> = conn
-        .prepare("SELECT id FROM decision WHERE state IN ('draft', 'confirmed') ORDER BY id")?
+        .prepare(
+            "SELECT id FROM decision WHERE state IN ('draft', 'confirmed', 'replaced')
+             ORDER BY id",
+        )?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     let mut all = Vec::new();
     for id in ids {
         all.extend(read(conn, id, search.today)?);
     }
+    if what == For::Draft {
+        // Before the ranking, so that no other takes a place.
+        all.retain(|d| d.confirmed && !d.ended && d.replaced.is_none());
+    }
     let said = earlier.iter().rev().filter(|u| u.who == Who::Person);
-    let asked: Vec<&str> = std::iter::once(message)
+    let mut asked: Vec<&str> = std::iter::once(message)
         .chain(said.map(|u| u.body.as_str()))
         .collect();
+    if what == For::Draft {
+        // The opening word says nothing of what it is about.
+        for text in &mut asked {
+            *text = decision::body(text).unwrap_or(text);
+        }
+    }
+    let mut best: Vec<usize> = Vec::new();
+    for n in ranked(&all, &asked) {
+        let last = decision::last_with_text(conn, all[n].id)?;
+        let n = all.iter().position(|d| d.id == last).unwrap_or(n);
+        if !best.contains(&n) {
+            best.push(n);
+        }
+    }
     let mut left = search.limits.chars;
     let mut found = Vec::new();
-    for n in ranked(&all, &asked).into_iter().take(search.limits.found) {
+    for n in best.into_iter().take(search.limits.found) {
         let d = &all[n];
         let long = [&d.title, &d.what, &d.why].map(|t| t.chars().count());
         let Some(rest) = left.checked_sub(long.iter().sum()) else {
@@ -279,12 +334,13 @@ fn find(
 pub(super) fn hand_over(
     tx: &Connection,
     search: &Search,
+    what: For,
     model: Option<&str>,
     now: Timestamp,
     earlier: &[Utterance],
     message: &str,
 ) -> Result<Given, Error> {
-    let found = find(tx, search, earlier, message)?;
+    let found = find(tx, search, what, earlier, message)?;
     let mut names = named_in(tx, earlier)?;
     for d in &found {
         names.insert(d.id);
@@ -347,7 +403,7 @@ pub(super) fn all_kept(conn: &Connection, names: &[i64]) -> Result<bool, Error> 
     for id in names {
         let there: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM decision
-                            WHERE id = ?1 AND state IN ('draft', 'confirmed'))",
+                            WHERE id = ?1 AND state IN ('draft', 'confirmed', 'replaced'))",
             [id],
             |r| r.get(0),
         )?;
@@ -431,6 +487,40 @@ struct Line<'a> {
     confirmed: bool,
     last_day: Option<&'a str>,
     ended: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replaces: Option<Older<'a>>,
+    /// There only when it is so.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    no_longer_holds: bool,
+}
+
+#[derive(Serialize)]
+struct Older<'a> {
+    number: i64,
+    decided_on: &'a str,
+}
+
+impl Found {
+    fn line(&self, zone: &TimeZone) -> String {
+        let line = Line {
+            number: self.id,
+            title: &self.title,
+            what: &self.what,
+            why: &self.why,
+            decided_on: &self.decided_on,
+            said_at: self.said_at(zone),
+            confirmed: self.confirmed,
+            last_day: self.last_day.as_deref(),
+            ended: self.ended,
+            replaces: self.replaces.as_ref().map(|(number, day)| Older {
+                number: *number,
+                decided_on: day,
+            }),
+            no_longer_holds: self.replaced.is_some(),
+        };
+        let line = serde_json::to_string(&line).expect("texts and numbers alone");
+        format!("{line}\n")
+    }
 }
 
 /// What the note of a talk's prompt says of the decisions. Only the line of the forms holds `word`, and
@@ -448,20 +538,20 @@ pub(super) fn offered(word: &Word, given: &Given, zone: &TimeZone) -> String {
              has no last day:\n",
         );
     }
-    for d in &given.found {
-        let line = Line {
-            number: d.id,
-            title: &d.title,
-            what: &d.what,
-            why: &d.why,
-            decided_on: &d.decided_on,
-            said_at: d.said_at(zone),
-            confirmed: d.confirmed,
-            last_day: d.last_day.as_deref(),
-            ended: d.ended,
-        };
-        note.push_str(&serde_json::to_string(&line).expect("texts and numbers alone"));
-        note.push('\n');
+    note.push_str(&given.lines(zone));
+    if given.found.iter().any(|d| d.replaces.is_some()) {
+        note.push_str(
+            "\"replaces\" names the older decision that the person put this one in the place of: answer \
+             from this one, and say which one it replaced. What the conversation below says about it from \
+             before may be the replaced decision: where the two differ, this list holds, and tell the \
+             older words only as what was decided before.\n",
+        );
+    }
+    if given.found.iter().any(|d| d.replaced.is_some()) {
+        note.push_str(
+            "\"no_longer_holds\" means that the person replaced this decision by a later one: say that it \
+             is not in force any more, and never give it as what holds now.\n",
+        );
     }
     let word = word.as_str();
     note.push_str(&format!(
@@ -589,6 +679,8 @@ mod tests {
             confirmed: true,
             last_day: None,
             ended: false,
+            replaces: None,
+            replaced: None,
             said_at: None,
         }
     }
