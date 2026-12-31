@@ -95,9 +95,13 @@ def read(path):
         return f.read()
 
 
-# A file whose name says that it holds a licence, and one that holds a notice that goes with it.
-LICENCE = re.compile(r"(un)?licen[cs]e|copying", re.I)
-NOTICE = re.compile(r"(un)?licen[cs]e|copying|notice|copyright", re.I)
+# The whole name of a file that holds a licence: LICENSE, LICENSE-APACHE-2.0.txt, COPYING.md. One with
+# another ending is not taken for one. A library whose licence has a name this does not know stops the
+# script: read that file, and add its name here.
+LICENCE = re.compile(r"((un)?licen[cs]es?|copying)([-_][a-z0-9_+-]+(\.[0-9]+)*)?"
+                     r"(\.(md|txt|rst|html|mit|apache|bsd|isc|zlib))?", re.I)
+# What is handed out with it, by the start of the name: rather one file too many than a notice too few.
+NOTICE =re.compile(r"(un)?licen[cs]e|copying|notice|copyright", re.I)
 
 
 def texts(root):
@@ -137,7 +141,7 @@ for key in libraries:
         name = "%s %s" % (package["name"], package["version"])
         found = texts(os.path.dirname(package["manifest_path"]))
         # Its own licence stands at the top of its folder. One further down is that of other code.
-        if not any(os.sep not in path and LICENCE.match(path) and text.strip() for path, text in found):
+        if not any(os.sep not in path and LICENCE.fullmatch(path) and text.strip() for path, text in found):
             bare.append(name)
         parts.append((name, package["license"] or "see its text", found))
 if bare:
