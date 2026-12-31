@@ -521,8 +521,9 @@ fn run_bot() -> Result<(), Error> {
     bot::expire::spawn(db.clone(), bot::expire::days()?);
     // Follows the jobs of the record, with look-ups off as well (kureha#390).
     let caller = bot::desk::Caller::new(Arc::new(StderrLog));
-    let jobs =
-        bot::job::Jobs::new(&db, look_ups, zone.clone(), caller, Arc::new(StderrLog))?.spawn();
+    let jobs = bot::job::Jobs::new(&db, look_ups, zone.clone(), caller, Arc::new(StderrLog))?
+        .with_month(bot::desk::month_at_start())
+        .spawn();
     let events = Arc::new(store::EventLog::open(&db)?);
     events.record(store::kind::START, "bot", "");
     // Once, before any loop: what is not connected is no fault, and nothing is told of it

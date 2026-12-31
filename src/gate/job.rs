@@ -11,6 +11,8 @@
 //!   whole, so an older answer never overwrites a newer one, also with two kurehas on one record.
 //! - **A mark wins.** The write of an answer reads `cancel_asked_at` and `forgotten_at` in its own
 //!   transaction. With one of them set no answer opens a row or stores a page.
+//! - **An end is told once** (kureha#320, `job_page.rs`). [`DUE`] alone says which rows are still to be
+//!   told, and [`Jobs::told`] alone writes `told_at`, by that same condition. It is never taken back.
 //! - No lock and no transaction is held while a command runs.
 //! - Events and the log hold numbers, states and reasons: no text, key, desk or folder.
 
@@ -49,6 +51,13 @@ const RARELY: SignedDuration = SignedDuration::from_secs(3600);
 const ENDED_AT_ONCE: usize = 8;
 /// How long the thread of [`Jobs::spawn`] sleeps between two passes.
 const EVERY: Duration = Duration::from_secs(1);
+
+/// The rows whose end the person is still to be told: a page, or that there is none. A cancel that kureha
+/// itself asked for is on the card alone.
+const DUE: &str =
+    "(state IN ('done', 'failed') OR (state = 'cancelled' AND cancel_asked_at IS NULL))
+    AND told_at IS NULL AND forgotten_at IS NULL
+    AND EXISTS (SELECT 1 FROM job_card WHERE job_card.job_id = job.id)";
 
 /// The state of a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,6 +233,11 @@ struct Row {
     forgotten_at: Option<Timestamp>,
     asked_no: i64,
     asked_at: Option<Timestamp>,
+    /// The desk's last word on the job while it was under way and unmarked, once a `show` brought one.
+    progress: Option<String>,
+    told_at: Option<Timestamp>,
+    /// The month's sum and its amount as the real cost came to be known, where it had passed it.
+    passed: Option<(i64, i64)>,
 }
 
 /// The id of a row, and the row where it reads.
@@ -232,7 +246,8 @@ type Numbered = (i64, Result<Row, Error>);
 const COLUMNS: &str =
     "id, key, state, minutes, cost_limit_micros, currency, wait_hours, desk, folder,
     command, called_at, wait_from, taken, worked_seconds, cost_micros, cost_final, reason, ended_at,
-    cancel_asked_at, cancel_why, forgotten_at, asked_no, asked_at";
+    cancel_asked_at, cancel_why, forgotten_at, asked_no, asked_at, progress, told_at,
+    passed_sum, passed_month";
 
 impl Row {
     /// The rows of which `which`, a condition, is true, each with its id.
@@ -285,6 +300,9 @@ impl Row {
             forgotten_at: time(20)?,
             asked_no: r.get(21)?,
             asked_at: time(22)?,
+            progress: r.get(23)?,
+            told_at: time(24)?,
+            passed: r.get::<_, Option<i64>>(25)?.zip(r.get(26)?),
         })
     }
 
@@ -292,14 +310,15 @@ impl Row {
         Ok(Row::all(conn, &format!("id = {id}"))?.pop())
     }
 
-    /// Writes what may change after the row was made. `page` is written with `done` alone.
+    /// Writes what may change after the row was made, but for `forgotten_at`, `told_at` and `passed`, which
+    /// have writers of their own. `page` is written with `done` alone.
     fn save(&self, tx: &Transaction, page: Option<&str>) -> Result<(), Error> {
         let time = |at: Option<Timestamp>| at.map(|t| t.to_string());
         tx.execute(
             "UPDATE job SET state = ?2, command = ?3, called_at = ?4, wait_from = ?5, taken = ?6,
                  worked_seconds = ?7, cost_micros = ?8, cost_final = ?9, reason = ?10, ended_at = ?11,
                  cancel_asked_at = ?12, cancel_why = ?13, asked_no = ?14, asked_at = ?15,
-                 page = COALESCE(?16, page)
+                 page = COALESCE(?16, page), progress = ?17
              WHERE id = ?1",
             params![
                 self.id,
@@ -318,6 +337,7 @@ impl Row {
                 self.asked_no,
                 time(self.asked_at),
                 page,
+                self.progress,
             ],
         )?;
         Ok(())
@@ -402,6 +422,10 @@ impl Row {
                 }
             }
             State::Waiting | State::Working | State::Question => {
+                // In `calling` this is the answer to the `ask`, not yet a look at the job.
+                if !marked && self.state != Stage::Calling {
+                    self.progress = progress(job.state).map(String::from);
+                }
                 if !marked && self.state != Stage::Open {
                     self.go(tx, now, Stage::Open, "")?;
                 } else if marked && self.state == Stage::Calling {
@@ -438,6 +462,15 @@ fn words(command: &[String]) -> String {
     serde_json::to_string(command).expect("words are JSON")
 }
 
+fn progress(state: State) -> Option<&'static str> {
+    match state {
+        State::Waiting => Some("waiting"),
+        State::Working => Some("working"),
+        State::Question => Some("question"),
+        _ => None,
+    }
+}
+
 fn reason(why: desk::Reason) -> &'static str {
     match why {
         desk::Reason::Time => "time",
@@ -466,11 +499,19 @@ fn new_key() -> Result<String, Error> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// What the rows of `currency` handed over at or after `since` count with (section 7); `None` when
-/// that is too large to reckon with. There is no upper end: a row whose time lies in the future,
-/// since the clock was set back, counts as well.
-fn counted(conn: &Connection, currency: &str, since: Timestamp) -> Result<Option<i64>, Error> {
-    let mut sum = Some(0_i64);
+/// What the jobs of a month count with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Counted {
+    /// `None` when it is too large to reckon with.
+    sum: Option<i64>,
+    /// The real cost of one of them is not known yet.
+    open: bool,
+}
+
+/// What the rows of `currency` handed over at or after `since` count with (section 7). There is no
+/// upper end: a row whose time lies in the future, since the clock was set back, counts as well.
+fn counted(conn: &Connection, currency: &str, since: Timestamp) -> Result<Counted, Error> {
+    let (mut sum, mut open) = (Some(0_i64), false);
     for row in Row::all(
         conn,
         "state IN ('calling', 'unknown', 'open', 'done', 'failed', 'cancelled')",
@@ -482,9 +523,10 @@ fn counted(conn: &Connection, currency: &str, since: Timestamp) -> Result<Option
                 row.limit.max(row.cost)
             };
             sum = sum.and_then(|s| s.checked_add(counts));
+            open |= !row.cost_final;
         }
     }
-    Ok(sum)
+    Ok(Counted { sum, open })
 }
 
 /// Whether a job with the limit `cost` fits in the month's amount beside `sum`.
@@ -524,12 +566,65 @@ pub struct Shown {
     pub missing: bool,
     pub cancelled: bool,
     pub forgotten: bool,
+    /// While it is under way: waiting, working or question, once the desk said so.
+    pub progress: Option<String>,
+    /// What it cost so far, and whether that is its real cost.
+    pub spent_micros: i64,
+    pub cost_final: bool,
+    /// The person was told of its end.
+    pub told: bool,
+    /// The month's sum and its amount as this job's real cost came to be known, where it had passed it.
+    pub passed: Option<(i64, i64)>,
 }
 
 impl Shown {
     /// Whether the card waits for a press.
     pub fn waits(&self) -> bool {
         self.stage == Stage::Offered && !self.cancelled && !self.forgotten
+    }
+
+    /// Whether nothing on the card can change any more. An end that is told in a message of its own is
+    /// not over before that.
+    pub fn over(&self) -> bool {
+        let told = self.told || (self.stage == Stage::Cancelled && self.cancelled);
+        match self.stage {
+            _ if self.waits() => false,
+            stage if stage.ended() => told && self.cost_final,
+            stage => !stage.under_way(),
+        }
+    }
+}
+
+/// The end of a job that the person is still to be told ([`DUE`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ending {
+    pub id: i64,
+    /// The channel of its card.
+    pub channel: u64,
+    pub stage: Stage,
+    pub reason: Option<String>,
+    pub currency: String,
+    pub spent_micros: i64,
+    pub cost_final: bool,
+    /// Text from outside; for a job that is done.
+    pub page: Option<String>,
+}
+
+/// What the look-ups of this month came to, in the currency of one job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Used {
+    /// `None` when it is too large to reckon with.
+    pub sum: Option<i64>,
+    /// The real cost of one of them is not known yet.
+    pub open: bool,
+    /// The month's amount, where it can be read and is in that currency.
+    pub month: Option<i64>,
+}
+
+impl Used {
+    /// The sum and the amount, where the one is above the other.
+    pub fn passed(&self) -> Option<(i64, i64)> {
+        self.sum.zip(self.month).filter(|(sum, month)| sum > month)
     }
 }
 
@@ -568,6 +663,8 @@ type Clock = Box<dyn Fn() -> Timestamp + Send + Sync>;
 pub struct Jobs {
     conn: Mutex<Connection>,
     settings: Settings,
+    /// The month's amount to be shown while look-ups are off.
+    month: Option<desk::Month>,
     zone: TimeZone,
     caller: Caller,
     log: Arc<dyn Log>,
@@ -591,12 +688,19 @@ impl Jobs {
         Ok(Jobs {
             conn: Mutex::new(store::open(db)?),
             settings,
+            month: None,
             zone,
             caller,
             log,
             clock: Box::new(Timestamp::now),
             memory: Mutex::default(),
         })
+    }
+
+    /// The same with the month's amount as [`desk::month`] reads it: what the person is told of the month
+    /// while look-ups are off. It turns nothing on.
+    pub fn with_month(self, month: Option<desk::Month>) -> Jobs {
+        Jobs { month, ..self }
     }
 
     /// The same with another clock, for the tests.
@@ -734,6 +838,11 @@ impl Jobs {
             missing: row.cancel_why.as_deref() == Some("missing"),
             cancelled: row.cancel_asked_at.is_some(),
             forgotten: row.forgotten_at.is_some(),
+            progress: row.progress,
+            spent_micros: row.cost,
+            cost_final: row.cost_final,
+            told: row.told_at.is_some(),
+            passed: row.passed,
         }))
     }
 
@@ -747,7 +856,8 @@ impl Jobs {
         }
         let (since, _) = money::month_of(&self.zone, self.now())?;
         let month = limits.month_cost_micros;
-        Ok(match counted(&lock(&self.conn), &limits.currency, since)? {
+        let counted = counted(&lock(&self.conn), &limits.currency, since)?;
+        Ok(match counted.sum {
             None => Room::TooLarge,
             Some(sum) if fits(Some(sum), card.cost_micros, limits) => Room::Fits,
             Some(sum) => Room::Full { sum, month },
@@ -847,7 +957,7 @@ impl Jobs {
             |r| r.get(0),
         )?;
         let (month, _) = money::month_of(&self.zone, now)?;
-        let fits = fits(counted(tx, &limits.currency, month)?, row.limit, limits);
+        let fits = fits(counted(tx, &limits.currency, month)?.sum, row.limit, limits);
         let (cost, wait) = (row.limit, row.wait_hours);
         let above = above(&who.most, row.minutes, cost, &row.currency, wait);
         let first = [
@@ -933,6 +1043,7 @@ impl Jobs {
                 return Ok(None);
             };
             row.asked_at = None;
+            let was_known = row.state.ended() && row.cost_final;
             let mut page = None;
             match word {
                 Word::Refused(why) => {
@@ -948,6 +1059,9 @@ impl Jobs {
                 }
             }
             row.save(tx, page)?;
+            if !was_known && row.state.ended() && row.cost_final {
+                self.keep_passed(tx, &row, now)?;
+            }
             Ok::<_, Error>(Some(opens && row.marked() && row.state.under_way()))
         });
         match wrote {
@@ -963,6 +1077,24 @@ impl Jobs {
                 Err(e)
             }
         }
+    }
+
+    /// Writes whether the month is passed now that the real cost of `row`, which is saved, is known. Kept,
+    /// since its card may be drawn later, after other jobs or with other settings.
+    fn keep_passed(&self, tx: &Transaction, row: &Row, now: Timestamp) -> Result<(), Error> {
+        let (since, _) = money::month_of(&self.zone, now)?;
+        if row.called_at.is_none_or(|at| at < since) {
+            return Ok(());
+        }
+        // Of a month whose rows do not all read nothing is said; the answer is kept all the same.
+        let used = self.used_since(tx, &row.currency, since).ok();
+        if let Some((sum, month)) = used.and_then(|u| u.passed()) {
+            tx.execute(
+                "UPDATE job SET passed_sum = ?2, passed_month = ?3 WHERE id = ?1",
+                params![row.id, sum, month],
+            )?;
+        }
+        Ok(())
     }
 
     fn failed(&self, id: i64, e: &Error) {
@@ -1222,7 +1354,79 @@ impl Jobs {
     pub fn month(&self) -> Result<i64, Held> {
         let (_, limits) = self.on()?;
         let (month, _) = money::month_of(&self.zone, self.now())?;
-        counted(&lock(&self.conn), &limits.currency, month)?.ok_or(Held::Month)
+        let counted = counted(&lock(&self.conn), &limits.currency, month)?;
+        counted.sum.ok_or(Held::Month)
+    }
+
+    /// What the jobs of this local month came to in `currency`, with look-ups off as well.
+    pub fn used(&self, currency: &str) -> Result<Used, Error> {
+        let (since, _) = money::month_of(&self.zone, self.now())?;
+        self.used_since(&lock(&self.conn), currency, since)
+    }
+
+    fn used_since(
+        &self,
+        conn: &Connection,
+        currency: &str,
+        since: Timestamp,
+    ) -> Result<Used, Error> {
+        let month = match &self.settings {
+            Settings::On { limits, .. } => Some((limits.month_cost_micros, &limits.currency)),
+            _ => self.month.as_ref().map(|m| (m.cost_micros, &m.currency)),
+        };
+        let Counted { sum, open } = counted(conn, currency, since)?;
+        Ok(Used {
+            sum,
+            open,
+            month: month.filter(|(_, c)| *c == currency).map(|(n, _)| n),
+        })
+    }
+
+    // ---- what the person is told of an end ----
+
+    /// The jobs whose end is still to be told, the oldest first.
+    pub fn to_tell(&self) -> Result<Vec<i64>, Error> {
+        let conn = lock(&self.conn);
+        let text = format!("SELECT id FROM job WHERE account = ?1 AND {DUE} ORDER BY id");
+        let mut stmt = conn.prepare(&text)?;
+        let ids = stmt.query_map([ACCOUNT], |r| r.get(0))?;
+        Ok(ids.collect::<Result<_, _>>()?)
+    }
+
+    /// The end of the job `id`, while it is still to be told.
+    pub fn ending(&self, id: i64) -> Result<Option<Ending>, Error> {
+        let conn = lock(&self.conn);
+        let Some(row) = Row::all(&conn, &format!("id = {id} AND {DUE}"))?.pop() else {
+            return Ok(None);
+        };
+        let (page, channel) = conn.query_row(
+            "SELECT job.page, job_card.channel FROM job JOIN job_card ON job_card.job_id = job.id
+             WHERE job.id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)),
+        )?;
+        Ok(Some(Ending {
+            id,
+            channel,
+            stage: row.state,
+            reason: row.reason,
+            currency: row.currency,
+            spent_micros: row.cost,
+            cost_final: row.cost_final,
+            page,
+        }))
+    }
+
+    /// Writes that Discord has taken all that the person is told of the end of `id`. One that was told or
+    /// forgotten meanwhile stays as it is.
+    pub fn told(&self, id: i64) -> Result<(), Error> {
+        self.write(|tx| {
+            tx.execute(
+                &format!("UPDATE job SET told_at = ?2 WHERE id = ?1 AND {DUE}"),
+                params![id, self.now().to_string()],
+            )?;
+            Ok(())
+        })
     }
 }
 
@@ -1349,6 +1553,89 @@ mod tests {
         // The month is not reckoned without it.
         assert!(counted(&lock(&jobs.conn), "USD", Timestamp::UNIX_EPOCH).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn with_look_ups_off_the_months_amount_needs_its_own_two_settings_alone() {
+        // `KUREHA_DESK`, the hours of the wait, the month's amount and its currency.
+        let of = |set: [Option<&'static str>; 4]| {
+            let names = [
+                desk::COMMAND,
+                desk::WAIT_HOURS,
+                desk::MONTH_COST,
+                desk::CURRENCY,
+            ];
+            let get = move |name: &str| {
+                let at = names.iter().position(|n| *n == name)?;
+                set[at].map(std::ffi::OsString::from)
+            };
+            let settings = desk::read(&get, "2026-03-15T12:00:00Z".parse().unwrap());
+            assert!(!matches!(settings, Settings::On { .. }));
+            (settings, desk::month(&get))
+        };
+        let (good, bad) = (Some(r#"["/desk"]"#), Some("desk who"));
+        let (hours, month, usd) = (Some("24"), Some(" 7.50 "), Some("USD"));
+        for (set, amount) in [
+            ([good, Some("0"), month, usd], Some(7_500_000)),
+            ([bad, hours, month, usd], Some(7_500_000)),
+            ([None, None, month, usd], Some(7_500_000)),
+            ([None, hours, None, usd], None),
+            ([None, hours, Some("7.5 USD"), usd], None),
+            ([None, hours, month, None], None),
+            ([None, hours, month, Some("usd")], None),
+            // In order, and not the currency of the job.
+            ([None, hours, month, Some("EUR")], None),
+        ] {
+            let (made, _, dir) = jobs("month");
+            let (settings, read) = of(set);
+            let mut made = Arc::try_unwrap(made).ok().unwrap().with_month(read);
+            made.settings = settings;
+            assert_eq!(made.used("USD").unwrap().month, amount, "{set:?}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_card_says_how_the_month_stood_as_the_real_cost_came() {
+        for (month, passed) in [(1_000_000, Some((1_500_000, 1_000_000))), (1_500_000, None)] {
+            let (made, _, dir) = jobs("passed");
+            let amount = |cost_micros| desk::Month {
+                cost_micros,
+                currency: "USD".to_string(),
+            };
+            let now = || store::parse_time("2026-03-15T12:01:00Z").unwrap();
+            let made = Arc::try_unwrap(made).ok().unwrap().with_clock(now);
+            let mut jobs = made.with_month(Some(amount(month)));
+            sql(&jobs, "UPDATE job SET state = 'done', forgotten_at = NULL;");
+            assert_eq!(jobs.shown(1).unwrap().unwrap().passed, None);
+            let known = desk::Job {
+                state: State::Done,
+                taken: true,
+                answered: None,
+                worked_seconds: 7,
+                cost_micros: 1_500_000,
+                cost_final: true,
+                runner_seen_at: None,
+                question: None,
+                page: Some("a page".to_string()),
+                reason: None,
+            };
+            let question = jobs.claim_due(1, true).unwrap().unwrap();
+            let word = Word::Job(&known, &question.command);
+            jobs.settle(1, question.no, question.began, word, true)
+                .unwrap();
+            assert_eq!(jobs.shown(1).unwrap().unwrap().passed, passed, "{month}");
+            // Neither another job nor another amount changes what was so then.
+            sql(
+                &jobs,
+                "CREATE TEMP TABLE other AS SELECT * FROM job;
+                 UPDATE other SET id = 2, key = 'k2', cost_micros = 5000000;
+                 INSERT INTO job SELECT * FROM other;",
+            );
+            jobs.month = Some(amount(1));
+            assert_eq!(jobs.shown(1).unwrap().unwrap().passed, passed, "{month}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

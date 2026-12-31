@@ -27,6 +27,7 @@ use super::card::{
 };
 use super::desk::{self, Limits, Most, Settings, Who};
 use super::job::{Held, Jobs, Room, Shown, Stage};
+use super::job_page::Tellings;
 use super::layout::look_up::{self as drawn, View, money};
 use super::layout::{LaidError, Place, hidden_in};
 use super::no_model::Why;
@@ -49,8 +50,11 @@ const WORD: &str = "調べて";
 pub(super) const TAKE_PREFIX: &str = "kureha:lookup:take:";
 const NO_PREFIX: &str = "kureha:lookup:no:";
 
-/// How `job_card.drawn` begins for a card that never changes again.
-const ENDED: &str = "end:";
+/// How `job_card.drawn` begins for a card that never changes again. A change of the card's words gives
+/// both of these a new name, so that each card there is is drawn once more. The first ones (kureha#319)
+/// were `end:` and nothing.
+const ENDED: &str = "over2:";
+const GOES_ON: &str = "2:";
 
 /// What the bot keeps for look-ups.
 #[derive(Default)]
@@ -402,6 +406,11 @@ async fn message<D: Discord, M: Model>(
         missing: false,
         cancelled: false,
         forgotten: false,
+        progress: None,
+        spent_micros: 0,
+        cost_final: false,
+        told: false,
+        passed: None,
     };
     if !drawn::fits_whole(&card, &longest_lines(&card)) {
         let n = thousands(text.chars().count());
@@ -745,12 +754,21 @@ fn card(conn: &Connection, id: i64) -> Result<Option<Card>, Error> {
 
 /// What a card shows, as `job_card.drawn` holds it: everything that can change on it.
 fn look(card: &Shown, room: Room, pressed: Option<&str>) -> String {
-    let over =
-        !card.waits() && !matches!(card.stage, Stage::Calling | Stage::Unknown | Stage::Open);
-    let begin = if over { ENDED } else { "" };
+    let begin = if card.over() { ENDED } else { GOES_ON };
     let (stage, missing) = (card.stage.name(), card.missing);
     let reason = card.reason.as_deref().unwrap_or("");
     let mut look = format!("{begin}{stage}:{reason}:{missing}");
+    match card.stage {
+        Stage::Open => look += &format!(":{}", card.progress.as_deref().unwrap_or("")),
+        Stage::Done | Stage::Failed | Stage::Cancelled => {
+            let (told, spent, real) = (card.told, card.spent_micros, card.cost_final);
+            look += &format!(":{told}:{spent}:{real}");
+            if let Some((sum, month)) = card.passed {
+                look += &format!(":{sum}:{month}");
+            }
+        }
+        _ => {}
+    }
     if card.waits() {
         look += &match room {
             Room::Fits | Room::NotAsked => String::new(),
@@ -799,18 +817,21 @@ impl<D: Discord, M: Model> Bot<D, M> {
         *self.inner.look_ups.jobs.lock().unwrap() = Some(jobs);
     }
 
-    /// Keeps the cards as the record says; the only sender and editor of them.
+    /// Tells each look-up's end (`job_page.rs`) and keeps the cards as the record says; the only sender
+    /// and editor of both.
     pub async fn look_up_loop(&self) {
-        let mut waits = Waits::default();
+        let (mut waits, mut tellings) = (Waits::default(), Tellings::default());
         loop {
             if let Some(jobs) = self.inner.look_ups.jobs() {
-                self.show_look_ups(&jobs, &mut waits).await;
+                // First, so that the card says at once that the page came.
+                self.tell_ends(&jobs, &mut tellings).await;
+                self.show_look_ups(&jobs, &mut waits, &mut tellings).await;
             }
             let _ = tokio::time::timeout(WAKE, self.inner.look_ups.wake.notified()).await;
         }
     }
 
-    async fn show_look_ups(&self, jobs: &Arc<Jobs>, waits: &mut Waits) {
+    async fn show_look_ups(&self, jobs: &Arc<Jobs>, waits: &mut Waits, tellings: &mut Tellings) {
         let inner = &self.inner;
         if inner.events.is_none() {
             return;
@@ -848,7 +869,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         for id in cards {
             let lost = to_give_up.lock().unwrap().lost.contains_key(&id);
             if !lost {
-                match self.show_look_up(jobs, id, waits).await {
+                match self.show_look_up(jobs, id, waits, tellings).await {
                     Ok(Went::Well) => continue,
                     Ok(Went::Badly(look, e)) => {
                         inner.log.line(&format!("look-up {id}: not shown yet: {e}"));
@@ -923,6 +944,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         jobs: &Arc<Jobs>,
         id: i64,
         waits: &mut Waits,
+        tellings: &mut Tellings,
     ) -> Result<Went, String> {
         let inner = &self.inner;
         // One after the other: the jobs and the events each have a lock of their own, and neither is
@@ -994,6 +1016,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
             false => Made::Laid(laid),
         };
         let edits = card.message.is_some();
+        if !edits {
+            tellings.new_card();
+        }
         let message = match put(inner, card.channel, card.message, made).await {
             Ok(Some(message)) => message,
             // Without its id no press on it counts.

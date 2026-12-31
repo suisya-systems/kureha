@@ -1733,7 +1733,7 @@ const TABLE: &[Entry] = &[
     e("look_up_whole", "渡す文（これがすべてです）"),
     e(
         "look_up_limits",
-        "上限の目安：{minutes}分、{cost}（設定した値）。質問が返ることがあります。答えを待つのは{hours}時間までです。",
+        "上限の目安：{minutes}分、{cost}（設定した値）。質問が来ても、いまは答えられず、{hours}時間で終わります。",
     ),
     e(
         "look_up_for_good",
@@ -1756,6 +1756,116 @@ const TABLE: &[Entry] = &[
     e("look_up_open", "🟡 まだ渡していません"),
     e("look_up_calling", "🟠 渡しています"),
     e("look_up_taken", "🟢 渡しました"),
+    e("look_up_waiting", "🟢 渡しました ・ 順番待ちです。"),
+    e("look_up_working", "🟢 渡しました ・ 調べています。"),
+    e(
+        "look_up_question",
+        "❓ 質問が来ています ・ いまの kureha からは答えられません。答えがないまま{hours}時間たつと、調べもの係が終わらせます。",
+    ),
+    e(
+        "look_up_done",
+        "🟢 ページが返ってきました ・ 別のメッセージで送りました。",
+    ),
+    e(
+        "look_up_done_untold",
+        "🟢 ページが返ってきました ・ まだ送り終えていません。停止中なら、再開のあとに送ります。",
+    ),
+    e("look_up_no_page", "⚪ ページはありません ・ {why}"),
+    // Why a job ended without a page: on the card and in the message of its end.
+    e(
+        "look_up_end_time",
+        "時間の上限に達したため、途中で終わりました。",
+    ),
+    e(
+        "look_up_end_cost",
+        "費用の上限に達したため、途中で終わりました。",
+    ),
+    e(
+        "look_up_end_provider_limit",
+        "調べもの係が使うモデル提供元の、利用額の上限に達したため、途中で終わりました。",
+    ),
+    e(
+        "look_up_end_interrupted",
+        "調べもの係が途中で止まったため、終わりました。",
+    ),
+    e(
+        "look_up_end_no_answer",
+        "調べもの係の質問に答えがないまま、待つ時間が過ぎたため、終わりました。",
+    ),
+    e(
+        "look_up_end_error",
+        "調べもの係の中でエラーが起きたため、終わりました。",
+    ),
+    e(
+        "look_up_end_gone",
+        "調べもの係に、この調べものの記録がもうありません。どうなったかは分かりません。",
+    ),
+    e(
+        "look_up_end_cancelled",
+        "調べもの係の側で、中止されたか消されました。",
+    ),
+    // What it cost, on the card and in the message of its end, and what the month came to.
+    e("look_up_cost", "費用：{cost}（調べもの係の計算）"),
+    e(
+        "look_up_cost_open",
+        "費用：まだ分かりません（いまのところ {cost}）。分かったら、ここに書きます。",
+    ),
+    e(
+        "look_up_cost_open_told",
+        "費用：まだ分かりません（いまのところ {cost}）。分かったら、調べもののカードに書きます。",
+    ),
+    e(
+        "look_up_cost_passed",
+        "この費用が決まったとき、今月の調べものは {sum} / {month} で、月の上限を超えていました。",
+    ),
+    e("look_up_used", "今月の調べもの：{sum} / {month}{open}"),
+    e(
+        "look_up_used_alone",
+        "今月の調べもの：{sum}{open}。月の上限は表示できません（月の上限か通貨の設定が、ないか、読めないか、この調べものの通貨と違います）。",
+    ),
+    e(
+        "look_up_used_open",
+        "（費用が決まっていない調べものは、少なくとも上限の額で数えます）",
+    ),
+    e(
+        "look_up_used_unread",
+        "今月の合計は、記録に読めないところがあるため計算できません。",
+    ),
+    e(
+        "look_up_used_passed",
+        "今月の上限を超えているため、いまは新しい調べものを渡しません。来月になるか、KUREHA_DESK_MONTH_COST を上げて kureha を起動し直すと、また渡せます。",
+    ),
+    // The message above the page, and the one of an end without a page (`gate/job_page.rs`).
+    e(
+        "look_up_page_came",
+        "🟢 調べもの #{id} のページが返ってきました",
+    ),
+    e(
+        "look_up_page_care",
+        "外の調べもの係が書いたものです。使う前に確かめてください。",
+    ),
+    e("look_up_page_cut", "長いため、途中までです。"),
+    e("look_up_page_empty", "ページの中身は空でした。"),
+    e(
+        "look_up_ended",
+        "⚪ 調べもの #{id} は、ページがないまま終わりました",
+    ),
+    e(
+        "look_up_ended_again",
+        "kureha がもう一度渡すことはありません。{again}",
+    ),
+    e(
+        "look_up_again_on",
+        "もう一度頼むときは、「調べて：」をつけて送ってください。",
+    ),
+    e(
+        "look_up_again_off",
+        "いまは調べものを使えません。設定を直して kureha を起動し直してから、「調べて：」をつけて送ってください。",
+    ),
+    e(
+        "look_up_again_unset",
+        "いまは調べものが切られています。KUREHA_DESK を設定して kureha を起動し直してから、「調べて：」をつけて送ってください。それまでに送った文は、調べものではなく、いつもの会話として読みます。",
+    ),
     e(
         "look_up_missing",
         "⚪ 中止しました ・ 届いていましたが、確かめられなかったので中止しました。文は外に渡っています。",
