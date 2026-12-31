@@ -1,6 +1,8 @@
-//! kureha#458: two edges of the release's archive that the review of it found.
+//! kureha#458: the edges of the release's archive that the review of it found.
 //! `tests/release_pack.rs` holds what the archive is.
 
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -44,37 +46,64 @@ fn run(command: &mut Command) -> (bool, String) {
     )
 }
 
+/// Makes a project with one library, which holds `file` beside its source.
+fn project(folder: &Folder, file: &str) {
+    let script = std::fs::read_to_string(scripts().join("release-pack.sh")).unwrap();
+    folder.write("project/scripts/release-pack.sh", &script);
+    folder.write("project/LICENSE", "The licence of the project.\n");
+    folder.write("project/src/main.rs", "fn main() {}\n");
+    folder.write(
+        "project/Cargo.toml",
+        "[package]\nname = \"madeup\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n\
+         [dependencies]\nlibrary = { path = \"../library\" }\n",
+    );
+    folder.write(
+        "project/Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"library\"\nversion = \"1.2.3\"\n\n\
+         [[package]]\nname = \"madeup\"\nversion = \"0.1.0\"\ndependencies = [\n \"library\",\n]\n",
+    );
+    let _ = std::fs::remove_dir_all(folder.0.join("library"));
+    folder.write(
+        "library/Cargo.toml",
+        "[package]\nname = \"library\"\nversion = \"1.2.3\"\nedition = \"2024\"\n",
+    );
+    folder.write("library/src/lib.rs", "");
+    folder.write(&format!("library/{file}"), "Some text.\n");
+}
+
+/// Packs that project: whether an archive was made, and all the script said.
+fn pack(folder: &Folder) -> (bool, String) {
+    let (ended_well, said) = run(Command::new("/bin/sh")
+        .arg(folder.0.join("project/scripts/release-pack.sh"))
+        .arg(folder.0.join("project/LICENSE"))
+        .args(["1.2.3", "macos-arm64"])
+        .arg(&folder.0));
+    let archive = folder.0.join("kureha-1.2.3-macos-arm64.tar.gz");
+    assert_eq!(std::fs::remove_file(archive).is_ok(), ended_well, "{said}");
+    (ended_well, said)
+}
+
+/// A folder of a library that cannot be read may hold the licence of code it carries.
+#[test]
+fn a_folder_that_cannot_be_read_stops_it() {
+    let folder = Folder::new("unread");
+    project(&folder, "LICENSE");
+    folder.write("library/vendored/LICENSE", "Some text.\n");
+    let vendored = folder.0.join("library/vendored");
+    let mode = |mode| std::fs::set_permissions(&vendored, Permissions::from_mode(mode)).unwrap();
+    mode(0o000);
+    let (made, said) = pack(&folder);
+    mode(0o755);
+    assert!(!made && said.contains("library/vendored"), "{said}");
+}
+
 /// A file whose name only begins like that of a licence is none; the usual names all are.
 #[test]
 fn only_a_licence_file_counts_as_a_licence_text() {
     let folder = Folder::new("names");
     let project = |file: &str| {
-        let script = std::fs::read_to_string(scripts().join("release-pack.sh")).unwrap();
-        folder.write("project/scripts/release-pack.sh", &script);
-        folder.write("project/LICENSE", "The licence of the project.\n");
-        folder.write("project/src/main.rs", "fn main() {}\n");
-        folder.write(
-            "project/Cargo.toml",
-            "[package]\nname = \"madeup\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n\
-             [dependencies]\nlibrary = { path = \"../library\" }\n",
-        );
-        folder.write(
-            "project/Cargo.lock",
-            "version = 4\n\n[[package]]\nname = \"library\"\nversion = \"1.2.3\"\n\n\
-             [[package]]\nname = \"madeup\"\nversion = \"0.1.0\"\ndependencies = [\n \"library\",\n]\n",
-        );
-        let _ = std::fs::remove_dir_all(folder.0.join("library"));
-        folder.write(
-            "library/Cargo.toml",
-            "[package]\nname = \"library\"\nversion = \"1.2.3\"\nedition = \"2024\"\n",
-        );
-        folder.write("library/src/lib.rs", "");
-        folder.write(&format!("library/{file}"), "Some text.\n");
-        run(Command::new("/bin/sh")
-            .arg(folder.0.join("project/scripts/release-pack.sh"))
-            .arg(folder.0.join("project/LICENSE"))
-            .args(["1.2.3", "macos-arm64"])
-            .arg(&folder.0))
+        project(&folder, file);
+        pack(&folder)
     };
     for file in [
         "licensed.json",

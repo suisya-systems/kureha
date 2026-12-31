@@ -109,8 +109,11 @@ NOTICE =re.compile(r"(un)?licen[cs]e|copying|notice|copyright", re.I)
 def texts(root):
     """The licences and notices in a library's folder, as (path in it, text). Also those of the
     code of others it carries in folders of its own."""
+    def unread(error):
+        refuse("a folder of a library cannot be read: %s" % error)
+
     found = []
-    for folder, below, names in os.walk(root):
+    for folder, below, names in os.walk(root, onerror=unread):
         below.sort()
         for name in sorted(names):
             if NOTICE.match(name) and not name.endswith(".rs"):
