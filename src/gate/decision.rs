@@ -598,17 +598,22 @@ async fn message<D: Discord, M: Model>(
             super::tell_closed(&inner, channel).await;
             return;
         }
-        Err(ModelError::NoModel) => return tell("decision_failed").await,
+        Err(ModelError::NoModel) => {
+            let words = laid("decision_failed", &[]);
+            return apart(went_wrong(inner, channel, stops, words)).await;
+        }
         Err(ModelError::CapReached(cap)) => {
             let words = Text::CapReached { cap }.render();
             let kept = laid("decision_nothing_kept", &[]);
-            return say(&inner, channel, format!("{words}\n{kept}")).await;
+            let words = format!("{words}\n{kept}");
+            return apart(went_wrong(inner, channel, stops, words)).await;
         }
         Err(e @ (ModelError::Failed(_) | ModelError::TimedOut)) => {
             inner
                 .log
                 .line(&format!("a decision was not drafted: {e:?}"));
-            return tell("decision_failed").await;
+            let words = laid("decision_failed", &[]);
+            return apart(went_wrong(inner, channel, stops, words)).await;
         }
     };
     let draft = match read(&answer, today(&inner), &given) {
@@ -617,13 +622,39 @@ async fn message<D: Discord, M: Model>(
             inner
                 .log
                 .line(&format!("the draft of a decision was refused: {why}"));
-            return tell("decision_unusable").await;
+            let words = laid("decision_unusable", &[]);
+            return apart(went_wrong(inner, channel, stops, words)).await;
         }
     };
-    // A stop aborts this task and not that one: what begins under the lock ends under it.
+    // What begins under the lock ends under it.
     let names = given.names().to_vec();
-    let kept = keep(inner.clone(), channel, draft, turns, names, day, stops);
-    let _ = tokio::spawn(kept).await;
+    apart(keep(inner, channel, draft, turns, names, day, stops)).await;
+}
+
+/// Runs `work` in a task of its own, which a stop does not abort. To be called with no wait since the
+/// model call returned: a task that a stop has marked by then still gets this far.
+async fn apart(work: impl Future<Output = ()> + Send + 'static) {
+    let _ = tokio::spawn(work).await;
+}
+
+/// Says what went wrong with a draft: `words`, or once a stop came since its message arrived, that it was
+/// stopped (kureha#496). Chosen as its place among the replies is taken, so that it stands ahead of the
+/// reply to any stop not seen here.
+async fn went_wrong<D: Discord, M: Model>(
+    inner: Arc<Inner<D, M>>,
+    channel: u64,
+    stops: Option<StopCount>,
+    words: String,
+) {
+    let choose = || {
+        Some(match answer::stopped_since(&inner, stops) {
+            true => laid("decision_stopped", &[]),
+            false => words,
+        })
+    };
+    if let Some((turn, words)) = inner.outbox.replies.turn_for(choose) {
+        super::send_direct(&inner, turn, channel, Outgoing::composed(words).into()).await;
+    }
 }
 
 /// `older`: the decisions that the new one may take the place of, a line each.
@@ -803,6 +834,7 @@ async fn keep<D: Discord, M: Model>(
         .await
     };
     let name = match written {
+        // A card written before a stop waits for the resume.
         Ok(Kept::Yes) => return inner.decisions.wake.notify_one(),
         Ok(Kept::Stopped) => "decision_stopped",
         Ok(Kept::Gone) => "decision_gone",
@@ -814,7 +846,7 @@ async fn keep<D: Discord, M: Model>(
             "decision_unwritten"
         }
     };
-    say(&inner, channel, laid(name, &[])).await;
+    went_wrong(inner, channel, stops, laid(name, &[])).await;
 }
 
 /// The one INSERT of a decision, with a source row for each turn that was handed over and for each of
