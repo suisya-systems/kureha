@@ -364,8 +364,8 @@ fn of(text: &Text) -> Option<Said> {
 }
 
 /// What a start on an older record that was put back did, and what the person is to look at; `pin`: one is
-/// set (kureha#475).
-pub(in crate::bot) fn put_back(sends: usize, approvals: usize, pin: bool) -> Dm {
+/// set (kureha#475). `deleted`: the deletions of reminders that can still be taken back (kureha#493).
+pub(in crate::bot) fn put_back(sends: usize, approvals: usize, pin: bool, deleted: usize) -> Dm {
     let counts = vec![("sends", Hole::N(sends)), ("approvals", Hole::N(approvals))];
     let said = Said::new(Tone::Caution, about("say_check", n("kureha")))
         .title(Md::word("say_put_back"))
@@ -378,6 +378,10 @@ pub(in crate::bot) fn put_back(sends: usize, approvals: usize, pin: bool) -> Dm 
     let said = match pin {
         true => said.item(Md::word("say_put_back_pin")),
         false => said,
+    };
+    let said = match deleted {
+        0 => said,
+        n => said.line(Md::fixed("say_put_back_deleted", vec![("n", Hole::N(n))])),
     };
     said.word("say_put_back_next").alone()
 }

@@ -807,6 +807,10 @@ const TABLE: &[Entry] = &[
         "PIN の間違いで止まった答えのボタンが、また使えることがあります。",
     ),
     e(
+        "say_put_back_deleted",
+        "消したばかりのお知らせが{n}件あります。「お知らせ」と送ると一覧に出て、消してから24時間までは元に戻せます（再開の前でも戻せます）。",
+    ),
+    e(
         "say_put_back_next",
         "まだ再開していなければ、確かめてから「再開」と送ってください。",
     ),
@@ -1510,6 +1514,17 @@ const TABLE: &[Entry] = &[
     e("remind_list_delete_label", "{n} 消す"),
     e("remind_list_before_label", "前の5件"),
     e("remind_list_after_label", "次の5件"),
+    // kureha#493: the deletions that a put-back cut off from their button, in the same list.
+    e("remind_list_gone", "⚪ 消したお知らせ {n}件"),
+    e(
+        "remind_list_both",
+        "🔔 お知らせ {n}件 ・ 消したもの {gone}件",
+    ),
+    e(
+        "remind_list_deleted",
+        "{at} のお知らせ ・ 消してあります（{until} まで元に戻せます）",
+    ),
+    e("remind_list_back_label", "{n} 元に戻す"),
     e(
         "remind_list_unread",
         "🔴 記録を読めなかったため、お知らせの一覧を出せません。詳細は kureha のログにあります。",

@@ -183,7 +183,9 @@ this design. They are read in a design round of their own before they go into th
 
   Once, at the first start of a kureha that has kureha#460, the buttons already in Discord, except stop,
   answer that they can no longer be used, and each reminder that waits, or was told and is still open,
-  comes once more with buttons that work. The same happens after an older record was put back.
+  comes once more with buttons that work. The same happens after an older record was put back; a
+  reminder deleted less than 24 hours before is then in the list of `お知らせ`, to be taken back there
+  (kureha#493).
 
   A start that finds an older record put back, or cannot tell, also holds what would go out by itself once
   the kureha has kureha#475: it cancels every waiting send, voids every approval that could still lead to a
