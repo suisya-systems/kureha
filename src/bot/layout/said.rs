@@ -694,6 +694,16 @@ pub(in crate::bot) fn reminder_due(body: &str, asked: &str, at: &str, late: bool
     } else {
         "remind_due"
     };
+    due(state, body, asked, at, late)
+}
+
+/// The DM of [`reminder_due`] sent once more for a reminder that is still open: its heading says so,
+/// and the rest stays.
+pub(in crate::bot) fn reminder_still_open(body: &str, asked: &str, at: &str, late: bool) -> Dm {
+    due("remind_due_open", body, asked, at, late)
+}
+
+fn due(state: &'static str, body: &str, asked: &str, at: &str, late: bool) -> Dm {
     let title = Md(fitted(
         &Part::of(Some(&super::clean_heading(body)), REMINDED),
         "",
