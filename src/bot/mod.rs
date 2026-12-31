@@ -1377,11 +1377,8 @@ async fn answer_while<D: Discord, M: Model>(
             Ok(Err(e)) => e.to_string(),
             Err(_) => "no answer in time".to_string(),
         };
-        if !holds() {
-            return Ok(false);
-        }
         inner.log.line(&format!(
-            "a layout was not taken, sent as plain text: {why}"
+            "a layout was not taken, to be sent as plain text: {why}"
         ));
         // A sheet's stand-in is its plain message, buttons and all: a warning keeps its "send
         // anyway" button (kureha#309).
@@ -1389,6 +1386,10 @@ async fn answer_while<D: Discord, M: Model>(
             plain = sheet.stand_in(plain);
         } else if let Some(stand_in) = laying.stand_in(plain.buttons.clone()) {
             plain = stand_in;
+        }
+        // Last: writing the log line can take a while too.
+        if !holds() {
+            return Ok(false);
         }
     }
     match to {

@@ -49,7 +49,7 @@ use rusqlite::{
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::task::JoinHandle;
 
@@ -1505,8 +1505,11 @@ fn talk_page(db: &Path, tokens: &Tokens, press: Option<(u16, &str)>, now: Timest
 }
 
 /// The person's press on that form: it gives the offer the form showed, and nothing else. The form has
-/// no value of it, so none can be changed on the way.
+/// no value of it, so none can be changed on the way. `now` is when the request came; a wait for the
+/// record counts on from there.
 fn give_talk(db: &Path, tokens: &Tokens, request: &str, now: Timestamp) -> Response {
+    let came = Instant::now();
+    let now = || now + came.elapsed();
     let body = match framed_body(request) {
         Ok(b) => b,
         Err(status) => return talk_text(status, BAD_REQUEST),
@@ -1523,8 +1526,8 @@ fn give_talk(db: &Path, tokens: &Tokens, request: &str, now: Timestamp) -> Respo
         talk_permission::give(&conn, &shown, now)
     });
     match done {
-        Ok(true) => talk_page(db, tokens, Some((200, TALK_GIVEN)), now),
-        Ok(false) => talk_page(db, tokens, Some((409, TALK_CHANGED)), now),
+        Ok(true) => talk_page(db, tokens, Some((200, TALK_GIVEN)), now()),
+        Ok(false) => talk_page(db, tokens, Some((409, TALK_CHANGED)), now()),
         Err(_) => talk_text(500, TALK_NOT_WRITTEN),
     }
 }

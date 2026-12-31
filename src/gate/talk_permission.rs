@@ -245,11 +245,17 @@ pub(super) fn given(conn: &Connection, now: Timestamp) -> Result<Option<i64>, Er
 }
 
 /// The person's press on the page that showed `shown` makes it the permission, in the place of the one
-/// before. False, with nothing given, when that offer no longer waits just as it was shown.
+/// before. False, with nothing given, when that offer no longer waits just as it was shown. `now` is
+/// asked once the write lock is there.
 ///
 /// For that page alone (`approval.rs`): nothing else gives a permission.
-pub(super) fn give(conn: &Connection, shown: &Offer, now: Timestamp) -> Result<bool, Error> {
+pub(super) fn give(
+    conn: &Connection,
+    shown: &Offer,
+    now: impl Fn() -> Timestamp,
+) -> Result<bool, Error> {
     write(conn, |tx| {
+        let now = now();
         let rows = standing(tx, now)?;
         let waits = |r: &Row| !r.given && r.offer == *shown && r.offer.terms == TERMS;
         if !rows.iter().any(waits) {
@@ -296,20 +302,22 @@ pub(super) fn end_put_back(conn: &Connection, now: Timestamp) -> Result<(), Erro
     Ok(())
 }
 
-/// The permission that the person was not told of yet.
-fn untold(conn: &Connection, now: Timestamp) -> Result<Option<Offer>, Error> {
-    // Nearly always there is nothing, and then nothing is locked for a write.
+/// The permission that the person was not told of yet. `now` is asked once the write lock is there, since
+/// the wait for it can go past the last day.
+fn untold(conn: &Connection, now: impl Fn() -> Timestamp) -> Result<Option<Offer>, Error> {
+    // Nearly always there is nothing. Then nothing is locked for a write, and no clock is read.
     if open(conn)?.is_empty() {
         return Ok(None);
     }
-    let rows = write(conn, |tx| standing(tx, now))?;
+    let rows = write(conn, |tx| standing(tx, now()))?;
     let row = rows.into_iter().find(|r| r.given && !r.told);
     Ok(row.map(|r| r.offer))
 }
 
 /// Discord took the DM about permission `id`. One that ended meanwhile, by its day too, is not marked.
-fn told(conn: &Connection, id: i64, now: Timestamp) -> Result<(), Error> {
+fn told(conn: &Connection, id: i64, now: impl Fn() -> Timestamp) -> Result<(), Error> {
     write(conn, |tx| {
+        let now = now();
         standing(tx, now)?;
         tx.execute(
             "UPDATE talk_permission SET told_at = ?2
@@ -434,7 +442,7 @@ async fn once<D: Discord, M: Model>(
         return Ok(());
     };
     let look = || {
-        let found = events.with_conn(|c| untold(c, bot.inner.now()));
+        let found = events.with_conn(|c| untold(c, || bot.inner.now()));
         found.map_err(|e| e.to_string())
     };
     let Some(offer) = look()? else {
@@ -466,8 +474,7 @@ async fn once<D: Discord, M: Model>(
         }
         *taken = Some(offer.id);
     }
-    let now = bot.inner.now();
-    let written = events.with_conn(|c| told(c, offer.id, now));
+    let written = events.with_conn(|c| told(c, offer.id, || bot.inner.now()));
     written.map_err(|e| e.to_string())
 }
 

@@ -11,7 +11,7 @@ use kureha::bot::{
 use kureha::store::{self, EventLog};
 use rusqlite::Connection;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -57,9 +57,17 @@ impl Discord for StandIn {
     }
 }
 
-struct Quiet;
-impl Log for Quiet {
-    fn line(&self, _: &str) {}
+/// Closes the gate of the bot it is given, if any, as the bot logs that a layout was not taken.
+#[derive(Default)]
+struct Closes(OnceLock<Arc<Children>>);
+impl Log for Closes {
+    fn line(&self, line: &str) {
+        if line.contains("layout was not taken")
+            && let Some(children) = self.0.get()
+        {
+            children.set_open(false);
+        }
+    }
 }
 
 struct Shifted(SignedDuration);
@@ -105,6 +113,10 @@ impl World {
     }
 
     fn bot(&self) -> Bot<StandIn, NoModel> {
+        self.bot_with(Arc::default())
+    }
+
+    fn bot_with(&self, log: Arc<Closes>) -> Bot<StandIn, NoModel> {
         let config = Config {
             person: 1,
             defer_after: Duration::from_secs(60),
@@ -112,12 +124,15 @@ impl World {
         };
         let events = Arc::new(EventLog::open(&self.db).unwrap());
         let discord = self.discord.clone();
-        Bot::with_events(config, discord, NoModel, Arc::new(Quiet), events)
+        Bot::with_events(config, discord, NoModel, log, events)
     }
 
     /// An offer that can be pressed for an hour, as its permission holds.
     fn offer(&self) {
-        let until = Timestamp::now() + SignedDuration::from_hours(1);
+        self.offer_until(Timestamp::now() + SignedDuration::from_hours(1));
+    }
+
+    fn offer_until(&self, until: Timestamp) {
         let conn = Connection::open(&self.db).unwrap();
         conn.execute(
             "INSERT INTO talk_permission (account, kind, terms, desk, folder, currency, minutes,
@@ -129,30 +144,47 @@ impl World {
         .unwrap();
     }
 
-    fn respond(&self, tokens: &Tokens, request: &str) -> String {
+    fn respond(&self, tokens: &Tokens, request: &str) -> (u16, String) {
         let r = approval::respond(&self.db, tokens, true, request, Timestamp::now());
-        assert_eq!(r.status, 200, "{}", r.body);
-        r.body
+        (r.status, r.body)
     }
 
     fn page(&self, tokens: &Tokens) -> String {
         let link = tokens.issue();
         let get = format!("GET /talk?t={link} HTTP/1.1\r\nHost: 127.0.0.1:4000\r\n\r\n");
-        self.respond(tokens, &get)
+        let (status, page) = self.respond(tokens, &get);
+        assert_eq!(status, 200, "{page}");
+        page
+    }
+
+    /// The request of a press on the offer that waits.
+    fn press(&self, tokens: &Tokens) -> String {
+        let page = self.page(tokens);
+        let (_, rest) = page.split_once("name=\"n\" value=\"").unwrap();
+        let form = format!("n={}", rest.split('"').next().unwrap());
+        format!(
+            "POST /talk HTTP/1.1\r\nHost: 127.0.0.1:4000\r\nContent-Length: {}\r\n\r\n{form}",
+            form.len()
+        )
     }
 
     /// The person's press on a new offer.
     fn give(&self) {
-        self.offer();
+        self.give_until(Timestamp::now() + SignedDuration::from_hours(1));
+    }
+
+    fn give_until(&self, until: Timestamp) {
+        self.offer_until(until);
         let tokens = Tokens::new();
-        let page = self.page(&tokens);
-        let (_, rest) = page.split_once("name=\"n\" value=\"").unwrap();
-        let form = format!("n={}", rest.split('"').next().unwrap());
-        let post = format!(
-            "POST /talk HTTP/1.1\r\nHost: 127.0.0.1:4000\r\nContent-Length: {}\r\n\r\n{form}",
-            form.len()
-        );
-        self.respond(&tokens, &post);
+        let post = self.press(&tokens);
+        assert_eq!(self.respond(&tokens, &post).0, 200);
+    }
+
+    /// Another process writes from now on, until this is dropped.
+    fn lock(&self) -> Connection {
+        let other = Connection::open(&self.db).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        other
     }
 
     /// Whether the first permission was told, and how it ended.
@@ -222,15 +254,65 @@ async fn a_stop_during_the_look_at_the_record_holds_it_back_too() {
         wait(20);
     }
     // Another process writes as the wait for the layout ends, 3 s after it began.
-    let other = Connection::open(&w.db).unwrap();
-    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let other = w.lock();
     wait(3700);
     // What a stop does first. The rest of it waits for the record too.
     bot.children().stop_all(Duration::from_secs(1)).await;
     assert!(!bot.children().is_open());
-    other.execute_batch("ROLLBACK").unwrap();
+    drop(other);
     wait(1000);
     assert_eq!(w.discord.plain.lock().unwrap().len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_as_the_log_is_written_holds_it_back_too() {
+    let w = World::new("log");
+    let log = Arc::new(Closes::default());
+    let bot = w.bot_with(log.clone());
+    let _ = log.0.set(bot.children().clone());
+    w.on_its_way().await;
+    settle(4).await;
+    assert!(!bot.children().is_open());
+    assert_eq!(w.discord.plain.lock().unwrap().len(), 0);
+}
+
+/// Waits until the real clock is past `until`.
+fn wait_past(until: Timestamp) {
+    while Timestamp::now() <= until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// On the real clock: the first look comes after 5 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_look_that_waits_past_the_last_day_tells_of_nothing() {
+    let w = World::new("lock-day");
+    let _bot = w.bot();
+    let until = Timestamp::now() + SignedDuration::from_millis(6500);
+    w.give_until(until);
+    let other = w.lock();
+    wait_past(until);
+    drop(other);
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(*w.discord.laid.lock().unwrap(), 0);
+    assert_eq!(w.first(), (false, Some("day".to_string())));
+}
+
+#[test]
+fn a_press_that_waits_past_the_end_of_the_offer_gives_nothing() {
+    let w = World::new("lock-press");
+    let until = Timestamp::now() + SignedDuration::from_millis(1500);
+    w.offer_until(until);
+    let tokens = Tokens::new();
+    let post = w.press(&tokens);
+    let other = w.lock();
+    std::thread::scope(|s| {
+        let pressed = s.spawn(|| w.respond(&tokens, &post).0);
+        wait_past(until);
+        drop(other);
+        assert_eq!(pressed.join().unwrap(), 409);
+    });
+    assert_eq!(w.first(), (false, Some("day".to_string())));
 }
 
 #[tokio::test(start_paused = true)]
