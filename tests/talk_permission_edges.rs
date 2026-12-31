@@ -210,6 +210,29 @@ async fn after_a_stop_or_a_withdrawal_it_does_not_go_again() {
     }
 }
 
+/// On the real clock: the look at the record blocks its thread while the stop comes on another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_during_the_look_at_the_record_holds_it_back_too() {
+    let w = World::new("lock");
+    let bot = w.bot();
+    w.give();
+    // Not tokio's sleep: its timers can stand still while a thread of it is blocked.
+    let wait = |ms| std::thread::sleep(Duration::from_millis(ms));
+    while *w.discord.laid.lock().unwrap() == 0 {
+        wait(20);
+    }
+    // Another process writes as the wait for the layout ends, 3 s after it began.
+    let other = Connection::open(&w.db).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    wait(3700);
+    // What a stop does first. The rest of it waits for the record too.
+    bot.children().stop_all(Duration::from_secs(1)).await;
+    assert!(!bot.children().is_open());
+    other.execute_batch("ROLLBACK").unwrap();
+    wait(1000);
+    assert_eq!(w.discord.plain.lock().unwrap().len(), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_permission_that_was_replaced_is_not_told_again() {
     let w = World::new("newer");

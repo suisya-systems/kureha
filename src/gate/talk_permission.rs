@@ -452,8 +452,10 @@ async fn once<D: Discord, M: Model>(
         // A stop, a withdrawal or a newer one may have come meanwhile, also while Discord does not answer
         // for the layout.
         let holds = || {
-            let same = || look().is_ok_and(|now| now.as_ref() == Some(&offer));
-            bot.inner.children.is_open() && same()
+            // The gate last: the record can keep one waiting, and nothing waits between the gate and the
+            // call.
+            let same = look().is_ok_and(|now| now.as_ref() == Some(&offer));
+            same && bot.inner.children.is_open()
         };
         if !holds() {
             return Ok(());
