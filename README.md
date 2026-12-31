@@ -266,6 +266,10 @@ what to do.
 - The `service` line, on Linux and on macOS, judges the settings file itself, as the service would
   read it. On Linux it prints no value of that file, and it is left out where there is neither
   that file nor an installed unit.
+- `doctor` fails for every setting whose value keeps `kureha bot` from starting, on the `service`
+  line for the settings file and on another line for your shell. One exception on Linux: a file
+  written in a form only systemd reads (a line continued with `\`, a quoted value over several
+  lines) is not judged, and the `service` line says so with a `WARN`.
 - Every other line (person id, model command, token file, makiba, database, money
   settings, `KUREHA_MODEL_ENV`, mail) judges your shell's environment. Where the `service` line
   could judge the file, a setting that only your shell lacks is a `WARN` there and the `service`

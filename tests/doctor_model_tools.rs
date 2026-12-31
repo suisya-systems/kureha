@@ -122,7 +122,7 @@ fn what_it_cannot_read_is_never_reported_as_off() {
     ] {
         let out = doctor(name, model);
         let line = model_line(&out);
-        assert!(line.starts_with("WARN KUREHA_MODEL"), "{out}");
+        assert!(line.starts_with("FAIL KUREHA_MODEL"), "{out}");
         assert!(line.contains("判定できません"), "{out}");
         assert!(line.contains(why), "{out}");
         assert!(!line.contains("切ってあります"), "{out}");

@@ -26,8 +26,13 @@ const EVERY: Duration = Duration::from_secs(3600);
 /// The age from [`SETTING`]. One that is not a whole number of at least 1 is a configuration
 /// error naming the setting.
 pub fn days() -> Result<i64, Error> {
-    match std::env::var(SETTING) {
-        Ok(v) if !v.trim().is_empty() => match v.trim().parse::<i64>() {
+    days_by(&|name| std::env::var_os(name))
+}
+
+/// [`days`], from the settings `var` gives.
+pub(crate) fn days_by(var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Result<i64, Error> {
+    match var(SETTING).and_then(|v| v.into_string().ok()) {
+        Some(v) if !v.trim().is_empty() => match v.trim().parse::<i64>() {
             Ok(d) if d >= 1 => Ok(d),
             _ => Err(Error::Config(format!(
                 "設定 {SETTING} は1以上の整数にしてください: {v}"

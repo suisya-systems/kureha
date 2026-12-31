@@ -127,6 +127,14 @@ pub fn model_no_tools() -> Vec<String> {
 
 /// The day's cap of model calls, from `KUREHA_DAILY_CAP` (a whole number; default 200).
 pub fn daily_cap() -> Result<u32, Error> {
+    daily_cap_by(&var)
+}
+
+/// The settings a reader takes its values from; one set to nothing is not given.
+pub(crate) type Var<'a> = &'a dyn Fn(&str) -> Option<std::ffi::OsString>;
+
+/// [`daily_cap`], from the settings `var` gives.
+pub(crate) fn daily_cap_by(var: Var) -> Result<u32, Error> {
     match var("KUREHA_DAILY_CAP") {
         None => Ok(super::cap::DEFAULT_DAILY_CAP),
         Some(raw) => raw
@@ -140,6 +148,11 @@ pub fn daily_cap() -> Result<u32, Error> {
 /// The most of the day's model calls that judging mail and writing drafts take together, from
 /// `KUREHA_MAIL_DAILY_CAP` (a whole number); unset, the default of `cap.rs`.
 pub fn mail_daily_cap() -> Result<Option<u32>, Error> {
+    mail_daily_cap_by(&var)
+}
+
+/// [`mail_daily_cap`], from the settings `var` gives.
+pub(crate) fn mail_daily_cap_by(var: Var) -> Result<Option<u32>, Error> {
     var("KUREHA_MAIL_DAILY_CAP")
         .map(|raw| {
             raw.to_string_lossy()
@@ -153,6 +166,11 @@ pub fn mail_daily_cap() -> Result<Option<u32>, Error> {
 /// How long makiba may stay unreadable before the person is told, from
 /// `KUREHA_UNREADABLE_MINUTES` (a whole number of minutes, at least 1; default 10).
 pub fn unreadable_limit() -> Result<std::time::Duration, Error> {
+    unreadable_limit_by(&var)
+}
+
+/// [`unreadable_limit`], from the settings `var` gives.
+pub(crate) fn unreadable_limit_by(var: Var) -> Result<std::time::Duration, Error> {
     match var("KUREHA_UNREADABLE_MINUTES") {
         None => Ok(super::health::DEFAULT_LIMIT),
         Some(raw) => match raw.to_string_lossy().trim().parse::<u64>() {
@@ -169,6 +187,11 @@ pub fn unreadable_limit() -> Result<std::time::Duration, Error> {
 /// How long a connector may go unread before the person is told, from `KUREHA_STALE_MINUTES` (a
 /// whole number of minutes, at least 1; default 60).
 pub fn stale_limit() -> Result<std::time::Duration, Error> {
+    stale_limit_by(&var)
+}
+
+/// [`stale_limit`], from the settings `var` gives.
+pub(crate) fn stale_limit_by(var: Var) -> Result<std::time::Duration, Error> {
     match var("KUREHA_STALE_MINUTES") {
         None => Ok(super::connector::DEFAULT_LIMIT),
         Some(raw) => match raw.to_string_lossy().trim().parse::<u64>() {
@@ -185,6 +208,11 @@ pub fn stale_limit() -> Result<std::time::Duration, Error> {
 /// How long no new mail may arrive before the person is told, from `KUREHA_MAIL_SILENT_HOURS` (a
 /// whole number of hours, at least 1; default 24).
 pub fn mail_silent_limit() -> Result<std::time::Duration, Error> {
+    mail_silent_limit_by(&var)
+}
+
+/// [`mail_silent_limit`], from the settings `var` gives.
+pub(crate) fn mail_silent_limit_by(var: Var) -> Result<std::time::Duration, Error> {
     match var("KUREHA_MAIL_SILENT_HOURS") {
         None => Ok(super::connector::DEFAULT_SILENT_LIMIT),
         Some(raw) => match raw.to_string_lossy().trim().parse::<u64>() {
@@ -207,6 +235,11 @@ pub fn mail_status() -> Option<PathBuf> {
 /// How often the mail folder is read, from `KUREHA_MAIL_MINUTES` (a whole number of minutes, at
 /// least 1; default 5).
 pub fn mail_interval() -> Result<std::time::Duration, Error> {
+    mail_interval_by(&var)
+}
+
+/// [`mail_interval`], from the settings `var` gives.
+pub(crate) fn mail_interval_by(var: Var) -> Result<std::time::Duration, Error> {
     match var("KUREHA_MAIL_MINUTES") {
         None => Ok(super::awaited::DEFAULT_INTERVAL),
         Some(raw) => match raw.to_string_lossy().trim().parse::<u64>() {
@@ -223,6 +256,11 @@ pub fn mail_interval() -> Result<std::time::Duration, Error> {
 /// The mail window in days, from `KUREHA_MAIL_WINDOW_DAYS` (a whole number of days, at least 1;
 /// default 30).
 pub fn mail_window() -> Result<i64, Error> {
+    mail_window_by(&var)
+}
+
+/// [`mail_window`], from the settings `var` gives.
+pub(crate) fn mail_window_by(var: Var) -> Result<i64, Error> {
     match var("KUREHA_MAIL_WINDOW_DAYS") {
         None => Ok(super::mail::DEFAULT_WINDOW_DAYS),
         Some(raw) => match raw.to_string_lossy().trim().parse::<i64>() {
@@ -237,6 +275,11 @@ pub fn mail_window() -> Result<i64, Error> {
 /// The person's time zone, in which a put-off to "tomorrow 9:00" is read, from
 /// `KUREHA_TIME_ZONE` (an IANA name such as `Asia/Tokyo`); unset, the system's.
 pub fn time_zone() -> Result<jiff::tz::TimeZone, Error> {
+    time_zone_by(&var)
+}
+
+/// [`time_zone`], from the settings `var` gives.
+pub(crate) fn time_zone_by(var: Var) -> Result<jiff::tz::TimeZone, Error> {
     match var("KUREHA_TIME_ZONE") {
         None => Ok(jiff::tz::TimeZone::system()),
         Some(raw) => {
@@ -251,6 +294,11 @@ pub fn time_zone() -> Result<jiff::tz::TimeZone, Error> {
 /// How many earlier turns a DM's prompt carries, and how many characters of them at most, from
 /// `KUREHA_HISTORY_TURNS` (default 10) and `KUREHA_HISTORY_CHARS` (default 4000); whole numbers.
 pub fn history_limits() -> Result<(usize, usize), Error> {
+    history_limits_by(&var)
+}
+
+/// [`history_limits`], from the settings `var` gives.
+pub(crate) fn history_limits_by(var: Var) -> Result<(usize, usize), Error> {
     let number = |key: &str, default: usize| match var(key) {
         None => Ok(default),
         Some(raw) => raw
@@ -269,6 +317,11 @@ pub fn history_limits() -> Result<(usize, usize), Error> {
 /// `KUREHA_DECISIONS_FOUND` (1 to 10, default 3) and `KUREHA_DECISIONS_CHARS` (at least the length of the
 /// longest decision, default 4000).
 pub fn decision_limits() -> Result<(usize, usize), Error> {
+    decision_limits_by(&var)
+}
+
+/// [`decision_limits`], from the settings `var` gives.
+pub(crate) fn decision_limits_by(var: Var) -> Result<(usize, usize), Error> {
     use super::decision_answer::Limits;
     let number = |key: &str, default: usize, least: usize, most: usize| {
         let Some(raw) = var(key) else {
@@ -300,6 +353,11 @@ pub fn decision_limits() -> Result<(usize, usize), Error> {
 /// The times of day the morning list goes out at, from `KUREHA_LIST_TIMES` (`HH:MM`, several
 /// separated by commas; default `09:00`), read in the person's time zone.
 pub fn list_times() -> Result<Vec<jiff::civil::Time>, Error> {
+    list_times_by(&var)
+}
+
+/// [`list_times`], from the settings `var` gives.
+pub(crate) fn list_times_by(var: Var) -> Result<Vec<jiff::civil::Time>, Error> {
     let Some(raw) = var("KUREHA_LIST_TIMES") else {
         return Ok(super::morning::default_list_times());
     };
@@ -342,6 +400,11 @@ impl Default for TimeWords {
 /// `KUREHA_TIME_NIGHT` (`HH:MM`; default 09:00, 12:00, 17:00 and 20:00), read in the person's time
 /// zone. Each must be later in the day than the one before.
 pub fn time_words() -> Result<TimeWords, Error> {
+    time_words_by(&var)
+}
+
+/// [`time_words`], from the settings `var` gives.
+pub(crate) fn time_words_by(var: Var) -> Result<TimeWords, Error> {
     let mut words = TimeWords::default();
     let all = [
         ("KUREHA_TIME_MORNING", &mut words.morning),
@@ -366,6 +429,11 @@ pub fn time_words() -> Result<TimeWords, Error> {
 /// The non-urgent notices (morning lists, returns of put-off entries) allowed a day, from
 /// `KUREHA_NON_URGENT_CAP` (a whole number; default 3).
 pub fn non_urgent_cap() -> Result<u32, Error> {
+    non_urgent_cap_by(&var)
+}
+
+/// [`non_urgent_cap`], from the settings `var` gives.
+pub(crate) fn non_urgent_cap_by(var: Var) -> Result<u32, Error> {
     match var("KUREHA_NON_URGENT_CAP") {
         None => Ok(super::morning::DEFAULT_NON_URGENT_CAP),
         Some(raw) => raw

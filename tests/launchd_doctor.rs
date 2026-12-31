@@ -58,7 +58,7 @@ fn a_model_command_the_bot_would_refuse_is_not_ok() {
     assert!(on.contains("kureha bot を起動しません"), "{on}");
 
     let unsure = line(r#"["wrapper"]"#, "");
-    assert!(unsure.starts_with("WARN service:"), "{unsure}");
+    assert!(unsure.starts_with("FAIL service:"), "{unsure}");
     assert!(unsure.contains("KUREHA_MODEL_NO_TOOLS"), "{unsure}");
 
     let declared = line(r#"["wrapper"]"#, "KUREHA_MODEL_NO_TOOLS=other, wrapper\n");

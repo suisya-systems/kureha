@@ -1503,6 +1503,7 @@ const TABLE: &[Entry] = &[
     ),
     e("remind_due", "🔔 お知らせの時刻です"),
     e("remind_due_late", "🔔 遅れてのお知らせです"),
+    e("remind_due_open", "🔔 まだ済んでいないお知らせです"),
     e("remind_due_for", "{asked}に頼まれた、{at} のお知らせです。"),
     e("remind_due_missed", "その時刻にお届けできませんでした。"),
     e("remind_took", "🔵 覚えました：{at}"),

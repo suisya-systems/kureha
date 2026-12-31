@@ -96,6 +96,7 @@ fn everything_in_place_passes_and_exits_zero() {
     let mut envs = vec![
         ("KUREHA_PERSON_ID", "42"),
         ("KUREHA_MODEL", r#"["sh","-c","true"]"#),
+        ("KUREHA_MODEL_NO_TOOLS", "sh"),
     ];
     envs.extend(MONEY);
     let out = doctor("all-ok", &envs, 0o600, GOOD_MAKIBA);

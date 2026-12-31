@@ -1056,6 +1056,9 @@ struct Row {
     choices: String,
     at: Option<At>,
     late: bool,
+    /// Its DM of this time was taken before an older record was put back ([`TOLD_BEFORE`]): the one
+    /// made now is that DM sent once more. Read only where a DM is made.
+    once_more: bool,
     made_at: Timestamp,
 }
 
@@ -1113,7 +1116,11 @@ impl Row {
                 return Ok(said::remembered(&at, &self.body, vec![cancel]));
             }
             let asked = day(zone.to_datetime(self.made_at), now, zone);
-            let mut dm = said::reminder_due(&self.body, &asked, &at, self.late);
+            let due = match self.once_more {
+                true => said::reminder_still_open,
+                false => said::reminder_due,
+            };
+            let mut dm = due(&self.body, &asked, &at, self.late);
             dm.plain.buttons = told_buttons(&self.name, now, zone, words);
             return Ok(dm);
         }
@@ -1161,6 +1168,7 @@ fn rows(conn: &Connection, which: &str, values: impl rusqlite::Params) -> Result
             choices: r.get(4)?,
             at: None,
             late: r.get(7)?,
+            once_more: false,
             made_at: Timestamp::UNIX_EPOCH,
         };
         Ok((row, times))
@@ -2609,14 +2617,14 @@ fn look(
             continue;
         }
         drop_queued(&tx, row.id, what, now)?;
-        let told_before = || {
+        if row.state == "told" {
             let sql = format!("SELECT {TOLD_BEFORE} FROM reminder r WHERE r.id = ?1");
-            tx.query_row(&sql, [row.id], |r| r.get::<_, bool>(0))
-        };
+            row.once_more = tx.query_row(&sql, [row.id], |r| r.get(0))?;
+        }
         if row.state == "told"
             && !row.late
+            && !row.once_more
             && now.duration_since(row.time()?.0) > LATE
-            && !told_before()?
         {
             row.late = true;
             tx.execute(

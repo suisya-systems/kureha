@@ -42,6 +42,10 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   change of one of these changes the script with it.
 - `kureha --version` takes the release's name from `RELEASED_AS` when it is built. Only the release
   workflow sets it, and not for the tests.
+- `scripts/release-pack.sh` makes the archive (kureha#458). It stops at a library with no licence file
+  at the top of its source: a new dependency without one fails `tests/release_pack.rs`.
+  `scripts/apparmor-kureha` allows user namespaces for one person's `~/.local/bin/kureha` alone, whose
+  home folder is written in it before it is loaded; do not widen it without the person.
 
 ## What kureha reads from makiba
 
@@ -564,10 +568,10 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   `KUREHA_MODEL` with those tools off. `kureha doctor` reads the setting (`src/model_tools.rs`,
   kureha#156; the argument list only, nothing is run) on the `KUREHA_MODEL` line: `ok` when it
   reads `claude -p` with `--tools ""` (or `--disallowedTools` naming Bash, WebFetch and WebSearch)
-  and `--strict-mcp-config`; `FAIL` when it reads the tools left on; `WARN` and "cannot tell"
-  (never `ok`) for another program, a wrapper, a flag it does not know, or no
-  `--strict-mcp-config` (MCP servers of the child's own home can add tools). The bot does not
-  check it at start.
+  and `--strict-mcp-config`; `FAIL` when it reads the tools left on, and `FAIL` with "cannot
+  tell" for another program not declared in `KUREHA_MODEL_NO_TOOLS`, a wrapper, a flag it does
+  not know, or no `--strict-mcp-config` (MCP servers of the child's own home can add tools). The
+  bot does not start with either (kureha#161).
 
 ## makiba's keys and the model child (kureha#272)
 

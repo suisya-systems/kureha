@@ -47,7 +47,7 @@ fn unchecked(reason: &str) -> Error {
 
 /// Refuses a name SQLite reads as something else than the path of a file: a lock beside it would
 /// hold no record.
-fn plain_file(db: &Path) -> Result<(), Error> {
+pub(crate) fn plain_file(db: &Path) -> Result<(), Error> {
     if db.as_os_str().as_bytes().starts_with(b"file:") || db.as_os_str() == ":memory:" {
         return Err(unchecked(NOT_A_FILE));
     }
