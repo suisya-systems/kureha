@@ -542,7 +542,7 @@ const MIGRATIONS: &[&str] = &[
 ];
 
 /// The version whose migration adds the columns of [`add_telling_columns`].
-const TELLING_VERSION: i64 = 32;
+const TELLING_VERSION: i64 = 33;
 
 /// Adds the four columns; one that is there already (a database put back to an older version) is left as
 /// it is.
@@ -3237,8 +3237,11 @@ mod tests {
     /// A new database gets every column whatever number their migration has; one that is in use does not.
     #[test]
     fn a_database_from_before_the_telling_of_ends_gets_its_columns() {
-        const BEFORE: i64 = 31;
+        const BEFORE: i64 = 32;
         const NEW: [&str; 4] = ["progress", "told_at", "passed_sum", "passed_month"];
+        // The number is that of the last migration there was, so of the databases in use.
+        assert!(MIGRATIONS[BEFORE as usize - 1].contains("decision_replaced_once"));
+        assert!(MIGRATIONS[BEFORE as usize].is_empty());
         let path = std::env::temp_dir().join(format!("kureha-telling-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         {

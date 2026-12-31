@@ -451,8 +451,8 @@ mail away after kureha has read some, the mail it recorded can still be listed.
 ### Asking to look something up
 
 Leave this off for now: a look-up's text stays in kureha's record, since neither the days after which a
-mail's body is emptied nor `kureha forget` reaches it yet, and the same holds for the page that comes back.
-Nor can you cancel a look-up from the DM yet, or answer a question of the outside program.
+mail's body is emptied nor `kureha forget` reaches it yet. The page an outside program brings back is not
+shown yet either.
 
 With `KUREHA_DESK` and its limits set, a DM that begins with `調べて：` (or with a first line of `調べて`
 alone) brings a card with your exact text and the limits of time and cost. Nothing goes out before you
