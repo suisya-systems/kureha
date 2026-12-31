@@ -836,6 +836,9 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 - `deleted` owes nothing. Its row in `reminder_deleted` has a name of its own, new for each deletion,
   the state it had and the time until which it comes back. `look` then makes it `cancelled` and empties
   its words; the row stays until a forget, so that its button can say why it does nothing.
+- A put-back refuses the button of a deletion, so `remind::renew` gives it a name that begins with
+  `again-`, and the list names those still to be taken back (`remind::cut_off`, kureha#493). The put-back
+  DM counts them by the same function. No other writer makes such a name, and `until` is never written.
 - A change of a reminder's words or its deletion goes through `remind::withdraw`: queued DMs and morning
   lists that hold the old words are dropped, and what is owed is written anew.
 - The form of a correction comes back as `Incoming::Words`, never as `Form`, which is the PIN's alone.
@@ -970,7 +973,8 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 - An edit of a message from before (its id is not above the one in the event) gets `~before`, which no
   press passes with. A table with a new `message_id` column is added to `life::highest_message`.
 - That start also takes the receipts and cards of the waiting reminders as not sent (`remind::renew`), so
-  each comes once more with a button that works.
+  each comes once more with a button that works. A deletion that can still be taken back is offered in
+  the list of the reminders instead (kureha#493).
 - It holds everything that would go out without a new act of the person (`src/gate/put_back.rs`,
   `bot::put_back`, kureha#475), in the transaction of `record_put_back`: every waiting send is cancelled
   (`put_back`), every approval that could still lead to a send is revoked, and the gate is closed as a stop

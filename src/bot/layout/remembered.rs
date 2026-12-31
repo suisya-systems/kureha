@@ -30,9 +30,24 @@ pub(in crate::bot) struct Entry {
 
 /// One page of the `total` reminders; `pages` lead to the page before and after it.
 pub(in crate::bot) fn list(total: usize, entries: &[Entry], pages: Vec<Button>) -> Dm {
-    let title = match total {
-        0 => Md::word("remind_list_none"),
-        n => Md::fixed("remind_list", vec![("n", Hole::N(n))]),
+    list_with(total, 0, entries, pages)
+}
+
+/// The same, where `gone` deleted reminders that can still be taken back stand behind them (kureha#493).
+pub(in crate::bot) fn list_with(
+    total: usize,
+    gone: usize,
+    entries: &[Entry],
+    pages: Vec<Button>,
+) -> Dm {
+    let title = match (total, gone) {
+        (0, 0) => Md::word("remind_list_none"),
+        (n, 0) => Md::fixed("remind_list", vec![("n", Hole::N(n))]),
+        (0, n) => Md::fixed("remind_list_gone", vec![("n", Hole::N(n))]),
+        (n, gone) => Md::fixed(
+            "remind_list_both",
+            vec![("n", Hole::N(n)), ("gone", Hole::N(gone))],
+        ),
     };
     let numbered = |e: &Entry| format!("**{}.** {}", e.number, e.when);
     let parts = |most: usize| {

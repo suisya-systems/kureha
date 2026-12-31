@@ -343,6 +343,9 @@ what you did after the copy was made, so look at this before you resume:
 - What you deleted with `kureha forget` can be back. Run it again.
 - A reminder you deleted, corrected or marked done since is as it was in the copy, and you are told of it
   after `resume`. DM `お知らせ` lists them before that; `済んだ` and `消す` work there while kureha is stopped.
+- A reminder that the copy holds as deleted, less than 24 hours before, can still be taken back: the
+  `元に戻す` from before is refused, so the DM says how many there are, and `お知らせ` lists them with a
+  new one, also before `resume`. The 24 hours count from the deletion.
 - A lock after wrong PINs can be gone.
 
 kureha sees that a copy was put back by the file `<record>.mark` beside the record. It cannot see it when a
@@ -437,6 +440,9 @@ mail away after kureha has read some, the mail it recorded can still be listed.
     DMs you already got stay in Discord, and the daily copies keep the words until they are replaced.
     What you also said to the AI, such as a request it had to read, stays with your conversation
     until `kureha forget --before`.
+  - After an older copy of the record was put back, the list also names each deletion that can still
+    be taken back, behind the others, with `元に戻す` ("After an older copy of the record was put
+    back").
 - **Pages.** DM `画面` or `screen` for a one-time link to a page of what is pending, put off and
   told today. A link to "about you" comes too once it has lines, and one to the proposed ways of
   writing while one waits. The links open only on the machine kureha runs on, unless you follow

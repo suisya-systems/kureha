@@ -133,8 +133,13 @@ async fn once<D: Discord, M: Model>(
     taken: &mut bool,
 ) -> Result<(), String> {
     if !*taken {
-        let read = |c: &Connection| Ok::<_, Error>((untold(c)?, pin::is_set(c)?));
-        let (held, pin) = events.with_conn(read).map_err(|e| e.to_string())?;
+        // Counted as the DM is made, so that it names none whose 24 hours are over by then.
+        let at = bot.inner.now();
+        let read = |c: &Connection| {
+            let deleted = remind::cut_off(c, at)?.len();
+            Ok::<_, Error>((untold(c)?, pin::is_set(c)?, deleted))
+        };
+        let (held, pin, deleted) = events.with_conn(read).map_err(|e| e.to_string())?;
         let Some((sends, approvals)) = held else {
             return Ok(());
         };
@@ -143,7 +148,7 @@ async fn once<D: Discord, M: Model>(
         };
         let mut turn = bot.inner.outbox.replies.turn();
         turn.come().await;
-        let dm = said::put_back(sends, approvals, pin);
+        let dm = said::put_back(sends, approvals, pin, deleted);
         answer_past_stop(&bot.inner, &stop::Origin::Channel(channel), dm).await?;
         *taken = true;
     }

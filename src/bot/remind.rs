@@ -22,6 +22,9 @@
 //!   ([`correct`]). Each writes in one transaction and drops what was still on its way with the old
 //!   words ([`withdraw`]). A corrected time that is not settled becomes a card that `replaces` the
 //!   reminder: its press corrects that one and makes none.
+//! - **After an older record was put back** (kureha#460) the button that takes a deletion back is
+//!   refused, so the list also names each deletion that can still be taken back then (kureha#493,
+//!   [`renew`], [`cut_off`]), with a button of its own.
 //! - **The last press holds**, by Discord's ids ([`newer`]): every press and form that changes a
 //!   reminder asks it.
 //! - The person's words are in `reminder.body`, in the rows of the DMs and in those of the morning
@@ -133,14 +136,17 @@ pub(super) enum OnList {
 pub(super) enum Deed {
     Done,
     Delete,
+    /// Takes a deletion back; the name is that of the deletion.
+    Back,
 }
 
 impl OnList {
-    const ALL: [OnList; 4] = [
+    const ALL: [OnList; 5] = [
         OnList::Page,
         OnList::Fix,
         OnList::Do(Deed::Done),
         OnList::Do(Deed::Delete),
+        OnList::Do(Deed::Back),
     ];
 
     fn key(self) -> &'static str {
@@ -149,6 +155,7 @@ impl OnList {
             OnList::Fix => "fix",
             OnList::Do(Deed::Done) => "done",
             OnList::Do(Deed::Delete) => "delete",
+            OnList::Do(Deed::Back) => "back",
         }
     }
 
@@ -1248,12 +1255,27 @@ fn drop_queued(conn: &Connection, id: i64, what: &str, now: Timestamp) -> Result
     Ok(())
 }
 
+/// What the name of a deletion begins with once a put-back cut it off from its button (kureha#493).
+const CUT_OFF: &str = "again-";
+
 /// Takes the DMs of the reminders and cards that wait, and of the told ones that are open, as not
 /// sent, at a start that found an older record (kureha#460): their buttons are refused from now on,
 /// and nothing else would bring new ones. The loop then owes each its DM, and sends it once more.
+/// A deleted one gets a new name of its deletion, by which the list offers to take it back
+/// ([`cut_off`]), and its DMs are taken so too, so that one taken back is owed its DM again.
 pub(super) fn renew(conn: &Connection, now: Timestamp) -> Result<(), Error> {
-    for row in rows(conn, "r.state IN ('asked', 'waiting', 'told')", [])? {
+    for row in rows(
+        conn,
+        "r.state IN ('asked', 'waiting', 'told', 'deleted')",
+        [],
+    )? {
         drop_queued(conn, row.id, "", now)?;
+        if row.state == "deleted" {
+            conn.execute(
+                "UPDATE reminder_deleted SET name = ?2 WHERE reminder_id = ?1",
+                params![row.id, format!("{CUT_OFF}{}", random_hex())],
+            )?;
+        }
         // `due_before` still says when it was told ([`listed`], [`TOLD_BEFORE`]).
         conn.execute(
             "UPDATE reminder_notice SET what = iif(what = 'due', 'due_before', 'before')
@@ -1262,6 +1284,39 @@ pub(super) fn renew(conn: &Connection, now: Timestamp) -> Result<(), Error> {
         )?;
     }
     Ok(())
+}
+
+/// A deletion that a put-back cut off from its button and that can still be taken back.
+pub(super) struct CutOff {
+    row: Row,
+    /// Of the deletion, in its button.
+    deletion: String,
+    until: Timestamp,
+}
+
+/// Those of them at `now`. The DM of the start names how many they are, the list each one.
+pub(super) fn cut_off(conn: &Connection, now: Timestamp) -> Result<Vec<CutOff>, Error> {
+    let found: Vec<(i64, String, String)> = conn
+        .prepare("SELECT reminder_id, name, until FROM reminder_deleted WHERE name GLOB ?1")?
+        .query_map([format!("{CUT_OFF}*")], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::new();
+    for (id, deletion, until) in found {
+        let until = parse_time(&until)?;
+        let row = rows(conn, "r.id = ?1 AND r.state = 'deleted'", [id])?;
+        if let Some(row) = row.into_iter().next()
+            && until > now
+        {
+            out.push(CutOff {
+                row,
+                deletion,
+                until,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Whether the DM of the time `r.due_at` of reminder `r` was taken before an older record was put
@@ -2082,37 +2137,59 @@ async fn pressed<D: Discord, M: Model>(
 // ---- the list (kureha#379)
 
 /// The page `page` of the list, or the last one when there are fewer: the reminders that wait, were
-/// told or were put off, the earliest first.
+/// told or were put off, the earliest first; behind them the deletions that a put-back cut off from
+/// their button (kureha#493), in the same order.
 fn page_of(conn: &Connection, page: usize, zone: &TimeZone, now: Timestamp) -> Result<Dm, Error> {
     let mut open = Vec::new();
     for row in rows(conn, "r.state IN ('waiting', 'told', 'later')", [])? {
         open.push((instant(row.time()?, zone)?, row));
     }
     open.sort_by_key(|(at, row)| (*at, row.id));
-    let total = open.len();
+    let mut gone = Vec::new();
+    for c in cut_off(conn, now)? {
+        gone.push((instant(c.row.time()?, zone)?, c));
+    }
+    gone.sort_by_key(|(at, c)| (*at, c.row.id));
+    let (opens, gones) = (open.len(), gone.len());
+    let total = opens + gones;
     let page = page.min(total.saturating_sub(1) / PAGE);
+    let all = open.into_iter().map(|(_, row)| (row, None));
+    let all = all.chain(
+        gone.into_iter()
+            .map(|(_, c)| (c.row, Some((c.deletion, c.until)))),
+    );
     let mut entries = Vec::new();
-    for (n, (_, row)) in open.into_iter().enumerate().skip(page * PAGE).take(PAGE) {
+    for (n, (row, deleted)) in all.enumerate().skip(page * PAGE).take(PAGE) {
         let number = n + 1;
-        let when = match row.state.as_str() {
-            "waiting" => "remind_kept_at",
-            "later" => "laid_open_again",
-            _ => "remind_list_told",
-        };
         let at = shown(local(row.time()?, zone), now, zone);
-        let one = |on: OnList, label: &str| {
+        let one = |on: OnList, name: &str, label: &str| {
             let label = laid(label, &[("n", number.to_string())]);
-            button(on.id(page, &row.name), label)
+            button(on.id(page, name), label)
         };
         let mut buttons = Vec::new();
-        if row.state != "waiting" {
-            buttons.push(one(OnList::Do(Deed::Done), "remind_list_done_label"));
-        }
-        buttons.push(one(OnList::Fix, "remind_list_fix_label"));
-        buttons.push(one(OnList::Do(Deed::Delete), "remind_list_delete_label"));
+        let when = if let Some((deletion, until)) = deleted {
+            let back = OnList::Do(Deed::Back);
+            buttons.push(one(back, &deletion, "remind_list_back_label"));
+            let until = shown(zone.to_datetime(until), now, zone);
+            laid("remind_list_deleted", &[("at", at), ("until", until)])
+        } else {
+            if row.state != "waiting" {
+                let done = OnList::Do(Deed::Done);
+                buttons.push(one(done, &row.name, "remind_list_done_label"));
+            }
+            buttons.push(one(OnList::Fix, &row.name, "remind_list_fix_label"));
+            let delete = OnList::Do(Deed::Delete);
+            buttons.push(one(delete, &row.name, "remind_list_delete_label"));
+            let when = match row.state.as_str() {
+                "waiting" => "remind_kept_at",
+                "later" => "laid_open_again",
+                _ => "remind_list_told",
+            };
+            laid(when, &[("at", at)])
+        };
         entries.push(remembered::Entry {
             number,
-            when: laid(when, &[("at", at)]),
+            when,
             body: row.body,
             buttons,
         });
@@ -2125,7 +2202,10 @@ fn page_of(conn: &Connection, page: usize, zone: &TimeZone, now: Timestamp) -> R
     if (page + 1) * PAGE < total {
         pages.push(turn(page + 1, "remind_list_after_label"));
     }
-    Ok(remembered::list(total, &entries, pages))
+    Ok(match gones {
+        0 => remembered::list(opens, &entries, pages),
+        _ => remembered::list_with(opens, gones, &entries, pages),
+    })
 }
 
 async fn list_page<D: Discord, M: Model>(inner: &Inner<D, M>, page: usize) -> Result<Dm, String> {
@@ -2236,6 +2316,7 @@ async fn on_list<D: Discord, M: Model>(
             let act = move |c: &Connection, now| match deed {
                 Deed::Done => settle(c, None, &name, id, &zone, now),
                 Deed::Delete => delete(c, &name, id, &zone, now),
+                Deed::Back => take_back(c, &name, id, &zone, now),
             };
             let done = write_now(&inner, act).await.map(Some);
             Some(outcome(&inner, done, "remind_stopped"))
