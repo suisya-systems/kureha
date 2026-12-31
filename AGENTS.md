@@ -568,10 +568,10 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   `KUREHA_MODEL` with those tools off. `kureha doctor` reads the setting (`src/model_tools.rs`,
   kureha#156; the argument list only, nothing is run) on the `KUREHA_MODEL` line: `ok` when it
   reads `claude -p` with `--tools ""` (or `--disallowedTools` naming Bash, WebFetch and WebSearch)
-  and `--strict-mcp-config`; `FAIL` when it reads the tools left on; `WARN` and "cannot tell"
-  (never `ok`) for another program, a wrapper, a flag it does not know, or no
-  `--strict-mcp-config` (MCP servers of the child's own home can add tools). The bot does not
-  check it at start.
+  and `--strict-mcp-config`; `FAIL` when it reads the tools left on, and `FAIL` with "cannot
+  tell" for another program not declared in `KUREHA_MODEL_NO_TOOLS`, a wrapper, a flag it does
+  not know, or no `--strict-mcp-config` (MCP servers of the child's own home can add tools). The
+  bot does not start with either (kureha#161).
 
 ## makiba's keys and the model child (kureha#272)
 

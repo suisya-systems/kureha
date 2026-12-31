@@ -64,13 +64,13 @@ fn a_declared_program_passes_and_the_declaration_is_said() {
 }
 
 #[test]
-fn an_undeclared_program_warns_and_names_the_setting() {
-    if !common::namespace_gate("an_undeclared_program_warns_and_names_the_setting") {
+fn an_undeclared_program_fails_and_names_the_setting() {
+    if !common::namespace_gate("an_undeclared_program_fails_and_names_the_setting") {
         return;
     }
     let out = doctor("undeclared", r#"["wrapper","-p"]"#, None);
     let line = model_line(&out);
-    assert!(line.starts_with("WARN KUREHA_MODEL"), "{out}");
+    assert!(line.starts_with("FAIL KUREHA_MODEL"), "{out}");
     assert!(line.contains("kureha bot は起動しません"), "{out}");
     assert!(line.contains("KUREHA_MODEL_NO_TOOLS に wrapper"), "{out}");
 }
@@ -82,7 +82,7 @@ fn claude_gets_no_declaration_advice() {
     }
     let out = doctor("claude", r#"["claude","-p","--tools",""]"#, Some("claude"));
     let line = model_line(&out);
-    assert!(line.starts_with("WARN KUREHA_MODEL"), "{out}");
+    assert!(line.starts_with("FAIL KUREHA_MODEL"), "{out}");
     assert!(line.contains("--strict-mcp-config"), "{out}");
     assert!(line.contains("claude には使えません"), "{out}");
     assert!(!line.contains("KUREHA_MODEL_NO_TOOLS に"), "{out}");

@@ -115,6 +115,10 @@ pub fn run() -> Vec<Check> {
     ));
     checks.extend(look_ups(&shell));
     checks.extend(requests(&shell));
+    checks.extend(start_settings(
+        &shell,
+        std::env::var_os(TOKIO_WORKERS).as_deref(),
+    ));
     let service = if cfg!(target_os = "macos") {
         Some(installed_service())
     } else {
@@ -201,6 +205,123 @@ const BOUND_TODO: &str = if cfg!(target_os = "linux") {
 } else {
     "/usr/bin/sandbox-exec と /usr/bin/perl が使える Mac の、サンドボックスの外のターミナルで、もう一度 `kureha doctor` を実行してください"
 };
+
+/// The setting the bot's runtime reads for itself: one that is there and is no number from 1 to
+/// [`MOST_WORKERS`] is refused.
+const TOKIO_WORKERS: &str = "TOKIO_WORKER_THREADS";
+
+/// A bound of kureha's own, far above any host's need: the runtime names none, and ends the start
+/// with a count it cannot make room for.
+const MOST_WORKERS: usize = 32767;
+
+/// Whether the bot's own reader refuses what `var` gives.
+type Refuses = fn(config::Var) -> bool;
+
+/// The settings `run_bot` refuses to start for that no other line judges: their names, what to
+/// write, and the bot's own reader (kureha#257). A reader's words are not repeated: some quote the
+/// value.
+const START_SETTINGS: &[(&str, &str, Refuses)] = &[
+    ("KUREHA_DAILY_CAP", "整数", |v| {
+        config::daily_cap_by(v).is_err()
+    }),
+    ("KUREHA_MAIL_DAILY_CAP", "整数", |v| {
+        config::mail_daily_cap_by(v).is_err()
+    }),
+    (
+        "KUREHA_UNREADABLE_MINUTES",
+        "1以上の整数（分）",
+        |v| config::unreadable_limit_by(v).is_err(),
+    ),
+    (
+        "KUREHA_TIME_ZONE",
+        "Asia/Tokyo のようなタイムゾーン名",
+        |v| config::time_zone_by(v).is_err(),
+    ),
+    (
+        "KUREHA_HISTORY_TURNS・KUREHA_HISTORY_CHARS",
+        "整数",
+        |v| config::history_limits_by(v).is_err(),
+    ),
+    (
+        "KUREHA_DECISIONS_FOUND・KUREHA_DECISIONS_CHARS",
+        "README にある範囲の整数",
+        |v| config::decision_limits_by(v).is_err(),
+    ),
+    (
+        "KUREHA_LIST_TIMES",
+        "HH:MM をカンマで区切って",
+        |v| config::list_times_by(v).is_err(),
+    ),
+    (
+        "KUREHA_TIME_MORNING・KUREHA_TIME_NOON・KUREHA_TIME_EVENING・KUREHA_TIME_NIGHT",
+        "HH:MM、この順に遅い時刻",
+        |v| config::time_words_by(v).is_err(),
+    ),
+    ("KUREHA_NON_URGENT_CAP", "整数", |v| {
+        config::non_urgent_cap_by(v).is_err()
+    }),
+    ("KUREHA_AWAITED_DAYS", "1以上の整数（日）", |v| {
+        awaited::days_by(v).is_err()
+    }),
+    ("KUREHA_MAIL_MINUTES", "1以上の整数（分）", |v| {
+        config::mail_interval_by(v).is_err()
+    }),
+    (
+        "KUREHA_MAIL_WINDOW_DAYS",
+        "1以上の整数（日）",
+        |v| config::mail_window_by(v).is_err(),
+    ),
+    ("KUREHA_STALE_MINUTES", "1以上の整数（分）", |v| {
+        config::stale_limit_by(v).is_err()
+    }),
+    (
+        "KUREHA_MAIL_SILENT_HOURS",
+        "1以上の整数（時間）",
+        |v| config::mail_silent_limit_by(v).is_err(),
+    ),
+    ("KUREHA_BODY_DAYS", "1以上の整数（日）", |v| {
+        bot::expire::days_by(v).is_err()
+    }),
+];
+
+/// The settings of `get`, and the runtime's `workers` as it is set, for which the bot does not
+/// start: each named with what to write, never with its value.
+fn refused_at_start(
+    get: &dyn Fn(&str) -> Option<OsString>,
+    workers: Option<&OsStr>,
+) -> Vec<String> {
+    let mut refused: Vec<String> = START_SETTINGS
+        .iter()
+        .filter(|(_, _, refuses)| refuses(get))
+        .map(|(names, what, _)| format!("{names}（{what}）"))
+        .collect();
+    let counts = |v: &OsStr| {
+        let count = v.to_str().and_then(|v| v.parse::<usize>().ok());
+        count.is_some_and(|n| (1..=MOST_WORKERS).contains(&n))
+    };
+    if workers.is_some_and(|v| !counts(v)) {
+        refused.push(format!("{TOKIO_WORKERS}（1から{MOST_WORKERS}の整数）"));
+    }
+    refused
+}
+
+/// The `start settings` line, there only while the shell has a setting the bot does not start with.
+fn start_settings(
+    shell: &dyn Fn(&str) -> Option<OsString>,
+    workers: Option<&OsStr>,
+) -> Option<Check> {
+    let refused = refused_at_start(shell, workers);
+    (!refused.is_empty()).then(|| {
+        fail(
+            "start settings",
+            format!(
+                "この設定では kureha bot は起動しません：{}",
+                refused.join("、")
+            ),
+            "書き直すか、消してください",
+        )
+    })
+}
 
 /// The `service` line for the systemd unit's settings file: none where there is neither that file
 /// nor an installed unit.
@@ -345,8 +466,8 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
     let argv = get("KUREHA_MODEL")
         .and_then(|v| serde_json::from_str::<Vec<String>>(&v.to_string_lossy()).ok())
         .filter(|argv| !argv.is_empty());
-    // The bot's own refusal of a model command not read as tools-off (kureha#161). One read as
-    // "cannot tell" is a warning, as on the `KUREHA_MODEL` line.
+    // The bot's own refusal of a model command not read as tools-off (kureha#161), one read as
+    // "cannot tell" included.
     match argv {
         None => lacks.push("KUREHA_MODEL（文字列の JSON 配列）".to_string()),
         Some(argv) => {
@@ -378,14 +499,7 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
                         }
                     );
                 }
-                if matches!(
-                    model_tools::classify_with(&argv, &declared),
-                    Verdict::On { .. }
-                ) {
-                    lacks.push(line);
-                } else {
-                    warnings.push(line);
-                }
+                lacks.push(line);
             }
         }
     }
@@ -405,7 +519,7 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
         lacks.push(match token {
             _ if systemd_unit => "本人だけが読める Discord のトークンファイル（KUREHA_DISCORD_TOKEN_FILE、未設定なら設定フォルダの kureha/discord-token）".to_string(),
             Some(p) => format!(
-                "本人だけが読める Discord のトークンファイル {}",
+                "本人だけが読める Discord のトークンファイル {}（KUREHA_DISCORD_TOKEN_FILE）",
                 p.display()
             ),
             None => "Discord のトークンファイル".to_string(),
@@ -483,18 +597,28 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
     if let desk::Settings::Off { causes, .. } = desk::read(&get, Timestamp::now()) {
         lacks.push(format!("調べものの設定（{}）", desk::told(&causes, false)));
     }
-    // Only a database the file names: the `database` line opens the shell's (kureha#256).
-    if let Some(db) = get("KUREHA_DB") {
-        let db = root.join(db);
-        if let Err(e) = writable(&db) {
+    // Settings no line above names (kureha#257).
+    let workers = file.iter().rev().find(|(n, _)| n == TOKIO_WORKERS);
+    lacks.extend(refused_at_start(&get, workers.map(|(_, v)| OsStr::new(v))));
+    // Only where the file has a say in the database's place: else the `database` line opens the
+    // shell's (kureha#256).
+    let places = ["KUREHA_DB", "XDG_STATE_HOME", "HOME"];
+    if file.iter().any(|(n, _)| places.contains(&n.as_str())) {
+        // The name as configured is judged before it is read from where the service runs.
+        let opened = store::db_path_by(&get).and_then(|db| {
+            systemd::plain_file(&db)?;
+            let db = root.join(db);
+            writable(&db).map_err(|e| Error::Command(format!("{}: {e}", db.display())))
+        });
+        if let Err(e) = opened {
             // The path and the error are the file's value.
+            let words = "KUREHA_DB、XDG_STATE_HOME または HOME で決まるデータベース";
             lacks.push(if systemd_unit {
-                "開いて書き込めるデータベース（KUREHA_DB が指すものは開けません。書き込めるファイルのパスを書いてください）".to_string()
-            } else {
                 format!(
-                    "開いて書き込めるデータベース（KUREHA_DB の {}: {e}）",
-                    db.display()
+                    "開いて書き込めるデータベース（{words}は開けません。KUREHA_DB に書き込めるファイルのパスを書いてください）"
                 )
+            } else {
+                format!("開いて書き込めるデータベース（{words} {e}）")
             });
         }
     }
@@ -964,23 +1088,20 @@ fn model() -> Check {
             ),
             "KUREHA_MODEL に --tools \"\" と --strict-mcp-config を足してください",
         ),
-        Verdict::CannotTell { why } => Check {
-            what: WHAT,
-            found: format!(
-                "{found}。ツールが切ってあるか判定できません。切ってある、とは言えません({why})。{}",
-                if model_tools::is_claude(&argv) {
-                    "このままでは kureha bot は起動しません（KUREHA_MODEL_NO_TOOLS は claude には使えません）".to_string()
-                } else {
-                    format!(
-                        "このままでは kureha bot は起動しません。ツールを持たないモデルなら、KUREHA_MODEL_NO_TOOLS に {} と書いてください",
-                        argv[0]
-                    )
-                }
+        Verdict::CannotTell { why } => fail(
+            WHAT,
+            format!(
+                "{found}。ツールが切ってあるか判定できません。切ってある、とは言えません({why})"
             ),
-            todo: None,
-            warn: true,
-            shell_lacks: false,
-        },
+            if model_tools::is_claude(&argv) {
+                "このままでは kureha bot は起動しません（KUREHA_MODEL_NO_TOOLS は claude には使えません）".to_string()
+            } else {
+                format!(
+                    "このままでは kureha bot は起動しません。ツールを持たないモデルなら、KUREHA_MODEL_NO_TOOLS に {} と書いてください",
+                    argv[0]
+                )
+            },
+        ),
     }
 }
 
@@ -999,7 +1120,10 @@ fn token() -> Check {
             fail(
                 WHAT,
                 e.to_string(),
-                format!("put the bot token in {} and chmod 600 it", path.display()),
+                format!(
+                    "put the bot token in {} and chmod 600 it (the place is KUREHA_DISCORD_TOKEN_FILE's)",
+                    path.display()
+                ),
             ),
             // Nothing at the default place, and the shell names no other.
             unset("KUREHA_DISCORD_TOKEN_FILE") && matches!(path.try_exists(), Ok(false)),
@@ -1065,12 +1189,12 @@ fn database() -> Check {
             return fail(WHAT, e.to_string(), "set KUREHA_DB, XDG_STATE_HOME or HOME");
         }
     };
-    match writable(&path) {
+    match systemd::plain_file(&path).and_then(|()| writable(&path)) {
         Ok(()) => pass(WHAT, format!("{} is writable", path.display())),
         Err(e) => fail(
             WHAT,
             format!("{}: {e}", path.display()),
-            "make its folder writable, or set KUREHA_DB to a writable path",
+            "make its folder writable, or set KUREHA_DB to a writable path (the place comes from KUREHA_DB, XDG_STATE_HOME or HOME)",
         ),
     }
 }
@@ -1255,4 +1379,24 @@ pub(crate) fn find_executable(word: &str, path: &OsStr) -> Option<PathBuf> {
     std::env::split_paths(path)
         .map(|d| d.join(word))
         .find(|p| is_exec(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_worker_count_the_runtime_is_not_to_be_given_is_refused() {
+        for (value, refused) in [
+            ("1", false),
+            ("32767", false),
+            ("32768", true),
+            ("18446744073709551615", true),
+            ("0", true),
+            ("", true),
+        ] {
+            let got = refused_at_start(&|_| None, Some(OsStr::new(value)));
+            assert_eq!(!got.is_empty(), refused, "{value:?}: {got:?}");
+        }
+    }
 }
