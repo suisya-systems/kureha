@@ -62,22 +62,25 @@ impl Settings {
     /// Reads the settings from the environment. A `KUREHA_AWAITED_DAYS` that is not a whole number
     /// of at least 1 is a configuration error naming it.
     pub fn from_env() -> Result<Self, Error> {
-        let days = match std::env::var(DAYS_SETTING) {
-            Ok(v) if !v.trim().is_empty() => match v.trim().parse::<i64>() {
-                Ok(d) if d >= 1 => d,
-                _ => {
-                    return Err(Error::Config(format!(
-                        "設定 {DAYS_SETTING} は1以上の整数にしてください: {v}"
-                    )));
-                }
-            },
-            _ => DEFAULT_DAYS,
-        };
+        let days = days_by(&|name| std::env::var_os(name))?;
         Ok(Settings {
             mail_dir: mail::setting(),
             self_addrs: self_addrs(),
             days,
         })
+    }
+}
+
+/// `KUREHA_AWAITED_DAYS` from the settings `var` gives, as [`Settings::from_env`] reads it.
+pub(crate) fn days_by(var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Result<i64, Error> {
+    match var(DAYS_SETTING).and_then(|v| v.into_string().ok()) {
+        Some(v) if !v.trim().is_empty() => match v.trim().parse::<i64>() {
+            Ok(d) if d >= 1 => Ok(d),
+            _ => Err(Error::Config(format!(
+                "設定 {DAYS_SETTING} は1以上の整数にしてください: {v}"
+            ))),
+        },
+        _ => Ok(DEFAULT_DAYS),
     }
 }
 
