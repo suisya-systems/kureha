@@ -206,9 +206,13 @@ const BOUND_TODO: &str = if cfg!(target_os = "linux") {
     "/usr/bin/sandbox-exec と /usr/bin/perl が使える Mac の、サンドボックスの外のターミナルで、もう一度 `kureha doctor` を実行してください"
 };
 
-/// The setting the bot's runtime reads for itself: one that is there and is no number from 1 up
-/// ends the start.
+/// The setting the bot's runtime reads for itself: one that is there and is no number from 1 to
+/// [`MOST_WORKERS`] is refused.
 const TOKIO_WORKERS: &str = "TOKIO_WORKER_THREADS";
+
+/// A bound of kureha's own, far above any host's need: the runtime names none, and ends the start
+/// with a count it cannot make room for.
+const MOST_WORKERS: usize = 32767;
 
 /// Whether the bot's own reader refuses what `var` gives.
 type Refuses = fn(config::Var) -> bool;
@@ -291,9 +295,12 @@ fn refused_at_start(
         .filter(|(_, _, refuses)| refuses(get))
         .map(|(names, what, _)| format!("{names}（{what}）"))
         .collect();
-    let counts = |v: &OsStr| v.to_str().and_then(|v| v.parse::<usize>().ok()) > Some(0);
+    let counts = |v: &OsStr| {
+        let count = v.to_str().and_then(|v| v.parse::<usize>().ok());
+        count.is_some_and(|n| (1..=MOST_WORKERS).contains(&n))
+    };
     if workers.is_some_and(|v| !counts(v)) {
-        refused.push(format!("{TOKIO_WORKERS}（1以上の整数）"));
+        refused.push(format!("{TOKIO_WORKERS}（1から{MOST_WORKERS}の整数）"));
     }
     refused
 }
@@ -459,8 +466,8 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
     let argv = get("KUREHA_MODEL")
         .and_then(|v| serde_json::from_str::<Vec<String>>(&v.to_string_lossy()).ok())
         .filter(|argv| !argv.is_empty());
-    // The bot's own refusal of a model command not read as tools-off (kureha#161). One read as
-    // "cannot tell" is a warning, as on the `KUREHA_MODEL` line.
+    // The bot's own refusal of a model command not read as tools-off (kureha#161), one read as
+    // "cannot tell" included.
     match argv {
         None => lacks.push("KUREHA_MODEL（文字列の JSON 配列）".to_string()),
         Some(argv) => {
@@ -1372,4 +1379,24 @@ pub(crate) fn find_executable(word: &str, path: &OsStr) -> Option<PathBuf> {
     std::env::split_paths(path)
         .map(|d| d.join(word))
         .find(|p| is_exec(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_worker_count_the_runtime_is_not_to_be_given_is_refused() {
+        for (value, refused) in [
+            ("1", false),
+            ("32767", false),
+            ("32768", true),
+            ("18446744073709551615", true),
+            ("0", true),
+            ("", true),
+        ] {
+            let got = refused_at_start(&|_| None, Some(OsStr::new(value)));
+            assert_eq!(!got.is_empty(), refused, "{value:?}: {got:?}");
+        }
+    }
 }
