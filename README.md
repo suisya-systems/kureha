@@ -460,8 +460,9 @@ Some guards are built only after the trial has begun. Until then `kureha forget`
 asked nor its page, no text of a job is emptied by its age, kureha itself ends no job that takes too long,
 `kureha forget` for a mail does not name jobs, and no DM says that the outside program cannot be read or
 does not run. So put nothing private into what you ask, keep the amounts low, and stop the outside
-program's service to end a job that nothing else ends (press `中止` first on one that has not started, or
-it starts with the service).
+program's service to end a job that nothing else ends. A job that had not started yet would start when
+the service starts again: before you start it, press `中止` on that job and wait until its card says that
+it has ended. The press alone only asks for it.
 
 With `KUREHA_DESK` and its limits set, a DM that begins with `調べて：` (or with a first line of `調べて`
 alone) brings a card with your exact text and the limits of time and cost. Nothing goes out before you

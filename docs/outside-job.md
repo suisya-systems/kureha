@@ -739,8 +739,9 @@ The key and the amounts are asked of the person on their own, when they are need
 **Built after the trial has begun, in this order:**
 
 1. forget a job (14, kureha#326);
-2. texts emptied after their days (16, kureha#328), landed within 30 days of the begin of the trial, so
-   that with the first value of `KUREHA_BODY_DAYS` no text stays longer than section 9 says;
+2. texts emptied after their days (16, kureha#328), landed and running in the person's kureha within 30
+   days of the begin of the trial, so that with the first value of `KUREHA_BODY_DAYS` no text stays longer
+   than section 9 says;
 3. kureha's own backstops (11, kureha#323);
 4. what a forget by mail does not reach (15, kureha#327);
 5. the warnings (09, kureha#321);
@@ -762,7 +763,9 @@ The run of 17 (kureha#313) comes after the slices, as before.
 **Meanwhile the person** puts nothing private into what they ask, keeps the amounts low, and ends a job
 that nothing else ends by stopping shirabe's service. That stops the work: a job that was being worked on
 ends as `interrupted` when the service starts again (section 8). A job still waiting would start then, so
-`中止` is pressed on it first.
+before the service is started again the person presses `中止` on it and waits until its card says that it
+has ended. The press alone only asks for it: the desk may not have answered yet. While the card does not
+say so, the service stays stopped.
 
 **Forget before the question.** kureha#326 was to come after kureha#325. It can go first, since nothing of
 the approved design is lost: each rule about a question or an answer is held by the later of the two.
