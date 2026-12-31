@@ -104,6 +104,8 @@ mod stalled;
 #[path = "../gate/stdin_run.rs"]
 pub mod stdin_run;
 mod stop;
+#[path = "../gate/talk_permission.rs"]
+pub mod talk_permission;
 pub mod text;
 #[path = "../gate/to_makiba.rs"]
 pub mod to_makiba;
@@ -737,6 +739,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         let told = stop::tell_unanswered(Arc::downgrade(&bot.inner), questions);
         tokio::spawn(told);
+        if bot.inner.events.is_some() {
+            tokio::spawn(talk_permission::tell(Arc::downgrade(&bot.inner)));
+        }
         bot
     }
 
@@ -842,6 +847,14 @@ impl<D: Discord, M: Model> Bot<D, M> {
             let task = stop::start(inner.clone(), origin);
             acted(&inner, &ev);
             return task;
+        }
+        // Before anything else, and whatever the gate: a withdrawal of the permission to ask outside waits
+        // for nothing (kureha#354).
+        if let Incoming::Message { channel, text, .. } = &ev
+            && let Some(word) = talk_permission::word(text)
+        {
+            acted(&inner, &ev);
+            return tokio::spawn(talk_permission::answer(inner, *channel, word));
         }
         // What a stop holds a send or an answer press by is read as the press arrives, before
         // anything that can wait: a resume there would pass a press made while stopped
@@ -1340,6 +1353,17 @@ async fn answer_past_stop<D: Discord, M: Model>(
     to: &stop::Origin,
     msg: layout::Dm,
 ) -> Result<(), String> {
+    answer_while(inner, to, msg, || true).await.map(|_| ())
+}
+
+/// The same for words that can become untrue meanwhile: `holds` is asked right before the plain stand-in
+/// goes. False when it did not go for that; the caller asks for itself before it calls.
+async fn answer_while<D: Discord, M: Model>(
+    inner: &Inner<D, M>,
+    to: &stop::Origin,
+    msg: layout::Dm,
+    holds: impl Fn() -> bool,
+) -> Result<bool, String> {
     let layout::Dm { mut plain, laying } = msg;
     if let Some(laid) = laying.laid(plain.clone()) {
         let send = async {
@@ -1349,12 +1373,12 @@ async fn answer_past_stop<D: Discord, M: Model>(
             }
         };
         let why = match tokio::time::timeout(LAID_WAIT, send).await {
-            Ok(Ok(())) => return Ok(()),
+            Ok(Ok(())) => return Ok(true),
             Ok(Err(e)) => e.to_string(),
             Err(_) => "no answer in time".to_string(),
         };
         inner.log.line(&format!(
-            "a layout was not taken, sent as plain text: {why}"
+            "a layout was not taken, to be sent as plain text: {why}"
         ));
         // A sheet's stand-in is its plain message, buttons and all: a warning keeps its "send
         // anyway" button (kureha#309).
@@ -1363,11 +1387,16 @@ async fn answer_past_stop<D: Discord, M: Model>(
         } else if let Some(stand_in) = laying.stand_in(plain.buttons.clone()) {
             plain = stand_in;
         }
+        // Last: writing the log line can take a while too.
+        if !holds() {
+            return Ok(false);
+        }
     }
     match to {
         stop::Origin::Channel(channel) => inner.discord.send(*channel, plain).await,
         stop::Origin::Interaction(i, _) => inner.discord.followup(i, plain).await,
     }
+    .map(|()| true)
 }
 
 /// Tells the person that the gate is closed; false, saying nothing, when it is not, or no longer:

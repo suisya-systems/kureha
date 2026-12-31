@@ -550,6 +550,36 @@ fn above(most: &Most, minutes: i64, cost: i64, currency: &str, wait_hours: i64) 
     .collect()
 }
 
+/// Whether the desk's `folder` is among those the model is refused.
+fn kept(conn: &Connection, folder: &str) -> Result<bool, Error> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM desk_folder WHERE account = ?1 AND path = ?2)",
+        params![ACCOUNT, folder],
+        |r| r.get(0),
+    )?)
+}
+
+/// The desk of `settings` as it is now, when a text could go to it at all: every setting reads, it
+/// answers, its currency is the one set and its folder is kept from the model. For the permission to
+/// talk (`talk_permission.rs`). Slow, and to be called with no transaction.
+pub(super) fn ready_desk(
+    conn: &Connection,
+    settings: &Settings,
+    caller: &Caller,
+) -> Result<Who, Held> {
+    let Settings::On { command, limits } = settings else {
+        return Err(Held::Off);
+    };
+    let who = caller.who(command).map_err(|_| Held::NoAnswer)?;
+    if who.most.currency != limits.currency {
+        return Err(Held::CeilingCurrency);
+    }
+    if !kept(conn, &who.folder)? {
+        return Err(Held::FolderNotKept);
+    }
+    Ok(who)
+}
+
 /// What a card shows of a row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shown {
@@ -945,11 +975,7 @@ impl Jobs {
         who: &Who,
         limits: &Limits,
     ) -> Result<(), Held> {
-        let kept: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM desk_folder WHERE account = ?1 AND path = ?2)",
-            params![ACCOUNT, who.folder],
-            |r| r.get(0),
-        )?;
+        let kept = kept(tx, &who.folder)?;
         let busy: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM job
                  WHERE account = ?1 AND state IN ('calling', 'unknown', 'open'))",
