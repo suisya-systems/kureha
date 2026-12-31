@@ -998,7 +998,9 @@ fn acted<D, M>(inner: &Inner<D, M>, ev: &Incoming) {
 /// Answers a message with the model. `offer` is what the model is told of reminders; what it hands in
 /// of one goes there, once the answer is queued. Ended by a stop, this task tells nothing there.
 /// `question` is the message as it arrived: it goes along with what is said to it, and wherever a stop
-/// drops it the person is told that it was not answered (kureha#488).
+/// drops it the person is told that it was not answered (kureha#488). Once a stop came since, nothing
+/// is queued, the answer is recorded as stopped and the reminder's side is told nothing, as when a stop
+/// aborts this task (kureha#487).
 async fn run_work<D: Discord, M: Model>(
     inner: Arc<Inner<D, M>>,
     text: String,
@@ -1033,18 +1035,23 @@ async fn run_work<D: Discord, M: Model>(
         inner.outbox.enqueue_dm(channel, said.into());
         return tell(remind::Heard::NotAsked);
     }
-    // What the program says in place of an answer. A stop that cancels it leaves the question
-    // unanswered, as one that cancels an answer does.
+    let hold = outbox::Hold::Work(question.began);
+    // What the program says in place of an answer, and with it how the work ended. A stop that cancels
+    // it, or refuses it here, leaves the question unanswered, as with an answer.
     let reply = |question, dm| {
         let reply = Arc::new(history::Delivery::reply(question));
-        inner
-            .outbox
-            .enqueue_answer(channel, vec![dm], Vec::new(), reply);
+        let outbox = &inner.outbox;
+        match outbox.enqueue_answer_of(hold, channel, vec![dm], Vec::new(), reply) {
+            true => (Some(remind::Heard::NoAnswer), Text::NoteFailed),
+            false => (None, Text::NoteStopped),
+        }
     };
     // kureha#335: neither recorded nor handed on either. The answer asks for it again.
     if let Some(why) = inner.children.no_model() {
-        reply(question, said::no_model_answer(why));
-        return tell(remind::Heard::NoAnswer);
+        if let (Some(heard), _) = reply(question, said::no_model_answer(why)) {
+            tell(heard);
+        }
+        return;
     }
     // What the person said is recorded and the prompt built from the turns before it, by the
     // program; a bot with no event log has no record and asks with the message alone. The answer
@@ -1124,13 +1131,13 @@ async fn run_work<D: Discord, M: Model>(
     let result = tokio::select! {
         r = &mut ask => r,
         _ = tokio::time::sleep(inner.config.defer_after) => {
-            note = inner.outbox.enqueue_note(channel, said::fixed(Text::Working));
+            let working = said::fixed(Text::Working);
+            note = inner.outbox.enqueue_note(hold, channel, working);
             ask.await
         }
     };
-    // Told once what the person reads is queued.
-    let mut heard = Some(remind::Heard::NoAnswer);
-    let end = match result {
+    // `heard` is told once what the person reads is queued.
+    let (heard, end) = match result {
         Ok(answer) => {
             // From here on nothing sees the lines that the model handed in (kureha#373).
             let empty = answer.trim().is_empty();
@@ -1157,42 +1164,44 @@ async fn run_work<D: Discord, M: Model>(
                     _ => Vec::new(),
                 };
                 // The answer is recorded by the outbox's sender once Discord took every part; a
-                // stop that cancels a queued part, or a closed gate, records it as stopped.
+                // stop that cancels a queued part, or refuses them all, records it as stopped.
                 let parts = answer_parts(&taken.answer);
                 let count = parts.len() + beneath.len();
                 let delivery = history::Delivery::new(pending, &taken.answer, count, question);
                 let delivery = Arc::new(delivery);
                 let parts = parts.into_iter().map(layout::Dm::from).collect();
-                inner
-                    .outbox
-                    .enqueue_answer(channel, parts, beneath, delivery);
-                heard = Some(remind::Heard::Answer(taken, turns, names(&given), None));
-                Text::NoteDone
+                let outbox = &inner.outbox;
+                match outbox.enqueue_answer_of(hold, channel, parts, beneath, delivery) {
+                    true => {
+                        let heard = remind::Heard::Answer(taken, turns, names(&given), None);
+                        (Some(heard), Text::NoteDone)
+                    }
+                    false => (None, Text::NoteStopped),
+                }
             } else if decision_answer::is_all(&taken) {
                 // Nothing for the person, and no reminder: as a call that failed.
                 pending.none();
                 inner
                     .log
                     .line("the model gave no answer but its line on the decisions");
-                reply(question, said::fixed(Text::ModelFailed));
-                Text::NoteFailed
+                reply(question, said::fixed(Text::ModelFailed))
             } else {
                 // It was such lines alone: there is no answer to send or to record. What comes of them
                 // is all that is said to the question.
                 pending.none();
                 let names = names(&given);
                 let question = Some(Box::new(question));
-                heard = Some(remind::Heard::Answer(taken, turns, names, question));
-                Text::NoteDone
+                let heard = remind::Heard::Answer(taken, turns, names, question);
+                (Some(heard), Text::NoteDone)
             }
         }
         Err(ModelError::NoModel) => {
             // The mark is set before the first message, which was answered above.
             pending.none();
-            if let Some(why) = inner.children.no_model() {
-                reply(question, said::no_model_answer(why));
+            match inner.children.no_model() {
+                Some(why) => reply(question, said::no_model_answer(why)),
+                None => (Some(remind::Heard::NoAnswer), Text::NoteFailed),
             }
-            Text::NoteFailed
         }
         // The gate was open as the message arrived, so a closed one is a stop too.
         Err(ModelError::Stopped | ModelError::GateClosed) => {
@@ -1200,20 +1209,17 @@ async fn run_work<D: Discord, M: Model>(
             // person told.
             drop(pending);
             drop(question);
-            heard = None;
-            Text::NoteStopped
+            (None, Text::NoteStopped)
         }
         Err(ModelError::CapReached(cap)) => {
             pending.none();
-            reply(question, said::fixed(Text::CapReached { cap }));
-            Text::NoteFailed
+            reply(question, said::fixed(Text::CapReached { cap }))
         }
         Err(ModelError::TimedOut) => {
             // No deadline is set on this call; it is told the same as a failure.
             pending.none();
             inner.log.line("model timed out");
-            reply(question, said::fixed(Text::ModelFailed));
-            Text::NoteFailed
+            reply(question, said::fixed(Text::ModelFailed))
         }
         Err(ModelError::Failed(reason)) => {
             // The reason is English process detail: it goes to the log, the person reads the
@@ -1221,8 +1227,7 @@ async fn run_work<D: Discord, M: Model>(
             pending.none();
             let reason = mark::blotted(&reason);
             inner.log.line(&format!("model failed: {reason}"));
-            reply(question, said::fixed(Text::ModelFailed));
-            Text::NoteFailed
+            reply(question, said::fixed(Text::ModelFailed))
         }
     };
     match heard {

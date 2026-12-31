@@ -10,7 +10,7 @@
 use super::health::{Health, HealthDm};
 use super::layout::{self, Dm, LaidError, Laying, Layout, said};
 use super::mail_fetch::{self, Unknown};
-use super::outbox::{Notice, NoticeKind};
+use super::outbox::{Hold, Notice, NoticeKind};
 use super::text::{Text, pending_line, with_why};
 use super::{Began, Bot, Discord, Model, ModelError, Outgoing, later, why};
 use super::{awaited, needs_reply, remind};
@@ -313,9 +313,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
     /// Reads the source once, records the observations, and when any is new queues one DM to the
     /// person with the ordered list. Returns how many observations were new. Nothing is read or
     /// recorded while the gate is closed, or with makiba not connected. When a stop came between its
-    /// beginning and the look after the "why now", also with a resume since, nothing is asked, recorded
-    /// or queued: the next read announces the entries (kureha#483). A stop after that look is held by the
-    /// gate alone, so with a resume before the DM is queued the DM still goes.
+    /// beginning and the end of the write, also with a resume since, nothing is recorded or queued: the
+    /// next read announces the entries (kureha#483, kureha#487). A stop after the write drops the rows.
     pub async fn announce_pending<S: Source>(
         &self,
         source: &Arc<S>,
@@ -411,7 +410,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 layings.push(Laying::Laid(Box::new(layout)));
                 Some(body)
             },
+            || self.inner.children.unstopped_since(began),
         )?;
+        let Some(done) = done else {
+            return Ok(0);
+        };
         if done.back {
             // The promises wait again: one can be due sooner than that loop would look.
             self.inner.promise_wake.notify_one();
@@ -424,8 +427,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 None => Outgoing::composed(q.body),
             };
             let msg = Dm { plain, laying };
-            // A gate closed since the check refuses it; its row is then dropped.
-            self.enqueue_or_drop(
+            // A stop since the write refuses it; its row is then dropped.
+            self.enqueue_or_drop_of(
+                Hold::Work(Some(began)),
                 channel,
                 msg,
                 Notice {
@@ -762,13 +766,29 @@ impl<D: Discord, M: Model> Bot<D, M> {
         turn: Option<super::outbox::Turn>,
         made: impl Into<super::outbox::Made>,
     ) -> bool {
+        self.send_once_of(Hold::Gate, turn, made).await
+    }
+
+    /// [`Bot::send_once`] for a DM that `hold` may refuse too.
+    pub(super) async fn send_once_of(
+        &self,
+        hold: Hold,
+        turn: Option<super::outbox::Turn>,
+        made: impl Into<super::outbox::Made>,
+    ) -> bool {
         let made = made.into();
         let cancels = self.inner.outbox.cancels();
         let channel = self.dm_channel().await;
         let person = self.inner.config.person;
-        self.inner
-            .outbox
-            .enqueue_made(cancels, channel.is_none(), turn, person, None, made)
+        self.inner.outbox.enqueue_made_of(
+            hold,
+            cancels,
+            channel.is_none(),
+            turn,
+            person,
+            None,
+            made,
+        )
     }
 
     /// Hands a queued notice to the outbox. One the closed gate refuses was cancelled by a stop
@@ -780,8 +800,21 @@ impl<D: Discord, M: Model> Bot<D, M> {
         msg: impl Into<Dm>,
         notice: Notice,
     ) -> bool {
+        self.enqueue_or_drop_of(Hold::Gate, channel, msg, notice)
+            .await
+    }
+
+    /// [`Bot::enqueue_or_drop`] for a notice that `hold` may refuse.
+    async fn enqueue_or_drop_of(
+        &self,
+        hold: Hold,
+        channel: u64,
+        msg: impl Into<Dm>,
+        notice: Notice,
+    ) -> bool {
         let (id, reference) = (notice.id, notice.reference.clone());
-        if self.inner.outbox.enqueue_notice(channel, msg, notice) {
+        let outbox = &self.inner.outbox;
+        if outbox.enqueue_notice_of(hold, channel, msg, notice) {
             return true;
         }
         if let (Some(id), Some(events)) = (id, self.inner.events.clone()) {
