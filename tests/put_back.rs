@@ -735,6 +735,8 @@ async fn every_kind<M: Model>(run: &mut Run<M>) -> Vec<Button> {
     for n in 0..4 {
         reminder(&conn, &format!("told-{n}"), "told");
     }
+    // One that a put-back cut off from its button (kureha#493): the list names it, behind its first page.
+    reminder(&conn, "again-deleted-d", "deleted");
     run.say("お知らせ").await;
     let of_list = |what: &str| run.buttons(&format!("kureha:remind:list:{what}:"));
 
@@ -805,6 +807,11 @@ async fn every_kind<M: Model>(run: &mut Run<M>) -> Vec<Button> {
         (
             "take a deletion back",
             own("kureha:remind:back:deleted-c".into()),
+            Some("reminder"),
+        ),
+        (
+            "take a deletion back from the list",
+            own("kureha:remind:list:back:0:again-deleted-d".into()),
             Some("reminder"),
         ),
         ("open the page", own("kureha:approval-page".into()), None),
