@@ -1353,6 +1353,17 @@ async fn answer_past_stop<D: Discord, M: Model>(
     to: &stop::Origin,
     msg: layout::Dm,
 ) -> Result<(), String> {
+    answer_while(inner, to, msg, || true).await.map(|_| ())
+}
+
+/// The same for words that can become untrue meanwhile: `holds` is asked right before the plain stand-in
+/// goes. False when it did not go for that; the caller asks for itself before it calls.
+async fn answer_while<D: Discord, M: Model>(
+    inner: &Inner<D, M>,
+    to: &stop::Origin,
+    msg: layout::Dm,
+    holds: impl Fn() -> bool,
+) -> Result<bool, String> {
     let layout::Dm { mut plain, laying } = msg;
     if let Some(laid) = laying.laid(plain.clone()) {
         let send = async {
@@ -1362,10 +1373,13 @@ async fn answer_past_stop<D: Discord, M: Model>(
             }
         };
         let why = match tokio::time::timeout(LAID_WAIT, send).await {
-            Ok(Ok(())) => return Ok(()),
+            Ok(Ok(())) => return Ok(true),
             Ok(Err(e)) => e.to_string(),
             Err(_) => "no answer in time".to_string(),
         };
+        if !holds() {
+            return Ok(false);
+        }
         inner.log.line(&format!(
             "a layout was not taken, sent as plain text: {why}"
         ));
@@ -1381,6 +1395,7 @@ async fn answer_past_stop<D: Discord, M: Model>(
         stop::Origin::Channel(channel) => inner.discord.send(*channel, plain).await,
         stop::Origin::Interaction(i, _) => inner.discord.followup(i, plain).await,
     }
+    .map(|()| true)
 }
 
 /// Tells the person that the gate is closed; false, saying nothing, when it is not, or no longer:

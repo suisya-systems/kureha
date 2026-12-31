@@ -20,7 +20,7 @@ use super::job::{self, Held};
 use super::layout::{Dm, said};
 use super::money::{format_micros, parse_micros};
 use super::text::laid;
-use super::{Bot, Discord, Inner, Model, answer_past_stop, approval, page, stop};
+use super::{Bot, Discord, Inner, Model, answer_while, approval, page, stop};
 use crate::{Error, doctor, launchd, store};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
@@ -307,14 +307,17 @@ fn untold(conn: &Connection, now: Timestamp) -> Result<Option<Offer>, Error> {
     Ok(row.map(|r| r.offer))
 }
 
-/// Discord took the DM about permission `id`. One that ended meanwhile stays as it is.
+/// Discord took the DM about permission `id`. One that ended meanwhile, by its day too, is not marked.
 fn told(conn: &Connection, id: i64, now: Timestamp) -> Result<(), Error> {
-    conn.execute(
-        "UPDATE talk_permission SET told_at = ?2
-         WHERE id = ?1 AND given_at IS NOT NULL AND told_at IS NULL AND ended_at IS NULL",
-        params![id, now.to_string()],
-    )?;
-    Ok(())
+    write(conn, |tx| {
+        standing(tx, now)?;
+        tx.execute(
+            "UPDATE talk_permission SET told_at = ?2
+             WHERE id = ?1 AND given_at IS NOT NULL AND told_at IS NULL AND ended_at IS NULL",
+            params![id, now.to_string()],
+        )?;
+        Ok(())
+    })
 }
 
 // ---- the DM
@@ -446,12 +449,19 @@ async fn once<D: Discord, M: Model>(
         };
         let mut turn = bot.inner.outbox.replies.turn();
         turn.come().await;
-        // A stop, a withdrawal or a newer one may have come meanwhile.
-        if !bot.inner.children.is_open() || look()?.as_ref() != Some(&offer) {
+        // A stop, a withdrawal or a newer one may have come meanwhile, also while Discord does not answer
+        // for the layout.
+        let holds = || {
+            let same = || look().is_ok_and(|now| now.as_ref() == Some(&offer));
+            bot.inner.children.is_open() && same()
+        };
+        if !holds() {
             return Ok(());
         }
         let dm = said::talk_given(&offer.bounds);
-        answer_past_stop(&bot.inner, &stop::Origin::Channel(channel), dm).await?;
+        if !answer_while(&bot.inner, &stop::Origin::Channel(channel), dm, holds).await? {
+            return Ok(());
+        }
         *taken = Some(offer.id);
     }
     let now = bot.inner.now();

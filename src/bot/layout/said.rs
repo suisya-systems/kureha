@@ -939,9 +939,11 @@ pub(in crate::bot) fn talk_given(bounds: &Bounds) -> Dm {
     for line in bounds.lines() {
         said = said.item(Md(line));
     }
+    // Each space and each character that does not show is drawn: `name` alone drops them.
+    let folder = bounds.folder.escape_debug().to_string().replace(' ', "␣");
     let desk = vec![
         ("desk", name(&bounds.desk, NAME)),
-        ("folder", name(&bounds.folder, NAMES)),
+        ("folder", name(&folder, NAMES)),
     ];
     said.item(Md::fixed("talk_desk", desk))
         .word("talk_amounts")

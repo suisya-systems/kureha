@@ -1473,12 +1473,15 @@ fn talk_page(db: &Path, tokens: &Tokens, press: Option<(u16, &str)>, now: Timest
             for line in offer.bounds.lines() {
                 out.push_str(&format!("<li>{}</li>", escape(&line)));
             }
-            // The desk's own words, with a mark for each character that does not show.
+            // The desk's own words, with each space and a mark for each character that does not show.
             let desk = [
                 ("desk", marks(&offer.bounds.desk, Place::Line)),
                 ("folder", marks(&offer.bounds.folder, Place::Line)),
             ];
-            out.push_str(&format!("<li>{}</li></ul>", laid("talk_desk", &desk)));
+            out.push_str(&format!(
+                "<li style=\"white-space:pre-wrap\">{}</li></ul>",
+                laid("talk_desk", &desk)
+            ));
             for word in ["talk_amounts", "talk_not_used"] {
                 out.push_str(&paragraph(&laid(word, &[])));
             }
