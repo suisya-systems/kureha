@@ -2,7 +2,7 @@
 //! is written to the `utterance` table by the program, and the prompt of a DM is built here from
 //! the last turns, then the new message. The model child never sees the database.
 
-use super::decision_answer::{self, Given, Search};
+use super::decision_answer::{self, For, Given, Search};
 use super::stop::Question;
 use crate::store::{EventLog, Utterance, Who, utterance_add};
 use jiff::Timestamp;
@@ -181,19 +181,22 @@ pub fn record_person(
 /// As [`record_person`], for a message whose answer is kept with its sources (kureha#355): nothing
 /// may be asked unless the message and every turn handed with it are on record. All of it is one
 /// transaction: a failure is an error, there is no second try, and the message is no part of the talk.
-/// Returns the turns handed over, the message last.
+/// Returns the turns handed over, the message last, and the decisions in force that `search` found for
+/// it (kureha#455).
 pub fn record_all_handed(
     conn: &rusqlite::Connection,
     limits: Limits,
+    search: &Search,
     model: Option<&str>,
     message: &str,
-) -> Result<Vec<Utterance>, crate::Error> {
+) -> Result<(Vec<Utterance>, Given), crate::Error> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let at = Timestamp::now();
     let id = utterance_add(&tx, at, Who::Person, message, false)?;
     let now = Timestamp::now();
     let mut turns = turns_handed(&tx, limits, model, now, id)?;
-    decision_answer::handed_over(&tx, model, now, &decision_answer::named_in(&tx, &turns)?)?;
+    let what = For::Draft;
+    let given = decision_answer::hand_over(&tx, search, what, model, now, &turns, message)?;
     tx.commit()?;
     turns.push(Utterance {
         id,
@@ -202,7 +205,7 @@ pub fn record_all_handed(
         body: message.to_string(),
         stopped: false,
     });
-    Ok(turns)
+    Ok((turns, given))
 }
 
 /// What a prompt carries besides the new message.
@@ -228,7 +231,8 @@ fn hand_over(
         return Ok(None);
     }
     let turns = turns_handed(&tx, limits, model, now, id)?;
-    let decisions = decision_answer::hand_over(&tx, search, model, now, &turns, message)?;
+    let what = For::Answer;
+    let decisions = decision_answer::hand_over(&tx, search, what, model, now, &turns, message)?;
     tx.commit()?;
     Ok(Some(Carried { turns, decisions }))
 }

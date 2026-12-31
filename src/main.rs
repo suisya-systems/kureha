@@ -347,7 +347,12 @@ fn forget_before(before: &str, others: Others) -> Result<(), Error> {
     }
     print!(
         "{}",
-        bot::forget::decision_words(&forgot.decisions, &forgot.kept, forgot.answers)
+        bot::forget::decision_words(
+            &forgot.decisions,
+            &forgot.kept,
+            &forgot.replaced,
+            forgot.answers
+        )
     );
     // In a transaction of its own (kureha#374): what is above is done, whatever becomes of it.
     match bot::request::forget_before(&conn, before, Timestamp::now()) {
