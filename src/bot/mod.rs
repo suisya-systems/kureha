@@ -386,6 +386,8 @@ struct Inner<D, M> {
     /// Wakes the loop that follows the lock: a wrong PIN turned the answer buttons off.
     pin_wake: tokio::sync::Notify,
     stops: stop::Stops,
+    /// Where the questions that a stop left unanswered are told (kureha#488).
+    unanswered: stop::Unanswered,
     /// The person's requests for new work (kureha#353).
     requests: request::Requests,
     /// The look-ups the person asks for (kureha#319).
@@ -679,7 +681,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
             health.clone(),
             dm.clone(),
         );
-        Bot {
+        let (unanswered, questions) = stop::Unanswered::new();
+        let bot = Bot {
             inner: Arc::new(Inner {
                 config,
                 discord,
@@ -723,12 +726,16 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 pin_left: pin_left.into(),
                 pin_wake: tokio::sync::Notify::new(),
                 stops,
+                unanswered,
                 requests: request::Requests::default(),
                 look_ups: job_card::LookUps::default(),
                 decisions: decision::Decisions::default(),
                 last_draft: std::sync::OnceLock::new(),
             }),
-        }
+        };
+        let told = stop::tell_unanswered(Arc::downgrade(&bot.inner), questions);
+        tokio::spawn(told);
+        bot
     }
 
     /// The registry of model processes, which also holds the gate.
@@ -924,7 +931,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     tokio::spawn(remind::hear(
                         inner.clone(),
                         channel,
-                        false,
+                        None,
                         talk_stops,
                         heard,
                     ));
@@ -932,23 +939,22 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 } else {
                     remind::Offer::Nothing
                 };
+                let began = talk_stops.map(Began::from);
+                let question = stop::Question::new(&inner, channel, &text, began);
                 // Compared under the lock that a stop aborts the work under, after it was counted, as
-                // `remind::message` does. What a stop ended before it began is not answered: the person
-                // is told that kureha is stopped, or, when it no longer is, to send it again. The
-                // outbox takes the latter, so none goes out after a further stop.
+                // `remind::message` does. What a stop ended before it began is not answered, and the
+                // question, given up here, has the person told so. One that arrived while kureha was
+                // stopped is told that it is, unless it no longer is.
                 let mut work = self.inner.work.lock().unwrap();
-                work.retain(|h| !h.is_finished());
-                let task = if answer::stopped_since(&inner, talk_stops) {
-                    tokio::spawn(async move {
-                        if !tell_closed(&inner, channel).await {
-                            let said = Outgoing::composed(text::laid("talk_stopped", &[]));
-                            inner.outbox.enqueue(channel, said);
+                if answer::stopped_since(&inner, talk_stops) {
+                    return tokio::spawn(async move {
+                        if began.is_none() && tell_closed(&inner, channel).await {
+                            question.settled();
                         }
-                    })
-                } else {
-                    let began = talk_stops.map(Began::from);
-                    tokio::spawn(run_work(inner, channel, text, offer, began))
-                };
+                    });
+                }
+                work.retain(|h| !h.is_finished());
+                let task = tokio::spawn(run_work(inner, text, offer, question));
                 work.push(task.abort_handle());
                 task
             }
@@ -989,14 +995,15 @@ fn acted<D, M>(inner: &Inner<D, M>, ev: &Incoming) {
 
 /// Answers a message with the model. `offer` is what the model is told of reminders; what it hands in
 /// of one goes there, once the answer is queued. Ended by a stop, this task tells nothing there.
-/// `began` is the arrival of the message.
+/// `question` is the message as it arrived: it goes along with what is said to it, and wherever a stop
+/// drops it the person is told that it was not answered (kureha#488).
 async fn run_work<D: Discord, M: Model>(
     inner: Arc<Inner<D, M>>,
-    channel: u64,
     text: String,
     offer: remind::Offer,
-    began: Option<Began>,
+    question: stop::Question,
 ) {
+    let channel = question.channel;
     let answered = matches!(offer, remind::Offer::Answered);
     let told = match offer {
         remind::Offer::Mark(told) => Some(told),
@@ -1011,20 +1018,30 @@ async fn run_work<D: Discord, M: Model>(
             let _ = told.send(heard);
         }
     };
-    // A message at a closed gate is refused before any record: it is not part of a conversation
-    // kureha takes part in.
-    if tell_closed(&inner, channel).await {
-        return tell(remind::Heard::NotAsked);
+    // A message that a stop ended by now is refused before any record: it is not part of a
+    // conversation kureha takes part in.
+    if question.stopped() {
+        return;
     }
-    // It may be the PIN, typed in the wrong place: it is neither recorded nor handed on.
+    // It may be the PIN, typed in the wrong place: it is neither recorded nor handed on, and nothing
+    // asks for it again.
     if pin::may_be_one(&text) && pin::may_be_set(&inner).await {
+        question.settled();
         let said = Outgoing::composed(text::laid("pin_in_dm", &[]));
         inner.outbox.enqueue_dm(channel, said.into());
         return tell(remind::Heard::NotAsked);
     }
+    // What the program says in place of an answer. A stop that cancels it leaves the question
+    // unanswered, as one that cancels an answer does.
+    let reply = |question, dm| {
+        let reply = Arc::new(history::Delivery::reply(question));
+        inner
+            .outbox
+            .enqueue_answer(channel, vec![dm], Vec::new(), reply);
+    };
     // kureha#335: neither recorded nor handed on either. The answer asks for it again.
     if let Some(why) = inner.children.no_model() {
-        inner.outbox.enqueue_dm(channel, said::no_model_answer(why));
+        reply(question, said::no_model_answer(why));
         return tell(remind::Heard::NoAnswer);
     }
     // What the person said is recorded and the prompt built from the turns before it, by the
@@ -1054,6 +1071,7 @@ async fn run_work<D: Discord, M: Model>(
                 &|| inner.now(),
                 inner.log.as_ref(),
             ) else {
+                question.settled();
                 return tell(remind::Heard::NotAsked);
             };
             turns = recorded.turns;
@@ -1098,7 +1116,7 @@ async fn run_work<D: Discord, M: Model>(
     if answered {
         prompt.push_str(remind::PROMPT_NOTE);
     }
-    let ask = inner.ask_model("dm", began, prompt, None);
+    let ask = inner.ask_model("dm", question.began, prompt, None);
     tokio::pin!(ask);
     let mut note = None;
     let result = tokio::select! {
@@ -1140,12 +1158,13 @@ async fn run_work<D: Discord, M: Model>(
                 // stop that cancels a queued part, or a closed gate, records it as stopped.
                 let parts = answer_parts(&taken.answer);
                 let count = parts.len() + beneath.len();
-                let delivery = Arc::new(history::Delivery::new(pending, &taken.answer, count));
+                let delivery = history::Delivery::new(pending, &taken.answer, count, question);
+                let delivery = Arc::new(delivery);
                 let parts = parts.into_iter().map(layout::Dm::from).collect();
                 inner
                     .outbox
                     .enqueue_answer(channel, parts, beneath, delivery);
-                heard = Some(remind::Heard::Answer(taken, turns, names(&given)));
+                heard = Some(remind::Heard::Answer(taken, turns, names(&given), None));
                 Text::NoteDone
             } else if decision_answer::is_all(&taken) {
                 // Nothing for the person, and no reminder: as a call that failed.
@@ -1153,51 +1172,45 @@ async fn run_work<D: Discord, M: Model>(
                 inner
                     .log
                     .line("the model gave no answer but its line on the decisions");
-                inner
-                    .outbox
-                    .enqueue_dm(channel, said::fixed(Text::ModelFailed));
+                reply(question, said::fixed(Text::ModelFailed));
                 Text::NoteFailed
             } else {
-                // It was such lines alone: there is no answer to send or to record.
+                // It was such lines alone: there is no answer to send or to record. What comes of them
+                // is all that is said to the question.
                 pending.none();
-                heard = Some(remind::Heard::Answer(taken, turns, names(&given)));
+                let names = names(&given);
+                let question = Some(Box::new(question));
+                heard = Some(remind::Heard::Answer(taken, turns, names, question));
                 Text::NoteDone
             }
-        }
-        Err(ModelError::GateClosed) => {
-            pending.none();
-            tell_closed(&inner, channel).await;
-            heard = Some(remind::Heard::NotAsked);
-            Text::NoteStopped
         }
         Err(ModelError::NoModel) => {
             // The mark is set before the first message, which was answered above.
             pending.none();
             if let Some(why) = inner.children.no_model() {
-                inner.outbox.enqueue_dm(channel, said::no_model_answer(why));
+                reply(question, said::no_model_answer(why));
             }
             Text::NoteFailed
         }
-        Err(ModelError::Stopped) => {
-            // Dropping `pending` records the answer as stopped.
+        // The gate was open as the message arrived, so a closed one is a stop too.
+        Err(ModelError::Stopped | ModelError::GateClosed) => {
+            // Dropping `pending` records the answer as stopped, and dropping the question has the
+            // person told.
             drop(pending);
+            drop(question);
             heard = None;
             Text::NoteStopped
         }
         Err(ModelError::CapReached(cap)) => {
             pending.none();
-            inner
-                .outbox
-                .enqueue_dm(channel, said::fixed(Text::CapReached { cap }));
+            reply(question, said::fixed(Text::CapReached { cap }));
             Text::NoteFailed
         }
         Err(ModelError::TimedOut) => {
             // No deadline is set on this call; it is told the same as a failure.
             pending.none();
             inner.log.line("model timed out");
-            inner
-                .outbox
-                .enqueue_dm(channel, said::fixed(Text::ModelFailed));
+            reply(question, said::fixed(Text::ModelFailed));
             Text::NoteFailed
         }
         Err(ModelError::Failed(reason)) => {
@@ -1206,9 +1219,7 @@ async fn run_work<D: Discord, M: Model>(
             pending.none();
             let reason = mark::blotted(&reason);
             inner.log.line(&format!("model failed: {reason}"));
-            inner
-                .outbox
-                .enqueue_dm(channel, said::fixed(Text::ModelFailed));
+            reply(question, said::fixed(Text::ModelFailed));
             Text::NoteFailed
         }
     };

@@ -3,6 +3,7 @@
 //! the last turns, then the new message. The model child never sees the database.
 
 use super::decision_answer::{self, For, Given, Search};
+use super::stop::Question;
 use crate::store::{EventLog, Utterance, Who, utterance_add};
 use jiff::Timestamp;
 use std::sync::Arc;
@@ -393,28 +394,58 @@ pub struct Delivery {
     failed: std::sync::atomic::AtomicBool,
     /// Told once Discord accepted or refused it; dropped untold when a stop cancelled it.
     over: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    /// The question it answers, until Discord accepted or refused the first part (kureha#488).
+    question: std::sync::Mutex<Option<Question>>,
 }
 
 impl Delivery {
-    pub fn new(pending: Pending, body: &str, parts: usize) -> Self {
+    pub(super) fn new(pending: Pending, body: &str, parts: usize, question: Question) -> Self {
         Delivery {
             pending: std::sync::Mutex::new(Some(pending)),
             body: body.to_string(),
             left: std::sync::atomic::AtomicUsize::new(parts),
+            ..Self::one(Some(question))
+        }
+    }
+
+    /// One message that no record keeps.
+    fn one(question: Option<Question>) -> Self {
+        Delivery {
+            pending: std::sync::Mutex::new(None),
+            body: String::new(),
+            left: std::sync::atomic::AtomicUsize::new(1),
             failed: Default::default(),
             over: std::sync::Mutex::new(None),
+            question: std::sync::Mutex::new(question),
         }
+    }
+
+    /// The program's own words in place of an answer.
+    pub(super) fn reply(question: Question) -> Self {
+        Self::one(Some(question))
     }
 
     /// One line of the program's own behind an answer, which no record keeps: `over` is told when it
     /// was sent, and dropped when a stop cancelled it (kureha#373).
     pub fn line(over: oneshot::Sender<()>) -> Self {
         Delivery {
-            pending: std::sync::Mutex::new(None),
-            body: String::new(),
-            left: std::sync::atomic::AtomicUsize::new(1),
-            failed: Default::default(),
             over: std::sync::Mutex::new(Some(over)),
+            ..Self::one(None)
+        }
+    }
+
+    /// With the `question` that it is all the answer to, if any.
+    pub(super) fn to(self, question: Option<Question>) -> Self {
+        Delivery {
+            question: std::sync::Mutex::new(question),
+            ..self
+        }
+    }
+
+    /// The person has something of it, or Discord took none: a stop is not why.
+    fn question_settled(&self) {
+        if let Some(question) = self.question.lock().unwrap().take() {
+            question.settled();
         }
     }
 
@@ -427,6 +458,7 @@ impl Delivery {
     /// Discord accepted one part; the last one accepted records the answer, unless a part was
     /// refused (which already settled it).
     pub fn part_sent(&self, log: &dyn super::Log) {
+        self.question_settled();
         if self.left.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
             let pending = self.pending.lock().unwrap().take();
             if let Some(pending) = pending {
@@ -439,6 +471,7 @@ impl Delivery {
     /// Discord refused one part: the answer leaves no row at once, whatever becomes of the other
     /// parts (a later cancel of them must not record it as stopped).
     pub fn part_failed(&self) {
+        self.question_settled();
         self.failed.store(true, std::sync::atomic::Ordering::SeqCst);
         let pending = self.pending.lock().unwrap().take();
         if let Some(pending) = pending {
