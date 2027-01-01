@@ -730,7 +730,9 @@ while you have not approved it: an approved one stays. So does one older than ku
 what a draft was written from. The answer counts what stayed.
 
 If two of your mail folders hold different mails under one file name, kureha stores the second one
-under that name with a suffix. No command shows it, so the bare name deletes the first one.
+under that name with a suffix. The bare name then deletes nothing: it lists both, each with its
+folder, its date and the command that deletes it. For the first one that command ends in `--exact`.
+Once the first one is gone, the bare name still deletes nothing and lists what is left.
 
 The second command deletes your DM conversation said before that time, and every reminder you asked
 for before it, also one whose time has not come, which is not told any more, and one you marked done,
