@@ -207,7 +207,7 @@ const BOUND_TODO: &str = if cfg!(target_os = "linux") {
 };
 
 /// What to do when the kernel cannot isolate the model child.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const LANDLOCK_TODO: &str = "Landlock ABI 3 以上の Linux（カーネル 6.2 以降）で kureha を動かしてください。カーネルが新しいのに使えないときは、起動時の設定 lsm= で Landlock が外されていないかを確かめてください";
 
 /// The setting the bot's runtime reads for itself: one that is there and is no number from 1 to
@@ -1025,13 +1025,34 @@ fn person() -> Check {
     }
 }
 
+/// The `KUREHA_MODEL` line.
 fn model() -> Check {
-    const WHAT: &str = "KUREHA_MODEL";
-    // Before any setting: no setting of this shell or of the service makes up for it (kureha#459).
     #[cfg(target_os = "linux")]
     if let Err(e) = bot::isolate::landlock_ready() {
-        return fail(WHAT, e.to_string(), LANDLOCK_TODO);
+        return cannot_isolate_line(e.to_string(), model_settings());
     }
+    model_settings()
+}
+
+/// The `KUREHA_MODEL` line where the kernel cannot isolate the model child, for `why`: a failure
+/// whatever the settings are, since none of this shell or of the service makes up for it
+/// (kureha#459). What `settings`, the line of the settings alone, says is wrong stays, unless it
+/// is only that this shell has no value for one.
+#[cfg(any(target_os = "linux", test))]
+fn cannot_isolate_line(why: String, settings: Check) -> Check {
+    let (found, todo) = match settings.todo {
+        Some(todo) if !settings.shell_lacks => (
+            format!("{why}ほかに：{}", settings.found),
+            format!("{LANDLOCK_TODO}。ほかに：{todo}"),
+        ),
+        _ => (why, LANDLOCK_TODO.to_string()),
+    };
+    fail(settings.what, found, todo)
+}
+
+/// What the `KUREHA_MODEL` line says of the settings and of the network bound.
+fn model_settings() -> Check {
+    const WHAT: &str = "KUREHA_MODEL";
     let argv = match bot::config::model_argv() {
         Ok(a) => a,
         Err(e) => {
@@ -1406,6 +1427,30 @@ mod tests {
         ] {
             let got = refused_at_start(&|_| None, Some(OsStr::new(value)));
             assert_eq!(!got.is_empty(), refused, "{value:?}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn the_line_of_a_kernel_that_cannot_isolate_keeps_what_else_is_wrong() {
+        const WHY: &str = "隔離できません。";
+        let missing = || fail("KUREHA_MODEL", "x is not an executable", "put x on PATH");
+
+        let line = cannot_isolate_line(WHY.to_string(), missing()).line();
+        assert!(line.starts_with("FAIL KUREHA_MODEL: 隔離"), "{line}");
+        assert!(line.contains("x is not an executable"), "{line}");
+        assert!(line.contains("put x on PATH"), "{line}");
+
+        // What is fine, or only lacking in this shell, adds nothing and takes nothing away.
+        for settings in [
+            pass("KUREHA_MODEL", "x is executable"),
+            mark(missing(), true),
+        ] {
+            let check = cannot_isolate_line(WHY.to_string(), settings);
+            assert!(!check.passed() && !check.shell_lacks);
+            assert_eq!(
+                check.line(),
+                format!("FAIL KUREHA_MODEL: {WHY} -- {LANDLOCK_TODO}")
+            );
         }
     }
 }
