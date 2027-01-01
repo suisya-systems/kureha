@@ -26,7 +26,7 @@ Four files, each built and tested on a machine of its own kind:
   its own kind of machine, so it is no longer released.
 - **The Ubuntu 22.04 runners have an end too.** GitHub removes `ubuntu-22.04` and `ubuntu-22.04-arm` on
   2027-04-17, and jobs on them already fail on 2027-03-23, 03-30, 04-06 and 04-13 (actions/runner-images,
-  issue 14254). What the Linux files are built on afterwards is not decided yet.
+  issue 14254). What the Linux files are built on afterwards is decided in kureha#528.
 - **Linux: glibc, built on Ubuntu 22.04**, so the file needs glibc 2.35 or later. The bigger limit is
   not the file but the kernel: the model child's isolation needs Landlock ABI 3 (kernel 6.2,
   `MIN_ABI` in `src/bot/isolate.rs`), in a file built on the machine as well.

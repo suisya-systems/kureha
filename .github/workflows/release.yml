@@ -118,6 +118,14 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+    # The SHA-256 of each archive, each set by one machine alone. Every later job holds the archive
+    # it fetched against it, so that what is started, attested and released is what was built here:
+    # the action that fetches an archive only warns when it is another one.
+    outputs:
+      macos-arm64: ${{ steps.sum.outputs.macos-arm64 }}
+      macos-x86_64: ${{ steps.sum.outputs.macos-x86_64 }}
+      linux-x86_64: ${{ steps.sum.outputs.linux-x86_64 }}
+      linux-arm64: ${{ steps.sum.outputs.linux-arm64 }}
     env:
       CARGO_TERM_COLOR: always
       NAME: ${{ needs.check.outputs.name }}
@@ -139,6 +147,13 @@ jobs:
         run: |
           mkdir dist
           sh scripts/release-pack.sh target/release/kureha "$NAME" "$SYSTEM" dist
+
+      - name: Hash the archive
+        id: sum
+        run: |
+          sum=$(shasum -a 256 "dist/kureha-$NAME-$SYSTEM.tar.gz")
+          echo "$sum"
+          echo "$SYSTEM=${sum%% *}" >>"$GITHUB_OUTPUT"
 
       - name: Hand on the archive
         uses: actions/upload-artifact@v4
@@ -192,25 +207,39 @@ jobs:
 
       # Where README puts it, and the one path the AppArmor profile names.
       - name: Unpack
+        env:
+          SUM: ${{ needs.build.outputs[matrix.system] }}
         run: |
+          echo "$SUM  dist/kureha-$NAME-$SYSTEM.tar.gz" | shasum -a 256 -c -
           mkdir unpacked
           tar -xzf "dist/kureha-$NAME-$SYSTEM.tar.gz" -C unpacked
           ls -l unpacked
           mkdir -p "$HOME/.local/bin"
           cp unpacked/kureha "$HOME/.local/bin/kureha"
 
+      # Without the profile the same file must be refused, for want of a namespace: otherwise the start
+      # below would show nothing of the profile. 名前空間 (namespace) is in each such refusal of
+      # src/bot/netns.rs.
+      - name: See the file refused without the AppArmor profile
+        if: startsWith(matrix.runner, 'ubuntu-24.04')
+        run: |
+          if said=$(sh scripts/release-check.sh "$HOME/.local/bin/kureha" "kureha $NAME" 2>&1); then
+            echo "::error::the file starts here without the profile, so the profile is not tried"
+            exit 1
+          fi
+          printf '%s\n' "$said"
+          if ! grep -q '^release-check: doctor:' <<<"$said" ||
+            ! grep -q '^FAIL KUREHA_MODEL:.*名前空間' <<<"$said"; then
+            echo "::error::the file was refused for another reason than the namespaces"
+            exit 1
+          fi
+
       # By the command in the profile's own comment, as the person runs it. That command ends well
-      # also when it loaded nothing; the start below then fails. With the hold off the start would
-      # show nothing of the profile, so this fails then.
+      # also when it loaded nothing; the start below then fails.
       - name: Load the AppArmor profile of the archive
         if: startsWith(matrix.runner, 'ubuntu-24.04')
         working-directory: unpacked
         run: |
-          held=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)
-          if [ "$held" != 1 ]; then
-            echo "::error::this machine does not hold user namespaces back, so the profile is not tried"
-            exit 1
-          fi
           load=$(sed -n 's/^#   //p' apparmor-kureha)
           printf '%s\n' "$load"
           sh -c "$load"
@@ -230,6 +259,8 @@ jobs:
       contents: read
       id-token: write
       attestations: write
+    outputs:
+      sums: ${{ steps.sums.outputs.sums }}
     env:
       NAME: ${{ needs.check.outputs.name }}
     steps:
@@ -240,28 +271,32 @@ jobs:
           path: dist
           merge-multiple: true
 
-      # By their names, so that one that is missing fails.
-      - name: Write SHA256SUMS
+      # The text of SHA256SUMS, from what the builds said: an archive that is missing or is another
+      # one fails.
+      - name: Hold the archives against what was built
+        id: sums
         working-directory: dist
+        env:
+          MACOS_ARM64: ${{ needs.build.outputs.macos-arm64 }}
+          MACOS_X86_64: ${{ needs.build.outputs.macos-x86_64 }}
+          LINUX_X86_64: ${{ needs.build.outputs.linux-x86_64 }}
+          LINUX_ARM64: ${{ needs.build.outputs.linux-arm64 }}
         run: |
-          sha256sum \
-            "kureha-$NAME-macos-arm64.tar.gz" \
-            "kureha-$NAME-macos-x86_64.tar.gz" \
-            "kureha-$NAME-linux-x86_64.tar.gz" \
-            "kureha-$NAME-linux-arm64.tar.gz" >SHA256SUMS
-          cat SHA256SUMS
+          sums="$MACOS_ARM64  kureha-$NAME-macos-arm64.tar.gz
+          $MACOS_X86_64  kureha-$NAME-macos-x86_64.tar.gz
+          $LINUX_X86_64  kureha-$NAME-linux-x86_64.tar.gz
+          $LINUX_ARM64  kureha-$NAME-linux-arm64.tar.gz"
+          sha256sum --check --strict - <<<"$sums"
+          printf 'sums<<END\n%s\nEND\n' "$sums" >>"$GITHUB_OUTPUT"
 
       - name: Attest the archives
         uses: actions/attest@v4
         with:
-          subject-path: dist/kureha-*.tar.gz
-
-      - name: Hand on SHA256SUMS
-        uses: actions/upload-artifact@v4
-        with:
-          name: sums
-          path: dist/SHA256SUMS
-          if-no-files-found: error
+          subject-path: |
+            dist/kureha-${{ needs.check.outputs.name }}-macos-arm64.tar.gz
+            dist/kureha-${{ needs.check.outputs.name }}-macos-x86_64.tar.gz
+            dist/kureha-${{ needs.check.outputs.name }}-linux-x86_64.tar.gz
+            dist/kureha-${{ needs.check.outputs.name }}-linux-arm64.tar.gz
 
   # The one job that may write to the repository. It has no checkout and runs no build and none of
   # the repository's scripts: it only uploads the files, to a draft.
@@ -282,12 +317,6 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Fetch SHA256SUMS
-        uses: actions/download-artifact@v5
-        with:
-          name: sums
-          path: dist
-
       # Publishing it is the person's own act. A tag moved meanwhile would name another commit than
       # the one the files were built from.
       - name: Make the draft release
@@ -295,7 +324,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          SUMS: ${{ needs.attest.outputs.sums }}
         run: |
+          printf '%s\n' "$SUMS" >SHA256SUMS
           sha256sum --check --strict SHA256SUMS
           tagged=$(gh api "repos/$GH_REPO/commits/tags/$GITHUB_REF_NAME" --jq .sha)
           if [ "$tagged" != "$GITHUB_SHA" ]; then
@@ -303,4 +334,8 @@ jobs:
             exit 1
           fi
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "kureha $NAME" --notes "" \
-            SHA256SUMS kureha-*.tar.gz
+            SHA256SUMS \
+            "kureha-$NAME-macos-arm64.tar.gz" \
+            "kureha-$NAME-macos-x86_64.tar.gz" \
+            "kureha-$NAME-linux-x86_64.tar.gz" \
+            "kureha-$NAME-linux-arm64.tar.gz"
