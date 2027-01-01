@@ -540,7 +540,7 @@ async fn with_what_replaced_the_old_one_forgotten_the_card_asks_nothing_any_more
     r.asks(&HOUSE).await;
     r.decide(&HOUSE.second(1), HOUSE.say).await;
     assert_eq!(r.press(&r.on(2, SWAP)).await, None);
-    let (ok, text) = r.forget(&["--decision", "2"]);
+    let (ok, text) = forget_decision(&r.path, "2");
     assert!(ok, "{text}");
     assert_eq!(r.press(&r.on(3, SWAP)).await, anew(3));
     let alone = format!("{}\n-# {LOOK}", HOUSE.new_body(3, DRAFT));
@@ -670,7 +670,7 @@ async fn an_answer_gives_the_new_one_and_says_what_it_replaced() {
         assert!(!prompt.contains("no_longer_holds"), "{prompt}");
 
         // The new one is forgotten: the old one does not come back.
-        let (ok, text) = r.forget(&["--decision", "2"]);
+        let (ok, text) = forget_decision(&r.path, "2");
         assert!(ok, "{text}");
         let stays = "決めごと 1 は、置き換え済みのままです。また使うときは、もう一度「決めた：」で書いてください。\n";
         assert!(text.contains(stays), "{text}");
@@ -704,7 +704,7 @@ async fn one_in_the_middle_is_out_of_force_and_replaced_another() {
     r.said_then();
     r.beneath(UNRELATED, HOUSE.ask).await;
     assert_eq!(handed(&r.last_prompt()), [3]);
-    let (ok, text) = r.forget(&["--decision", "3"]);
+    let (ok, text) = forget_decision(&r.path, "3");
     assert!(ok, "{text}");
     let frame = r.beneath(&used(&[2]), HOUSE.ask).await;
     let state = "⚪ 置き換え済み（いまは使いません）";
@@ -792,11 +792,10 @@ async fn a_draft_is_not_kept_when_one_that_it_was_handed_was_forgotten_meanwhile
     ] {
         let path = r.path.clone();
         *r.model.during.lock().unwrap() = Some(Box::new(move || {
-            let forgets = ["forget", "--decision"];
             let conn = rusqlite::Connection::open(&path).unwrap();
             let newest = "SELECT CAST(max(id) AS TEXT) FROM decision";
             let id: String = conn.query_row(newest, [], |r| r.get(0)).unwrap();
-            assert!(kureha(&path, &[&forgets[..], &[&id]].concat()).0);
+            assert!(forget_decision(&path, &id).0);
         }));
         let before = r.messages().len();
         r.decide(&answer, HOUSE.say).await;
@@ -860,7 +859,7 @@ async fn a_forget_of_the_old_one_names_the_new_one_and_goes_on_with_the_code_alo
 async fn a_draft_that_shows_the_forgotten_one_goes_without_a_question() {
     let r = rig("draft-goes");
     r.asks(&HOUSE).await;
-    let (ok, text) = r.forget(&["--decision", "1"]);
+    let (ok, text) = forget_decision(&r.path, "1");
     assert!(ok, "{text}");
     settle(WAKE).await;
     assert_eq!(r.states(), none());

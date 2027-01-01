@@ -75,7 +75,7 @@ async fn a_call_is_counted_also_when_its_answer_went_before_the_decision() {
         }
         let answers = r.rows("SELECT id FROM utterance WHERE who = 'kureha'");
         assert_eq!(answers.is_empty(), gone != "not");
-        let (ok, text) = kureha(&r.path, &["forget", "--decision", "1"]);
+        let (ok, text) = forget_decision(&r.path, "1");
         assert!(ok, "{text}");
         assert_eq!(calls(&text), [two], "{gone}\n{text}");
     }
@@ -105,14 +105,18 @@ async fn a_call_is_counted_also_when_the_words_came_through_a_later_decision() {
         assert_eq!(r.press(&press).await, None);
 
         let forget = ["forget", "--decision", "1"];
-        let (ok, text) = kureha(&r.path, &forget);
-        assert_eq!(ok, !keep, "{text}");
         let text = match keep {
             true => {
+                let (ok, text) = kureha(&r.path, &forget);
+                assert!(!ok, "{text}");
                 let code = code(&text);
                 kureha(&r.path, &[&forget[..], &["--keep-those", &code]].concat()).1
             }
-            false => text,
+            false => {
+                let (ok, text) = forget_decision(&r.path, "1");
+                assert!(ok, "{text}");
+                text
+            }
         };
         // The first question, the draft and the second question.
         let calls = calls(&text);

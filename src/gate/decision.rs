@@ -1487,20 +1487,36 @@ pub(super) fn pressed_after(made_at: &str, confirmed_at: Option<&str>) -> Result
     Ok(parse_time(at)? >= parse_time(made_at)?)
 }
 
-/// What `kureha decisions` prints: a line for each decision that has its text, from the record alone.
-pub fn list(conn: &Connection, zone: &TimeZone) -> Result<String, Error> {
+/// A decision that has its text, in the words that the person is shown of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    pub id: i64,
+    pub state: String,
+    pub title: String,
+    pub what: String,
+    /// The day it was decided.
+    pub day: String,
+    pub until: String,
+    pub source: String,
+}
+
+/// The decision `only`, or with none each, as far as it has its text; by number.
+fn shown(conn: &Connection, only: Option<i64>, zone: &TimeZone) -> Result<Vec<Shown>, Error> {
     let mut stmt = conn.prepare(
         "SELECT d.id, d.title, d.decided_on, d.until_day, d.state, d.made_at, d.confirmed_at,
-                (SELECT s.at FROM decision_source s WHERE s.decision_id = d.id AND s.main = 1)
-         FROM decision d WHERE d.state IN ('draft', 'confirmed', 'replaced') ORDER BY d.id",
+                (SELECT s.at FROM decision_source s WHERE s.decision_id = d.id AND s.main = 1),
+                d.what
+         FROM decision d
+         WHERE d.state IN ('draft', 'confirmed', 'replaced') AND (?1 IS NULL OR d.id = ?1)
+         ORDER BY d.id",
     )?;
-    let mut rows = stmt.query([])?;
-    let mut out = String::new();
+    let mut rows = stmt.query([only])?;
+    let mut out = Vec::new();
     while let Some(r) = rows.next()? {
         let (id, title, day): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
         let (until, state): (Option<String>, String) = (r.get(3)?, r.get(4)?);
         let (made_at, confirmed_at): (String, Option<String>) = (r.get(5)?, r.get(6)?);
-        let source: Option<String> = r.get(7)?;
+        let (source, what): (Option<String>, String) = (r.get(7)?, r.get(8)?);
         let state = State::read(&state)?;
         let confirmed = is_confirmed(state, &made_at, confirmed_at.as_deref())?;
         let state = match (state, replaced_by(conn, id)?) {
@@ -1525,8 +1541,26 @@ pub fn list(conn: &Connection, zone: &TimeZone) -> Result<String, Error> {
             }
             None => "不明".to_string(),
         };
+        out.push(Shown {
+            id,
+            state,
+            title,
+            what,
+            day,
+            until,
+            source,
+        });
+    }
+    Ok(out)
+}
+
+/// What `kureha decisions` prints: a line for each decision that has its text, from the record alone.
+pub fn list(conn: &Connection, zone: &TimeZone) -> Result<String, Error> {
+    let mut out = String::new();
+    for d in shown(conn, None, zone)? {
         out.push_str(&format!(
-            "決めごと {id}\t{state}\t{title}\t決めた日 {day}\t{until}\tもと {source}\n"
+            "決めごと {}\t{}\t{}\t決めた日 {}\t{}\tもと {}\n",
+            d.id, d.state, d.title, d.day, d.until, d.source
         ));
     }
     if out.is_empty() {
@@ -1556,10 +1590,13 @@ pub struct Named {
     pub through: bool,
 }
 
-/// What the person says of the confirmed decisions that a forget would take along.
+/// What the person says of what they were shown: of the one decision that a forget is for, and of the
+/// confirmed ones that it would take along.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Others<'a> {
     Unsaid,
+    /// The one decision goes, and no other confirmed one would: the code it was shown with (kureha#482).
+    This(&'a str),
     /// They go too: the code they were shown with.
     Go(&'a str),
     /// Those that go only [`Named::through`] others stay. The same code.
@@ -1571,7 +1608,8 @@ pub enum Others<'a> {
 pub enum One {
     /// The record holds no text of it.
     NotThere,
-    /// Nothing was deleted: the person is to see what would go too, and to say what becomes of it.
+    /// Nothing was deleted: the person is to see which decision it is and what would go too, and to say
+    /// so with the code.
     Asks(Reached),
     Done(Gone),
 }
@@ -1590,19 +1628,22 @@ pub struct Gone {
     pub handed: Vec<Handed>,
 }
 
-/// Forgets decision `id`, in any state that has its text, and what may hold its words.
+/// Forgets decision `id`, in any state that has its text, and what may hold its words. Only with the code
+/// that it was shown with: after an older record was put back, the number can be another decision's
+/// (kureha#482).
 pub fn forget_one(
     conn: &Connection,
     id: i64,
     others: Others,
+    zone: &TimeZone,
     now: Timestamp,
 ) -> Result<One, Error> {
     let tx = begin(conn)?;
-    if row(&tx, id)?.is_none_or(|r| !r.state.has_text()) {
+    let Some(asked) = shown(&tx, Some(id), zone)?.pop() else {
         return Ok(One::NotThere);
-    }
+    };
     let of = format!("decision {id} {}", made_at(&tx, id)?);
-    let reached = reach(&tx, &of, BTreeSet::from([id]), Some(id))?;
+    let reached = reach(&tx, &of, BTreeSet::from([id]), Some(asked))?;
     if !reached.may_go(others) {
         return Ok(One::Asks(reached));
     }
@@ -1616,20 +1657,24 @@ pub fn forget_one(
 pub struct Reached {
     /// All of them, by number.
     pub all: Vec<Named>,
-    /// Stands for the forget and exactly the confirmed ones that it was not itself for; empty when there
-    /// is none.
+    /// The one that the forget is for, when it is for one.
+    pub asked: Option<Shown>,
+    /// For a forget of one decision: stands for it and every other that would go, never empty. Else for
+    /// the forget and exactly the confirmed ones that would go; empty when there is none.
     pub code: String,
 }
 
 impl Reached {
-    /// Whether the forget may go on: it would take no confirmed decision along, or the person was shown
-    /// exactly those that it would. A code that is not of them holds the forget also when none is left.
+    /// Whether the forget may go on: it is for no one decision and would take no confirmed one along, or
+    /// the person was shown exactly what it would take. A code that is not of that holds the forget also
+    /// when no other is left. Each word counts only where it was offered.
     pub(crate) fn may_go(&self, others: Others) -> bool {
+        let along = self.keepable().next().is_some();
         match others {
             Others::Unsaid => self.code.is_empty(),
-            Others::Go(shown) => shown == self.code,
-            // Only where it was offered.
-            Others::Keep(shown) => shown == self.code && self.keepable().next().is_some(),
+            Others::This(shown) => shown == self.code && self.asked.is_some() && !along,
+            Others::Go(shown) => shown == self.code && (self.asked.is_none() || along),
+            Others::Keep(shown) => shown == self.code && along,
         }
     }
 
@@ -1656,12 +1701,12 @@ pub(crate) fn reached(conn: &Connection, before: Timestamp) -> Result<Reached, E
 }
 
 /// `first`, and every decision whose words may hold those of one that goes, until none is added. `of`
-/// says which forget it is, and `asked` the one that it is for, which nobody is asked about.
+/// says which forget it is, and `asked` the one that it is for, when it is for one.
 fn reach(
     conn: &Connection,
     of: &str,
     first: BTreeSet<i64>,
-    asked: Option<i64>,
+    asked: Option<Shown>,
 ) -> Result<Reached, Error> {
     let drafted: Vec<(i64, i64)> = conn
         .prepare("SELECT decision_id, ref FROM decision_source WHERE kind = 'decision'")?
@@ -1681,7 +1726,7 @@ fn reach(
     }
     let mut all: Vec<Named> = Vec::new();
     let mut terms = format!("{of}\n");
-    let mut asks = false;
+    let mut asks = asked.is_some();
     for id in ids {
         let (title, state, made, press): (String, String, String, Option<String>) = conn
             .query_row(
@@ -1691,7 +1736,17 @@ fn reach(
             )?;
         let confirmed = matches!(State::read(&state)?, State::Confirmed | State::Replaced);
         let through = !first.contains(&id);
-        if confirmed && asked != Some(id) {
+        if asked.is_some() {
+            // Drafts too. The part of the name that stays tells two apart that are alike in all else, as
+            // one record and an older copy of it can hold under one number.
+            let name: String =
+                conn.query_row("SELECT name FROM decision WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })?;
+            let own = name.split('.').next().unwrap_or_default();
+            terms.push_str(&format!("{id} {own}\n"));
+        }
+        if confirmed && asked.as_ref().is_none_or(|a| a.id != id) {
             asks = true;
             let press = press.unwrap_or_default();
             terms.push_str(&format!("{id} {through} {made} {press} {title}\n"));
@@ -1710,7 +1765,7 @@ fn reach(
             .collect(),
         false => String::new(),
     };
-    Ok(Reached { all, code })
+    Ok(Reached { all, asked, code })
 }
 
 /// Forgets the decisions of `reached`, but for those that `others` keeps, and every answer that may hold

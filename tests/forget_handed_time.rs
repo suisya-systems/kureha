@@ -81,7 +81,7 @@ fn fresh_db(name: &str) -> PathBuf {
 
 // `kureha forget` only reads and writes the DB and exits at once, so waiting for it is bounded.
 #[allow(clippy::disallowed_methods)]
-fn forget(path: &Path, args: &[&str]) -> String {
+fn forget_says(path: &Path, args: &[&str]) -> (bool, String) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_kureha"))
         .env("KUREHA_DB", path)
         .env("KUREHA_TIME_ZONE", "UTC")
@@ -89,17 +89,28 @@ fn forget(path: &Path, args: &[&str]) -> String {
         .args(args)
         .output()
         .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    String::from_utf8(out.stdout).unwrap()
+    (out.status.success(), String::from_utf8(out.stdout).unwrap())
+}
+
+fn forget(path: &Path, args: &[&str]) -> String {
+    let (ok, text) = forget_says(path, args);
+    assert!(ok, "{text}");
+    text
 }
 
 fn forget_all(path: &Path) -> String {
     forget(path, &["--before", "2999-01-01T00:00:00Z"])
 }
 
-/// Forgets decision `id` and returns what the person is told.
+/// Forgets decision `id`, with the code that the number alone shows (kureha#482), and returns what the
+/// person is told.
 fn forget_decision(path: &Path, id: i64) -> String {
-    forget(path, &["--decision", &id.to_string()])
+    let id = id.to_string();
+    let (ok, asked) = forget_says(path, &["--decision", &id]);
+    assert!(!ok, "the number alone is not enough: {asked}");
+    let (_, code) = asked.split_once(" --this ").expect(&asked);
+    let code = code.split_whitespace().next().unwrap();
+    forget(path, &["--decision", &id, "--this", code])
 }
 
 fn said(c: &Connection, time: &str, who: Who) -> i64 {

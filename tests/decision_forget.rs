@@ -69,7 +69,7 @@ async fn a_forgotten_decision_leaves_the_record_and_its_card() {
     let r = rig("one");
     r.confirmed().await;
     r.decide(PROGRAM, "決めた：それで").await;
-    let (ok, text) = kureha(&r.path, &["forget", "--decision", "1"]);
+    let (ok, text) = forget_decision(&r.path, "1");
     assert!(ok);
     assert!(
         text.contains("- 決めごと 1（確認済み）：ごみ出しの日\n"),
@@ -115,7 +115,7 @@ async fn a_forget_and_a_press_come_in_one_order() {
     let r = rig("order");
     r.decide(RUBBISH, "決めた：それで").await;
     let keep = r.button(KEEP);
-    kureha(&r.path, &["forget", "--decision", "1"]);
+    forget_decision(&r.path, "1");
     // Before the card was edited.
     let said = r.press(&keep).await.unwrap();
     assert!(said.contains("kureha の記録にありません"), "{said}");
@@ -126,7 +126,7 @@ async fn a_forget_and_a_press_come_in_one_order() {
     // Pressed first: the confirmed one is forgotten.
     r.confirmed().await;
     assert_eq!(r.states(), ["2 confirmed"]);
-    let (_, text) = kureha(&r.path, &["forget", "--decision", "2"]);
+    let (_, text) = forget_decision(&r.path, "2");
     assert!(text.contains("決めごと 2（確認済み）"), "{text}");
     settle(WAKE).await;
     assert_eq!(r.states(), none());
@@ -136,7 +136,7 @@ async fn a_forget_and_a_press_come_in_one_order() {
 async fn a_draft_whose_card_never_went_out_goes_without_a_word() {
     let mut r = still("never-sent");
     r.decide(RUBBISH, "決めた：それで").await;
-    kureha(&r.path, &["forget", "--decision", "1"]);
+    forget_decision(&r.path, "1");
     r.begin();
     settle(WAKE).await;
     assert_eq!((r.texts(), r.states()), (none(), none()));
@@ -149,7 +149,7 @@ async fn a_card_refused_in_both_forms_is_told_once_and_the_row_goes() {
     let r = rig("refused");
     r.confirmed().await;
     r.discord.refuse_edits.store(2, Ordering::SeqCst);
-    kureha(&r.path, &["forget", "--decision", "1"]);
+    forget_decision(&r.path, "1");
     settle(3 * WAKE).await;
     assert_eq!(r.texts()[1..], [left(SHORT_FORGOTTEN)]);
     assert_eq!(r.states(), none());
@@ -160,7 +160,7 @@ async fn a_card_that_cannot_be_edited_for_a_day_is_told_once_across_a_restart() 
     let mut r = rig("failing");
     r.confirmed().await;
     r.discord.fail_edits.store(true, Ordering::SeqCst);
-    kureha(&r.path, &["forget", "--decision", "1"]);
+    forget_decision(&r.path, "1");
     settle(WAKE).await;
     assert!(r.discord.edits.load(Ordering::SeqCst) > 1);
     // The day began with the first failure, not with the restart.
@@ -184,7 +184,7 @@ async fn an_edit_that_works_again_within_the_day_tells_nothing() {
     let r = rig("mended");
     r.confirmed().await;
     r.discord.fail_edits.store(true, Ordering::SeqCst);
-    kureha(&r.path, &["forget", "--decision", "1"]);
+    forget_decision(&r.path, "1");
     settle(WAKE).await;
     r.discord.fail_edits.store(false, Ordering::SeqCst);
     settle(3700).await;
@@ -206,7 +206,7 @@ async fn a_card_whose_message_is_not_known_is_told_of() {
                 left(SHORT_DECLINED)
             }
             false => {
-                kureha(&r.path, &["forget", "--decision", "1"]);
+                forget_decision(&r.path, "1");
                 left(SHORT_FORGOTTEN)
             }
         };
@@ -315,7 +315,7 @@ async fn a_set_that_changed_since_it_was_shown_is_shown_again() {
     assert_eq!(r.states(), ["1 confirmed", "2 confirmed"]);
 
     // One was forgotten since.
-    kureha(&r.path, &["forget", "--decision", "1"]);
+    forget_decision(&r.path, "1");
     let (ok, text) = and_those(&r, LATE, &second);
     assert!(!ok && text.starts_with(CHANGED), "{text}");
     assert!(
@@ -328,7 +328,7 @@ async fn a_set_that_changed_since_it_was_shown_is_shown_again() {
     assert!(!ok && text.starts_with(CHANGED), "{text}");
 
     // None is left.
-    kureha(&r.path, &["forget", "--decision", "2"]);
+    forget_decision(&r.path, "2");
     let (ok, text) = and_those(&r, LATE, &third);
     assert!(!ok && text.starts_with(CHANGED), "{text}");
     assert!(

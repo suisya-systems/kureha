@@ -21,7 +21,9 @@
 //! it, it deletes nothing and lists them; `--exact` takes the one stored under exactly `<ref>`.
 //!
 //! `kureha decisions`: list what the person decided, from the record. `kureha forget --decision
-//! <number>` forgets one, with every answer that may hold its words, and asks in the same way.
+//! <number>` forgets one, with every answer that may hold its words. It first shows which decision has the
+//! number and deletes nothing; it wants the same command with `--this <code>`, or with one of the two words
+//! above when other confirmed decisions would go too.
 //!
 //! `kureha calendar`: list the events in the record, each with the ref that `kureha forget --source
 //! calendar --ref <ref>` takes (`bot::calendar`).
@@ -156,6 +158,11 @@ fn main() -> ExitCode {
             };
             run_forget(flag, what, others)
         }
+        [a, flag, what, this, code]
+            if a == "forget" && flag == "--decision" && this == "--this" =>
+        {
+            run_forget(flag, what, Others::This(code))
+        }
         [a, f1, s, f2, r] if a == "forget" && f1 == "--source" && f2 == "--ref" => {
             db_path().and_then(|p| bot::forget::run(&p, s, r, false))
         }
@@ -177,6 +184,7 @@ fn main() -> ExitCode {
             eprintln!(
                 "usage: kureha [order | bot | doctor | events [--since <time>] | \
                  week [--json] [--until <time>] | ready | decisions | calendar | forget (--before <time> | --decision <number>) [--and-those <code> | --keep-those <code>] | \
+                 forget --decision <number> --this <code> | \
                  forget --source <source> --ref <ref> [--exact] | \
                  folders [--open <number> [--code <code>]] | \
                  talk [offer --days <n> --minutes <n> --cost <amount> --month <amount> --chars <n> | end] | spend | sends | checks | pin set | pin unlock | schema proposal | service install | \
