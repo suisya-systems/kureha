@@ -1003,6 +1003,10 @@ const TABLE: &[Entry] = &[
         "laid_events_as_of",
         "{at} に取ってきた内容です。そのあとの変更は入っていません。",
     ),
+    e(
+        "laid_events_partial",
+        "今日の予定の全部は取ってこられていません。ほかにもあるかもしれません。",
+    ),
     e("laid_events_unknown", "今日の予定は分かりません"),
     e(
         "laid_events_unknown_since",

@@ -252,14 +252,15 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 return;
             }
         };
-        match found {
-            Ok(fetched) => self.fetch_known(Fetches::Mail, fetched.last_good).await,
-            Err((why, detail)) => {
-                self.inner.log.line(&format!(
-                    "the mail program's status file gives no good fetch: {detail}"
-                ));
-                self.fetch_unknown(Fetches::Mail, why).await;
-            }
+        let found = found.map(|fetched| fetched.last_good);
+        let found = found.map_err(|(why, detail)| {
+            self.inner.log.line(&format!(
+                "the mail program's status file gives no good fetch: {detail}"
+            ));
+            why
+        });
+        if self.mark_fetch(Fetches::Mail, found) {
+            self.tell_fetch(Fetches::Mail, found).await;
         }
     }
 }

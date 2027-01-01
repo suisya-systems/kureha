@@ -598,7 +598,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         then: impl FnOnce(&Connection) -> Result<T, Error> + Send + 'static,
     ) -> Option<Result<T, String>> {
         let path = self.calendar()?;
-        let _reading = self.inner.calendar.gate.lock().await;
+        let reading = self.inner.calendar.gate.lock().await;
         let (events, written) = (events.clone(), self.inner.calendar.written.clone());
         let now = self.inner.now();
         let done = tokio::task::spawn_blocking(move || {
@@ -616,14 +616,17 @@ impl<D: Discord, M: Model> Bot<D, M> {
             Ok(done) => done,
             Err(e) => return Some(Err(e.to_string())),
         };
-        match found {
-            Ok(last_good) => self.fetch_known(Fetches::Calendar, last_good).await,
-            Err((why, detail)) => {
-                self.inner.log.line(&format!(
-                    "the file with the events gives no good fetch: {detail}"
-                ));
-                self.fetch_unknown(Fetches::Calendar, why).await;
-            }
+        let found = found.map_err(|(why, detail)| {
+            self.inner.log.line(&format!(
+                "the file with the events gives no good fetch: {detail}"
+            ));
+            why
+        });
+        // Marked in the order of the reads; told after them, as Discord can take its time.
+        let due = self.mark_fetch(Fetches::Calendar, found);
+        drop(reading);
+        if due {
+            self.tell_fetch(Fetches::Calendar, found).await;
         }
         Some(then.map_err(|e| e.to_string()))
     }
@@ -773,9 +776,13 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A Discord that never says which channel the person's is.
     struct Idle;
 
     impl Discord for Idle {
+        async fn open_dm(&self, _: u64) -> Result<u64, String> {
+            std::future::pending().await
+        }
         async fn send(&self, _: u64, _: Outgoing) -> Result<(), String> {
             Ok(())
         }
@@ -803,7 +810,7 @@ mod tests {
     }
 
     /// The sender asks the health marks just before a warning goes: a read for the list counts there as one
-    /// of the loop does.
+    /// of the loop does, also while the DM of an earlier read waits for Discord.
     #[tokio::test]
     async fn a_read_for_the_list_takes_an_untrue_warning_back() {
         let dir = folder("health");
@@ -830,18 +837,27 @@ mod tests {
         assert!(health.lock().unwrap().hand_over(&warning, instant()));
 
         let now: Timestamp = NOW.parse().unwrap();
-        // The file is there and does not read: another reason.
+        // The file is there and does not read: another reason, whose warning waits for Discord.
         std::fs::write(&path, "{}").unwrap();
-        bot.events_for_list(&events, now, &TimeZone::UTC)
-            .await
-            .unwrap();
+        let (first, ev) = (bot.clone(), events.clone());
+        let first =
+            tokio::spawn(async move { first.events_for_list(&ev, now, &TimeZone::UTC).await });
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !health.lock().unwrap().still_for(FETCH, Unknown::Content) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first read marks its reason");
         assert!(!health.lock().unwrap().still_for(FETCH, missing));
-        assert!(health.lock().unwrap().still_for(FETCH, Unknown::Content));
         // It reads again.
         put(&path, NOW, "2027-01-18T00:00:00Z");
-        bot.events_for_list(&events, now, &TimeZone::UTC)
-            .await
-            .unwrap();
+        let utc = TimeZone::UTC;
+        let second = bot.events_for_list(&events, now, &utc);
+        let second = tokio::time::timeout(Duration::from_secs(20), second).await;
+        second.expect("the second read waits for no DM").unwrap();
+        assert!(!first.is_finished(), "the first still waits for Discord");
+        first.abort();
         assert!(!health.lock().unwrap().hand_over(&warning, instant()));
         std::fs::remove_dir_all(&dir).unwrap();
     }

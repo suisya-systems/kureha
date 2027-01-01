@@ -260,7 +260,8 @@ What you see:
   title, place and times. Cancelled events and those you declined are left out.
 - When the last good fetch is older than `KUREHA_STALE_MINUTES`, the list says as of when the events are. If it
   knows none of today then, or the period fetched ends before today does, a list that goes out anyway
-  says 「今日の予定は分かりません」. No such line and no events means that there are none.
+  says 「今日の予定は分かりません」. No such line and no events means that there are none. Where
+  it knows some events of such a period, the list says that there can be others.
 - You are told once when the last good fetch is that old, also when the program itself stopped, and once when the
   file gives no good fetch for `KUREHA_UNREADABLE_MINUTES`.
 

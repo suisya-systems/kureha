@@ -22,7 +22,7 @@ use jiff::tz::TimeZone;
 const MAIL: u32 = 0x1A_BC9C;
 const EVENTS: u32 = 0xEB_459E;
 /// The most rows of a section that are kept.
-const ROWS: usize = 20;
+pub(in crate::bot) const ROWS: usize = 20;
 /// The events that get their room before the pending entries get more than one: a cut entry can be read
 /// elsewhere, a cut event nowhere here.
 pub(in crate::bot) const EVENTS_FIRST: usize = 5;
@@ -219,7 +219,8 @@ impl Section {
                 let at = Hole::Md(Md(at.clone()));
                 Some(Md::fixed("laid_events_as_of", vec![("at", at)]).0)
             }
-            AsOf::Fresh | AsOf::Unknown => None,
+            AsOf::Unknown => Some(Md::word("laid_events_partial").0),
+            AsOf::Fresh => None,
         };
         Some(Section { as_of, ..section })
     }
@@ -1005,6 +1006,39 @@ mod tests {
             assert_eq!(Layout::read(&layout.stored().unwrap()), Some(layout));
         }
         assert!(remind::section(&reminders, 0).chars().count() < 200);
+    }
+
+    /// Events that were fetched for a part of the day alone are not shown as all there are.
+    #[test]
+    fn events_of_a_part_of_the_day_say_that_others_can_be_missing() {
+        let mail = AwaitedPart {
+            reminders: &[],
+            list: &[],
+            days: 3,
+            zone: &TimeZone::UTC,
+            replies: &[],
+            unread: &[],
+            unjudged: 0,
+        };
+        for (as_of, partial) in [(AsOf::Unknown, true), (AsOf::Fresh, false)] {
+            let event = Listed {
+                when: "10:00〜11:00".into(),
+                title: "made-up".into(),
+                place: String::new(),
+            };
+            let events = vec![event];
+            let today = Today { events, as_of };
+            let layout = Layout::list(&[], &BTreeMap::new(), &mail, now()).with_events(&today);
+            let laid = layout.laid(plain()).components;
+            check(&laid).unwrap();
+            let stand_in = layout.stand_in(buttons()).text;
+            let text = events_text(&today, 1).unwrap();
+            for shown in [readable(&laid), readable_text(&stand_in), text] {
+                assert!(shown.contains("made-up"), "{shown}");
+                let said = shown.contains("ほかにもあるかもしれません");
+                assert_eq!(said, partial, "{shown}");
+            }
+        }
     }
 
     /// An id of two lists: the put-off names the id alone, so neither question is shown.

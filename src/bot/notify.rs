@@ -9,7 +9,7 @@
 
 use super::calendar::Today;
 use super::health::{Health, HealthDm};
-use super::layout::reminders::{EVENTS_FIRST, events_text};
+use super::layout::reminders::{EVENTS_FIRST, ROWS, events_text};
 use super::layout::{self, Dm, LaidError, Laying, Layout, said};
 use super::mail_fetch::{Fetches, Unknown};
 use super::outbox::{Hold, Notice, NoticeKind};
@@ -212,7 +212,7 @@ pub(super) fn morning_message(
 
 /// The day's events within `limit` characters, at least one of them.
 fn events_within(today: &Today, limit: usize) -> String {
-    (1..=today.events.len().max(1))
+    (1..=today.events.len().clamp(1, ROWS))
         .rev()
         .filter_map(|n| events_text(today, n))
         .find(|text| text.chars().count() <= limit)
@@ -773,51 +773,43 @@ impl<D: Discord, M: Model> Bot<D, M> {
             .enqueue_health(channel, said::fixed(text), dm);
     }
 
-    /// A fetching program's file gives no good fetch of `of` (kureha#361): as
-    /// [`Bot::source_failed`], with a DM that says `why` in words of its own.
-    pub(super) async fn fetch_unknown(&self, of: Fetches, why: Unknown) {
-        let (due, limit) = {
-            let mut health = self.inner.health.lock().unwrap();
-            let now = tokio::time::Instant::now();
-            (health.failed_for(of.connector(), why, now), health.limit())
-        };
-        if !due || !self.inner.children.is_open() {
-            return;
+    /// Marks what a fetching program's file says of `of` (kureha#361): its last good fetch, or why it
+    /// gives none. True when a DM of it is due: [`Bot::tell_fetch`].
+    pub(super) fn mark_fetch(&self, of: Fetches, found: Result<Timestamp, Unknown>) -> bool {
+        let mut health = self.inner.health.lock().unwrap();
+        let now = tokio::time::Instant::now();
+        match found {
+            Ok(_) => health.good(of.connector(), now),
+            Err(why) => health.failed_for(of.connector(), why, now),
         }
-        let Some(channel) = self.dm_channel().await else {
-            return;
-        };
-        let msg = said::fetch_unknown(of, why, limit.as_secs().div_ceil(60));
-        let dm = HealthDm {
-            source: of.connector().to_string(),
-            warning: true,
-        };
-        self.inner
-            .outbox
-            .enqueue_health_for(channel, msg, dm, Some(why));
     }
 
-    /// A fetching program's file gives the last good fetch of `of`, at `last_good`: said once where
-    /// the person was told that it gave none.
-    pub(super) async fn fetch_known(&self, of: Fetches, last_good: Timestamp) {
-        let back = self
-            .inner
-            .health
-            .lock()
-            .unwrap()
-            .good(of.connector(), tokio::time::Instant::now());
-        if !back || !self.inner.children.is_open() {
+    /// Tells what [`Bot::mark_fetch`] marked: as [`Bot::source_failed`], with a DM that says the reason in
+    /// words of its own, or that the file gives a good fetch again. What another read has found untrue
+    /// meanwhile is dropped by the sender.
+    pub(super) async fn tell_fetch(&self, of: Fetches, found: Result<Timestamp, Unknown>) {
+        if !self.inner.children.is_open() {
             return;
         }
         let Some(channel) = self.dm_channel().await else {
             return;
         };
-        let msg = said::fetch_known(of, last_good, &self.inner.zone());
         let dm = HealthDm {
             source: of.connector().to_string(),
-            warning: false,
+            warning: found.is_err(),
         };
-        self.inner.outbox.enqueue_health(channel, msg, dm);
+        let outbox = &self.inner.outbox;
+        match found {
+            Ok(last_good) => {
+                let msg = said::fetch_known(of, last_good, &self.inner.zone());
+                outbox.enqueue_health(channel, msg, dm);
+            }
+            Err(why) => {
+                let limit = self.inner.health.lock().unwrap().limit();
+                let msg = said::fetch_unknown(of, why, limit.as_secs().div_ceil(60));
+                outbox.enqueue_health_for(channel, msg, dm, Some(why));
+            }
+        }
     }
 
     /// The person's DM channel, opened once; `None`, logged, when it cannot be opened.
