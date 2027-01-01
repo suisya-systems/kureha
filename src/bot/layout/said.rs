@@ -844,6 +844,8 @@ pub(in crate::bot) enum About {
     Absent,
     /// The model did not say what the answer rests on: these are all that it was handed.
     NotSaid,
+    /// The decisions could not be read again: none is named.
+    Unread,
 }
 
 /// The most decisions that one message names, each with a title of any form.
@@ -865,6 +867,7 @@ pub(in crate::bot) fn decisions(
     said = match about {
         Some(About::Absent) => said.word("beneath_absent"),
         Some(About::NotSaid) => said.word("beneath_not_said"),
+        Some(About::Unread) => said.word("beneath_unread"),
         None => said,
     };
     let mut out = Vec::new();

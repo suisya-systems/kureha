@@ -2340,6 +2340,10 @@ const TABLE: &[Entry] = &[
         "beneath_gone",
         "この答えのもとになった決めごとの一部は、答えているあいだに記録から消えました。この答えは記録に残しません。",
     ),
+    e(
+        "beneath_unread",
+        "記録を読み直せなかったため、AI に渡した決めごとは表示しません。",
+    ),
     e("beneath_from", "決めた日 {day} ・ もと {source} ・ {state}"),
     e("beneath_dm", "{at} の DM"),
     e("beneath_no_dm", "不明"),
