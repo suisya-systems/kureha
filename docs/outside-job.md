@@ -172,6 +172,8 @@ off (section 7).
   children are refused **every path ever written there**, as given and as followed now (so a link
   turned to another folder opens neither the old nor the new one), with all that is in it or made
   later, on Linux and macOS. So taking the setting away, or moving the desk, opens nothing. The proof at the start tries each.
+  The person's command `kureha folders` alone takes a path written by mistake out again (kureha#342), and
+  never one of a folder in which a text was handed over.
   When a folder cannot be kept from the model children (`KUREHA_DESK` set and no folder; a path that
   is not one; a folder too wide or with a name no rule can hold; a file in it with a name outside; one
   that cannot be listed; one the proof's child opens), kureha starts no model child in that run and
@@ -573,8 +575,8 @@ kureha's local one.
 - `ended_at` is written with every end, of every kind, and `made_at` with the row. Expiry goes by them.
 - Rows and numbers stay (`AUTOINCREMENT`). Events hold numbers, states and reasons, never a text.
 
-A second small table holds the desk folders, as given and as followed. A row is made at a start and
-never changed or removed. Both tables have the `account` column that `tests/schema.rs` asks of every
+A second small table holds the desk folders, as given and as followed. A row is made at a start, never
+changed, and removed by the person's command `kureha folders` alone (kureha#342). Both tables have the `account` column that `tests/schema.rs` asks of every
 table, not null and in no key or index, since that test drops the column from later tables.
 
 ## 9. Forget

@@ -891,6 +891,7 @@ there that a command needs, load the file first, as in
 | `kureha decisions` | What you decided, confirmed or not; see "Keeping what you decided" |
 | `kureha calendar` | The events in the record, each with the ref to forget it by; see "Forget" |
 | `kureha talk` | Whether the permission to ask an AI outside is in force, or why not; see "Permitting talk with an AI outside" |
+| `kureha folders` | The folders kureha keeps the model out of, and how to take back one recorded by mistake; see "Taking back a folder recorded by mistake" |
 | `kureha order` | makiba's pending entries, ranked by what they unblock |
 | `kureha events [--since <time>]` | What kureha did |
 
@@ -905,7 +906,7 @@ All are optional.
 | `KUREHA_ANSWER_BUTTONS` | off | `on` puts yes and no buttons on the DM of a makiba entry; see "Answering makiba from the DM" |
 | `KUREHA_MAKIBA_REQUESTS` | off | The most requests a day the DM may hand to makiba, a whole number from 1; see "Asking makiba for new work from the DM" |
 | `KUREHA_DESK` | none | The command of the outside program that looks into questions, as a JSON array of texts. Leave it unset until a first trial can begin; see "Asking to look something up", "The outside program's folder" and "The limits of a look-up" |
-| `KUREHA_DESK_DIR` | none | That program's own folder and no other, a full path; the model's process cannot read it. Needed with `KUREHA_DESK`. A folder named here once stays closed to the model, also after the setting is gone. When kureha cannot keep the folder closed it runs without a model; see "When kureha runs without a model". Put no key in it before the steps of "The outside program's folder" |
+| `KUREHA_DESK_DIR` | none | That program's own folder and no other, a full path; the model's process cannot read it. Needed with `KUREHA_DESK`. A folder named here once stays closed to the model, also after the setting is gone, until you take it back with `kureha folders`. When kureha cannot keep the folder closed it runs without a model; see "When kureha runs without a model". Put no key in it before the steps of "The outside program's folder" |
 | `KUREHA_LIST_TIMES` | `09:00` | Morning list times, `HH:MM` separated by commas |
 | `KUREHA_TIME_MORNING` | `09:00` | What `朝` means when you ask to be told of something, `HH:MM`. A change counts for what you ask from then on. Each of these four must be later than the one before |
 | `KUREHA_TIME_NOON` | `12:00` | The same for `昼` |
@@ -1021,8 +1022,44 @@ with it). On Linux doctor reads the service's files on the disk and does not ask
 the log is the one that speaks for the service that runs.
 
 A folder that holds your model's command, the token, the temp folder, the record or your home is refused
-and not written. If one of those settings was wrong at a start, kureha could not know that and may have
-written the folder: then it runs without a model until you move that thing out of it.
+and not written. While the command is missing, as during its update, each folder of `PATH` where it could
+be counts as its place. If one of those settings was wrong at a start, kureha could not know that and may have
+written the folder: then it runs without a model until you move that thing out of it or take the folder
+back, as follows.
+
+### Taking back a folder recorded by mistake
+
+kureha keeps the model out of each folder in its record, and no setting changes that. If one is there by
+mistake, such as a folder that holds your model's command, you can take it out of the record, at a terminal
+of the computer kureha runs on:
+
+1. `kureha folders` lists the folders, each with a number. It changes nothing.
+2. `kureha folders --open 1` shows what is in folder 1, files that only you can read first, and gives a code. It
+   changes nothing either.
+3. Look for yourself that no key and no mail is in it. kureha cannot tell a key from another file. If there
+   is a key, withdraw it where it was issued and delete its file first.
+4. Stop kureha, and type the command with the code that step 2 gave: `kureha folders --open 1 --code <code>`.
+5. Start kureha. From then on the model can read what is in that folder, and what it reads can go to the
+   model's provider, which cannot be taken back.
+
+The code holds for what you were shown. When a file came or went since, the path leads to another folder,
+or the record changed, nothing is done and you are shown the folder again. kureha does not notice that a file
+which was there already has new content. If a folder above it is on a disk that you mount and take away, have
+the disk mounted as it usually is: kureha shows what is at the path now, and the model can read what is there
+later. Any program that runs as you can type these commands too, an AI
+agent in your shell included: type the last one yourself.
+
+Every other folder of the record stays closed, also one inside the folder or around it. kureha does not take
+back:
+
+- a folder that `KUREHA_DESK_DIR`, `KUREHA_MAIL_DIR` or `KUREHA_CALENDAR` still names, in your shell or in
+  the service's settings: put the setting right first;
+- any folder while it cannot tell the service's settings: the command says what to mend;
+- a folder in which something was handed to the outside program;
+- a folder with something mounted on it or in it, or, on Linux, one that a mount shows at a second place;
+- a folder it cannot list whole within a minute: move the command out of it instead.
+
+The commands use the record that `KUREHA_DB` of your shell names, else the service's, and show its path.
 
 ### When kureha runs without a model
 
@@ -1040,9 +1077,14 @@ has the line `FAIL last start`. None of these names the folder's path; kureha's 
 
 To repair it, first take a key in the outside program's folder away. Then do what the DM says and restart
 kureha. For a folder that is in kureha's record a change of `KUREHA_DESK_DIR`, `KUREHA_MAIL_DIR` or `KUREHA_CALENDAR` repairs
-nothing, since kureha keeps the model out of every folder it was ever given: move what is in the way out of
+nothing, since kureha keeps the model out of every folder in its record: move what is in the way out of
 that folder, or put back or take away the link or mount on its path. Then do the steps above again before a
-new key goes in.
+new key goes in. If the folder was recorded by mistake, see "Taking back a folder recorded by mistake".
+
+A recorded folder can also be in the way when it holds a folder that stands in `PATH` before the one your
+model's command is in, since the command could come to be there. Then write the command's full path as the
+first word of `KUREHA_MODEL`, take that folder out of `PATH`, or take the recorded one back. While the command
+is found nowhere, every folder of `PATH` counts in this way, until the next start that finds it.
 
 For a mail folder with a name or a place kureha cannot close: stop kureha, move the mail to a folder of its
 own with a plain name (move it, leave no copy), write that path into `KUREHA_MAIL_DIR`, here and in the

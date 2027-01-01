@@ -946,25 +946,131 @@ fn no_model_at_last(db: &Path) -> Option<bot::no_model::Why> {
     bot::no_model::last(&conn).ok()?
 }
 
-/// The folder of the service's settings file, with why its record cannot be told. The file is the
-/// one `kureha service install` would name, never the one the installed service names: that one
-/// would be compared with itself. When only the installed LaunchAgent's file names a folder, that
-/// one, which is never `ok`.
-fn desk_of_service() -> Option<(bot::desk_folder::Seen, Vec<Cow<'static, str>>)> {
-    let mac = cfg!(target_os = "macos");
-    let home = std::env::var_os("HOME");
-    let env_file = systemd::env_file().ok()?;
-    let installed = if mac {
-        launchd::plist_file_in(home.clone())
-    } else {
-        systemd::unit_file()
+/// The service as it is installed, beside the one this kureha writes for its settings file.
+struct Installed {
+    /// The settings file `kureha service install` would name, never the one the installed service
+    /// names: that one would be compared with itself.
+    env_file: PathBuf,
+    /// Something stands where the service's definition does.
+    there: bool,
+    text: Option<String>,
+    /// What systemd adds to the unit or takes in its place, from any folder it reads units from.
+    changed: bool,
+}
+
+impl Installed {
+    fn found() -> Result<Installed, Error> {
+        let mac = cfg!(target_os = "macos");
+        let env_file = systemd::env_file()?;
+        let place = match mac {
+            true => launchd::plist_file_in(std::env::var_os("HOME"))?,
+            false => systemd::unit_file()?,
+        };
+        Ok(Installed {
+            env_file,
+            there: stands(&place),
+            text: std::fs::read_to_string(&place).ok(),
+            changed: !mac && systemd::changed(&place, &|name| std::env::var_os(name)),
+        })
     }
-    .ok()?;
-    let text = std::fs::read_to_string(&installed).ok();
-    let written = std::env::current_exe().ok().and_then(|exe| match mac {
-        true => launchd::plist_text(&exe, &env_file).ok(),
-        false => Some(systemd::unit_text(&exe, &env_file)),
-    });
+
+    /// Whether it is the definition this kureha writes.
+    fn as_written(&self) -> bool {
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let written = match cfg!(target_os = "macos") {
+            true => launchd::plist_text(&exe, &self.env_file).ok(),
+            false => Some(systemd::unit_text(&exe, &self.env_file)),
+        };
+        self.text.is_some() && self.text == written
+    }
+}
+
+/// Whether something is at `path`, a link that leads nowhere too, or that cannot be told.
+fn stands(path: &Path) -> bool {
+    !std::fs::symlink_metadata(path).is_err_and(|e| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    })
+}
+
+/// What the service runs with, for a command that must know it for sure (kureha#342).
+pub(crate) enum OfService {
+    /// There is neither a service nor a settings file for one.
+    Nothing,
+    /// It cannot be told: why, in the person's language.
+    Untold(String),
+    Told(Gets),
+}
+
+/// The settings a service gets.
+pub(crate) struct Gets {
+    vars: Vec<(String, String)>,
+    home: Option<OsString>,
+    /// Where the service runs, which a relative path is read from.
+    pub(crate) root: PathBuf,
+}
+
+impl Gets {
+    #[cfg(test)]
+    pub(crate) fn of(vars: &[(&str, &Path)]) -> Gets {
+        let text = |(name, value): &(&str, &Path)| (name.to_string(), value.display().to_string());
+        Gets {
+            vars: vars.iter().map(text).collect(),
+            home: None,
+            root: "/".into(),
+        }
+    }
+
+    /// One set to nothing is not given.
+    pub(crate) fn get(&self, name: &str) -> Option<OsString> {
+        match self.vars.iter().rev().find(|(n, _)| n == name) {
+            Some((_, value)) => Some(OsString::from(value)),
+            None if name == "HOME" => self.home.clone(),
+            None => None,
+        }
+        .filter(|v| !v.is_empty())
+    }
+}
+
+/// The settings of the service, whichever they are. A settings file with no service counts: one may
+/// be installed for it.
+pub(crate) fn of_service() -> OfService {
+    let installed = match Installed::found() {
+        Ok(installed) => installed,
+        Err(e) => return OfService::Untold(e.to_string()),
+    };
+    if installed.changed {
+        return OfService::Untold(DESK_DROP_IN.into());
+    }
+    if installed.there && !installed.as_written() {
+        return OfService::Untold(DESK_OTHER_SERVICE.into());
+    }
+    if !installed.there && !stands(&installed.env_file) {
+        return OfService::Nothing;
+    }
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+    match launchd::read_env_file(&installed.env_file) {
+        Ok(vars) => OfService::Told(Gets {
+            vars,
+            root: match &home {
+                Some(home) if !cfg!(target_os = "macos") => home.into(),
+                _ => "/".into(),
+            },
+            home,
+        }),
+        Err(e) => OfService::Untold(e.to_string()),
+    }
+}
+
+/// The folder of the service's settings file, with why its record cannot be told. When only the
+/// installed LaunchAgent's file names a folder, that one, which is never `ok`.
+fn desk_of_service() -> Option<(bot::desk_folder::Seen, Vec<Cow<'static, str>>)> {
+    let home = std::env::var_os("HOME");
+    let installed = Installed::found().ok()?;
     // As the service would see it; a relative path is refused below or is no folder's.
     let seen_in = |file: &Path| {
         let vars = launchd::read_env_lines(file).ok()?;
@@ -1004,15 +1110,15 @@ fn desk_of_service() -> Option<(bot::desk_folder::Seen, Vec<Cow<'static, str>>)>
         Some((bot::desk_folder::seen(&get, Path::new("/"))?, why))
     };
     let other = || {
-        let named = text.as_deref().filter(|_| mac)?;
+        let named = installed.text.as_deref();
+        let named = named.filter(|_| cfg!(target_os = "macos"))?;
         seen_in(&launchd::env_file_of_plist(named)?)
     };
-    let (seen, mut why) = seen_in(&env_file).or_else(other)?;
-    if text.is_none() || text != written {
+    let (seen, mut why) = seen_in(&installed.env_file).or_else(other)?;
+    if !installed.as_written() {
         why.push(DESK_OTHER_SERVICE.into());
     }
-    // What systemd adds to the unit or takes in its place, from any folder it reads units from.
-    if !mac && systemd::changed(&installed, &|name| std::env::var_os(name)) {
+    if installed.changed {
         why.push(DESK_DROP_IN.into());
     }
     Some((seen, why))
