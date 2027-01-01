@@ -753,15 +753,16 @@ async fn each_end_of_the_command_is_the_end_of_the_card() {
     let (take, _) = rig.ask(&bot, 3, "lose").await;
     press(&bot, &take).await;
     assert_eq!(rig.state(3), "unknown");
-    // Both the DM and the short form of the card send the person to the secretary.
+    // The short form of the card sends the person to the secretary; the DM has the button that hands it
+    // over once more (kureha#381).
     let (_, short) = rig.card(3, "❓ 届いたか分かりません").await;
     assert_eq!(
         short,
         format!("頼みごと 3：届いたか分かりません。{ASK_SECRETARY}")
     );
-    let means = "makiba の返事が途中で切れました。届いているかもしれません。二重にしないため、kureha からは渡し直しません。";
-    let (told, means) = (rig.told().await, format!("\n{means}{ASK_SECRETARY}"));
-    assert!(told.ends_with(&means), "{told}");
+    let means = "\nmakiba の返事が途中で切れました。届いているかもしれません。下のボタンで、同じ頼みごとをもう一度渡せます。前の分が届いていれば、makiba は1件として扱うので、二重にはなりません。1日の回数には数えます。";
+    let told = rig.told().await;
+    assert!(told.ends_with(means), "{told}");
     assert_eq!(runs(dir), 3, "each ran once");
 
     let none = rig.start(Some(&[dir.join("none").into()]), 10).await;
