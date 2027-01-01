@@ -1804,6 +1804,19 @@ impl Shown {
         conn: &mut Connection,
         service: impl Fn() -> OfService,
     ) -> Result<bool, NotDone> {
+        self.take_back_by(conn, contents, service)
+    }
+
+    /// [`Shown::take_back`], with what `list` gives as what is in the folder now.
+    fn take_back_by(
+        &self,
+        conn: &mut Connection,
+        list: impl Fn(&Path) -> Result<Vec<Entry>, String>,
+        service: impl Fn() -> OfService,
+    ) -> Result<bool, NotDone> {
+        let Some(of) = self.of() else {
+            return Ok(false);
+        };
         let db = &self.record.db;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // The file at the path is the one that was shown, and it is the one this connection has open.
@@ -1813,11 +1826,12 @@ impl Shown {
         if !same_file()? {
             return Ok(false);
         }
-        let now = Record::read(&tx, db)?;
-        let Some(of) = self.of().filter(|_| now.same(&self.record)) else {
+        // First, since it may take a minute: all that is asked below is asked after it.
+        if list(of.folder()).ok().as_ref() != Some(&self.entries) {
             return Ok(false);
-        };
-        if born(of.folder())? != self.born {
+        }
+        let now = Record::read(&tx, db)?;
+        if !now.same(&self.record) {
             return Ok(false);
         }
         let service = service();
@@ -1825,12 +1839,8 @@ impl Shown {
             return Ok(false);
         }
         now.may_go(&of, &service)?;
-        // Last, since it takes the longest: what came or went since it was shown.
-        if contents(of.folder()).ok().as_ref() != Some(&self.entries) {
-            return Ok(false);
-        }
-        // All of that took time, in which a link can turn or the folder be replaced. What is left is the
-        // moment from this look to the commit, and the same after it until the next start: no look closes
+        // Meanwhile a link can have turned or the folder been replaced. What is left is the moment from
+        // each of these looks to the commit, and the same after it until the next start: no look closes
         // that.
         if !Record::read(&tx, db)?.same(&self.record) || born(of.folder())? != self.born {
             return Ok(false);
@@ -2218,6 +2228,53 @@ mod tests {
             std::fs::rename(&case.folder, case.dir.0.join("old")).unwrap();
             std::fs::create_dir(&case.folder).unwrap();
         });
+    }
+
+    #[test]
+    fn what_changes_during_the_last_listing_keeps_the_folder() {
+        use std::cell::Cell;
+        use std::os::unix::fs::symlink;
+        // A setting that begins to name the folder.
+        let case = Mistake::new("listing-setting");
+        let named = Cell::new(false);
+        let list = |folder: &Path| {
+            named.set(true);
+            contents(folder)
+        };
+        let service = || match named.get() {
+            true => case.service(&[("KUREHA_DESK_DIR", &case.folder)]),
+            false => case.service(&[]),
+        };
+        let done = case.shown().take_back_by(&mut case.open(), list, service);
+        assert!(matches!(done, Err(NotDone::Refused(_))), "{done:?}");
+        assert_eq!(recorded(&case.open()).unwrap().len(), 1);
+
+        // A link that turns, and a folder that is replaced, once it was listed.
+        let case = Mistake::new("listing-link");
+        let (link, old) = (case.dir.0.join("link"), case.dir.0.join("old"));
+        symlink(&case.folder, &link).unwrap();
+        let links = BTreeSet::from([link.clone()]);
+        record(&mut case.open(), &links, Timestamp::now()).unwrap();
+        let turned = |folder: &Path| {
+            let found = contents(folder);
+            std::fs::remove_file(&link).unwrap();
+            symlink(&case.dir.0, &link).unwrap();
+            found
+        };
+        let replaced = |folder: &Path| {
+            let found = contents(folder);
+            std::fs::rename(folder, &old).unwrap();
+            std::fs::create_dir(folder).unwrap();
+            found
+        };
+        let service = || case.service(&[]);
+        let done = case.shown().take_back_by(&mut case.open(), turned, service);
+        assert!(matches!(done, Ok(false)), "{done:?}");
+        let done = case
+            .shown()
+            .take_back_by(&mut case.open(), replaced, service);
+        assert!(matches!(done, Ok(false)), "{done:?}");
+        assert_eq!(recorded(&case.open()).unwrap().len(), 2);
     }
 
     #[test]
