@@ -597,8 +597,9 @@ fn add_handed(
         let instant: Timestamp = at
             .parse()
             .map_err(|e: jiff::Error| Error::Command(format!("stored time {at:?}: {e}")))?;
-        let born = born.and_then(|b| b.parse::<Timestamp>().ok());
-        let uncertain = unmarked && born.is_some_and(|b| instant < b);
+        // A row's time that does not read settles nothing.
+        let uncertain =
+            unmarked && born.is_some_and(|b| b.parse::<Timestamp>().map_or(true, |b| instant < b));
         groups
             .entry((instant, provider.clone(), model.clone(), uncertain))
             .or_insert(Handed {
@@ -827,13 +828,14 @@ fn calls_words(handed: &[Handed], zone: &TimeZone) -> Result<String, Error> {
     // One call is one time, provider and model; one certain row of it makes the call certain.
     let mut each: std::collections::BTreeMap<_, bool> = Default::default();
     for h in handed {
+        let at = crate::store::parse_time(&h.at)?;
         *each
-            .entry((h.at.as_str(), h.provider.as_str(), h.model.as_deref()))
+            .entry((at, h.provider.as_str(), h.model.as_deref()))
             .or_insert(true) &= h.uncertain;
     }
     let mut calls: std::collections::BTreeMap<_, (Date, Date, usize)> = Default::default();
     for ((at, provider, model), uncertain) in each {
-        let day = zone.to_datetime(crate::store::parse_time(at)?).date();
+        let day = zone.to_datetime(at).date();
         let (from, to, count) = calls
             .entry((uncertain, provider, model))
             .or_insert((day, day, 0));

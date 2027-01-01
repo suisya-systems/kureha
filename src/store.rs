@@ -3368,8 +3368,25 @@ mod tests {
         let columns = "SELECT count(*) FROM pragma_table_info('handover') WHERE name = 'row_state'";
         let count = |conn: &Connection| conn.query_row(columns, [], |r| r.get::<_, i64>(0));
         assert_eq!(count(&old).unwrap(), 0);
+        // An id that a proposal took again while its pass was under way, dated as that pass, and a row
+        // whose time does not read: neither handover can be settled by the times.
+        old.execute_batch(
+            "INSERT INTO about_you (id, account, body, state, proposed_by, proposed_at, confirmed_at)
+             VALUES (1, 1, 'x', 'confirmed', 'ai', '2026-12-01T00:00:00Z', '2026-12-03T00:00:00Z'),
+                    (2, 1, 'y', 'confirmed', 'ai', '2026-12-01T00:00:00Z', 'unreadable');
+             INSERT INTO handover (account, at, provider, model, source_table, source_id)
+             VALUES (1, '2026-12-01T00:00:00Z', 'p', NULL, 'about_you', 1),
+                    (1, '2026-12-05T00:00:00Z', 'p', NULL, 'about_you', 2);",
+        )
+        .unwrap();
         drop(old);
-        assert_eq!(count(&open(&db).unwrap()).unwrap(), 1);
+        let conn = open(&db).unwrap();
+        assert_eq!(count(&conn).unwrap(), 1);
+        for id in [1, 2] {
+            let handed = crate::bot::forget::handed_of(&conn, 1, "about_you", &[id]).unwrap();
+            assert_eq!(handed.len(), 1, "{id}");
+            assert!(handed[0].uncertain, "{id}");
+        }
         std::fs::remove_dir_all(&path).unwrap();
     }
 
