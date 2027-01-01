@@ -10,9 +10,8 @@
 # makes is in a folder of its own, removed at the end. The first step that fails is named on stderr,
 # with exit status 1; 0 means that every step passed.
 #
-# What it does not show: that the start of the bot went through the network bound. `doctor` shows
-# that the bound holds in this file, and control 1 that the bot goes through the isolation; the bot
-# says nothing of a bound that held.
+# That the start of the bot went through the network bound is shown by the line the bot says once
+# the bound held a throwaway child, ahead of the cap that ends it (kureha#469).
 set -eu
 LC_ALL=C
 export LC_ALL
@@ -42,7 +41,10 @@ work=$(cd "$work" && pwd -P)
 mkdir "$work/home" "$work/store" "$work/tmp"
 (umask 077 && echo "made-up-token" >"$work/token")
 
-# What kureha says of itself (src/bot/isolate.rs and isolate_macos.rs, src/bot/mod.rs).
+# What kureha says of itself (src/bot/isolate.rs and isolate_macos.rs, src/bot/mod.rs,
+# src/main.rs). BOUND is searched as a pattern anchored at the line's start: it holds no character
+# that means something else in one.
+BOUND='kureha bot: モデルの子プロセスのネットワーク制限が、試しの子プロセスで効くことを確かめました'
 NOT_ISOLATED='モデルの子プロセスを隔離'
 NOT_STARTED='kureha bot を起動しません'
 NO_MODEL='この起動ではモデルを動かしません'
@@ -80,7 +82,7 @@ refuse() {
 }
 
 run "$work/tmp" --version
-[ "$status" -eq 0 ] && [ "$(cat "$work/said")" = "$version" ] ||
+[ "$status" -eq 0 ] && printf '%s\n' "$version" | cmp -s - "$work/said" ||
     refuse version "the file does not say exactly \"$version\""
 
 # The line of KUREHA_MODEL alone: that of KUREHA_MODEL_ENV begins the same up to the colon. Other
@@ -95,6 +97,9 @@ if says "$NOT_ISOLATED" || says "$NOT_STARTED"; then
 fi
 says "$NO_MODEL" && refuse bot "it goes on without a model"
 ended_by_the_cap || refuse bot "it was not ended by $CAP"
+# Ahead of the last line, which is the cap's.
+sed '$d' "$work/said" | grep -q -- "^$BOUND" ||
+    refuse bot "it did not say, before the cap, that the network bound held"
 
 # The two controls: a file that does not go through the isolation at all passes the step above.
 run "$work/none" bot

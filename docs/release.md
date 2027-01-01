@@ -138,6 +138,8 @@ machine that CI has never run: Intel Mac and ARM Linux. Three checks:
      child;
    - `bot` ends naming `KUREHA_MONEY_CAP_DAY`, and no line says that the bot does not start for lack
      of isolation or that no model runs;
+   - before that last line, `bot` says that the network bound held a throwaway child. It says so
+     itself, ahead of the caps (`src/main.rs`);
    - control 1, on the normal path: the very same start, with a temp folder that is not there
      (`TMPDIR`), ends naming the isolation and that folder, and never the cap. So this path goes
      through the isolation before the cap, and a file that skips it does not pass. The build of the
@@ -148,11 +150,8 @@ machine that CI has never run: Intel Mac and ARM Linux. Three checks:
      built and proven without the folder (`desk_folder::for_bot_or_no_model`).
 
    What it cannot see from outside:
-   - that the proof inside that function still tries everything. The suite of point 1 holds that, from
-     the same commit;
-   - that the start of `bot` went through the network bound. `doctor` shows only that the bound holds
-     in this file, and `bot` says nothing of a bound that held. That `bot` applies it before it reads
-     the cap is read in the code (`src/main.rs`); no test holds it yet.
+   - that the proof inside that function, or the one of the network bound, still tries everything.
+     The suite of point 1 holds that, from the same commit.
 3. **On the person's machine each start proves it again**, as today: a throwaway child must be refused
    the record, the token, the keys and the outside network, or the bot does not start.
 
