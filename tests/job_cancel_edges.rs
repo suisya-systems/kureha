@@ -22,6 +22,7 @@ use tokio::task::JoinHandle;
 const PERSON: u64 = 1;
 const DM: u64 = 1001;
 const NAME: &str = "0123456789abcdef0123456789abcdef";
+const CANCEL: &str = "kureha:lookup:cancel:";
 const ALREADY: &str = "この調べものの中止は、もう受け付けています。いまの状態はカードにあります。";
 
 /// What Discord took, in order.
@@ -36,6 +37,10 @@ enum Took {
 #[derive(Default)]
 struct StandIn {
     took: Mutex<Vec<Took>>,
+    /// The message of each, and whether it was an edit of it.
+    at: Mutex<Vec<(u64, bool)>>,
+    /// The id of the newest button `中止`.
+    button: Mutex<String>,
     replies: Mutex<Vec<String>>,
     /// No edit gets an answer.
     no_edits: AtomicBool,
@@ -43,22 +48,33 @@ struct StandIn {
 
 impl StandIn {
     fn take(&self, all: &str) -> Option<u64> {
-        let took = match (all.contains("**調べもの #"), all.contains("lookup:cancel:")) {
-            (true, true) => Took::CardWithCancel,
-            (true, false) => Took::Card,
-            _ => Took::End,
-        };
-        let mut all = self.took.lock().unwrap();
-        all.push(took);
         // The message 1 is the card that was there before.
-        Some(all.len() as u64 + 1)
+        let sent = self.at.lock().unwrap().iter().filter(|at| !at.1).count();
+        let id = sent as u64 + 2;
+        self.note(all, id, false);
+        Some(id)
     }
 
-    fn edit(&self, all: &str) -> Result<(), LaidError> {
+    fn note(&self, all: &str, id: u64, edit: bool) {
+        let button = all.find(CANCEL);
+        let took = match (all.contains("**調べもの #"), button) {
+            (true, Some(at)) => {
+                let button = &all[at..at + CANCEL.len() + NAME.len()];
+                *self.button.lock().unwrap() = button.to_string();
+                Took::CardWithCancel
+            }
+            (true, None) => Took::Card,
+            _ => Took::End,
+        };
+        self.took.lock().unwrap().push(took);
+        self.at.lock().unwrap().push((id, edit));
+    }
+
+    fn edit(&self, id: u64, all: &str) -> Result<(), LaidError> {
         if self.no_edits.load(Ordering::SeqCst) {
             return Err(LaidError::Failed("no answer".to_string()));
         }
-        self.take(all);
+        self.note(all, id, true);
         Ok(())
     }
 
@@ -85,8 +101,8 @@ impl Discord for StandIn {
     async fn send_note(&self, _: u64, msg: Outgoing) -> Result<Option<u64>, String> {
         Ok(self.take(&whole(&msg)))
     }
-    async fn edit(&self, _: u64, _: u64, msg: Outgoing) -> Result<(), String> {
-        StandIn::edit(self, &whole(&msg)).map_err(|e| e.to_string())
+    async fn edit(&self, _: u64, id: u64, msg: Outgoing) -> Result<(), String> {
+        StandIn::edit(self, id, &whole(&msg)).map_err(|e| e.to_string())
     }
     async fn send_laid(&self, _: u64, msg: Laid) -> Result<(), LaidError> {
         self.take(&laid(&msg.components));
@@ -95,8 +111,8 @@ impl Discord for StandIn {
     async fn send_laid_note(&self, _: u64, msg: Laid) -> Result<Option<u64>, LaidError> {
         Ok(self.take(&laid(&msg.components)))
     }
-    async fn edit_laid(&self, _: u64, _: u64, msg: Laid) -> Result<(), LaidError> {
-        StandIn::edit(self, &laid(&msg.components))
+    async fn edit_laid(&self, _: u64, id: u64, msg: Laid) -> Result<(), LaidError> {
+        StandIn::edit(self, id, &laid(&msg.components))
     }
     async fn open_dm(&self, _: u64) -> Result<u64, String> {
         Ok(DM)
@@ -216,6 +232,10 @@ impl Rig {
     }
 
     fn press(&self, id: u64) -> JoinHandle<()> {
+        self.press_on(id, format!("{CANCEL}{NAME}"))
+    }
+
+    fn press_on(&self, id: u64, custom_id: String) -> JoinHandle<()> {
         self.bot.handle(Incoming::Button {
             author: PERSON,
             guild: None,
@@ -224,7 +244,7 @@ impl Rig {
                 id,
                 token: format!("t{id}"),
             },
-            custom_id: format!("kureha:lookup:cancel:{NAME}"),
+            custom_id,
         })
     }
 
@@ -281,23 +301,40 @@ async fn no_page_goes_out_while_the_record_keeps_the_button_from_the_card() {
 }
 
 /// Discord took the new card, and the write of that fails for a while: that card is the one that stays,
-/// its button works meanwhile, and the page follows it once.
+/// its button works meanwhile, and the page follows it once, unless the button was pressed.
 #[tokio::test(start_paused = true)]
 async fn a_new_card_whose_id_is_not_written_yet_is_not_sent_again() {
-    let mut r = rig("sent", "done", "NULL");
-    r.sql(
-        "CREATE TRIGGER fails BEFORE UPDATE ON job_card WHEN NEW.message_id IS NOT NULL
-         BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;",
-    );
-    r.start();
-    settle(WAKE * 6).await;
-    assert_eq!(*r.discord.took.lock().unwrap(), [Took::CardWithCancel]);
-    r.sql("DROP TRIGGER fails;");
-    settle(WAKE * 20).await;
-    let took = r.discord.took.lock().unwrap().clone();
-    assert_eq!(took[..3], [Took::CardWithCancel, Took::End, Took::End]);
-    // The same card says then that the page was told.
-    assert_eq!(took[3..], [Took::Card]);
+    for pressed in [false, true] {
+        let mut r = rig(&format!("sent-{pressed}"), "done", "NULL");
+        r.sql(
+            "CREATE TRIGGER fails BEFORE UPDATE ON job_card WHEN NEW.message_id IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;",
+        );
+        r.start();
+        settle(WAKE * 6).await;
+        assert_eq!(*r.discord.took.lock().unwrap(), [Took::CardWithCancel]);
+        let button = r.discord.button.lock().unwrap().clone();
+        assert_ne!(button, format!("{CANCEL}{NAME}"), "a name of its own");
+        if pressed {
+            r.press_on(1, button).await.unwrap();
+            assert!(r.marks().1.is_some(), "held back");
+            settle(WAKE * 2).await;
+            assert_eq!(r.discord.took.lock().unwrap().len(), 1);
+        }
+        r.sql("DROP TRIGGER fails;");
+        settle(WAKE * 20).await;
+        let took = r.discord.took.lock().unwrap().clone();
+        let at = r.discord.at.lock().unwrap().clone();
+        // The last is the same card, which says then what became of the page.
+        if pressed {
+            assert_eq!(took, [Took::CardWithCancel, Took::Card]);
+            assert_eq!(at, [(2, false), (2, true)]);
+        } else {
+            let all = [Took::CardWithCancel, Took::End, Took::End, Took::Card];
+            assert_eq!(took, all);
+            assert_eq!(at, [(2, false), (3, false), (4, false), (2, true)]);
+        }
+    }
 }
 
 /// An end with no page has nothing to hold back, and waits for nothing of its card.
