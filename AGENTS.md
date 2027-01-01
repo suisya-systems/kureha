@@ -910,7 +910,8 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   what is shown or recorded, and takes out every line with the word. A mark only proposes: its kind's
   owner checks the fields and makes a card. A new kind is a name, a line in the note and a reader; it
   changes neither `Word::take` nor `run_work`'s way with the answer.
-- The kinds are `remind`, owned by `remind.rs`, and `decision`, owned by `decision_answer.rs` (below). A
+- The kinds are `remind`, owned by `remind.rs`, `request`, owned by `request.rs`, and `decision`, owned by
+  `decision_answer.rs` (both below). A
   dropped line carries its kind when that was offered, so that each owner tells of its own. The card's row is written by `remind::hear`, not by the
   talk's task, which a stop aborts: it gets the mark once every part of the answer is queued, and an
   aborted talk hands it nothing. It compares the stops of the message's arrival last, and looks in the
@@ -924,6 +925,13 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 - `src/gate/request.rs` (`bot::request`) makes a card of a DM that begins with the receiver's word and a
   colon, and hands its text over at the person's press. It alone writes the table `request`. Who takes a
   request is a `Receiver` given to `Bot::set_receiver`; the file names no makiba.
+- For a message without the word the model's mark `request`, with no fields, asks for the card (kureha#377,
+  `tests/request_everyday.rs`). It says only that: never give it a field, the card's text is the message.
+  It is offered while a receiver is set that says what it takes (`Receiver::takes`), else the prompt is as
+  before. `request::hear` writes the card in a task that a stop does not abort, once no part of the answer
+  is on its way (`Delivery::ending_with`) and Discord took the card of a reminder out of the same message
+  (`remind::card_owed`, by its number). `made_at` is then the time of the message's `utterance` row, which
+  must still be there.
 - `src/gate/to_makiba.rs` (`bot::to_makiba`, kureha#378) is the one receiver, and the one file that knows
   `KUREHA_MAKIBA_REQUESTS`, the arguments of `makiba request` and its exit codes
   (`tests/request_makiba.rs`). Held is 0 with the promised line; refused is 2, 4 or 5; all else is not
@@ -948,7 +956,7 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   (`drawn`), sends nothing at a closed gate, and edits there too. A card can come twice; only the newest
   one's name works.
 - The text is in `request.text` alone, the key in `request.key` alone: in no event, log line, `utterance`
-  or prompt.
+  or prompt. That of a message without the word stands in the talk too, as any message.
 - `kureha forget --before` empties the texts of the requests made before the time
   (`request::forget_before`, in a transaction of its own after `store::forget_all_before`), and the
   hourly expiry those `KUREHA_BODY_DAYS` after `state_at` (`request::expire`) (kureha#374). `text = ''` is

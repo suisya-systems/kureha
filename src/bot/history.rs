@@ -396,6 +396,8 @@ pub struct Delivery {
     over: std::sync::Mutex<Option<oneshot::Sender<()>>>,
     /// The question it answers, until Discord accepted or refused the first part (kureha#488).
     question: std::sync::Mutex<Option<Question>>,
+    /// Goes with it, and so with the last part: see [`Delivery::ending_with`].
+    _ending: Option<oneshot::Sender<()>>,
 }
 
 impl Delivery {
@@ -417,6 +419,16 @@ impl Delivery {
             failed: Default::default(),
             over: std::sync::Mutex::new(None),
             question: std::sync::Mutex::new(question),
+            _ending: None,
+        }
+    }
+
+    /// Drops `ending`, with nothing sent, once no part of it is on its way any more: each was taken,
+    /// refused or dropped. A part that fails does not end it while others may still go (kureha#377).
+    pub(super) fn ending_with(self, ending: oneshot::Sender<()>) -> Self {
+        Delivery {
+            _ending: Some(ending),
+            ..self
         }
     }
 

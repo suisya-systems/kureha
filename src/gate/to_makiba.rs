@@ -206,6 +206,12 @@ impl Receiver for ToMakiba {
         }
     }
 
+    fn takes(&self) -> Option<String> {
+        let work = "new work on the person's own software projects: a change, a fix, or something to \
+                    look into there";
+        Some(work.to_string())
+    }
+
     fn a_day(&self) -> Option<u32> {
         Some(self.most)
     }
