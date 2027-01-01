@@ -57,6 +57,7 @@ const CORRECTED_TEXT: &str = "直しました。前の項目は、もう使わ�
 const DELETED_TEXT: &str = "削除しました。この項目は、もう使われません。";
 const HANDED_HEAD: &str =
     "この項目は、すでに次のモデル提供元に渡してあります。渡した分は kureha からは取り戻せません：";
+const UNSURE_HEAD: &str = "次の記録は、この項目を渡したときのものか、前に削除した別の内容のものか、確かめられません。渡していた場合、渡した分は kureha からは取り戻せません：";
 const GONE: &str = "この項目は、もう確認待ちではありません。";
 const REFUSED: &str = "このページは開けません。DMでお渡ししたリンクを、1度だけ開けます。";
 const BAD_REQUEST: &str = "この操作は受け付けられません。";
@@ -209,6 +210,7 @@ fn delete(conn: &Connection, id: i64) -> Result<Option<Vec<super::forget::Handed
             params![cur, ACCOUNT],
         )?;
     }
+    super::forget::rows_gone(&tx, "about_you", &gone)?;
     tx.commit()?;
     Ok(Some(handed))
 }
@@ -429,10 +431,7 @@ pub fn respond(
                         if let Some(h) = h.filter(|h| !h.is_empty()) {
                             handed = format!(
                                 "<p style=\"white-space:pre-wrap\">{}</p>",
-                                escape(&format!(
-                                    "{HANDED_HEAD}\n{}",
-                                    super::forget::handed_lines(&h)
-                                ))
+                                escape(&super::forget::handed_parts(&h, HANDED_HEAD, UNSURE_HEAD))
                             );
                         }
                         said
