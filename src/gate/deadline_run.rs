@@ -98,7 +98,7 @@ enum Pipe {
 
 /// Whether the child has exited, without reaping it (it stays a zombie until `wait`). An error means
 /// that it is not our child any more: its id may be another's, so its group may not be signalled.
-pub(crate) fn exit_seen(child: &std::process::Child) -> std::io::Result<bool> {
+pub(super) fn exit_seen(child: &std::process::Child) -> std::io::Result<bool> {
     loop {
         // SAFETY: `info` is zeroed and only written by waitid; WNOWAIT leaves the child unreaped.
         let (rc, pid) = unsafe {
@@ -123,7 +123,7 @@ pub(crate) fn exit_seen(child: &std::process::Child) -> std::io::Result<bool> {
 
 /// SIGKILLs the process group of an unreaped leader. A pid below 2 names the caller's own group
 /// or init, so it is refused.
-pub(crate) fn kill_group(child: &std::process::Child) {
+pub(super) fn kill_group(child: &std::process::Child) {
     let Ok(pgid) = i32::try_from(child.id()) else {
         return;
     };

@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 const MAX_LINKS: usize = 40;
 
 /// The most times the rules are built while the keys' folders change under them.
-pub(crate) const MAX_BUILDS: usize = 5;
+pub(super) const MAX_BUILDS: usize = 5;
 
 /// Builds the rules for the names `resolve` gives, and again while the names differ after the
 /// building: a folder made meanwhile may be listed under another letter case than the one looked

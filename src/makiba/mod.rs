@@ -12,12 +12,12 @@
 //! later start has connected makiba and no read has succeeded yet. That first read tells every entry
 //! that still waits as new.
 //!
-//! The parts below it know makiba's command and files: [`screen`] reads its entries, [`answer`] runs
-//! its answer command, [`keys`] finds its key files.
+//! The parts below it know makiba's command and files: `screen.rs` reads its entries, `answer.rs` runs
+//! its answer command, `keys.rs` finds its key files.
 
-pub mod answer;
-pub mod keys;
-pub mod screen;
+pub(crate) mod answer;
+pub(crate) mod keys;
+pub(crate) mod screen;
 
 use crate::store::{self, EventLog, kind};
 use crate::{Error, doctor};
