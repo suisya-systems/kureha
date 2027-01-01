@@ -127,6 +127,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         // The mail is read, and what is awaited worked out, whether or not makiba can be read.
         self.read_mail_for_list(events, now).await;
+        // kureha#444: nor are the events left out for a record that failed.
+        let today = match self.events_for_list(events, now, zone).await {
+            Ok(today) => today,
+            Err(e) => return self.log_morning("read the events", &e),
+        };
         let settings = self.inner.awaited.lock().unwrap().clone();
         let days = settings.days;
         let window = self.inner.mail_read.lock().unwrap().window();
@@ -236,7 +241,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             match self.read_screen(source).await {
                 Ok(view) => Some(view),
                 // The other sections are still listed (alone); with none, the slot stays open.
-                Err(e) if !part.is_empty() => {
+                Err(e) if !part.is_empty() || !today.events.is_empty() => {
                     self.log_morning("read makiba", &e.to_string());
                     None
                 }
@@ -269,7 +274,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             );
             marks = super::stalled::marks(view, &counts);
         }
-        let listed = morning_message(view.as_ref(), &left_out, &marks, &part, now);
+        let listed = morning_message(view.as_ref(), &left_out, &marks, &part, &today, now);
         // The DM is opened before anything is written: when it cannot be, the slot stays open.
         if listed.is_some() && self.dm_channel().await.is_none() {
             return;
@@ -299,6 +304,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 body: &body,
                 layout: layout.as_deref(),
                 reminders: reminders.iter().map(|o| o.id).collect(),
+                events: today.events.len(),
             };
             // Whether the same would be said of them now.
             let same =

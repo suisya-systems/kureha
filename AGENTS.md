@@ -379,6 +379,22 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   `KUREHA_MAIL_STATUS` or `KUREHA_MAIL_DIR` is taken away. The file's form is an interface with the
   programs outside (`docs/google-read.md`, section 3).
 
+## Today's events (kureha#444)
+
+- `src/bot/calendar.rs` alone reads the file of `KUREHA_CALENDAR`: `Bot::calendar_loop` every five minutes, also
+  with no mail connected, and the morning list itself before it is made. kureha makes no call to a calendar. The
+  file's form is an interface with the programs outside (`docs/google-read.md`, section 2).
+- A file with one fault changes nothing. What the log says of it holds no word of the file but one of `failing`.
+  Each read, the list's too, tells `health.rs` what it found, so a warning that waits is dropped once untrue.
+- Each version of an event is one row (`source` `calendar`): `detail` what is shown, `body` the notes. Which
+  versions stand, and the period they were fetched for, is the `position` of the `connector_read` row `calendar`,
+  which has no time. The row `calendar-fetch` is as `mail-fetch` above, told by the same code; `calendar_loop` tells it, `mail_loop` the rest.
+- An event is shown only while its row is there, and none is written whose `source_ref` was forgotten.
+- **No event reaches a model.** No matter is made of one, and a query that hands rows of `source_observation` to a
+  model names its source.
+- An error of the record leaves the list's slot open: a list without the events would say that there are none. That
+  they are not known is one line in a list that goes out anyway. `tests/calendar_file.rs`.
+
 ## Mail that needs a reply
 
 - After each timer read of the mail folder, while the gate is open, `Bot::mail_loop` runs one pass
@@ -636,12 +652,14 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   program's may stand at that name.
 - What stays open is at the head of `src/bot/desk_folder.rs`.
 - **The folders things are fetched into go the same way (kureha#441):** `config::fetched_into` names them,
-  today those of `KUREHA_MAIL_DIR`, each with its `cur`, `new` and `tmp`, since any of these may be a link. They
+  today those of `KUREHA_MAIL_DIR`, each with its `cur`, `new` and `tmp`, since any of these may be a link, and the
+  one the file of `KUREHA_CALENDAR` is in, which kureha does not read through a link for that reason. They
   are written into the same table, refused, proved and, where they cannot be, handled as above. None has to be
   there, and the start's "known" line and the check code stay the desk's alone. Each path is written by itself:
   of a Maildir whose own name cannot be held, the three inside are. A setting that names another place where a
   program outside puts mail, events or the like adds that folder to `fetched_into` in the same change. The words
-  for the person name both settings, since a row does not say which one gave it. `tests/fetched_folder.rs`.
+  for the person name every setting, since a row does not say which one gave it. `tests/fetched_folder.rs`,
+  `tests/calendar_file.rs`.
 
 ## The outside program's command (kureha#318)
 

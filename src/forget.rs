@@ -509,6 +509,11 @@ pub fn words(f: &Forgotten) -> String {
         ));
     }
     text.push_str(&handed_words(&f.handovers));
+    if f.source == super::calendar::SOURCE {
+        text.push_str(
+            "予定のファイルにある写しと、カレンダーにある元の予定は、kureha からは消せません。\n",
+        );
+    }
     text.push_str("削除前に取ったバックアップには、この内容がまだ残っています。");
     text
 }

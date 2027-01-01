@@ -652,9 +652,11 @@ fn judge(manager: Manager, home: Option<OsString>, env_file: &Path) -> Service {
         .filter(|(on, _, setting)| !(*on || untold && *setting == makiba::SETTING))
         .map(|(_, name, setting)| format!("{name}（{setting}）"))
         .collect();
+    let calendar = get(bot::calendar::SETTING).is_some();
     let mut ending = String::new();
-    if !untold || mail {
-        ending = format!("。{}", makiba::names(makiba, mail));
+    if !untold || mail || calendar {
+        let names = bot::calendar::named(&makiba::names(makiba, mail), calendar);
+        ending = format!("。{names}");
     }
     if !off.is_empty() {
         ending.push_str(&format!("。つないでいないもの：{}", off.join("、")));

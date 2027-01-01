@@ -2050,6 +2050,7 @@ impl EventLog {
             body,
             layout,
             reminders: Vec::new(),
+            events: 0,
         };
         self.queue_list(slot, now, cap, &list, |_| Ok(true))
     }
@@ -2079,6 +2080,7 @@ impl EventLog {
             body,
             layout,
             ref reminders,
+            events,
         } = *list;
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn.transaction()?;
@@ -2099,8 +2101,8 @@ impl EventLog {
             return Ok(Morning::Forgotten);
         }
         let reference = format!("morning-list@{slot}");
-        let alone =
-            sources.is_empty() && awaited == 0 && replies == 0 && unread == 0 && unjudged == 0;
+        let no_mail = awaited == 0 && replies == 0 && unread == 0 && unjudged == 0;
+        let alone = sources.is_empty() && no_mail && events == 0;
         if alone && reminders.is_empty() {
             tx.execute("INSERT INTO list_slot (slot) VALUES (?1)", params![slot])?;
             tx.commit()?;
@@ -2164,6 +2166,9 @@ impl EventLog {
             }
             if !reminders.is_empty() {
                 detail.push_str(&format!(" and {} reminders", reminders.len()));
+            }
+            if events > 0 {
+                detail.push_str(&format!(" and {events} events"));
             }
             detail
         })?;
@@ -2238,6 +2243,8 @@ pub(crate) struct List<'a> {
     pub layout: Option<&'a str>,
     /// The reminders it names, by id.
     pub reminders: Vec<i64>,
+    /// How many events of the day it tells of (kureha#444).
+    pub events: usize,
 }
 
 /// The day's cap of non-urgent notices: the day is `from` to `to` (the person's local day), and

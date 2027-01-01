@@ -14,7 +14,7 @@ use super::{
 use crate::bot::connector::{Silence, Stale};
 use crate::bot::decision_answer::Found;
 use crate::bot::event::{Button, Outgoing};
-use crate::bot::mail_fetch::{Failing, Unknown};
+use crate::bot::mail_fetch::{Failing, Fetches, Unknown};
 use crate::bot::no_model::Why;
 use crate::bot::talk_permission::Bounds;
 use crate::bot::text::{self, Text};
@@ -397,58 +397,133 @@ pub(in crate::bot) fn stale(stale: &Stale, zone: &TimeZone, plain: Outgoing) -> 
         .dm(plain)
 }
 
-/// The sentence for why a fetch of the mail failed, as the program that fetches it says.
-fn fetch_why(failing: Option<Failing>) -> &'static str {
-    match failing {
-        None => "say_fetch_why_none",
-        Some(Failing::SignedOut) => "say_fetch_why_signed_out",
-        Some(Failing::Permission) => "say_fetch_why_permission",
-        Some(Failing::Limit) => "say_fetch_why_limit",
-        Some(Failing::Unreachable) => "say_fetch_why_unreachable",
-        Some(Failing::Format) => "say_fetch_why_format",
-        Some(Failing::Other) => "say_fetch_why_other",
+/// The names of what is said of the fetches of one thing, in the text table.
+struct FetchWords {
+    what: &'static str,
+    stale: &'static str,
+    stale_at: &'static str,
+    /// Why a fetch failed: with no word known, then in the order of [`Failing::ALL`].
+    why: [&'static str; 7],
+    never: &'static str,
+    unread: &'static str,
+    unread_means: &'static str,
+    missing: &'static str,
+    content: &'static str,
+    ahead: &'static str,
+    place: &'static str,
+    known: &'static str,
+}
+
+const MAIL_WORDS: FetchWords = FetchWords {
+    what: "say_mail",
+    stale: "say_fetch_stale",
+    stale_at: "say_fetch_stale_at",
+    why: [
+        "say_fetch_why_none",
+        "say_fetch_why_signed_out",
+        "say_fetch_why_permission",
+        "say_fetch_why_limit",
+        "say_fetch_why_unreachable",
+        "say_fetch_why_format",
+        "say_fetch_why_other",
+    ],
+    never: "say_fetch_never",
+    unread: "say_fetch_unread",
+    unread_means: "say_fetch_unread_means",
+    missing: "say_fetch_missing",
+    content: "say_fetch_content",
+    ahead: "say_fetch_ahead",
+    // Never said of the mail's file, which may be a link.
+    place: "say_fetch_missing",
+    known: "say_fetch_known",
+};
+
+const CALENDAR_WORDS: FetchWords = FetchWords {
+    what: "say_calendar",
+    stale: "say_events_stale",
+    stale_at: "say_events_stale_at",
+    why: [
+        "say_events_why_none",
+        "say_events_why_signed_out",
+        "say_events_why_permission",
+        "say_events_why_limit",
+        "say_events_why_unreachable",
+        "say_events_why_format",
+        "say_events_why_other",
+    ],
+    never: "say_events_never",
+    unread: "say_events_unread",
+    unread_means: "say_events_unread_means",
+    missing: "say_events_missing",
+    content: "say_events_content",
+    ahead: "say_events_ahead",
+    place: "say_events_place",
+    known: "say_events_known",
+};
+
+impl FetchWords {
+    fn of(fetches: Fetches) -> &'static FetchWords {
+        match fetches {
+            Fetches::Mail => &MAIL_WORDS,
+            Fetches::Calendar => &CALENDAR_WORDS,
+        }
+    }
+
+    /// The sentence for why a fetch failed, as the program that fetches says.
+    fn why(&self, failing: Option<Failing>) -> &'static str {
+        let at = failing.and_then(|f| Failing::ALL.iter().position(|g| *g == f));
+        self.why[at.map_or(0, |n| n + 1)]
     }
 }
 
-/// The mail was last fetched well too long ago, at `at` (kureha#361).
-pub(in crate::bot) fn fetch_stale(at: Timestamp, failing: Option<Failing>, zone: &TimeZone) -> Dm {
+/// `of` was last fetched well too long ago, at `at` (kureha#361).
+pub(in crate::bot) fn fetch_stale(
+    of: Fetches,
+    at: Timestamp,
+    failing: Option<Failing>,
+    zone: &TimeZone,
+) -> Dm {
+    let words = FetchWords::of(of);
     let at = crate::bot::later::local(at, zone);
-    Said::new(Tone::Trouble, about("say_unfetched", md("say_mail")))
-        .title(Md::word("say_fetch_stale"))
-        .line(Md::fixed("say_fetch_stale_at", vec![("at", n(at))]))
-        .word(fetch_why(failing))
+    Said::new(Tone::Trouble, about("say_unfetched", md(words.what)))
+        .title(Md::word(words.stale))
+        .line(Md::fixed(words.stale_at, vec![("at", n(at))]))
+        .word(words.why(failing))
         .alone()
 }
 
-/// The mail program's status file has given no good fetch for `minutes`.
-pub(in crate::bot) fn fetch_unknown(why: Unknown, minutes: u64) -> Dm {
+/// The fetching program's file has given no good fetch of `of` for `minutes`.
+pub(in crate::bot) fn fetch_unknown(of: Fetches, why: Unknown, minutes: u64) -> Dm {
+    let words = FetchWords::of(of);
     let unread = |wrong: &str| {
-        Said::new(Tone::Trouble, about("say_unread", md("say_mail")))
-            .title(Md::fixed("say_fetch_unread", vec![("minutes", n(minutes))]))
-            .word("say_fetch_unread_means")
+        Said::new(Tone::Trouble, about("say_unread", md(words.what)))
+            .title(Md::fixed(words.unread, vec![("minutes", n(minutes))]))
+            .word(words.unread_means)
             .word(wrong)
     };
     match why {
-        Unknown::Never(failing) => Said::new(Tone::Trouble, about("say_unfetched", md("say_mail")))
-            .title(Md::word("say_fetch_never"))
+        Unknown::Never(failing) => Said::new(Tone::Trouble, about("say_unfetched", md(words.what)))
+            .title(Md::word(words.never))
             .line(Md::fixed(
                 "say_fetch_never_since",
                 vec![("minutes", n(minutes))],
             ))
-            .word(fetch_why(failing)),
-        Unknown::Missing => unread("say_fetch_missing"),
-        Unknown::Content => unread("say_fetch_content"),
-        Unknown::Ahead => unread("say_fetch_ahead"),
+            .word(words.why(failing)),
+        Unknown::Missing => unread(words.missing),
+        Unknown::Content => unread(words.content),
+        Unknown::Ahead => unread(words.ahead),
+        Unknown::Place => unread(words.place),
     }
     .small(Md::word("say_fetch_next"))
     .alone()
 }
 
-/// The file gives its last good fetch again, or for the first time.
-pub(in crate::bot) fn fetch_known(at: Timestamp, zone: &TimeZone) -> Dm {
+/// The file gives its last good fetch of `of` again, or for the first time.
+pub(in crate::bot) fn fetch_known(of: Fetches, at: Timestamp, zone: &TimeZone) -> Dm {
+    let words = FetchWords::of(of);
     let at = crate::bot::later::local(at, zone);
-    Said::new(Tone::Good, about("say_known", md("say_mail")))
-        .title(Md::word("say_fetch_known"))
+    Said::new(Tone::Good, about("say_known", md(words.what)))
+        .title(Md::word(words.known))
         .line(Md::fixed("say_fetch_known_at", vec![("at", n(at))]))
         .alone()
 }
