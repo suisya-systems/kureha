@@ -217,9 +217,10 @@ jobs:
           mkdir -p "$HOME/.local/bin"
           cp unpacked/kureha "$HOME/.local/bin/kureha"
 
-      # Without the profile the same file must be refused, for want of a namespace: otherwise the start
-      # below would show nothing of the profile. 名前空間 (namespace) is in each such refusal of
-      # src/bot/netns.rs.
+      # Without the profile the same file must be refused a namespace: otherwise the start below would
+      # show nothing of the profile. 名前空間 (namespace) is in each such refusal of
+      # src/bot/netns.rs. The same words tell of a child that could not be made, so the error must be
+      # the one of a permission, EPERM (1) or EACCES (13).
       - name: See the file refused without the AppArmor profile
         if: startsWith(matrix.runner, 'ubuntu-24.04')
         run: |
@@ -229,8 +230,8 @@ jobs:
           fi
           printf '%s\n' "$said"
           if ! grep -q '^release-check: doctor:' <<<"$said" ||
-            ! grep -q '^FAIL KUREHA_MODEL:.*名前空間' <<<"$said"; then
-            echo "::error::the file was refused for another reason than the namespaces"
+            ! grep -qE '^FAIL KUREHA_MODEL:.*名前空間.*\(os error (1|13)\)' <<<"$said"; then
+            echo "::error::the file was refused for another reason than the permission for namespaces"
             exit 1
           fi
 
