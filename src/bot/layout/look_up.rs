@@ -56,6 +56,12 @@ fn state_line(card: &Shown) -> (u32, Md) {
         Stage::Offered if card.cancelled => (OVER, "look_up_dismissed"),
         Stage::Offered => (SENDING, "look_up_open"),
         Stage::Dismissed => (OVER, "look_up_dismissed"),
+        Stage::Calling | Stage::Unknown | Stage::Open if card.by_person => {
+            (UNKNOWN, "look_up_cancelling")
+        }
+        Stage::Cancelled if card.by_person => (OVER, "look_up_cancelled"),
+        Stage::NotTaken if card.by_person => (OVER, "look_up_cancelled_not_taken"),
+        Stage::Done if card.withheld => (OVER, "look_up_withheld"),
         Stage::Calling => (UNKNOWN, "look_up_calling"),
         Stage::Unknown => (UNKNOWN, "look_up_unknown"),
         Stage::Cancelled if card.missing => (OVER, "look_up_missing"),
@@ -150,6 +156,13 @@ fn words(view: &View) -> (u32, Md) {
         }
     }
     lines.extend(cost_lines(card).into_iter().map(|l| l.after("- ")));
+    let taken = matches!(
+        card.stage,
+        Stage::Calling | Stage::Unknown | Stage::Open | Stage::Cancelled
+    );
+    if (card.by_person && taken) || card.withheld {
+        lines.push(Md::word("look_up_cancel_for_good").after("- "));
+    }
     (colour, Md::lines(lines))
 }
 
@@ -226,7 +239,15 @@ pub(in crate::bot) fn fits_whole(offered: &Shown, pressed: &[String]) -> bool {
                 told: true,
                 ..card.clone()
             };
-            fit(&card, Room::NotAsked, None) && fit(&told, Room::NotAsked, None)
+            let ended = Shown {
+                by_person: true,
+                withheld: true,
+                cancelled: true,
+                ..card.clone()
+            };
+            [card, told, ended]
+                .iter()
+                .all(|card| fit(card, Room::NotAsked, None))
         })
 }
 

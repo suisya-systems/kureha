@@ -397,6 +397,7 @@ what you did after the copy was made, so look at this before you resume:
   `元に戻す` from before is refused, so the DM says how many there are, and `お知らせ` lists them with a
   new one, also before `resume`. The 24 hours count from the deletion.
 - A lock after wrong PINs can be gone.
+- A page you held back since with `中止` can come after `resume`.
 
 kureha sees that a copy was put back by the file `<record>.mark` beside the record. It cannot see it when a
 whole folder, disk or machine was put back, when the copy was made while kureha ran, or when an older
@@ -538,8 +539,12 @@ press.
   once, with the reason. kureha never hands the same text over again by itself.
 - That line also says what the look-up cost and how much of the month is used. A cost that is not known
   yet comes on the card later.
+- `中止` is on the card from the press until the page was sent to you. It asks the outside program to end the
+  look-up, again and again until that answers, and the card says when it has ended. A page that is back
+  already is not sent any more; a part on its way can still come. It works also while kureha is stopped
+  or look-ups are off. What was spent, and the text that went out, cannot be taken back.
 - A stop does not end a look-up that is under way. A page that comes back meanwhile is shown after the
-  resume.
+  resume, unless you press `中止` before.
 - kureha does not tell you yet when the outside program cannot be reached.
 - Whoever holds your Discord account can press the button too.
 
