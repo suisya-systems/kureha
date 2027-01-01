@@ -12,7 +12,8 @@
 //! (`KUREHA_MAIL_WINDOW_DAYS`, see `mail.rs`) is not listed.
 
 use super::layout::said;
-use super::{Bot, Discord, Model, connector, mail, mail_fetch};
+use super::mail_fetch::{Failing, Fetches};
+use super::{Bot, Discord, Model, connector, mail};
 use crate::Error;
 use crate::store::EventLog;
 use jiff::Timestamp;
@@ -376,26 +377,46 @@ impl<D: Discord, M: Model> Bot<D, M> {
     /// One look at the connectors: each one last read longer ago than the limit, whose stale
     /// spell was not told yet, is queued as one DM. Queueing marks nothing: the outbox's sender
     /// calls [`connector::told`] once Discord took the DM, so a DM that a stop cancelled, a closed
-    /// gate refused or Discord refused is told again at a later look (kureha#125).
+    /// gate refused or Discord refused is told again at a later look (kureha#125). The last good
+    /// fetch of the calendar is left to the calendar's own loop.
     pub async fn tell_stale(&self) {
+        let written = self.inner.mail_read.lock().unwrap().fetch_written.clone();
+        let mine = |fetches: Option<Fetches>| fetches != Some(Fetches::Calendar);
+        self.tell_stale_of(mine, written).await;
+    }
+
+    /// How long a connector may go unread before the person is told.
+    pub(super) fn stale_limit(&self) -> Duration {
+        self.inner.mail_read.lock().unwrap().stale_limit
+    }
+
+    /// As [`Bot::tell_stale`], of the connectors that `mine` picks by what they are the last good
+    /// fetch of. A DM about a fetch goes only while the record holds what its file said last
+    /// (`written`).
+    pub(super) async fn tell_stale_of(
+        &self,
+        mine: fn(Option<Fetches>) -> bool,
+        written: Arc<AtomicBool>,
+    ) {
         let Some(events) = self.inner.events.clone() else {
             return;
         };
-        let (limit, written) = {
-            let mark = self.inner.mail_read.lock().unwrap();
-            (mark.stale_limit, mark.fetch_written.clone())
-        };
+        let limit = self.stale_limit();
         let now = self.inner.now();
         let due = tokio::task::spawn_blocking(move || {
             events.with_conn(|conn| {
                 connector::stale(conn, 1, limit, now)?
                     .into_iter()
-                    .map(|stale| {
-                        // The mail program's file has a DM of its own, which says why.
-                        let word = if stale.connector == mail_fetch::CONNECTOR {
-                            Some(connector::position(conn, 1, &stale.connector)?)
-                        } else {
-                            None
+                    .map(|stale| (Fetches::of(&stale.connector), stale))
+                    .filter(|(fetches, _)| mine(*fetches))
+                    .map(|(fetches, stale)| {
+                        // A program's file has a DM of its own, which says why.
+                        let word = match fetches {
+                            Some(of) => {
+                                let word = connector::position(conn, 1, &stale.connector)?;
+                                Some((of, word))
+                            }
+                            None => None,
                         };
                         Ok((stale, word))
                     })
@@ -420,10 +441,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
             return;
         };
         for (stale, word) in due {
-            if let Some(word) = word {
+            if let Some((of, word)) = word {
                 if written.load(Ordering::SeqCst) {
-                    let why = mail_fetch::Failing::of(&word);
-                    let msg = said::fetch_stale(stale.last_read_at, why, &self.inner.zone());
+                    let why = Failing::of(&word);
+                    let msg = said::fetch_stale(of, stale.last_read_at, why, &self.inner.zone());
                     let written = written.clone();
                     let outbox = &self.inner.outbox;
                     outbox.enqueue_fetch(channel, msg, stale, word, written);

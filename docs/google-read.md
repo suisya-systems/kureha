@@ -1,9 +1,9 @@
 # Gmail and Google Calendar, read only, from what a program outside has put down
 
 Status: the design of kureha#361. NOT a description of what is built. Built are slice A, the person is
-told when the program that fetches the mail stopped or fails (section 3, `KUREHA_MAIL_STATUS`), and
-slice F for the mail folders (section 7); the folder of the events comes with slice B. The rest says how
-the later slices would work:
+told when the program that fetches the mail stopped or fails (section 3, `KUREHA_MAIL_STATUS`), slice F
+(section 7), and slice B, today's events in the morning list (sections 2 to 5, `KUREHA_CALENDAR`). The rest
+says how the later slices would work:
 
 | Slice | Issue |
 | --- | --- |
@@ -62,7 +62,7 @@ compatibility": an answer without a needed field is a failure.
 One folder `<out>` of the outside program:
 
 - `mail/`, a Maildir: `KUREHA_MAIL_DIR`, as today. `mail.json`: `KUREHA_MAIL_STATUS` (section 3).
-- `calendar.json`: a setting of slice B, `KUREHA_CALENDAR`.
+- `calendar.json`: `KUREHA_CALENDAR`, its full path.
 
 **Mail stays a Maildir**, with a limit: the MCP server gives fields, and the original message only for
 one with no attachment. So the program writes every message itself: `From`, `To`, `Cc`, `Date`,
@@ -82,7 +82,12 @@ to its thread by the Gmail id. One mailbox is read by this or by mbsync, not by 
    "status": "confirmed", "answer": "accepted"}]}
 ```
 
-An all-day event has dates in `start` and `end`. Other attendees are not put down.
+An all-day event has dates in `start` and `end`, and `end` is the day after its last. Other attendees are
+not put down. Every key is needed. `calendar` and `id` are not empty, and the pair stands once. `status` is
+`confirmed`, `tentative` or `cancelled`; `answer` is `accepted`, `tentative`, `declined`, `needs_action`, or
+empty (nobody was asked). A time has its zone; `end` is not before `start`, and `from` is before `to`. The
+file is at most 4 MiB, no link, and its temporary file is made in the same folder. Anything else makes the
+whole file one that does not read.
 
 ## 3. The last good fetch, and a failure
 
@@ -113,13 +118,19 @@ Built for mail (slice A):
 - With `KUREHA_MAIL_STATUS` but no `KUREHA_MAIL_DIR`, mail is not connected: the start says that the
   setting has no effect, and nothing is read. The row is removed whenever either is missing.
 
+Built for the calendar (slice B): the same, as the connector `calendar-fetch`, with words of its own. Events
+of a file whose `last_good` is null or ahead are neither recorded nor shown. A list with no event of today,
+made when the last good fetch is old, or when `from` to `to` does not hold the rest of the day, says that the
+events are not known.
+
 ## 4. A changed or deleted event
 
 - A row of `source_observation`, source `calendar`; `source_ref` is a hash of the calendar's id, then
   the event's id (an event id is unique only within its calendar, and a calendar's id is a mail
   address); `version` a hash of the content above. A change is a new row, once.
-- Which events stand is the list of (`source_ref`, `version`) of the last good file, in `position` of
-  the connector's row. One not in it is no longer shown. Its notes go with the expiry; its row with
+- Which events stand is the list of (`source_ref`, `version`) of the last good file, with its `from` and `to`, in `position` of
+  the connector `calendar`, a row with no time beside that of `calendar-fetch`. Cancelled and declined ones
+  are recorded and do not stand. One not in it is no longer shown. Its notes go with the expiry; its row with
   title, place and times stays in kureha's record until a forget, as a mail's subject does. No
   migration.
 - What is shown (title, place, times) stands in `detail`, which the expiry leaves; `body` holds the
@@ -137,6 +148,7 @@ Built for mail (slice A):
   again at each fetch while it is in the period. **While the program is stopped, both stay**, until
   the person deletes the folder. The original stays in Google. The answer to a forget and the README
   say this.
+- `kureha calendar` lists the recorded events with the `source_ref` to forget each by.
 - Not taken: a list of forgotten ids for the outside program, a second channel outwards.
 
 ## 6. In which repository
@@ -161,10 +173,8 @@ guide for the Workspace command line).
 - **The folders things are put in are kept from the model child** (slice F, kureha#441): through the
   refusal kureha has for folders (`desk_folder.rs`, both isolations), proved at each start.
   - Built: the folders of `KUREHA_MAIL_DIR`, so `<out>/mail`, with its `cur`, `new` and `tmp` also where these
-    are links.
-  - Not yet: `<out>` itself. No setting names it before the calendar's, so a `calendar.json` put there until
-    then is open to the child. The slice that adds `KUREHA_CALENDAR` adds the folder of that file, which is
-    `<out>`, to `config::fetched_into` in the same change; then `<out>` is closed whole.
+    are links, and the folder of the file of `KUREHA_CALENDAR`, so `<out>` whole. Without that setting a
+    `calendar.json` put there is open to the child, unless kureha was given the setting before.
   - kureha's user must be able to list every folder in them, `tmp` too: with one it cannot list, kureha
     runs without a model.
 

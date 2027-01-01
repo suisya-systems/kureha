@@ -352,7 +352,7 @@ fn stable_name(file: &str) -> &str {
 }
 
 /// FNV-1a over 128 bits, as 32 hex digits: the same bytes give the same text in every build.
-fn content_hash(bytes: &[u8]) -> String {
+pub(super) fn content_hash(bytes: &[u8]) -> String {
     let mut h: u128 = 0x6c62272e07bb014262b821756295c58d;
     for b in bytes {
         h ^= u128::from(*b);
