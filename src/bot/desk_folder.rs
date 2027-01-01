@@ -68,7 +68,6 @@
 
 use super::config::{self, Desk};
 use super::isolate::Isolation;
-use super::layout::{Place, hidden_in};
 use super::makiba_keys::{End, MAX_BUILDS, absent, walk};
 use super::no_model::Why;
 use super::seatbelt::{ANY_CHARACTER, DATA_VOLUME};
@@ -1274,12 +1273,13 @@ pub fn folders(args: &[String]) -> Option<ExitCode> {
 
 /// `s` with a mark in the place of each character that a terminal obeys or does not show.
 fn plain(s: &str) -> String {
+    use super::layout;
     const MARK: char = '\u{fffd}';
     let marked = |c: char| if c.is_control() { MARK } else { c };
     let mut s: String = s.chars().map(marked).collect();
     // Without one of them, another may no longer be part of a sign that is drawn.
     loop {
-        let hidden: BTreeSet<usize> = hidden_in(&s, Place::Line)
+        let hidden: BTreeSet<usize> = layout::hidden_in(&s, layout::Place::Line)
             .into_iter()
             .filter(|(_, c)| *c != MARK)
             .map(|(at, _)| at)
