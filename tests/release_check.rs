@@ -14,6 +14,11 @@ use std::sync::{Mutex, MutexGuard};
 /// The line the stand-ins are to print for `--version`.
 const VERSION: &str = "kureha 1.2.3";
 
+/// The line `kureha bot` says once the network bound held a throwaway child, without the hosts it
+/// goes on to name (kureha#469).
+const BOUND: &str =
+    "kureha bot: モデルの子プロセスのネットワーク制限が、試しの子プロセスで効くことを確かめました";
+
 /// One test at a time: on Linux a program just written cannot be started while a child that another
 /// thread starts still has it open for writing.
 fn alone() -> MutexGuard<'static, ()> {
@@ -34,14 +39,40 @@ impl Folder {
         let root = std::env::temp_dir().join(format!("kureha-362-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("tmp")).unwrap();
-        Folder(root)
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        let folder = Folder(root);
+        // The script's `mktemp`, which writes down what it made.
+        let log = folder.0.join("made");
+        folder.executable(
+            "bin/mktemp",
+            &format!(
+                "#!/bin/sh\nmade=$(PATH=/usr/bin:/bin mktemp \"$@\") || exit 1\n\
+                 echo \"$made\" >>'{}'\necho \"$made\"\n",
+                log.display()
+            ),
+        );
+        folder
+    }
+
+    /// Writes a program of the given text at `name` in this folder.
+    fn executable(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
     }
 
     /// Whether the script passes `kureha` as the file whose version line is `version`, and all it
-    /// said. It must leave nothing in its temp folder either way.
+    /// said. It must leave nothing behind either way: neither in its temp folder nor where it made
+    /// its own folder, which on macOS is in /tmp.
     fn check(&self, kureha: &Path, version: &str) -> (bool, String) {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/release-check.sh");
         let tmp = self.0.join("tmp");
+        let log = self.0.join("made");
+        let _ = std::fs::remove_file(&log);
+        let mut path = self.0.join("bin").into_os_string();
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
         // Each program it starts here ends by itself.
         #[allow(clippy::disallowed_methods)]
         let out = Command::new("/bin/sh")
@@ -50,17 +81,23 @@ impl Folder {
             .arg(version)
             .current_dir(&self.0)
             .env("TMPDIR", &tmp)
+            .env("PATH", path)
             .output()
             .unwrap();
         let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
         let left = std::fs::read_dir(&tmp).unwrap().count();
         assert_eq!(left, 0, "it left something behind: {said}");
+        let made = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(!made.is_empty(), "it made no folder with mktemp: {said}");
+        for folder in made.lines() {
+            assert!(!Path::new(folder).exists(), "it left {folder}: {said}");
+        }
         (out.status.success(), said)
     }
 }
 
 /// A made-up `kureha`: what it does for each thing the script asks of it, as shell commands. `cap`,
-/// `isolation` and `no_model` say what the real one says.
+/// `bound`, `isolation` and `no_model` say what the real one says.
 #[derive(Clone, Copy)]
 struct StandIn {
     version: &'static str,
@@ -76,7 +113,7 @@ struct StandIn {
 const SOUND: StandIn = StandIn {
     version: VERSION,
     doctor: "echo 'ok   KUREHA_MODEL: it is bounded'; echo 'FAIL makiba: not there'; exit 1",
-    normal: "cap",
+    normal: "bound; cap",
     no_temp: "isolation",
     no_folder: "no_model; cap",
 };
@@ -98,6 +135,7 @@ isolation() {{
     exit 1
 }}
 no_model() {{ echo 'kureha bot: この起動ではモデルを動かしません：x' >&2; }}
+bound() {{ echo '{BOUND}（つながるのは x だけ）。' >&2; }}
 case "$1" in
 --version) echo '{version}' ;;
 doctor) {doctor} ;;
@@ -110,16 +148,19 @@ bot)
 esac
 "#
         );
-        let path = folder.0.join(name);
-        std::fs::write(&path, text).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
+        folder.executable(name, &text)
     }
 }
 
 #[test]
 fn the_built_program_passes_the_release_check() {
     if !common::sandbox_gate("the_built_program_passes_the_release_check") {
+        return;
+    }
+    // On macOS the network bound needs no namespace, and `namespace_gate` would say not to run.
+    if cfg!(target_os = "linux")
+        && !common::namespace_gate("the_built_program_passes_the_release_check")
+    {
         return;
     }
     let _alone = alone();
@@ -129,8 +170,36 @@ fn the_built_program_passes_the_release_check() {
         env!("CARGO_PKG_VERSION"),
         " (not a release build)"
     );
-    let (passed, said) = folder.check(Path::new(env!("CARGO_BIN_EXE_kureha")), line);
+    let built = env!("CARGO_BIN_EXE_kureha");
+    let (passed, said) = folder.check(Path::new(built), line);
     assert!(passed, "{said}");
+
+    // The same once more through a program that keeps what the built one said at the normal start
+    // of the bot: the one with a temp folder and no look-up program. That start itself must say
+    // that the network bound held, before the cap ends it (kureha#469).
+    let heard = folder.0.join("heard");
+    let kept = folder.0.join("normal-start");
+    let wrapper = folder.executable(
+        "wrapper",
+        &format!(
+            r#"#!/bin/sh
+'{built}' "$@" >'{heard}' 2>&1
+status=$?
+cat '{heard}'
+if [ "$1" = bot ] && [ -d "$TMPDIR" ] && [ -z "${{KUREHA_DESK:-}}" ]; then cp '{heard}' '{kept}'; fi
+exit $status
+"#,
+            heard = heard.display(),
+            kept = kept.display(),
+        ),
+    );
+    let (passed, said) = folder.check(&wrapper, line);
+    assert!(passed, "{said}");
+    let start = std::fs::read_to_string(&kept).unwrap();
+    let lines: Vec<&str> = start.lines().collect();
+    let (last, before) = lines.split_last().unwrap();
+    assert!(last.contains("KUREHA_MONEY_CAP_DAY"), "{start}");
+    assert!(before.iter().any(|l| l.starts_with(BOUND)), "{start}");
 }
 
 #[test]
@@ -144,6 +213,14 @@ fn a_file_with_one_thing_wrong_is_refused_at_that_step() {
             "it is another release",
             StandIn {
                 version: "kureha 1.2.3 (not a release build)",
+                ..SOUND
+            },
+        ),
+        (
+            "version",
+            "it says one newline too many",
+            StandIn {
+                version: "kureha 1.2.3\n",
                 ..SOUND
             },
         ),
@@ -167,7 +244,31 @@ fn a_file_with_one_thing_wrong_is_refused_at_that_step() {
             "bot",
             "it runs without a model",
             StandIn {
-                normal: "no_model; cap",
+                normal: "bound; no_model; cap",
+                ..SOUND
+            },
+        ),
+        (
+            "bot",
+            "it does not say that the network bound held",
+            StandIn {
+                normal: "cap",
+                ..SOUND
+            },
+        ),
+        (
+            "bot",
+            "it says that the bound held only after the cap, on one line",
+            StandIn {
+                normal: "echo \"KUREHA_MONEY_CAP_DAY is no amount $(bound 2>&1)\" >&2; exit 1",
+                ..SOUND
+            },
+        ),
+        (
+            "bot",
+            "its last line, which names the cap, is the one that says the bound held",
+            StandIn {
+                normal: "echo \"$(bound 2>&1) KUREHA_MONEY_CAP_DAY\" >&2; exit 1",
                 ..SOUND
             },
         ),
