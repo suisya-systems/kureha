@@ -67,6 +67,11 @@ pub(super) struct LookUps {
     jobs: Mutex<Option<Arc<Jobs>>>,
     wake: tokio::sync::Notify,
     to_give_up: Mutex<ToGiveUp>,
+    /// The new cards with `中止` that Discord took and whose write failed: the message, and what it shows.
+    /// Written down before anything else is done with the card, so that no second one goes out for it: its
+    /// name would end a button that works. A card that waits for its first press goes anew instead, as no
+    /// press on a message that is not known counts there.
+    sent: Mutex<HashMap<i64, (u64, String)>>,
 }
 
 /// The messages that are to be given up and are not yet: a write that failed is tried again before
@@ -1124,7 +1129,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let Some((shown, room)) = job.map_err(|e| e.to_string())? else {
             return Ok(Went::Well);
         };
-        let Some(card) = blocking(inner, move |c| card(c, id)).await? else {
+        let Some(mut card) = blocking(inner, move |c| card(c, id)).await? else {
             return Ok(Went::Well);
         };
         let pressed = card
@@ -1136,7 +1141,22 @@ impl<D: Discord, M: Model> Bot<D, M> {
             waits.done(id);
             return Ok(Went::Well);
         }
-        if waits.waits(id, &look) || (card.message.is_none() && !inner.may_send()) {
+        if waits.waits(id, &look) {
+            return Ok(Went::Well);
+        }
+        let sent = inner.look_ups.sent.lock().unwrap().get(&id).cloned();
+        if let Some((message, shows)) = sent {
+            if let Err(e) = self.write_shown(id, message, shows.clone()).await {
+                return Ok(Went::Unwritten(look, e));
+            }
+            inner.look_ups.sent.lock().unwrap().remove(&id);
+            if shows == look {
+                waits.done(id);
+                return Ok(Went::Well);
+            }
+            card.message = Some(message);
+        }
+        if card.message.is_none() && !inner.may_send() {
             return Ok(Went::Well);
         }
         // Written before Discord is called: what the card shows is not known from here on, and a new
@@ -1191,20 +1211,30 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 });
             }
         };
-        let shows = look.clone();
-        let written = blocking(inner, move |c| {
+        Ok(match self.write_shown(id, message, look.clone()).await {
+            Ok(()) => {
+                waits.done(id);
+                Went::Well
+            }
+            Err(e) => {
+                if !edits && shown.may_cancel() {
+                    let sent = (message, look.clone());
+                    inner.look_ups.sent.lock().unwrap().insert(id, sent);
+                }
+                Went::Unwritten(look, e)
+            }
+        })
+    }
+
+    /// Writes down that the card of job `id` is the message `message`, and what it shows.
+    async fn write_shown(&self, id: i64, message: u64, shows: String) -> Result<(), String> {
+        blocking(&self.inner, move |c| {
             c.execute(
                 "UPDATE job_card SET message_id = ?2, drawn = ?3 WHERE job_id = ?1",
                 params![id, message as i64, shows],
             )?;
             Ok(())
-        });
-        Ok(match written.await {
-            Ok(()) => {
-                waits.done(id);
-                Went::Well
-            }
-            Err(e) => Went::Unwritten(look, e),
         })
+        .await
     }
 }

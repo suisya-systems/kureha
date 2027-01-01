@@ -21,7 +21,7 @@
 //! line, `utterance` or prompt, and nothing here reads what it says.
 
 use super::card::{Made, Waits, put};
-use super::job::{Ending, Jobs};
+use super::job::{Ending, Jobs, Stage};
 use super::layout::LaidError;
 use super::layout::look_up as drawn;
 use super::{Bot, Discord, Model, Outgoing};
@@ -120,14 +120,15 @@ impl<D: Discord, M: Model> Bot<D, M> {
             if !inner.may_send() {
                 return Ok(());
             }
-            // The button that holds the page back comes before the page, which waits while the record
-            // keeps the card from it.
-            if tellings.begun.get(&id).is_none_or(|b| b.taken == 0) {
-                self.button_first(jobs, id, tellings).await?;
-            }
             let Some(end) = aside(jobs, move |jobs| jobs.ending(id)).await? else {
                 return Ok(());
             };
+            // The button that holds the page back comes before the page, which waits while the record
+            // keeps the card from it. A press from here on is seen at each message.
+            let first = tellings.begun.get(&id).is_none_or(|b| b.taken == 0);
+            if first && end.stage == Stage::Done {
+                self.button_first(jobs, id, tellings).await?;
+            }
             if !self.tell_parts(jobs, &end, stops, tellings).await? {
                 return Ok(());
             }

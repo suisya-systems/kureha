@@ -280,6 +280,39 @@ async fn no_page_goes_out_while_the_record_keeps_the_button_from_the_card() {
     assert_eq!(out, Vec::<&str>::new(), "a page went out with no button");
 }
 
+/// Discord took the new card, and the write of that fails for a while: that card is the one that stays,
+/// its button works meanwhile, and the page follows it once.
+#[tokio::test(start_paused = true)]
+async fn a_new_card_whose_id_is_not_written_yet_is_not_sent_again() {
+    let mut r = rig("sent", "done", "NULL");
+    r.sql(
+        "CREATE TRIGGER fails BEFORE UPDATE ON job_card WHEN NEW.message_id IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;",
+    );
+    r.start();
+    settle(WAKE * 6).await;
+    assert_eq!(*r.discord.took.lock().unwrap(), [Took::CardWithCancel]);
+    r.sql("DROP TRIGGER fails;");
+    settle(WAKE * 20).await;
+    let took = r.discord.took.lock().unwrap().clone();
+    assert_eq!(took[..3], [Took::CardWithCancel, Took::End, Took::End]);
+    // The same card says then that the page was told.
+    assert_eq!(took[3..], [Took::Card]);
+}
+
+/// An end with no page has nothing to hold back, and waits for nothing of its card.
+#[tokio::test(start_paused = true)]
+async fn an_end_without_a_page_is_told_beside_a_card_that_does_not_read() {
+    let mut r = rig("no-page", "failed", "'3:open::false:false:'");
+    r.sql(
+        "UPDATE job SET reason = 'error', ended_at = '2026-12-26T00:10:00Z', request = x'ff';
+         UPDATE job_card SET note = 'x', note_at = 'no time';",
+    );
+    r.start();
+    settle(WAKE).await;
+    assert_eq!(r.discord.ends(), 1);
+}
+
 /// What Discord does not take holds no page back; the record does not stand in the way here.
 #[tokio::test(start_paused = true)]
 async fn a_page_goes_out_where_only_discord_keeps_the_edit() {
