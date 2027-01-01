@@ -1196,8 +1196,11 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   the prompt is used. On a failure the earlier turns are left out and only the new message's row is
   tried again. The page's delete of a row lists that row's `handover` rows and says kureha cannot
   take back what a provider already received (the rows stay). `utterance` and `about_you` ids are
-  reused after a delete, so `forget::handed_of` counts a handover only when it is at or after the
-  `at` / `proposed_at` of the row it names, and is called before that row is deleted.
+  reused after a delete, so any code that deletes such a row calls `forget::rows_gone` in the same
+  transaction (`handover.row_state` 1), and `forget::handed_of`, called before that, leaves those
+  handovers out. No time is compared for the others, save one written before the column was
+  (`row_state` null): dated before the row's `at` / `confirmed_at`, it is listed as not certain
+  (kureha#451).
 
 ## Forgetting a source row
 
