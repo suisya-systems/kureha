@@ -120,14 +120,15 @@ Built for mail (slice A):
 
 Built for the calendar (slice B): the same, as the connector `calendar-fetch`, with words of its own. Events
 of a file whose `last_good` is null or ahead are neither recorded nor shown. A list with no event of today,
-made when the last good fetch is old, says that the events are not known.
+made when the last good fetch is old, or when `from` to `to` does not hold the rest of the day, says that the
+events are not known.
 
 ## 4. A changed or deleted event
 
 - A row of `source_observation`, source `calendar`; `source_ref` is a hash of the calendar's id, then
   the event's id (an event id is unique only within its calendar, and a calendar's id is a mail
   address); `version` a hash of the content above. A change is a new row, once.
-- Which events stand is the list of (`source_ref`, `version`) of the last good file, in `position` of
+- Which events stand is the list of (`source_ref`, `version`) of the last good file, with its `from` and `to`, in `position` of
   the connector `calendar`, a row with no time beside that of `calendar-fetch`. Cancelled and declined ones
   are recorded and do not stand. One not in it is no longer shown. Its notes go with the expiry; its row with
   title, place and times stays in kureha's record until a forget, as a mail's subject does. No

@@ -141,7 +141,7 @@ fn judge(raw: &[u8], now: Timestamp) -> Result<Fetched, (Unknown, String)> {
 }
 
 /// The three keys that the file of the mail and that of the calendar share. What is said of a fault
-/// holds no word of the file.
+/// holds no word of the file but one of [`Failing`].
 pub(super) fn last_fetch(file: &Value, now: Timestamp) -> Result<Fetched, (Unknown, String)> {
     let content = |why: String| (Unknown::Content, why);
     if file.get("interface").and_then(Value::as_u64) != Some(INTERFACE) {
@@ -166,7 +166,7 @@ pub(super) fn last_fetch(file: &Value, now: Timestamp) -> Result<Fetched, (Unkno
         _ => return Err(content("its `last_good` is neither null nor a time".into())),
     };
     if last_good.duration_since(now) > AHEAD {
-        return Err((Unknown::Ahead, format!("its time {last_good} is ahead")));
+        return Err((Unknown::Ahead, "its `last_good` is ahead".into()));
     }
     Ok(Fetched { last_good, failing })
 }

@@ -383,10 +383,11 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 - `src/bot/calendar.rs` alone reads the file of `KUREHA_CALENDAR`: `Bot::calendar_loop` every five minutes, also
   with no mail connected, and the morning list itself before it is made. kureha makes no call to a calendar. The
   file's form is an interface with the programs outside (`docs/google-read.md`, section 2).
-- A file with one fault changes nothing. What the log says of it holds no word of the file.
+- A file with one fault changes nothing. What the log says of it holds no word of the file but one of `failing`.
+  Each read, the list's too, tells `health.rs` what it found, so a warning that waits is dropped once untrue.
 - Each version of an event is one row (`source` `calendar`): `detail` what is shown, `body` the notes. Which
-  versions stand is the `position` of the `connector_read` row `calendar`, which has no time. The row
-  `calendar-fetch` is as `mail-fetch` above, told by the same code; `calendar_loop` tells it, `mail_loop` the rest.
+  versions stand, and the period they were fetched for, is the `position` of the `connector_read` row `calendar`,
+  which has no time. The row `calendar-fetch` is as `mail-fetch` above, told by the same code; `calendar_loop` tells it, `mail_loop` the rest.
 - An event is shown only while its row is there, and none is written whose `source_ref` was forgotten.
 - **No event reaches a model.** No matter is made of one, and a query that hands rows of `source_observation` to a
   model names its source.

@@ -242,7 +242,8 @@ KUREHA_CALENDAR=/home/you/kureha-calendar/calendar.json
    "status": "confirmed", "answer": "accepted"}]}
 ```
 
-- `last_good` and `failing` are as in `KUREHA_MAIL_STATUS` above. `from` and `to` are the period fetched.
+- `last_good` and `failing` are as in `KUREHA_MAIL_STATUS` above. `from` and `to` are the period fetched;
+  `from` is no later than the fetch, and `to` is well past the end of the day.
 - `calendar` and `id` are not empty, and no two events have the same pair. Each occurrence of a repeating
   event is an event of its own, with an `id` of its own.
 - `start` and `end` are times with their zone. With `"all_day": true` they are dates, and `end` is the day
@@ -258,8 +259,8 @@ What you see:
 - The morning list begins with the events of today that are not over, also when nothing else is to be listed:
   title, place and times. Cancelled events and those you declined are left out.
 - When the last good fetch is older than `KUREHA_STALE_MINUTES`, the list says as of when the events are. If it
-  knows none of today then, a list that goes out anyway says 「今日の予定は分かりません」. No such line and no
-  events means that there are none.
+  knows none of today then, or the period fetched ends before today does, a list that goes out anyway
+  says 「今日の予定は分かりません」. No such line and no events means that there are none.
 - You are told once when the last good fetch is that old, also when the program itself stopped, and once when the
   file gives no good fetch for `KUREHA_UNREADABLE_MINUTES`.
 

@@ -219,7 +219,7 @@ impl Section {
                 let at = Hole::Md(Md(at.clone()));
                 Some(Md::fixed("laid_events_as_of", vec![("at", at)]).0)
             }
-            AsOf::Fresh | AsOf::Never => None,
+            AsOf::Fresh | AsOf::Unknown => None,
         };
         Some(Section { as_of, ..section })
     }
@@ -309,15 +309,15 @@ impl Section {
     }
 }
 
-/// That the events of the day are not known: no fetch went well lately, and none of today is known
-/// from before.
+/// That the events of the day are not known: no fetch of it went well lately, and none of today is
+/// known from before.
 fn unknown(today: &Today) -> Option<String> {
     if !today.events.is_empty() {
         return None;
     }
     match &today.as_of {
         AsOf::Fresh => None,
-        AsOf::Never => Some(Md::word("laid_events_unknown").0),
+        AsOf::Unknown => Some(Md::word("laid_events_unknown").0),
         AsOf::Old(at) => {
             let at = Hole::Md(Md(at.clone()));
             Some(Md::fixed("laid_events_unknown_since", vec![("at", at)]).0)

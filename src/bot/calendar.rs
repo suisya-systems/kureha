@@ -15,8 +15,8 @@
 //!
 //! Each version of an event is one row of `source_observation`: `detail` holds what is shown (title,
 //! place, times), `body` the notes alone, which the expiry empties. Which events stand is the list of
-//! (`source_ref`, `version`) of the last good file, in `position` of the connector [`CONNECTOR`], a row
-//! with no time; when that file was fetched, and why the latest fetch failed, is the connector
+//! (`source_ref`, `version`) of the last good file, with the period it is of, in `position` of the
+//! connector [`CONNECTOR`], a row with no time; when that file was fetched, and why the latest fetch failed, is the connector
 //! [`FETCH`]. An event is shown only while its row is there, so a forgotten one is gone at once, and
 //! [`record`] writes none again whose `source_ref` was forgotten, whatever its version.
 //!
@@ -85,8 +85,8 @@ pub(super) enum AsOf {
     Fresh,
     /// The last good fetch was this long ago or longer that it is said, at this time in the person's zone.
     Old(String),
-    /// No fetch ever went well.
-    Never,
+    /// No fetch ever went well, or the last good one is not of the whole rest of the day.
+    Unknown,
 }
 
 /// The events of the day that are not over.
@@ -123,9 +123,19 @@ struct Row {
     stands: bool,
 }
 
+/// What a file with a good fetch says.
+struct File {
+    fetched: Fetched,
+    period: Period,
+    rows: Vec<Row>,
+}
+
+/// From when to when the events were fetched.
+type Period = (Timestamp, Timestamp);
+
 /// Reads the file at `path`; an error comes with what the log says of it, which holds no word of the
-/// file.
-fn read(path: &Path, now: Timestamp) -> Result<(Fetched, Vec<Row>), (Unknown, String)> {
+/// file but one of the six of `failing`.
+fn read(path: &Path, now: Timestamp) -> Result<File, (Unknown, String)> {
     let content = |why: String| (Unknown::Content, why);
     let missing = |e: std::io::Error| (Unknown::Missing, e.to_string());
     if !path.is_absolute() {
@@ -156,15 +166,25 @@ fn read(path: &Path, now: Timestamp) -> Result<(Fetched, Vec<Row>), (Unknown, St
     if let Err((Unknown::Content, why)) = fetched {
         return Err(content(why));
     }
+    let period = period(&file).map_err(content)?;
     let rows = rows(&file).map_err(content)?;
-    Ok((fetched?, rows))
+    Ok(File {
+        fetched: fetched?,
+        period,
+        rows,
+    })
+}
+
+fn period(of: &Value) -> Result<Period, String> {
+    let (from, to) = (time(of, "from")?, time(of, "to")?);
+    if from >= to {
+        return Err("its `from` is not before its `to`".into());
+    }
+    Ok((from, to))
 }
 
 /// The rows of the events in `file`, or the rule that one breaks and where it stands in the list.
 fn rows(file: &Value) -> Result<Vec<Row>, String> {
-    if time(file, "from")? >= time(file, "to")? {
-        return Err("its `from` is not before its `to`".into());
-    }
     let Some(events) = file.get("events").and_then(Value::as_array) else {
         return Err("its `events` is no list".into());
     };
@@ -370,17 +390,17 @@ impl Kept {
 /// `mail_fetch.rs` does.
 fn record(
     conn: &Connection,
-    found: &Result<(Fetched, Vec<Row>), (Unknown, String)>,
+    found: &Result<File, (Unknown, String)>,
     now: Timestamp,
 ) -> Result<(), Error> {
     // The write lock from the start: a forget of another process is before the look at `deleted` or
     // after the rows.
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     match found {
-        Ok((fetched, rows)) => {
-            let word = fetched.failing.map_or("", Failing::word);
+        Ok(file) => {
+            let word = file.fetched.failing.map_or("", Failing::word);
             let mut standing = Vec::new();
-            for row in rows {
+            for row in &file.rows {
                 let forgotten: bool = tx.query_row(
                     "SELECT EXISTS (SELECT 1 FROM deleted
                                     WHERE account = ?1 AND source = ?2 AND source_ref = ?3)",
@@ -408,8 +428,10 @@ fn record(
                     standing.push((&row.source_ref, &row.version));
                 }
             }
-            connector::set_position(&tx, ACCOUNT, CONNECTOR, &json!(standing).to_string())?;
-            connector::record_read(&tx, ACCOUNT, FETCH, Some(word), fetched.last_good)?;
+            let (from, to) = (file.period.0.to_string(), file.period.1.to_string());
+            let stand = json!({"from": from, "to": to, "events": standing});
+            connector::set_position(&tx, ACCOUNT, CONNECTOR, &stand.to_string())?;
+            connector::record_read(&tx, ACCOUNT, FETCH, Some(word), file.fetched.last_good)?;
         }
         Err((why, _)) => {
             let word = match why {
@@ -425,14 +447,28 @@ fn record(
     Ok(tx.commit()?)
 }
 
-/// The (`source_ref`, `version`) of the events that stand.
-fn standing(conn: &Connection) -> Result<Vec<(String, String)>, Error> {
-    let list = connector::position(conn, ACCOUNT, CONNECTOR)?;
-    if list.is_empty() {
-        return Ok(Vec::new());
+/// The (`source_ref`, `version`) of an event.
+type Key = (String, String);
+
+/// The events that stand, and the period they are of; `None` before the first good file.
+fn standing(conn: &Connection) -> Result<Option<(Period, Vec<Key>)>, Error> {
+    let position = connector::position(conn, ACCOUNT, CONNECTOR)?;
+    if position.is_empty() {
+        return Ok(None);
     }
-    serde_json::from_str(&list)
-        .map_err(|e| Error::Config(format!("the list of the events does not read: {e}")))
+    let wrong = |why: String| Error::Config(format!("the list of the events does not read: {why}"));
+    let mut stand: Value = serde_json::from_str(&position).map_err(|e| wrong(e.to_string()))?;
+    let period = period(&stand).map_err(wrong)?;
+    let events = serde_json::from_value(stand["events"].take());
+    Ok(Some((period, events.map_err(|e| wrong(e.to_string()))?)))
+}
+
+/// Whether `period` holds the day `now` falls on in `zone` from `now` to its end.
+fn covers((from, to): Period, now: Timestamp, zone: &TimeZone) -> Result<bool, Error> {
+    let end = zone.to_datetime(now).date().tomorrow();
+    let end = end.and_then(|next| zone.to_timestamp(next.to_datetime(Time::midnight())));
+    let end = end.map_err(|e| Error::Config(format!("the day has no end: {e}")))?;
+    Ok(from <= now && end <= to)
 }
 
 /// The events of the day `now` falls on in `zone`, and how old they are; `limit` is from when on that
@@ -444,8 +480,12 @@ fn today(
     limit: Duration,
 ) -> Result<Today, Error> {
     let date = zone.to_datetime(now).date();
+    let (covered, keys) = match standing(conn)? {
+        Some((period, keys)) => (covers(period, now, zone)?, keys),
+        None => (false, Vec::new()),
+    };
     let mut found = Vec::new();
-    for (source_ref, version) in standing(conn)? {
+    for (source_ref, version) in keys {
         // No row: it was forgotten.
         let detail: Option<String> = conn
             .query_row(
@@ -470,13 +510,15 @@ fn today(
         .collect();
     let last = connector::read_back(conn, ACCOUNT, FETCH)?.and_then(|r| r.last_read_at);
     let as_of = match last {
-        None => AsOf::Never,
+        None => AsOf::Unknown,
         Some(at) => {
             let age = now.duration_since(at);
-            if age.is_negative() || age.unsigned_abs() < limit {
+            if !age.is_negative() && age.unsigned_abs() >= limit {
+                AsOf::Old(later::local(at, zone))
+            } else if covered {
                 AsOf::Fresh
             } else {
-                AsOf::Old(later::local(at, zone))
+                AsOf::Unknown
             }
         }
     };
@@ -524,31 +566,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
         }
     }
 
-    /// One read of the loop. What is wrong goes to the log and, past the unreadable limit, to the person.
+    /// One read of the loop.
     async fn read_calendar(&self, events: &Arc<EventLog>) {
-        let found = match self.take_calendar(events, |_| Ok(())).await {
-            Some(Ok((found, kept))) => {
-                if let Err(e) = kept {
-                    self.inner
-                        .log
-                        .line(&format!("could not write the events down: {e}"));
-                }
-                found
-            }
-            Some(Err(e)) => {
-                let line = format!("could not read the file with the events: {e}");
-                return self.inner.log.line(&line);
-            }
-            None => return,
-        };
-        match found {
-            Ok(last_good) => self.fetch_known(Fetches::Calendar, last_good).await,
-            Err((why, detail)) => {
-                self.inner.log.line(&format!(
-                    "the file with the events gives no good fetch: {detail}"
-                ));
-                self.fetch_unknown(Fetches::Calendar, why).await;
-            }
+        if let Some(Err(e)) = self.take_calendar(events, |_| Ok(())).await {
+            self.inner
+                .log
+                .line(&format!("could not write the events down: {e}"));
         }
     }
 
@@ -562,20 +585,18 @@ impl<D: Discord, M: Model> Bot<D, M> {
     ) -> Result<Today, String> {
         let (zone, limit) = (zone.clone(), self.stale_limit());
         let listed = move |conn: &Connection| today(conn, now, &zone, limit);
-        match self.take_calendar(events, listed).await {
-            None => Ok(Today::unset()),
-            Some(Ok((_, today))) => today.map_err(|e| e.to_string()),
-            Some(Err(e)) => Err(e),
-        }
+        let today = self.take_calendar(events, listed).await;
+        today.unwrap_or_else(|| Ok(Today::unset()))
     }
 
-    /// Reads the file into the record and gives what the file said, and what `then` finds in the record
-    /// afterwards; `None` with no file set.
+    /// Reads the file into the record and gives what `then` finds in the record afterwards; `None` with no
+    /// file set. What is wrong with the file goes to the log and, past the unreadable limit, to the person:
+    /// by every read, so that no warning goes out that a later read has found untrue.
     async fn take_calendar<T: Send + 'static>(
         &self,
         events: &Arc<EventLog>,
         then: impl FnOnce(&Connection) -> Result<T, Error> + Send + 'static,
-    ) -> Option<Result<(Said, Result<T, Error>), String>> {
+    ) -> Option<Result<T, String>> {
         let path = self.calendar()?;
         let _reading = self.inner.calendar.gate.lock().await;
         let (events, written) = (events.clone(), self.inner.calendar.written.clone());
@@ -589,14 +610,24 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 written.store(true, Ordering::SeqCst);
                 then(conn)
             });
-            (found.map(|(fetched, _)| fetched.last_good), then)
+            (found.map(|file| file.fetched.last_good), then)
         });
-        Some(done.await.map_err(|e| e.to_string()))
+        let (found, then) = match done.await {
+            Ok(done) => done,
+            Err(e) => return Some(Err(e.to_string())),
+        };
+        match found {
+            Ok(last_good) => self.fetch_known(Fetches::Calendar, last_good).await,
+            Err((why, detail)) => {
+                self.inner.log.line(&format!(
+                    "the file with the events gives no good fetch: {detail}"
+                ));
+                self.fetch_unknown(Fetches::Calendar, why).await;
+            }
+        }
+        Some(then.map_err(|e| e.to_string()))
     }
 }
-
-/// What the file said: its last good fetch, or why it gives none.
-type Said = Result<Timestamp, (Unknown, String)>;
 
 /// `line`, which names the systems that are connected, with the calendar named too when it is.
 pub fn named(line: &str, connected: bool) -> String {
@@ -627,7 +658,8 @@ fn plain(s: &str) -> String {
 
 /// Every event of the record, one version each: the one that stands, else the newest.
 fn list(conn: &Connection, zone: &TimeZone) -> Result<String, Error> {
-    let standing: HashSet<(String, String)> = standing(conn)?.into_iter().collect();
+    let standing = standing(conn)?.map(|(_, keys)| keys);
+    let standing: HashSet<Key> = standing.into_iter().flatten().collect();
     let mut rows = conn.prepare(
         "SELECT source_ref, version, detail FROM source_observation
          WHERE account = ?1 AND source = ?2 ORDER BY id",
@@ -678,4 +710,146 @@ pub fn print(db: &Path, zone: &TimeZone) -> Result<(), Error> {
     let text = list(&store::open(db)?, zone)?;
     std::io::Write::write_all(&mut std::io::stdout().lock(), text.as_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::health::HealthDm;
+    use super::super::{
+        Children, Clock, Config, InteractionRef, ModelError, Outgoing, StderrLog, mail_fetch,
+    };
+    use super::*;
+
+    const NOW: &str = "2027-01-04T00:00:00Z";
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = format!("kureha-calendar-{name}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn put(path: &Path, from: &str, to: &str) {
+        let file = json!({"interface": 1, "last_good": NOW, "failing": null,
+                          "from": from, "to": to, "events": []});
+        std::fs::write(path, file.to_string()).unwrap();
+    }
+
+    /// An empty list of events says that there are none only for a day the file is about.
+    #[test]
+    fn a_period_without_the_rest_of_the_day_leaves_its_events_unknown() {
+        let dir = folder("period");
+        let conn = store::open(&dir.join("kureha.db")).unwrap();
+        let path = dir.join("calendar.json");
+        let zone = TimeZone::get("Asia/Tokyo").unwrap();
+        // 09:00 there; the day ends at 15:00 UTC.
+        let now: Timestamp = NOW.parse().unwrap();
+        for (from, to, known) in [
+            (NOW, "2027-01-04T15:00:00Z", AsOf::Fresh),
+            ("2027-01-01T00:00:00Z", "2027-01-18T00:00:00Z", AsOf::Fresh),
+            (NOW, "2027-01-04T14:59:59Z", AsOf::Unknown),
+            (
+                "2027-01-04T00:00:01Z",
+                "2027-01-18T00:00:00Z",
+                AsOf::Unknown,
+            ),
+            (
+                "2027-01-04T15:00:00Z",
+                "2027-01-05T15:00:00Z",
+                AsOf::Unknown,
+            ),
+            (
+                "2027-01-01T00:00:00Z",
+                "2027-01-03T00:00:00Z",
+                AsOf::Unknown,
+            ),
+        ] {
+            put(&path, from, to);
+            record(&conn, &read(&path, now), now).unwrap();
+            let today = today(&conn, now, &zone, Duration::from_secs(3600)).unwrap();
+            assert_eq!(today.as_of, known, "{from} to {to}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    struct Idle;
+
+    impl Discord for Idle {
+        async fn send(&self, _: u64, _: Outgoing) -> Result<(), String> {
+            Ok(())
+        }
+        async fn respond(&self, _: &InteractionRef, _: Outgoing) -> Result<(), String> {
+            Ok(())
+        }
+        async fn defer(&self, _: &InteractionRef) -> Result<(), String> {
+            Ok(())
+        }
+        async fn followup(&self, _: &InteractionRef, _: Outgoing) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl Model for Idle {
+        async fn ask(&self, _: &Arc<Children>, _: String) -> Result<String, ModelError> {
+            Ok(String::new())
+        }
+    }
+
+    impl Clock for Idle {
+        fn now(&self) -> Timestamp {
+            NOW.parse().unwrap()
+        }
+    }
+
+    /// The sender asks the health marks just before a warning goes: a read for the list counts there as one
+    /// of the loop does.
+    #[tokio::test]
+    async fn a_read_for_the_list_takes_an_untrue_warning_back() {
+        let dir = folder("health");
+        let events = Arc::new(EventLog::open(&dir.join("kureha.db")).unwrap());
+        let config = Config {
+            person: 1,
+            defer_after: Duration::from_secs(3),
+            stop_limit: Duration::from_secs(5),
+        };
+        let log = Arc::new(StderrLog);
+        let bot = Bot::with_events(config, Arc::new(Idle), Idle, log, events.clone());
+        bot.set_clock(Arc::new(Idle));
+        bot.set_unreadable_limit(Duration::ZERO);
+        let path = dir.join("calendar.json");
+        bot.set_calendar(Some(path.clone()));
+        let warning = HealthDm {
+            source: FETCH.into(),
+            warning: true,
+        };
+        let instant = tokio::time::Instant::now;
+        let missing = Unknown::Missing;
+        let health = &bot.inner.health;
+        health.lock().unwrap().failed_for(FETCH, missing, instant());
+        assert!(health.lock().unwrap().hand_over(&warning, instant()));
+
+        let now: Timestamp = NOW.parse().unwrap();
+        // The file is there and does not read: another reason.
+        std::fs::write(&path, "{}").unwrap();
+        bot.events_for_list(&events, now, &TimeZone::UTC)
+            .await
+            .unwrap();
+        assert!(!health.lock().unwrap().still_for(FETCH, missing));
+        assert!(health.lock().unwrap().still_for(FETCH, Unknown::Content));
+        // It reads again.
+        put(&path, NOW, "2027-01-18T00:00:00Z");
+        bot.events_for_list(&events, now, &TimeZone::UTC)
+            .await
+            .unwrap();
+        assert!(!health.lock().unwrap().hand_over(&warning, instant()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_the_log_says_of_a_time_ahead_holds_no_word_of_the_file() {
+        let file = json!({"interface": 1, "last_good": "2027-02-03T04:05:06Z", "failing": null});
+        let (_, why) = mail_fetch::last_fetch(&file, NOW.parse().unwrap()).unwrap_err();
+        assert!(!why.contains("2027"), "{why}");
+    }
 }
