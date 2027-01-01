@@ -105,7 +105,8 @@ The third (kureha#353, 2026-12-26; the way to makiba kureha#378, off until the p
 machine how many a day): one press in the DM hands a request for new work to makiba, for good, with no undo window and no PIN. Its
 bounds: the text is seen whole and handed over byte for byte, to this one receiver; a card takes one
 press, ever; a stop ends every card that waits. A request is never an approval, nor an answer to one of
-makiba's questions.
+makiba's questions. An AI may decide that the card is shown (kureha#377), never what it says: the text is the
+person's own message.
 
 The fourth (kureha#354, 2026-12-31; the permission is built, nothing uses it yet), for a talk question
 alone, whose answer can only be read: the approval is given beforehand, by the person's press on the local

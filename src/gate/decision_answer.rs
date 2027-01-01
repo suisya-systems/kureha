@@ -611,8 +611,9 @@ fn is_ours(dropped: &Dropped) -> bool {
 
 fn says(taken: &Taken, found: &[Found]) -> Says {
     // Any other line with the word may be a second one, whatever stands there: all but a whole one for a
-    // reminder, which is there also when none was offered.
-    let other = |k: &Option<String>| k.as_deref() != Some(super::remind::KIND);
+    // reminder or a request, which is there also when none was offered.
+    let known = [super::remind::KIND, super::request::KIND];
+    let other = |k: &Option<String>| !k.as_deref().is_some_and(|k| known.contains(&k));
     let another = taken.dropped.iter().any(is_ours) || taken.strays.iter().any(other);
     let mark = taken.marks.iter().find(|m| m.kind() == KIND);
     let Some(fields) = mark.filter(|_| !another).and_then(|m| m.read::<Fields>()) else {
