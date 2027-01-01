@@ -487,6 +487,7 @@ mod tests {
         for own in [
             "lookup:take",
             "lookup:no",
+            "lookup:cancel",
             "remind:no",
             "remind:cancel",
             "remind:take:9",
