@@ -1011,7 +1011,9 @@ of the computer kureha runs on:
 
 The code holds for what you were shown. When a file came or went since, the path leads to another folder,
 or the record changed, nothing is done and you are shown the folder again. kureha does not notice that a file
-which was there already has new content. Any program that runs as you can type these commands too, an AI
+which was there already has new content. If a folder above it is on a disk that you mount and take away, have
+the disk mounted as it usually is: kureha shows what is at the path now, and the model can read what is there
+later. Any program that runs as you can type these commands too, an AI
 agent in your shell included: type the last one yourself.
 
 Every other folder of the record stays closed, also one inside the folder or around it. kureha does not take

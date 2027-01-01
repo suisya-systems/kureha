@@ -48,6 +48,9 @@
 //!   model once the command is known, until it is moved out of it or the folder taken out of the record.
 //!   The same goes for the token, the temp folder, the DB and the home when their settings are wrong at
 //!   a start;
+//! - a disk mounted over, or taken away from, a folder above a recorded one when `kureha folders` takes
+//!   that one back: the command shows what is at the path then, and a start opens what is there later.
+//!   It looks the same as a home or a data folder that is always on a disk of its own;
 //! - a file put into a folder between the last look of `kureha folders` and the next start, or written
 //!   anew under its old name between the two steps: nobody is shown it;
 //! - a folder refused as too wide or by its name: it is not written, so with the setting taken away
@@ -1794,8 +1797,8 @@ impl Shown {
     }
 
     /// Takes the folder out of the record that `conn` has open, and says whether it did. Nothing is
-    /// changed when anything but what is in the folder is not as it was shown, or when it may no
-    /// longer go by the settings as `service` gives them now. What is in it was compared by the code.
+    /// changed when anything is not as it was shown, or when it may no longer go by the settings as
+    /// `service` gives them now.
     fn take_back(
         &self,
         conn: &mut Connection,
@@ -1822,6 +1825,10 @@ impl Shown {
             return Ok(false);
         }
         now.may_go(&of, &service)?;
+        // Last, since it takes the longest: what came or went since it was shown.
+        if contents(of.folder()).ok().as_ref() != Some(&self.entries) {
+            return Ok(false);
+        }
         for row in &of.rows {
             tx.execute("DELETE FROM desk_folder WHERE id = ?1", [row.id])?;
         }
@@ -2157,6 +2164,16 @@ mod tests {
             .take_back(&mut case.open(), || case.service(&[]));
         assert!(matches!(done, Ok(true)), "{done:?}");
         assert_eq!(recorded(&case.open()).unwrap(), BTreeSet::new());
+    }
+
+    #[test]
+    fn a_file_that_came_after_the_look_inside_keeps_the_folder() {
+        let case = Mistake::new("late-file");
+        let shown = case.shown();
+        std::fs::write(case.folder.join("key"), "x").unwrap();
+        let done = shown.take_back(&mut case.open(), || case.service(&[]));
+        assert!(matches!(done, Ok(false)), "{done:?}");
+        assert_eq!(recorded(&case.open()).unwrap().len(), 1);
     }
 
     #[test]
