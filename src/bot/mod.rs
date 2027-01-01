@@ -973,7 +973,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                     });
                 }
                 work.retain(|h| !h.is_finished());
-                let task = tokio::spawn(run_work(inner, text, offer, question));
+                let task = tokio::spawn(run_work(inner, text, offer, question, talk_stops));
                 work.push(task.abort_handle());
                 task
             }
@@ -1013,7 +1013,8 @@ fn acted<D, M>(inner: &Inner<D, M>, ev: &Incoming) {
 }
 
 /// Answers a message with the model. `offer` is what the model is told of reminders; what it hands in
-/// of one goes there, once the answer is queued. Ended by a stop, this task tells nothing there.
+/// of one goes there, once the answer is queued. Ended by a stop, this task tells nothing there. What it
+/// hands in of a request for new work goes to `request::hear`, held to `stops` (kureha#377).
 /// `question` is the message as it arrived: it goes along with what is said to it, and wherever a stop
 /// drops it the person is told that it was not answered (kureha#488). Once a stop came since, nothing
 /// is queued, the answer is recorded as stopped and the reminder's side is told nothing, as when a stop
@@ -1023,14 +1024,18 @@ async fn run_work<D: Discord, M: Model>(
     text: String,
     offer: remind::Offer,
     question: stop::Question,
+    stops: Option<answer::StopCount>,
 ) {
     let channel = question.channel;
-    let answered = matches!(offer, remind::Offer::Answered);
-    let told = match offer {
-        remind::Offer::Mark(told) => Some(told),
-        remind::Offer::Nothing | remind::Offer::Answered => None,
+    let answered = matches!(offer, remind::Offer::Answered(_));
+    let (told, card) = match offer {
+        remind::Offer::Mark(told) => (Some(told), None),
+        remind::Offer::Nothing => (None, None),
+        remind::Offer::Answered(card) => (None, card),
     };
     let reminds = told.is_some();
+    // The message, when the model was told how to ask for a request's card.
+    let mut may_ask = None;
     let word = mark::Word::new();
     // The kinds of marks that the call is offered.
     let mut kinds = Vec::new();
@@ -1110,7 +1115,14 @@ async fn run_work<D: Discord, M: Model>(
                 about.push(remind::offered(&word, inner.now(), &inner.zone(), &words));
                 kinds.push(remind::KIND);
             }
-            // Behind the reminders: its line is the last of the answer.
+            if let Some(asked) = recorded.asked
+                && let Some(offered) = request::offered(&inner.requests, &word)
+            {
+                about.push(offered);
+                kinds.push(request::KIND);
+                may_ask = Some((asked, text.clone()));
+            }
+            // Behind the others: its line is the last of the answer.
             if let Some(given) = &given {
                 about.push(decision_answer::offered(&word, given, &inner.zone()));
                 kinds.push(decision_answer::KIND);
@@ -1171,6 +1183,26 @@ async fn run_work<D: Discord, M: Model>(
                     inner.log.line(&remind::dropped_line(dropped));
                 }
             }
+            let wanted = may_ask.and_then(|(asked, text)| {
+                request::read(&taken).map(|read| request::Wanted {
+                    channel,
+                    text,
+                    asked,
+                    stops,
+                    read,
+                })
+            });
+            // Hands it on; who waits for the number of the reminder that the model marked, if anybody.
+            let ask_for = |wanted, over, question| {
+                let beside = request::hear(inner.clone(), wanted, over, question);
+                match card {
+                    Some(card) => {
+                        let _ = beside.send(card);
+                        None
+                    }
+                    None => Some(beside),
+                }
+            };
             if !taken.answer.is_empty() || empty {
                 // The program's own word on the decisions is the last part (kureha#453).
                 let beneath = match (&inner.events, &given) {
@@ -1184,13 +1216,16 @@ async fn run_work<D: Discord, M: Model>(
                 // stop that cancels a queued part, or refuses them all, records it as stopped.
                 let parts = answer_parts(&taken.answer);
                 let count = parts.len() + beneath.len();
+                let (ending, over) = tokio::sync::oneshot::channel();
                 let delivery = history::Delivery::new(pending, &taken.answer, count, question);
-                let delivery = Arc::new(delivery);
+                let delivery = Arc::new(delivery.ending_with(ending));
                 let parts = parts.into_iter().map(layout::Dm::from).collect();
                 let outbox = &inner.outbox;
                 match outbox.enqueue_answer_of(hold, channel, parts, beneath, delivery) {
                     true => {
-                        let heard = remind::Heard::Answer(taken, turns, names(&given), None);
+                        let beside = wanted.and_then(|w| ask_for(w, Some(over), None));
+                        let names = names(&given);
+                        let heard = remind::Heard::Answer(taken, turns, names, None, beside);
                         (Some(heard), Text::NoteDone)
                     }
                     false => (None, Text::NoteStopped),
@@ -1207,8 +1242,11 @@ async fn run_work<D: Discord, M: Model>(
                 // is all that is said to the question.
                 pending.none();
                 let names = names(&given);
-                let question = Some(Box::new(question));
-                let heard = remind::Heard::Answer(taken, turns, names, question);
+                let (question, beside) = match wanted {
+                    Some(wanted) => (None, ask_for(wanted, None, Some(question))),
+                    None => (Some(Box::new(question)), None),
+                };
+                let heard = remind::Heard::Answer(taken, turns, names, question, beside);
                 (Some(heard), Text::NoteDone)
             }
         }

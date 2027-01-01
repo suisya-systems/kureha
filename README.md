@@ -646,6 +646,23 @@ and restart: cards that still wait end.
 DM `makiba：` and what you want. kureha answers with a card that shows the whole text; nothing is handed
 over until you press `この内容で頼む`, and then exactly that text, once.
 
+You can also say it in everyday words, for example `READMEの導入を半分に短くしてほしい`. The AI that answers then
+decides whether the same card comes below its answer, and nothing else of it: the card's text is your one
+message as you wrote it, without characters that show nothing.
+
+- The AI can miss a request, or show a card you did not want: leave that one, or press `やめる`. `makiba：`
+  always brings the card, with no AI in between.
+- Nothing of earlier messages is on the card. Say the whole wish in one message; if it is not clear by
+  itself, the AI is told to ask.
+- Such a message is part of the talk: it is in kureha's record, went to the model provider with the
+  question, and can be in later ones. One that begins with `makiba：` is not. While this is on, each
+  question also tells the provider that makiba takes work on your software projects.
+- A reminder and a request in one message get a card each, the reminder's first. A message that kureha
+  itself reads as a plain reminder goes to no AI, so a wish in it is not seen.
+- A restart between the answer and its card loses the card. Write the wish again.
+
+About what is handed over, either way:
+
 - The text goes to makiba's secretary, an AI, and so to its model provider. The secretary may write
   Issues from it, and an Issue in a public repository can be read by anyone. Put in no secret.
 - It is a wish and approves nothing. A running makibad with makiba#2908 starts no work on an Issue filed
