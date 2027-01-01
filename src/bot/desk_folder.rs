@@ -64,12 +64,12 @@
 //!   one, and is moved into this folder later: it keeps the reading it was granted (the gap accepted
 //!   for the keys, kureha#272);
 //! - on macOS, the folder made while kureha runs under a name with one of the few characters outside
-//!   ASCII that open by an ASCII name (listed in `makiba_keys.rs`).
+//!   ASCII that open by an ASCII name (listed in `src/makiba/keys.rs`).
 
 use super::config::{self, Desk};
 use super::isolate::Isolation;
-use super::makiba_keys::{End, MAX_BUILDS, absent, walk};
 use super::no_model::Why;
+use super::path_walk::{End, MAX_BUILDS, absent, walk};
 use super::seatbelt::{ANY_CHARACTER, DATA_VOLUME};
 use super::workroot::{PREPARE_DEADLINE, WORK_ROOT_PREFIX, within};
 use crate::doctor::OfService;

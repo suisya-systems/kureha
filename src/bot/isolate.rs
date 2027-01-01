@@ -1,6 +1,6 @@
 //! The model child runs under Landlock: the kernel refuses it the DB, the files named after the
 //! DB beside it (SQLite's `-wal`, `-shm` and `-journal`, the backups), the token file, makiba's
-//! keys (kureha#272, `makiba_keys.rs`, there or made later) and the outside program's folders with
+//! keys (kureha#272, `src/makiba/keys.rs`, there or made later) and the outside program's folders with
 //! all in them (kureha#317, `desk_folder.rs`, which says what stays open), by whatever path it
 //! tries. The program hands it the prompt on stdin and reads its answer on stdout, as before. Its network is bounded to the model API host by `netns.rs` (kureha#155).
 //!
@@ -40,12 +40,13 @@
 //! writing before the child started would stay writable, but none is handed to it.
 
 use super::desk_folder::{self, DeskFolders, Fault, ForBot};
-use super::makiba_keys::{MakibaKeys, settled};
+use super::path_walk::settled;
 pub(super) use super::workroot::wait_within;
 use super::workroot::{
     NOT_ENFORCED, NOT_IN_TIME, OWN_FOLDER_NOT_WRITABLE, PREPARE_DEADLINE, PROOF_DEADLINE,
     ProofFolders, WRITE_NOT_ENFORCED, WorkRoot, within,
 };
+use crate::makiba::keys::MakibaKeys;
 use crate::{Error, store};
 
 use std::collections::BTreeSet;

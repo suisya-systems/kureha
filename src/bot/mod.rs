@@ -28,6 +28,8 @@ pub mod checks;
 pub mod claims;
 pub mod config;
 pub mod connector;
+#[path = "../gate/deadline_run.rs"]
+pub(crate) mod deadline_run;
 #[path = "../gate/decision.rs"]
 pub mod decision;
 #[path = "../gate/decision_answer.rs"]
@@ -88,6 +90,8 @@ mod notify;
 mod outbox;
 #[path = "../page.rs"]
 pub mod page;
+#[path = "../gate/path_walk.rs"]
+pub(crate) mod path_walk;
 pub mod pin;
 #[path = "../gate/put_back.rs"]
 mod put_back;

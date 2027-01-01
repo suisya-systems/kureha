@@ -1,7 +1,7 @@
 //! The model child on macOS runs under the system's sandbox (kureha#111): `sandbox-exec` applies
 //! the profile of `seatbelt.rs` and then becomes the model program. The system refuses the child
 //! the DB, the files named after it beside it, the token file, makiba's keys (kureha#272,
-//! `makiba_keys.rs`, there or made later) and the outside program's folders with all in them
+//! `src/makiba/keys.rs`, there or made later) and the outside program's folders with all in them
 //! (kureha#317, `desk_folder.rs`, which says what stays open), by whatever path it tries, and
 //! every write outside its own fresh working folder, which is also its `HOME` and `TMPDIR`. The
 //! program is handed the prompt on stdin and its answer is read from stdout, as on Linux.
@@ -31,12 +31,13 @@
 //!   starts a sandbox of its own: it may fail, and then it fails closed.
 
 use super::desk_folder::{self, DeskFolders, Fault, ForBot};
-use super::makiba_keys::{MakibaKeys, settled};
+use super::path_walk::settled;
 use super::seatbelt::{self, Protected, SANDBOX_EXEC};
 use super::workroot::{
     NOT_ENFORCED, NOT_IN_TIME, OWN_FOLDER_NOT_WRITABLE, PREPARE_DEADLINE, PROOF_DEADLINE,
     ProofFolders, WRITE_NOT_ENFORCED, WorkRoot, wait_within, within,
 };
+use crate::makiba::keys::MakibaKeys;
 use crate::{Error, store};
 
 use std::collections::BTreeSet;
