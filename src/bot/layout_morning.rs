@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::bot::awaited::Awaited;
-use crate::bot::calendar::{AsOf, Listed, Today};
+use crate::bot::calendar::{Listed, Today};
 use crate::bot::needs_reply::{Open, UNREAD_SHOWN, Unread};
 use crate::bot::notify::AwaitedPart;
 use crate::bot::remind;
@@ -214,14 +214,13 @@ impl Section {
         };
         let rows = today.events.iter().take(ROWS).map(row).collect();
         let section = Section::new(Kind::Events, today.events.len(), 0, rows)?;
-        let as_of = match &today.as_of {
-            AsOf::Old(at) => {
-                let at = Hole::Md(Md(at.clone()));
-                Some(Md::fixed("laid_events_as_of", vec![("at", at)]).0)
-            }
-            AsOf::Unknown => Some(Md::word("laid_events_partial").0),
-            AsOf::Fresh => None,
-        };
+        let old = today.old.clone().map(|at| {
+            let at = Hole::Md(Md(at));
+            Md::fixed("laid_events_as_of", vec![("at", at)]).0
+        });
+        let partial = (!today.whole).then(|| Md::word("laid_events_partial").0);
+        let as_of: String = old.into_iter().chain(partial).collect();
+        let as_of = Some(as_of).filter(|s| !s.is_empty());
         Some(Section { as_of, ..section })
     }
 
@@ -316,14 +315,11 @@ fn unknown(today: &Today) -> Option<String> {
     if !today.events.is_empty() {
         return None;
     }
-    match &today.as_of {
-        AsOf::Fresh => None,
-        AsOf::Unknown => Some(Md::word("laid_events_unknown").0),
-        AsOf::Old(at) => {
-            let at = Hole::Md(Md(at.clone()));
-            Some(Md::fixed("laid_events_unknown_since", vec![("at", at)]).0)
-        }
+    if let Some(at) = today.old.clone() {
+        let at = Hole::Md(Md(at));
+        return Some(Md::fixed("laid_events_unknown_since", vec![("at", at)]).0);
     }
+    (!today.whole).then(|| Md::word("laid_events_unknown").0)
 }
 
 /// What the plain morning list says of the day's events, with at most `rows` of them.
@@ -1020,14 +1016,19 @@ mod tests {
             unread: &[],
             unjudged: 0,
         };
-        for (as_of, partial) in [(AsOf::Unknown, true), (AsOf::Fresh, false)] {
+        for (old, whole) in [(false, false), (false, true), (true, false), (true, true)] {
             let event = Listed {
                 when: "10:00〜11:00".into(),
                 title: "made-up".into(),
                 place: String::new(),
             };
             let events = vec![event];
-            let today = Today { events, as_of };
+            let at = old.then(|| "1月3日 21:10".to_string());
+            let today = Today {
+                events,
+                old: at,
+                whole,
+            };
             let layout = Layout::list(&[], &BTreeMap::new(), &mail, now()).with_events(&today);
             let laid = layout.laid(plain()).components;
             check(&laid).unwrap();
@@ -1036,7 +1037,9 @@ mod tests {
             for shown in [readable(&laid), readable_text(&stand_in), text] {
                 assert!(shown.contains("made-up"), "{shown}");
                 let said = shown.contains("ほかにもあるかもしれません");
-                assert_eq!(said, partial, "{shown}");
+                assert_eq!(said, !whole, "{shown}");
+                let said = shown.contains("1月3日 21:10 に取ってきた内容です");
+                assert_eq!(said, old, "{shown}");
             }
         }
     }

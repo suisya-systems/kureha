@@ -79,21 +79,14 @@ pub(super) struct Listed {
     pub(super) place: String,
 }
 
-/// How old what is known of the events is.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum AsOf {
-    Fresh,
-    /// The last good fetch was this long ago or longer that it is said, at this time in the person's zone.
-    Old(String),
-    /// No fetch ever went well, or the last good one is not of the whole rest of the day.
-    Unknown,
-}
-
 /// The events of the day that are not over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Today {
     pub(super) events: Vec<Listed>,
-    pub(super) as_of: AsOf,
+    /// When the last good fetch was, in the person's zone, where that is so long ago that it is said.
+    pub(super) old: Option<String>,
+    /// The last good fetch is of the whole rest of the day; not so where none ever went well.
+    pub(super) whole: bool,
 }
 
 impl Today {
@@ -101,7 +94,8 @@ impl Today {
     fn unset() -> Today {
         Today {
             events: Vec::new(),
-            as_of: AsOf::Fresh,
+            old: None,
+            whole: true,
         }
     }
 }
@@ -480,7 +474,7 @@ fn today(
     limit: Duration,
 ) -> Result<Today, Error> {
     let date = zone.to_datetime(now).date();
-    let (covered, keys) = match standing(conn)? {
+    let (whole, keys) = match standing(conn)? {
         Some((period, keys)) => (covers(period, now, zone)?, keys),
         None => (false, Vec::new()),
     };
@@ -509,20 +503,12 @@ fn today(
         .map(|(_, title, place, when)| Listed { when, title, place })
         .collect();
     let last = connector::read_back(conn, ACCOUNT, FETCH)?.and_then(|r| r.last_read_at);
-    let as_of = match last {
-        None => AsOf::Unknown,
-        Some(at) => {
-            let age = now.duration_since(at);
-            if !age.is_negative() && age.unsigned_abs() >= limit {
-                AsOf::Old(later::local(at, zone))
-            } else if covered {
-                AsOf::Fresh
-            } else {
-                AsOf::Unknown
-            }
-        }
-    };
-    Ok(Today { events, as_of })
+    let old = last.filter(|at| {
+        let age = now.duration_since(*at);
+        !age.is_negative() && age.unsigned_abs() >= limit
+    });
+    let old = old.map(|at| later::local(at, zone));
+    Ok(Today { events, old, whole })
 }
 
 impl<D: Discord, M: Model> Bot<D, M> {
@@ -748,30 +734,22 @@ mod tests {
         let zone = TimeZone::get("Asia/Tokyo").unwrap();
         // 09:00 there; the day ends at 15:00 UTC.
         let now: Timestamp = NOW.parse().unwrap();
-        for (from, to, known) in [
-            (NOW, "2027-01-04T15:00:00Z", AsOf::Fresh),
-            ("2027-01-01T00:00:00Z", "2027-01-18T00:00:00Z", AsOf::Fresh),
-            (NOW, "2027-01-04T14:59:59Z", AsOf::Unknown),
-            (
-                "2027-01-04T00:00:01Z",
-                "2027-01-18T00:00:00Z",
-                AsOf::Unknown,
-            ),
-            (
-                "2027-01-04T15:00:00Z",
-                "2027-01-05T15:00:00Z",
-                AsOf::Unknown,
-            ),
-            (
-                "2027-01-01T00:00:00Z",
-                "2027-01-03T00:00:00Z",
-                AsOf::Unknown,
-            ),
+        for (from, to, whole) in [
+            (NOW, "2027-01-04T15:00:00Z", true),
+            ("2027-01-01T00:00:00Z", "2027-01-18T00:00:00Z", true),
+            (NOW, "2027-01-04T14:59:59Z", false),
+            ("2027-01-04T00:00:01Z", "2027-01-18T00:00:00Z", false),
+            ("2027-01-04T15:00:00Z", "2027-01-05T15:00:00Z", false),
+            ("2027-01-01T00:00:00Z", "2027-01-03T00:00:00Z", false),
         ] {
             put(&path, from, to);
             record(&conn, &read(&path, now), now).unwrap();
-            let today = today(&conn, now, &zone, Duration::from_secs(3600)).unwrap();
-            assert_eq!(today.as_of, known, "{from} to {to}");
+            // Whether the fetch is old is a question of its own.
+            for (limit, old) in [(3600, false), (0, true)] {
+                let today = today(&conn, now, &zone, Duration::from_secs(limit)).unwrap();
+                assert_eq!(today.whole, whole, "{from} to {to}");
+                assert_eq!(today.old.is_some(), old, "{from} to {to}");
+            }
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
