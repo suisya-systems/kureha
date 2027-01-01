@@ -74,6 +74,21 @@ pub fn record_read(
     Ok(())
 }
 
+/// Writes down where `connector` stands and no time, so that it never counts as stale.
+pub(super) fn set_position(
+    conn: &Connection,
+    account: i64,
+    connector: &str,
+    position: &str,
+) -> Result<(), Error> {
+    conn.execute(
+        "INSERT INTO connector_read (account, connector, position) VALUES (?1, ?2, ?3)
+         ON CONFLICT (account, connector) DO UPDATE SET position = excluded.position",
+        params![account, connector, position],
+    )?;
+    Ok(())
+}
+
 /// Writes down that `connector` was read, with no time, so that it never counts as stale: only that
 /// it was ever read (kureha#360). A row that is there stays as it is, and nothing is written then.
 pub(crate) fn mark_read(conn: &Connection, account: i64, connector: &str) -> Result<(), Error> {
