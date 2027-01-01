@@ -7,9 +7,11 @@
 //! Its other buttons put the entries it announces off (kureha#44, `later.rs`), and only a bot
 //! with an event log, which can keep that promise, shows them.
 
+use super::calendar::Today;
 use super::health::{Health, HealthDm};
+use super::layout::reminders::{EVENTS_FIRST, events_text};
 use super::layout::{self, Dm, LaidError, Laying, Layout, said};
-use super::mail_fetch::{self, Unknown};
+use super::mail_fetch::{Fetches, Unknown};
 use super::outbox::{Hold, Notice, NoticeKind};
 use super::text::{Text, pending_line, with_why};
 use super::{Began, Bot, Discord, Model, ModelError, Outgoing, later, why};
@@ -172,27 +174,109 @@ impl AwaitedPart<'_> {
 ///
 /// Its layout (kureha#273) is made from the same entries; the text is what a Discord without
 /// layouts shows.
+///
+/// kureha#444: the events of the day come before all else, and are enough for a list. That they are
+/// not known is said in a list that goes out anyway, and makes none.
 pub(super) fn morning_message(
     view: Option<&screen::View>,
     put_off: &std::collections::HashSet<i64>,
     marks: &BTreeMap<i64, String>,
     awaited: &AwaitedPart,
+    today: &Today,
     now: Timestamp,
 ) -> Option<(String, Vec<i64>, Layout)> {
-    let items: Vec<_> = view
-        .map(|v| {
-            order::items(v)
-                .into_iter()
-                .filter(|i| !put_off.contains(&i.pending.id))
-                .collect()
-        })
-        .unwrap_or_default();
+    let rest = |limit| listed(view, put_off, marks, awaited, now, limit);
+    let chars = |s: &str| s.chars().count();
+    let Some((whole, ids, layout)) = rest(LIMIT) else {
+        if today.events.is_empty() {
+            return None;
+        }
+        let layout = Layout::list(&[], marks, awaited, now).with_events(today);
+        return Some((events_within(today, LIMIT), Vec::new(), layout));
+    };
+    let layout = layout.with_events(today);
+    let Some(least) = events_text(today, 1) else {
+        return Some((whole, ids, layout));
+    };
+    // The first events, as many as leave the rest the room of its smallest form.
+    let need = smallest(view, put_off, marks, awaited);
+    let first = (1..=EVENTS_FIRST)
+        .rev()
+        .filter_map(|n| events_text(today, n))
+        .find(|text| chars(text) + 1 + need <= LIMIT)
+        .unwrap_or(least);
+    let (rest, ids, _) = rest(LIMIT - chars(&first) - 1)?;
+    let events = events_within(today, LIMIT - chars(&rest) - 1);
+    Some((format!("{events}\n{rest}"), ids, layout))
+}
+
+/// The day's events within `limit` characters, at least one of them.
+fn events_within(today: &Today, limit: usize) -> String {
+    (1..=today.events.len().max(1))
+        .rev()
+        .filter_map(|n| events_text(today, n))
+        .find(|text| text.chars().count() <= limit)
+        .or_else(|| events_text(today, 1))
+        .unwrap_or_default()
+}
+
+/// The entries of `view` that are not in `put_off`.
+fn left_of(
+    view: Option<&screen::View>,
+    put_off: &std::collections::HashSet<i64>,
+) -> Vec<order::Item> {
+    view.map(|v| {
+        order::items(v)
+            .into_iter()
+            .filter(|i| !put_off.contains(&i.pending.id))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// The characters [`listed`] needs to show its first entry and each of its sections.
+fn smallest(
+    view: Option<&screen::View>,
+    put_off: &std::collections::HashSet<i64>,
+    marks: &BTreeMap<i64, String>,
+    awaited: &AwaitedPart,
+) -> usize {
+    let ranked = order::ranked(&left_of(view, put_off));
+    let Some(first) = ranked.first() else {
+        return awaited.minimum();
+    };
+    let total = ranked.len();
+    let head = Text::MorningHeadUnordered { total };
+    let one = std::slice::from_ref(first);
+    let entry = list_text(one, head, &BTreeMap::new(), marks, LIMIT);
+    let more = Text::PendingMore { n: total }.render();
+    let sections = match awaited.is_empty() {
+        true => 0,
+        false => AWAITED_RESERVE.max(awaited.minimum() + 1),
+    };
+    // The two headings differ by a few characters.
+    entry.chars().count() + more.chars().count() + 1 + sections + HEADS_DIFFER
+}
+
+/// More than the characters by which one heading of the list is longer than the other.
+const HEADS_DIFFER: usize = 60;
+
+/// The morning list beside the day's events, in at most `limit` characters.
+fn listed(
+    view: Option<&screen::View>,
+    put_off: &std::collections::HashSet<i64>,
+    marks: &BTreeMap<i64, String>,
+    awaited: &AwaitedPart,
+    now: Timestamp,
+    limit: usize,
+) -> Option<(String, Vec<i64>, Layout)> {
+    let items = left_of(view, put_off);
     if items.is_empty() {
         if awaited.is_empty() {
             return None;
         }
         let layout = Layout::list(&[], marks, awaited, now);
-        return Some((awaited.sections(LIMIT), Vec::new(), layout));
+        return Some((awaited.sections(limit), Vec::new(), layout));
     }
     let ranked = order::ranked(&items);
     let layout = Layout::list(&ranked, marks, awaited, now);
@@ -208,7 +292,7 @@ pub(super) fn morning_message(
     let ids = ranked.iter().map(|i| i.pending.id).collect();
     if awaited.is_empty() {
         return Some((
-            list_text(&ranked, head, &BTreeMap::new(), marks, LIMIT),
+            list_text(&ranked, head, &BTreeMap::new(), marks, limit),
             ids,
             layout,
         ));
@@ -219,11 +303,11 @@ pub(super) fn morning_message(
         &BTreeMap::new(),
         marks,
         // The mail sections' smallest form, and the break before them, always fit (kureha#150).
-        LIMIT - AWAITED_RESERVE.max(awaited.minimum() + 1),
+        limit.saturating_sub(AWAITED_RESERVE.max(awaited.minimum() + 1)),
     );
     let foot = format!("\n{}", Text::PendingFooter.render());
     let body = text.strip_suffix(&foot).unwrap_or(&text);
-    let budget = LIMIT.saturating_sub(text.chars().count() + 1);
+    let budget = limit.saturating_sub(text.chars().count() + 1);
     let section = awaited.sections(budget);
     Some((format!("{body}\n{section}{foot}"), ids, layout))
 }
@@ -689,16 +773,13 @@ impl<D: Discord, M: Model> Bot<D, M> {
             .enqueue_health(channel, said::fixed(text), dm);
     }
 
-    /// The mail program's status file gives no good fetch (kureha#361): as [`Bot::source_failed`],
-    /// with a DM that says `why` in words of its own.
-    pub(super) async fn fetch_unknown(&self, why: Unknown) {
+    /// A fetching program's file gives no good fetch of `of` (kureha#361): as
+    /// [`Bot::source_failed`], with a DM that says `why` in words of its own.
+    pub(super) async fn fetch_unknown(&self, of: Fetches, why: Unknown) {
         let (due, limit) = {
             let mut health = self.inner.health.lock().unwrap();
             let now = tokio::time::Instant::now();
-            (
-                health.failed_for(mail_fetch::CONNECTOR, why, now),
-                health.limit(),
-            )
+            (health.failed_for(of.connector(), why, now), health.limit())
         };
         if !due || !self.inner.children.is_open() {
             return;
@@ -706,9 +787,9 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let Some(channel) = self.dm_channel().await else {
             return;
         };
-        let msg = said::fetch_unknown(why, limit.as_secs().div_ceil(60));
+        let msg = said::fetch_unknown(of, why, limit.as_secs().div_ceil(60));
         let dm = HealthDm {
-            source: mail_fetch::CONNECTOR.to_string(),
+            source: of.connector().to_string(),
             warning: true,
         };
         self.inner
@@ -716,24 +797,24 @@ impl<D: Discord, M: Model> Bot<D, M> {
             .enqueue_health_for(channel, msg, dm, Some(why));
     }
 
-    /// The mail program's status file gives its last good fetch, at `last_good`: said once where the
-    /// person was told that it gave none.
-    pub(super) async fn fetch_known(&self, last_good: Timestamp) {
+    /// A fetching program's file gives the last good fetch of `of`, at `last_good`: said once where
+    /// the person was told that it gave none.
+    pub(super) async fn fetch_known(&self, of: Fetches, last_good: Timestamp) {
         let back = self
             .inner
             .health
             .lock()
             .unwrap()
-            .good(mail_fetch::CONNECTOR, tokio::time::Instant::now());
+            .good(of.connector(), tokio::time::Instant::now());
         if !back || !self.inner.children.is_open() {
             return;
         }
         let Some(channel) = self.dm_channel().await else {
             return;
         };
-        let msg = said::fetch_known(last_good, &self.inner.zone());
+        let msg = said::fetch_known(of, last_good, &self.inner.zone());
         let dm = HealthDm {
-            source: mail_fetch::CONNECTOR.to_string(),
+            source: of.connector().to_string(),
             warning: false,
         };
         self.inner.outbox.enqueue_health(channel, msg, dm);

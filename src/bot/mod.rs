@@ -16,6 +16,7 @@ pub mod answer;
 pub mod approval;
 pub mod awaited;
 pub mod bound;
+pub mod calendar;
 mod cap;
 #[path = "../gate/card.rs"]
 mod card;
@@ -352,6 +353,8 @@ struct Inner<D, M> {
     mail_read: Mutex<awaited::MailRead>,
     /// Held across a read of the mail folder, so the timer and the morning list never overlap.
     mail_gate: tokio::sync::Mutex<()>,
+    /// The file with the events (kureha#444).
+    calendar: calendar::State,
     /// The model's name `handover` records for the mail handed to it (kureha#139).
     handover_model: Mutex<Option<String>>,
     /// Where the pages listen (`KUREHA_PAGE_PORT`, kureha#261).
@@ -712,6 +715,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 awaited: Mutex::new(awaited::Settings::default()),
                 mail_read: Mutex::new(awaited::MailRead::default()),
                 mail_gate: tokio::sync::Mutex::new(()),
+                calendar: calendar::State::default(),
                 handover_model: Mutex::new(None),
                 page_port: Mutex::new(config::PagePort::Unset),
                 person_key: Mutex::new(None),

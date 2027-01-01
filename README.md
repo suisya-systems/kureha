@@ -118,7 +118,7 @@ until that is put right; see "When kureha runs without a model".
 
 **A folder that could not be written into the record is closed only while the setting names it.** Do not
 take away or change `KUREHA_MAIL_DIR` after a start whose log says
-「メールのフォルダ（KUREHA_MAIL_DIR）の全部または一部を…記録できませんでした」, or that ended before it
+「メールや予定のフォルダ（KUREHA_MAIL_DIR、KUREHA_CALENDAR）の全部または一部を…記録できませんでした」, or that ended before it
 could say anything, until a later start has gone through without that line. The same goes when `KUREHA_DB`
 names another record or an old copy: it does not know the folders written since, so name them again.
 
@@ -224,6 +224,50 @@ fi
 printf '{"interface": 1, "last_good": %s, "failing": %s}\n' "$last" "$failing" > "$status.$$" &&
   mv "$status.$$" "$status"
 ```
+
+#### Today's events in the morning list (optional)
+
+kureha makes no call to a calendar and holds no credential for one. It reads one file, which another program
+of your choice replaces after each fetch, and lists today's events from it. Name the file by its full path:
+
+```
+KUREHA_CALENDAR=/home/you/kureha-calendar/calendar.json
+```
+
+```json
+{"interface": 1, "last_good": "2027-01-04T00:00:00Z", "failing": null,
+ "from": "2027-01-04T00:00:00Z", "to": "2027-01-18T00:00:00Z",
+ "events": [{"calendar": "made-up", "id": "made-up-1", "title": "Made-up meeting", "place": "", "notes": "",
+   "start": "2027-01-04T01:00:00Z", "end": "2027-01-04T02:00:00Z", "all_day": false,
+   "status": "confirmed", "answer": "accepted"}]}
+```
+
+- `last_good` and `failing` are as in `KUREHA_MAIL_STATUS` above. `from` and `to` are the period fetched.
+- `calendar` and `id` are not empty, and no two events have the same pair. Each occurrence of a repeating
+  event is an event of its own, with an `id` of its own.
+- `start` and `end` are times with their zone. With `"all_day": true` they are dates, and `end` is the day
+  after the last one.
+- `status` is `confirmed`, `tentative` or `cancelled`. `answer`, which you gave to an invitation, is `accepted`,
+  `tentative`, `declined`, `needs_action`, or empty when nobody asked.
+- Every key is always there, and the file is at most 4 MiB. One fault, and kureha takes nothing of the file:
+  what it knew before stands. Its log says which rule is broken and where, and no word of the file.
+- The program writes the new file beside the old one, in the same folder, and renames it.
+
+What you see:
+
+- The morning list begins with the events of today that are not over, also when nothing else is to be listed:
+  title, place and times. Cancelled events and those you declined are left out.
+- When the last good fetch is older than `KUREHA_STALE_MINUTES`, the list says as of when the events are. If it
+  knows none of today then, a list that goes out anyway says 「今日の予定は分かりません」. No such line and no
+  events means that there are none.
+- You are told once when the last good fetch is that old, also when the program itself stopped, and once when the
+  file gives no good fetch for `KUREHA_UNREADABLE_MINUTES`.
+
+**Give the file a folder of its own, with nothing else in it.** The model cannot open that folder, under the same
+rules as a mail folder above, so what is said there of names, links, hard links and moves holds here. With the file directly in
+your home folder, kureha runs without a model. The file itself may not be a link, and its path begins with `/`:
+else kureha does not read it, and tells you so. `kureha doctor` names the calendar among what the service is
+connected to and does not judge the file or its folder yet.
 
 ### 5. makiba (optional)
 
@@ -384,7 +428,9 @@ the date and time where you are, and the clock times that `朝`, `昼`, `夕方`
 the name of your time zone.
 
 **Discord**: the DMs to you carry subjects, senders, the draft's text and recipients, and check
-warnings that can quote a mail.
+warnings that can quote a mail. With `KUREHA_CALENDAR` they also carry the title, place and times of
+today's events. An event's notes, its calendar and your answer go nowhere, and the model provider gets
+nothing of an event unless you write of it in the DM.
 
 makiba's secretary, and through it its model provider and perhaps a GitHub Issue, receives the text of a
 request you press, once you turned that on; see "Asking makiba for new work from the DM".
@@ -397,16 +443,18 @@ back. kureha's own model does not get such a message.
 The record stays on your machine, in `KUREHA_DB` (default
 `$XDG_STATE_HOME/kureha/kureha.db`, else `~/.local/state/kureha/kureha.db`), with daily copies
 beside it (7 kept). A mail older than `KUREHA_MAIL_WINDOW_DAYS` is not read in, and a mail's body
-is emptied `KUREHA_BODY_DAYS` after it was read.
+is emptied `KUREHA_BODY_DAYS` after it was read. So are an event's notes; its title, place and times stay
+until you forget it.
 
 ## What you see each day
 
-What comes from makiba or from mail is there only when that system is connected; with neither ever
+What comes from makiba, from mail or from a calendar is there only when that system is connected; with none ever
 connected the morning list holds your reminders alone, and with none open there is no list.
 `KUREHA_MAKIBA=off` leaves out everything of makiba, also what kureha had read before. If you take
 mail away after kureha has read some, the mail it recorded can still be listed.
 
-- **The morning list**, at `KUREHA_LIST_TIMES` in `KUREHA_TIME_ZONE`: the reminders you were told of
+- **The morning list**, at `KUREHA_LIST_TIMES` in `KUREHA_TIME_ZONE`: today's events ("Today's events in
+  the morning list"), the reminders you were told of
   and have not marked done, makiba's pending entries
   (buttons `1時間後` and `明日9:00` put them off), the mail that needs a reply, the mail kureha
   could not read, and the replies you are still waiting for after `KUREHA_AWAITED_DAYS`. New
@@ -722,6 +770,7 @@ To open it again, send `resume` or `再開`. A restart does not resume it. To en
 ```sh
 kureha forget --source mail --ref '<the mail file name, without the ":" and what follows>'
 kureha forget --before 2026-01-31T00:00:00Z
+kureha forget --source calendar --ref <the ref that `kureha calendar` prints>
 ```
 
 The first deletes a mail, its drafts and approvals, and keeps it from being read in again. A draft
@@ -731,6 +780,11 @@ what a draft was written from. The answer counts what stayed.
 
 If two of your mail folders hold different mails under one file name, kureha stores the second one
 under that name with a suffix. No command shows it, so the bare name deletes the first one.
+
+The third deletes an event with every earlier version of it, and a later change does not bring it back.
+`kureha calendar` lists the events in the record. One occurrence of a repeating event is forgotten alone,
+and an event moved to another calendar is another event. The copy in the file of `KUREHA_CALENDAR` and the
+event in your calendar stay: kureha cannot write there.
 
 The second command deletes your DM conversation said before that time, and every reminder you asked
 for before it, also one whose time has not come, which is not told any more, and one you marked done,
@@ -742,7 +796,7 @@ you" proposals that wait for your confirmation when a message they were made fro
 kureha cannot tell that it is still there, so a proposal can go early; what you confirmed stays. If
 you ran it with an older kureha, run it once more: proposals left from then go too.
 
-Neither command reaches the daily copies, DMs already in Discord, or what the model provider received; the answer lists what
+None of them reaches the daily copies, DMs already in Discord, or what the model provider received; the answer lists what
 was handed over.
 
 `kureha forget --before` also empties the text of each request you made before that time, and ends its
@@ -783,8 +837,8 @@ the command counts these calls), and a card that kureha cannot edit, of which on
 
 Commands you run by hand use your shell's environment, not the settings file (`kureha week` is the
 exception for `KUREHA_MAIL_SELF`, `KUREHA_TIME_ZONE`, `KUREHA_MAKIBA` and `KUREHA_MAIL_DIR`, and
-leaves out the lines of what is not connected unless the week holds something of it; `kureha decisions`
-and `kureha forget --decision` are for `KUREHA_TIME_ZONE`; `kureha talk` takes the record and all it needs from
+leaves out the lines of what is not connected unless the week holds something of it; `kureha decisions`,
+`kureha calendar` and `kureha forget --decision` are for `KUREHA_TIME_ZONE`; `kureha talk` takes the record and all it needs from
 there). If you set `KUREHA_DB` or anything else
 there that a command needs, load the file first, as in
 `(set -a; . "${XDG_CONFIG_HOME:-$HOME/.config}/kureha/env"; set +a; kureha spend)`.
@@ -797,6 +851,7 @@ there that a command needs, load the file first, as in
 | `kureha checks` | What each draft check refused, and how often you sent it unchanged anyway |
 | `kureha ready` | Whether kureha has run long and well enough on the targets below. It counts makiba's entries only |
 | `kureha decisions` | What you decided, confirmed or not; see "Keeping what you decided" |
+| `kureha calendar` | The events in the record, each with the ref to forget it by; see "Forget" |
 | `kureha talk` | Whether the permission to ask an AI outside is in force, or why not; see "Permitting talk with an AI outside" |
 | `kureha order` | makiba's pending entries, ranked by what they unblock |
 | `kureha events [--since <time>]` | What kureha did |
@@ -824,6 +879,7 @@ All are optional.
 | `KUREHA_MAIL_WINDOW_DAYS` | 30 | Older mail is not read in |
 | `KUREHA_MAIL_SILENT_HOURS` | 24 | Hours with no new mail before a DM asks you to check the fetching program |
 | `KUREHA_MAIL_STATUS` | none | The file in which the fetching program says how its runs went, a full path; see "Mail folder (optional)" |
+| `KUREHA_CALENDAR` | none | The file with the events that another program fetched, a full path, in a folder of its own; see "Today's events in the morning list (optional)" |
 | `KUREHA_STALE_MINUTES` | 60 | Minutes a source may go unread before you are told |
 | `KUREHA_AWAITED_DAYS` | 3 | Days without an answer before a thread is listed as awaited |
 | `KUREHA_BODY_DAYS` | 30 | Days after which a mail body is emptied, and the text of a request, counted from when it came to its present state. A request you have not pressed by then ends |
@@ -932,7 +988,7 @@ written the folder: then it runs without a model until you move that thing out o
 
 ### When kureha runs without a model
 
-When kureha cannot keep the model out of the outside program's folder, a mail folder, or one its record
+When kureha cannot keep the model out of the outside program's folder, a mail folder, the calendar's, or one its record
 knows, it starts all the same and runs no model until the next start. A DM says why and what to do, once for each
 reason until a start has a model again; a message to kureha is answered with the same; and `kureha doctor`
 has the line `FAIL last start`. None of these names the folder's path; kureha's log does.
@@ -945,7 +1001,7 @@ has the line `FAIL last start`. None of these names the folder's path; kureha's 
   days back by then.
 
 To repair it, first take a key in the outside program's folder away. Then do what the DM says and restart
-kureha. For a folder that is in kureha's record a change of `KUREHA_DESK_DIR` or `KUREHA_MAIL_DIR` repairs
+kureha. For a folder that is in kureha's record a change of `KUREHA_DESK_DIR`, `KUREHA_MAIL_DIR` or `KUREHA_CALENDAR` repairs
 nothing, since kureha keeps the model out of every folder it was ever given: move what is in the way out of
 that folder, or put back or take away the link or mount on its path. Then do the steps above again before a
 new key goes in.
@@ -953,7 +1009,8 @@ new key goes in.
 For a mail folder with a name or a place kureha cannot close: stop kureha, move the mail to a folder of its
 own with a plain name (move it, leave no copy), write that path into `KUREHA_MAIL_DIR`, here and in the
 fetching program, and start kureha. **Do not take the setting away instead:** such a folder is not in
-kureha's record, so the model would run and could read mail in it.
+kureha's record, so the model would run and could read mail in it. The same goes for the calendar: move its file to
+a folder of its own and write the new path of the file into `KUREHA_CALENDAR`.
 
 When another file cannot be kept from the model either, such as the token, `kureha bot` does not start, as
 without such a folder. Whether the model's network can be bounded is not tried in a run without a model: if

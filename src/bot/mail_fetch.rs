@@ -86,6 +86,32 @@ pub enum Unknown {
     Content,
     /// Its time is ahead of kureha's clock.
     Ahead,
+    /// The setting names a link, or no full path; of the calendar's file alone (`calendar.rs`).
+    Place,
+}
+
+/// What an outside program fetches and says the last good fetch of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fetches {
+    Mail,
+    Calendar,
+}
+
+impl Fetches {
+    /// The connector's name in `connector_read`, and the source's in the health marks.
+    pub fn connector(self) -> &'static str {
+        match self {
+            Fetches::Mail => CONNECTOR,
+            Fetches::Calendar => super::calendar::FETCH,
+        }
+    }
+
+    /// What `connector` is the last good fetch of; `None` for one that is read itself.
+    pub(super) fn of(connector: &str) -> Option<Fetches> {
+        [Fetches::Mail, Fetches::Calendar]
+            .into_iter()
+            .find(|f| f.connector() == connector)
+    }
 }
 
 /// Reads the file at `path`; an error comes with what the log says of it.
@@ -111,6 +137,13 @@ pub fn read(path: &Path, now: Timestamp) -> Result<Fetched, (Unknown, String)> {
 fn judge(raw: &[u8], now: Timestamp) -> Result<Fetched, (Unknown, String)> {
     let content = |why: String| (Unknown::Content, why);
     let file: Value = serde_json::from_slice(raw).map_err(|e| content(e.to_string()))?;
+    last_fetch(&file, now)
+}
+
+/// The three keys that the file of the mail and that of the calendar share. What is said of a fault
+/// holds no word of the file.
+pub(super) fn last_fetch(file: &Value, now: Timestamp) -> Result<Fetched, (Unknown, String)> {
+    let content = |why: String| (Unknown::Content, why);
     if file.get("interface").and_then(Value::as_u64) != Some(INTERFACE) {
         return Err(content(format!("its interface is not {INTERFACE}")));
     }
@@ -129,7 +162,7 @@ fn judge(raw: &[u8], now: Timestamp) -> Result<Fetched, (Unknown, String)> {
         }
         Some(Value::String(at)) => at
             .parse()
-            .map_err(|e| content(format!("its `last_good` is no time: {e}")))?,
+            .map_err(|_| content("its `last_good` is no time".into()))?,
         _ => return Err(content("its `last_good` is neither null nor a time".into())),
     };
     if last_good.duration_since(now) > AHEAD {
@@ -220,12 +253,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
             }
         };
         match found {
-            Ok(fetched) => self.fetch_known(fetched.last_good).await,
+            Ok(fetched) => self.fetch_known(Fetches::Mail, fetched.last_good).await,
             Err((why, detail)) => {
                 self.inner.log.line(&format!(
                     "the mail program's status file gives no good fetch: {detail}"
                 ));
-                self.fetch_unknown(why).await;
+                self.fetch_unknown(Fetches::Mail, why).await;
             }
         }
     }

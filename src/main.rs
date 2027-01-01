@@ -19,6 +19,9 @@
 //! `kureha decisions`: list what the person decided, from the record. `kureha forget --decision
 //! <number>` forgets one, with every answer that may hold its words, and asks in the same way.
 //!
+//! `kureha calendar`: list the events in the record, each with the ref that `kureha forget --source
+//! calendar --ref <ref>` takes (`bot::calendar`).
+//!
 //! `kureha talk`: say whether the permission to ask an AI outside in a talk is in force; `kureha talk
 //! offer` writes an offer of one, which allows nothing until the person presses on the local page, and
 //! `kureha talk end` ends it (`bot::talk_permission`).
@@ -61,7 +64,8 @@
 //! `KUREHA_MAIL_SILENT_HOURS` (how long no new mail may arrive in any mail folder before the person
 //! is told to check the program that fetches it, default 24), `KUREHA_MAIL_STATUS` (the file in
 //! which that program says how its fetches went; with it the person is told when they stop or fail,
-//! and not when no new mail arrives),
+//! and not when no new mail arrives), `KUREHA_CALENDAR` (the file a program outside puts the fetched
+//! events in: today's stand in the morning list),
 //! `KUREHA_MAIL_SELF` (the person's own addresses, separated by commas; with none, no reply is
 //! awaited and no thread is judged as needing a reply), `KUREHA_AWAITED_DAYS` (default 3: days without an answer before a thread is listed
 //! as awaited), `KUREHA_BODY_DAYS` (default 30: days after which a mail body is emptied,
@@ -123,6 +127,7 @@ fn main() -> ExitCode {
         [a] if a == "checks" => db_path().and_then(|db| bot::checked::print(&db)),
         [a] if a == "ready" => db_path().and_then(|p| bot::readiness::run(&p, Timestamp::now())),
         [a] if a == "decisions" => run_decisions(),
+        [a] if a == "calendar" => run_calendar(),
         [a, flag, what] if a == "forget" && (flag == "--before" || flag == "--decision") => {
             run_forget(flag, what, Others::Unsaid)
         }
@@ -152,7 +157,7 @@ fn main() -> ExitCode {
         _ => {
             eprintln!(
                 "usage: kureha [order | bot | doctor | events [--since <time>] | \
-                 week [--json] [--until <time>] | ready | decisions | forget (--before <time> | --decision <number>) [--and-those <code> | --keep-those <code>] | \
+                 week [--json] [--until <time>] | ready | decisions | calendar | forget (--before <time> | --decision <number>) [--and-those <code> | --keep-those <code>] | \
                  talk [offer --days <n> --minutes <n> --cost <amount> --month <amount> --chars <n> | end] | spend | sends | checks | pin set | pin unlock | schema proposal | service install | \
                  service uninstall | --version]"
             );
@@ -294,6 +299,12 @@ fn desk_caller() -> bot::desk::Caller {
 fn run_decisions() -> Result<(), Error> {
     take_settings(&["KUREHA_TIME_ZONE"]);
     bot::decision::print(&db_path()?, &bot::config::time_zone()?)
+}
+
+/// Prints the events in the record, from the record only.
+fn run_calendar() -> Result<(), Error> {
+    take_settings(&["KUREHA_TIME_ZONE"]);
+    bot::calendar::print(&db_path()?, &bot::config::time_zone()?)
 }
 
 /// `kureha forget --before <time>` or `--decision <number>`.
@@ -549,6 +560,9 @@ fn run_bot() -> Result<(), Error> {
         &std::env::var_os("PATH").unwrap_or_default(),
         awaited.mail_dir.is_some(),
     )?;
+    let calendar = bot::config::calendar();
+    let mut connected = connected;
+    connected[0] = bot::calendar::named(&connected[0], calendar.is_some());
     say(&connected);
     let mail_status = bot::config::mail_status();
     if let Some(line) = bot::mail_fetch::unused(mail_status.as_deref(), awaited.mail_dir.is_some())
@@ -605,6 +619,7 @@ fn run_bot() -> Result<(), Error> {
         bot.set_stale_limit(stale_limit);
         bot.set_mail_silent_limit(mail_silent_limit);
         bot.set_mail_status(mail_status);
+        bot.set_calendar(calendar);
         bot.set_handover_model(
             std::env::var("KUREHA_MODEL_NAME")
                 .ok()
@@ -614,6 +629,8 @@ fn run_bot() -> Result<(), Error> {
         let egress = tokio::spawn(async move { refusals.egress_loop(api_hosts).await });
         let mailer = bot.clone();
         let mail = tokio::spawn(async move { mailer.mail_loop().await });
+        let reader = bot.clone();
+        let calendar = tokio::spawn(async move { reader.calendar_loop().await });
         tokio::spawn(bot::page::run(bot.clone(), db.clone()));
         tokio::spawn(bot::about_you::run(bot.clone(), db.clone()));
         tokio::spawn(bot::approval::run(bot.clone(), db.clone()));
@@ -661,6 +678,7 @@ fn run_bot() -> Result<(), Error> {
         promises.abort();
         morning.abort();
         mail.abort();
+        calendar.abort();
         notices.abort();
         money.abort();
         no_model.abort();

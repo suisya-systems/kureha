@@ -4,7 +4,7 @@
 //! `isolate_macos.rs` hold the folders with their own means, and the proof at the start tries each.
 //!
 //! The folders that programs outside put what they fetched in (`config::fetched_into`, kureha#441) go
-//! the same way: today those of `KUREHA_MAIL_DIR`. All below holds for them too, but that none of them
+//! the same way: today those of `KUREHA_MAIL_DIR` and that of the file of `KUREHA_CALENDAR`. All below holds for them too, but that none of them
 //! has to be there, that the check code is the desk's alone, and that no key is spoken of.
 //!
 //! Every path ever given stays refused, also with the setting gone: at each start, before the rules
@@ -119,7 +119,7 @@ impl Fault {
                     "モデルに読ませないフォルダ {} は {held} を含むので、守るとモデルが動けません",
                     path.display()
                 ),
-                "KUREHA_MAIL_DIR にはメールだけのフォルダを、KUREHA_DESK_DIR には調べもの係だけのフォルダを書いてください"
+                "KUREHA_MAIL_DIR にはメールだけのフォルダを、KUREHA_DESK_DIR には調べもの係だけのフォルダを書いてください。KUREHA_CALENDAR のファイルは、予定だけの専用のフォルダに移し、そのファイルの場所を書いてください"
                     .into(),
             ),
             Fault::Within(path, place) => (
@@ -127,7 +127,7 @@ impl Fault {
                     "モデルに読ませないフォルダ {} は {place} の中にあるので、使えません",
                     path.display()
                 ),
-                "ほかの場所に作った専用のフォルダを、KUREHA_MAIL_DIR か KUREHA_DESK_DIR に書いてください"
+                "ほかの場所に作った専用のフォルダを、KUREHA_MAIL_DIR か KUREHA_DESK_DIR に書いてください。KUREHA_CALENDAR のファイルは、予定だけの専用のフォルダに移し、そのファイルの場所を書いてください"
                     .into(),
             ),
             Fault::Name(path) => (
@@ -239,7 +239,7 @@ const CHANGED: &str = "モデルに読ませないフォルダの記録が、確
 // but a fault, which names it as the start's own line does.
 const KNOWN: &str = "調べもの係のフォルダは、この kureha の記録にあります（照合番号 {code}）。この行は {at} に起動したプロセス {process} のものです。";
 const NOT_NOTED: &str = "調べもの係のフォルダを記録できませんでした：{reason}。kureha doctor の desk folder の行が ok になるまで、そこに鍵を置かないでください。";
-const FETCHED_NOT_NOTED: &str = "メールのフォルダ（KUREHA_MAIL_DIR）の全部または一部を、モデルに読ませないフォルダとして記録できませんでした：{reason}。記録できないうちに KUREHA_MAIL_DIR を消したり変えたりすると、モデルの子プロセスがそのフォルダのメールを読めます。";
+const FETCHED_NOT_NOTED: &str = "メールや予定のフォルダ（KUREHA_MAIL_DIR、KUREHA_CALENDAR）の全部または一部を、モデルに読ませないフォルダとして記録できませんでした：{reason}。記録できないうちにこれらの設定を消したり変えたりすると、モデルの子プロセスがそのフォルダの中を読めます。";
 const NO_HOME: &str = "HOME が設定されていないため、モデルに読ませないフォルダがホームフォルダを含まないか確かめられません。HOME を設定してください";
 const KEPT_NOT_FOUND: &str = "モデルに読ませないフォルダに含めてはいけない場所（ホームフォルダなど）を、時間内に確かめられませんでした";
 const NO_THREAD: &str = "モデルに読ませないフォルダを確かめるスレッドを作れませんでした（{error}）";
@@ -461,8 +461,8 @@ pub(crate) fn judged(
     }
 }
 
-/// The faults `kureha doctor` finds in the folders things are fetched into, without a look inside.
-/// One that is not there has none.
+/// The faults `kureha doctor` finds in the folders mail is fetched into, without a look inside. One that
+/// is not there has none. Doctor does not judge the calendar's folder yet.
 pub(crate) fn fetched_faults(get: &dyn Fn(&str) -> Option<OsString>, root: &Path) -> Vec<Fault> {
     let kept = Kept::found(get, root);
     let fault = |path: &PathBuf| {
@@ -471,7 +471,7 @@ pub(crate) fn fetched_faults(get: &dyn Fn(&str) -> Option<OsString>, root: &Path
             .unwrap_or_else(|e| Err(Fault::Unlisted(path.clone(), e.to_string())))
             .err()
     };
-    let paths = config::fetched_into(get, root);
+    let paths = config::mail_into(get, root);
     paths.iter().filter_map(fault).collect()
 }
 
