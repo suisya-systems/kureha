@@ -14,6 +14,10 @@ jobs:
     runs-on: ubuntu-latest
     env:
       CARGO_TERM_COLOR: always
+      # kureha's own build output is not saved (below), so incremental data would serve
+      # nothing; without it and debuginfo, kureha builds faster (kureha#471).
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -41,6 +45,10 @@ jobs:
       # Tests write under target/tmp and may leave files that cannot be read; one such file
       # makes saving the whole cache fail, so target/tmp is not saved (kureha#471). It must be
       # `target/*`: `target/` is archived whole, and an exclusion under it does nothing.
+      #
+      # Only the dependencies are saved: with kureha's own programs and tests the caches of the
+      # two systems do not fit in what GitHub keeps for a repository. The last step of the job
+      # takes them out. The key says `deps` so that a larger cache from before is not restored.
       - name: Cache cargo
         if: hashFiles('Cargo.toml') != ''
         uses: actions/cache@v4
@@ -51,9 +59,9 @@ jobs:
             ~/.cargo/git/db/
             target/*
             !target/tmp
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-deps-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-cargo-deps-
 
       - name: Format
         if: hashFiles('Cargo.toml') != ''
@@ -76,6 +84,11 @@ jobs:
         if: hashFiles('Cargo.toml') != ''
         run: cargo test --locked
 
+      # actions/cache saves after the last step, and only when the job succeeded.
+      - name: Leave kureha's own output out of the cache
+        if: hashFiles('Cargo.toml') != ''
+        run: cargo clean -p kureha
+
   # The whole test suite on macOS (kureha#262), with the toolchain of rust-toolchain.toml. The
   # model child's isolation (kureha#111) is tested for real, under this machine's own
   # sandbox-exec. A test of the Linux-only network bound reports NOT RUN here and counts as
@@ -91,6 +104,9 @@ jobs:
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
+      # As in the job above.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -110,9 +126,9 @@ jobs:
             ~/.cargo/git/db/
             target/*
             !target/tmp
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-deps-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-cargo-deps-
 
       # The library, the program and every test target build on macOS.
       - name: Clippy
@@ -120,3 +136,7 @@ jobs:
 
       - name: Test
         run: cargo test --locked
+
+      # Only the dependencies are saved, as in the job above.
+      - name: Leave kureha's own output out of the cache
+        run: cargo clean -p kureha
