@@ -453,7 +453,8 @@ until you forget it.
 What comes from makiba, from mail or from a calendar is there only when that system is connected; with none ever
 connected the morning list holds your reminders alone, and with none open there is no list.
 `KUREHA_MAKIBA=off` leaves out everything of makiba, also what kureha had read before. If you take
-mail away after kureha has read some, the mail it recorded can still be listed.
+mail away after kureha has read some, the mail it recorded can still be listed. If you take the calendar away,
+no new list names an event; a list that was made before and could not be sent yet still goes out as it was made.
 
 - **The morning list**, at `KUREHA_LIST_TIMES` in `KUREHA_TIME_ZONE`: today's events ("Today's events in
   the morning list"), the reminders you were told of
