@@ -391,6 +391,10 @@ what you did after the copy was made, so look at this before you resume:
 
 - A reply that was sent since can look as if it still waits.
 - What you deleted with `kureha forget` can be back. Run it again.
+- The number of a decision you made after the copy can be given to another one. So
+  `kureha forget --decision` shows which decision has the number now before it deletes anything. The card of
+  a decision made after the copy stays in Discord with its words: the record does not know it, and no forget
+  reaches it.
 - A reminder you deleted, corrected or marked done since is as it was in the copy, and you are told of it
   after `resume`. DM `お知らせ` lists them before that; `済んだ` and `消す` work there while kureha is stopped.
 - A reminder that the copy holds as deleted, less than 24 hours before, can still be taken back: the
@@ -822,16 +826,22 @@ exactly those decisions and that time; if they changed since, it shows them agai
 confirm go without a question, and the answer names them. Until you type the second command, the command
 ends with an error, so that a script notices.
 
-`kureha forget --decision 12` forgets decision 12, confirmed or not; `kureha decisions` shows the numbers.
-The conversation it was made from stays.
+`kureha forget --decision 12` is for decision 12, confirmed or not; `kureha decisions` shows the numbers. It
+deletes nothing yet: it shows the title, what was decided and the days of the decision that has the number
+now, names the drafts that would go with it, and gives the command to type, which ends in `--this` and a
+code. The code stands for exactly these decisions. If they changed since, or the number is another
+decision's after an older copy of the record was put back, nothing is deleted and you are shown what is
+there now. Until you type the second command, the command ends with an error here too. The conversation the
+decision was made from stays.
 
 With a decision, by either command, goes every answer of kureha's in the record that was written with it at
 hand, or with such an answer in the conversation before it: each may hold its words. An answer still being
 written then is sent, says so, and is not recorded. A later decision made from a conversation with such an
 answer may hold the words too. If you confirmed one like that, nothing is deleted yet: the command names them
-and gives two ways to go on, each with a code. `--and-those` deletes them as well; `--keep-those` keeps them
-and deletes the rest, and the answer then names the ones kept, which may still hold what you forgot. The same
-goes for a later decision that was drafted with the forgotten one at hand, so for one that replaced it.
+and gives two ways to go on, each with a code, in place of `--this`. `--and-those` deletes them as well;
+`--keep-those` keeps them and deletes the rest, and the answer then names the ones kept, which may still hold
+what you forgot. The same goes for a later decision that was drafted with the forgotten one at hand, so for
+one that replaced it.
 
 What neither command reaches: the daily copies and those made before a change of the record's form, your
 messages and kureha's answers in Discord, what you wrote of the decision yourself in the DM (until

@@ -17,7 +17,7 @@
 //! content of the mail) are left as they are. Its texts are here, in the person's language
 //! (Japanese).
 
-use super::decision::{Named, One, Others, Reached};
+use super::decision::{Named, One, Others, Reached, Shown};
 use crate::Error;
 use jiff::Timestamp;
 use jiff::civil::Date;
@@ -743,8 +743,18 @@ pub enum Asking {
     Decision(i64),
 }
 
-/// What a forget says when it deleted nothing: the confirmed decisions that would go too, and what to
-/// type to go on. `again`: the command named a code, which is not theirs.
+/// Which decision has the number now, for the person to know it by (kureha#482).
+fn shown_words(d: &Shown) -> String {
+    let what: String = d.what.lines().map(|l| format!("  > {l}\n")).collect();
+    format!(
+        "決めごと {} は、いまの記録では次のものです：\n- 決めごと {}（{}）：{}\n  決めたこと：\n{what}  決めた日 {}、{}、もと {}\n古い記録に戻したあとは、前に見た番号が別の決めごとのものになっていることがあります。消したいものかどうか、題と決めたことを確かめてください。\n",
+        d.id, d.id, d.state, d.title, d.day, d.until, d.source
+    )
+}
+
+/// What a forget says when it deleted nothing: which decision it is for, when it is for one, the other
+/// decisions that would go too, and what to type to go on. `again`: the command named a code, which is
+/// not theirs.
 pub fn decisions_ask_words(reached: &Reached, asking: Asking, again: bool) -> String {
     let mut text = String::new();
     if again {
@@ -770,6 +780,9 @@ pub fn decisions_ask_words(reached: &Reached, asking: Asking, again: bool) -> St
             )
         }
     };
+    if let Some(asked) = &reached.asked {
+        text.push_str(&shown_words(asked));
+    }
     if reached.code.is_empty() {
         text.push_str(&format!(
             "いまは、一緒に消える確認済みの決めごとはありません。{itself}を消すときは、次のように打ってください：\n  {command}\n"
@@ -792,19 +805,39 @@ pub fn decisions_ask_words(reached: &Reached, asking: Asking, again: bool) -> St
         ));
     }
     let asked = |d: &&Named| asking == Asking::Decision(d.id);
-    let drafts = reached.all.iter().filter(|d| !d.confirmed && !asked(d));
-    let drafts = drafts.count();
+    let named: Vec<&Named> = reached
+        .all
+        .iter()
+        .filter(|d| !d.confirmed && !asked(d))
+        .collect();
+    let drafts = named.len();
     if drafts > 0 {
         text.push_str(&format!(
-            "ほかに、まだ確認していない決めごとの下書き {drafts}件も消えます。\n"
+            "ほかに、まだ確認していない決めごとの下書き {drafts}件も消えます"
         ));
+        match asking {
+            Asking::Before(_) => text.push_str("。\n"),
+            Asking::Decision(_) => {
+                text.push_str(&format!("：\n{}", decision_lines(named.into_iter())));
+            }
+        }
     }
     let code = &reached.code;
-    let go = match asking {
-        Asking::Before(_) => "決めごとも一緒に消してよければ、次のように打ってください",
-        Asking::Decision(_) => "これらも一緒に消すときは、次のように打ってください",
+    let (go, word) = match asking {
+        Asking::Before(_) => (
+            "決めごとも一緒に消してよければ、次のように打ってください",
+            "--and-those",
+        ),
+        Asking::Decision(_) if keepable == 0 => (
+            "この決めごとを消すときは、次のように打ってください",
+            "--this",
+        ),
+        Asking::Decision(_) => (
+            "これらも一緒に消すときは、次のように打ってください",
+            "--and-those",
+        ),
     };
-    text.push_str(&format!("{go}：\n  {command} --and-those {code}\n"));
+    text.push_str(&format!("{go}：\n  {command} {word} {code}\n"));
     if keepable > 0 {
         let rest = match (asking, drafts > 0) {
             (Asking::Before(_), _) => {
@@ -817,8 +850,16 @@ pub fn decisions_ask_words(reached: &Reached, asking: Asking, again: bool) -> St
             "{rest}、次のように打ってください：\n  {command} --keep-those {code}\n"
         ));
     }
+    if matches!(asking, Asking::Decision(_)) {
+        text.push_str(&format!(
+            "違うときは、何も打たなくてかまいません。{NUMBERS}\n"
+        ));
+    }
     text
 }
+
+/// Where the person sees which number each decision has now.
+const NUMBERS: &str = "いまの番号は `kureha decisions` で見られます。";
 
 /// Behind the calls of forgotten decisions: one counts too that was handed only a later answer or
 /// decision, which may hold their words.
@@ -875,16 +916,23 @@ fn calls_words(handed: &[Handed], zone: &TimeZone) -> Result<String, Error> {
 }
 
 /// `kureha forget --decision <id>`: forgets one decision, and what may hold its words, and prints the
-/// answer. Like `--before` it asks first when other confirmed decisions would go.
+/// answer. It always asks first: it shows which decision has the number, and goes on only with the code
+/// that it gives (kureha#482).
 pub fn run_decision(db: &Path, id: &str, others: Others, zone: &TimeZone) -> Result<(), Error> {
-    let number: i64 = id
-        .parse()
-        .map_err(|_| Error::Command(format!("--decision {id:?}: not a number")))?;
+    // Not `Error::Command`, whose words say that makiba failed.
+    let refused = |words: String| Error::Io(std::io::Error::other(words));
+    let number: i64 = id.parse().map_err(|_| {
+        refused(format!(
+            "--decision {id:?}：番号ではありません。何も消していません。"
+        ))
+    })?;
     let conn = crate::store::open(db)?;
-    let gone = match super::decision::forget_one(&conn, number, others, Timestamp::now())? {
+    let gone = match super::decision::forget_one(&conn, number, others, zone, Timestamp::now())? {
         One::Done(gone) => gone,
         One::NotThere => {
-            println!("決めごと {number} の文は、記録にありません。何も消していません。");
+            println!(
+                "決めごと {number} の文は、記録にありません。何も消していません。\n古い記録に戻したあとは、前に見た番号の決めごとが、いまの記録にないことがあります。{NUMBERS}"
+            );
             return Ok(());
         }
         One::Asks(reached) => {
@@ -893,7 +941,7 @@ pub fn run_decision(db: &Path, id: &str, others: Others, zone: &TimeZone) -> Res
                 "{}",
                 decisions_ask_words(&reached, Asking::Decision(number), again)
             );
-            return Err(Error::Command("nothing was forgotten yet".into()));
+            return Err(refused("まだ何も消していません。".into()));
         }
     };
     print!(
