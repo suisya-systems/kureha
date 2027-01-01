@@ -142,7 +142,8 @@ fn holders(conn: &Connection, account: i64, name: &str) -> rusqlite::Result<Vec<
                       WHERE account = ?1 AND source = 'mail'
                         AND (source_ref = ?2
                              OR (length(source_ref) = length(?2) + 1 + ?3
-                                 AND substr(source_ref, 1, length(?2) + 1) = ?2 || '#'))
+                                 AND substr(source_ref, 1, length(?2) + 1) = ?2 || '#'
+                                 AND substr(source_ref, length(?2) + 2) NOT GLOB '*[^0-9a-f]*'))
                       GROUP BY source_ref)
          ORDER BY source_ref <> ?2, source_ref",
     )?;
