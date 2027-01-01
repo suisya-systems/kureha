@@ -245,7 +245,11 @@ fn a_source_file_that_starts_a_program_or_connects_is_on_the_trust_list() {
     };
     // The search finds what it looks for where it is.
     let all = found("").join("\n");
-    for path in ["src/bot/model.rs", "src/gate/desk.rs", "src/screen.rs"] {
+    for path in [
+        "src/bot/model.rs",
+        "src/gate/desk.rs",
+        "src/makiba/screen.rs",
+    ] {
         assert!(all.contains(path), "{path} was not read:\n{all}");
     }
 

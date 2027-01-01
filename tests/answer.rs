@@ -11,6 +11,7 @@ use kureha::screen;
 use kureha::store::{self, EventLog};
 use rusqlite::Connection;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -984,6 +985,79 @@ fn a_command_that_hangs_is_killed_and_its_result_is_unknown() {
     assert!(none.start(&call()).is_err());
 }
 
+/// The file that writes the presses down, makes a `Call` or an `ExplainCall` and starts it.
+const PRESS: &str = "src/bot/answer.rs";
+/// The file that builds the answer command.
+const COMMAND: &str = "src/makiba/answer.rs";
+
+/// What only one file may hold, with that file and whether the search finds it there: the source
+/// breaks the line in the last one.
+const MARKS: [(&str, &str, bool); 6] = [
+    ("INTO person_action", PRESS, true),
+    ("UPDATE person_action", PRESS, true),
+    ("FROM person_action WHERE", PRESS, true),
+    ("\"--shown\"", COMMAND, true),
+    ("\"--control\"", COMMAND, true),
+    ("\"answer\").arg", COMMAND, false),
+];
+
+/// `text` with each run of white space as one space, however a statement is broken over lines.
+fn on_one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// How often `what` stands in `text` with no letter, digit or `_` right before or after it.
+fn times_named(text: &str, what: &str) -> usize {
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(what)
+        .filter(|(at, _)| !text[..*at].ends_with(part))
+        .filter(|(at, _)| !text[at + what.len()..].starts_with(part))
+        .count()
+}
+
+/// What the file `path` with this `text` holds of a press or of the answer command that is not its
+/// own to hold.
+fn not_its_own(path: &str, text: &str) -> Vec<String> {
+    let text = on_one_line(text);
+    let mut faults: Vec<String> = MARKS
+        .iter()
+        .filter(|(mark, owner, _)| path != *owner && text.contains(mark))
+        .map(|(mark, ..)| format!("{path}: holds {mark}"))
+        .collect();
+    let owns = [PRESS, COMMAND].contains(&path);
+    // Making an answer: only the press does, and the other owner only says what one is.
+    for word in ["Call", "ExplainCall", "start_explain"] {
+        if !owns && times_named(&text, word) > 0 {
+            faults.push(format!("{path}: names {word}"));
+        }
+    }
+    if path == COMMAND {
+        for made in ["Call {", "ExplainCall {"] {
+            let defined = text.matches(&format!("pub struct {made}")).count();
+            if defined != 1 || times_named(&text, made) != 1 {
+                faults.push(format!("{path}: makes a {made}"));
+            }
+        }
+    }
+    // Starting one: a file that can hold a makiba.
+    let holds_one = ["MakibaCommand", "dyn Makiba", "dyn answer::Makiba"]
+        .iter()
+        .any(|word| times_named(&text, word) > 0)
+        || text.replace(' ', "").contains(".answers.lock()");
+    if holds_one && !owns {
+        // `mod.rs` starts a call of the money cap.
+        let may = match path {
+            "src/main.rs" => Some(0),
+            "src/bot/mod.rs" => Some(text.matches("call.start(self.events").count()),
+            _ => None,
+        };
+        if may != Some(text.matches(".start(").count()) {
+            faults.push(format!("{path}: can start an answer"));
+        }
+    }
+    faults
+}
+
 #[test]
 fn no_other_file_writes_a_press_or_builds_the_answer_command() {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -996,31 +1070,84 @@ fn no_other_file_writes_a_press_or_builds_the_answer_command() {
             }
         }
     }
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let own = src.join("bot/answer.rs");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
-    walk(&src, &mut files);
-    let marks = [
-        "INTO person_action",
-        "UPDATE person_action",
-        "FROM person_action WHERE",
-        "\"--shown\"",
-        "\"--control\"",
-        "\"answer\").arg",
-    ];
-    let holds = |path: &Path| -> Vec<&str> {
-        let text = std::fs::read_to_string(path).unwrap();
-        // However a statement is broken over lines.
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        marks.into_iter().filter(|m| text.contains(m)).collect()
-    };
+    walk(&root.join("src"), &mut files);
+    let files: BTreeMap<String, String> = files
+        .iter()
+        .map(|path| {
+            let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+            (name.to_string(), std::fs::read_to_string(path).unwrap())
+        })
+        .collect();
     // The search finds what it looks for where it is.
-    let found = holds(&own);
-    for mark in &marks[..5] {
-        assert!(found.contains(mark), "{mark} is not in answer.rs");
+    for (mark, owner, _) in MARKS.iter().filter(|(.., found)| *found) {
+        let there = files.get(*owner).is_some_and(|text| {
+            let text = on_one_line(text);
+            text.contains(mark)
+        });
+        assert!(there, "{mark} is not in {owner}");
     }
     assert!(files.len() > 20, "{}", files.len());
-    for file in files.iter().filter(|f| **f != own) {
-        assert_eq!(holds(file), Vec::<&str>::new(), "{}", file.display());
+    let faults: Vec<String> = files
+        .iter()
+        .flat_map(|(path, text)| not_its_own(path, text))
+        .collect();
+    assert!(faults.is_empty(), "\n{}", faults.join("\n"));
+}
+
+/// Made-up sources: each way to make or start an answer elsewhere is refused, and what only looks
+/// like one is not.
+#[test]
+fn an_answer_made_or_started_elsewhere_is_seen() {
+    let other = "src/bot/new.rs";
+    let has = "struct Has(MakibaCommand);\n";
+    for (path, text) in [
+        (other, "let call = Call { entry_id: 1 };".to_string()),
+        (other, "asks(Some(Call {\n    entry_id: 1,\n}));".into()),
+        (other, "let call = ExplainCall { entry_id: 1 };".into()),
+        (other, format!("{has}makiba.start(&call)")),
+        (
+            other,
+            "inner.answers.lock().unwrap().start(&call)".to_string(),
+        ),
+        (
+            other,
+            "inner\n    .answers\n    .lock()\n    .unwrap()".to_string(),
+        ),
+        (other, "makiba.start_explain(&call)".into()),
+        (other, "fn f(makiba: &dyn Makiba) {}".into()),
+        (
+            "src/main.rs",
+            "MakibaCommand::new().start(&call)".to_string(),
+        ),
+        (
+            "src/bot/mod.rs",
+            "a: dyn answer::Makiba; call.start(self.events); makiba.start(&c)".into(),
+        ),
+        (
+            COMMAND,
+            "pub struct Call { a: i64 } pub struct ExplainCall { a: i64 } Call { a: 1 }".into(),
+        ),
+        (COMMAND, "\"UPDATE person_action SET\"".into()),
+        (PRESS, "command.arg(\"--shown\")".into()),
+    ] {
+        assert!(!not_its_own(path, &text).is_empty(), "{path}: {text}");
+    }
+    for (path, text) in [
+        (other, "let call = MailCall { id: 1 };"),
+        (other, "receiver.start(&row.key, &row.text, &mut may)"),
+        ("src/main.rs", "Arc::new(bot::answer::MakibaCommand::new())"),
+        (
+            "src/bot/mod.rs",
+            "a: dyn answer::Makiba; call.start(self.events.as_deref())",
+        ),
+        (
+            COMMAND,
+            "pub struct Call { a: i64 } pub struct ExplainCall { a: i64 }",
+        ),
+        (PRESS, "makiba.start(&Call { entry_id: 1 })"),
+    ] {
+        assert_eq!(not_its_own(path, text), Vec::<String>::new(), "{text}");
     }
 }
