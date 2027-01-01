@@ -932,6 +932,90 @@ const TABLE: &[Entry] = &[
         "say_fetch_known_at",
         "最後に取ってこられたのは **{at}** です。",
     ),
+    // The same of the file with the events (`calendar.rs`, kureha#444).
+    e("say_calendar", "カレンダー"),
+    e("say_events_stale", "予定を、しばらく取ってこられていません"),
+    e(
+        "say_events_stale_at",
+        "最後に取ってこられたのは **{at}** です。そのあとに変わった予定は、kureha にはまだ見えていないかもしれません。",
+    ),
+    e(
+        "say_events_why_none",
+        "理由は分かっていません。予定を取ってくるプログラムが止まっていないか、確認してください。",
+    ),
+    e(
+        "say_events_why_signed_out",
+        "カレンダーのアカウントにログインできませんでした。パスワードを変えたあとなどに起きます。予定を取ってくるプログラムの、ログインの設定を確認してください。",
+    ),
+    e(
+        "say_events_why_permission",
+        "予定を取ってくるプログラムに許可されている範囲が、必要な範囲と合っていません。足りない場合も、多すぎる場合もあります。許可の設定を確認してください。",
+    ),
+    e(
+        "say_events_why_limit",
+        "予定の量か、取ってくる回数が、上限を超えました。しばらく待っても続くときは、取ってくる予定の範囲を狭めるか、取ってくる間隔を長くしてください。",
+    ),
+    e(
+        "say_events_why_unreachable",
+        "カレンダーのサービスにつながりませんでした。この端末がネットワークにつながっているか、確認してください。つながっているときは、サービス側の障害かもしれないので、しばらく待ってください。",
+    ),
+    e(
+        "say_events_why_format",
+        "受け取った内容が決まった形と違うため、読み取れませんでした。予定を取ってくるプログラムに新しいバージョンがないか、確認してください。",
+    ),
+    e(
+        "say_events_why_other",
+        "予定を取ってくるのに失敗しました。くわしい理由は kureha には届いていません。予定を取ってくるプログラムのログを確認してください。",
+    ),
+    e(
+        "say_events_never",
+        "予定を取ってこられた記録が、まだありません",
+    ),
+    e(
+        "say_events_unread",
+        "予定のファイルを、{minutes}分以上読めていません",
+    ),
+    e(
+        "say_events_unread_means",
+        "そのあいだに変わった予定は、朝の一覧に出ません。",
+    ),
+    e(
+        "say_events_missing",
+        "予定を取ってくるプログラムが残すはずのファイルが、見つからないか、開けません。プログラムが動いているかと、KUREHA_CALENDAR に書いた場所が合っているかを、確認してください。",
+    ),
+    e(
+        "say_events_content",
+        "予定のファイルの中身を読み取れません。書き方が、kureha の README の説明と合っているか、確認してください。",
+    ),
+    e(
+        "say_events_ahead",
+        "予定のファイルに書かれた、最後に取ってこられた時刻が、いまより先になっています。この端末の時計が合っているか、確認してください。",
+    ),
+    e(
+        "say_events_place",
+        "KUREHA_CALENDAR に書いた場所は使えません。/ から始まる、ファイルそのものの場所を書いてください。リンクは使えません。",
+    ),
+    e("say_events_known", "予定のファイルを読めました"),
+    // The events of the day in the morning list (kureha#444).
+    e("laid_count_events", "今日の予定 **{n}件**"),
+    e("laid_events", "📅 今日の予定 {n}件"),
+    e(
+        "laid_events_as_of",
+        "{at} に取ってきた内容です。そのあとの変更は入っていません。",
+    ),
+    e(
+        "laid_events_partial",
+        "今日の予定の全部は取ってこられていません。ほかにもあるかもしれません。",
+    ),
+    e("laid_events_unknown", "今日の予定は分かりません"),
+    e(
+        "laid_events_unknown_since",
+        "今日の予定は分かりません（最後に取ってこられたのは {at}）",
+    ),
+    e("laid_event_unnamed", "題名なし"),
+    e("laid_event_all_day", "終日"),
+    e("laid_event_all_days", "終日（{from}〜{to}）"),
+    e("calendar_none", "記録している予定はありません。"),
     e(
         "mail_status_unused",
         "KUREHA_MAIL_STATUS は使いません。メールフォルダ（KUREHA_MAIL_DIR）が設定されていないためです",
@@ -1013,7 +1097,7 @@ const TABLE: &[Entry] = &[
     e("no_model_title", "モデルなしで動いています"),
     e(
         "no_model_run",
-        "KUREHA_DESK_DIR や KUREHA_MAIL_DIR のフォルダをモデルに読ませないため、この起動ではモデルを動かしません。",
+        "KUREHA_DESK_DIR や KUREHA_MAIL_DIR のフォルダ、KUREHA_CALENDAR のファイルのフォルダをモデルに読ませないため、この起動ではモデルを動かしません。",
     ),
     e("no_model_repair", "直し方"),
     e("no_model_restart", "直したら kureha を再起動してください。"),
@@ -1085,15 +1169,15 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "no_model_found_too_wide",
-        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に書いたフォルダが、ホームフォルダやモデルのコマンドなど、守るとモデルが動けなくなるものを含んでいます",
+        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に書いたフォルダか、KUREHA_CALENDAR に書いたファイルのフォルダが、ホームフォルダやモデルのコマンドなど、守るとモデルが動けなくなるものを含んでいます",
     ),
     e(
         "no_model_todo_too_wide",
-        "kureha を止め、KUREHA_MAIL_DIR はメールだけのフォルダに、KUREHA_DESK_DIR は調べもの係だけのフォルダに直してください",
+        "kureha を止め、KUREHA_MAIL_DIR はメールだけのフォルダに、KUREHA_DESK_DIR は調べもの係だけのフォルダに直してください。KUREHA_CALENDAR のファイルは、予定だけの専用のフォルダに移し、そのファイルの場所を書いてください",
     ),
     e(
         "no_model_found_too_wide_recorded",
-        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に今か前に書いたフォルダが、ホームフォルダやモデルのコマンドなど、守るとモデルが動けなくなるものを含んでいます",
+        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に今か前に書いたフォルダか、KUREHA_CALENDAR に今か前に書いたファイルのフォルダが、ホームフォルダやモデルのコマンドなど、守るとモデルが動けなくなるものを含んでいます",
     ),
     e(
         "no_model_todo_too_wide_recorded",
@@ -1101,15 +1185,15 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "no_model_found_within",
-        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に書いたフォルダが、システムのフォルダか、モデルの子プロセスの作業フォルダの中にあります",
+        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に書いたフォルダか、KUREHA_CALENDAR に書いたファイルのフォルダが、システムのフォルダか、モデルの子プロセスの作業フォルダの中にあります",
     ),
     e(
         "no_model_todo_within",
-        "kureha を止め、ほかの場所に作った専用のフォルダに中身を移し、その場所を設定に書いてください",
+        "kureha を止め、ほかの場所に作った専用のフォルダに中身を移し、その場所を設定に書いてください。KUREHA_CALENDAR のファイルは、予定だけの専用のフォルダに移し、そのファイルの場所を書いてください",
     ),
     e(
         "no_model_found_within_recorded",
-        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に今か前に書いたフォルダが、システムのフォルダか、モデルの子プロセスの作業フォルダの中にあります",
+        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に今か前に書いたフォルダか、KUREHA_CALENDAR に今か前に書いたファイルのフォルダが、システムのフォルダか、モデルの子プロセスの作業フォルダの中にあります",
     ),
     e(
         "no_model_todo_within_recorded",
@@ -1117,7 +1201,7 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "no_model_found_name",
-        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に書いたフォルダの名前に、確かに守れない文字（日本語など英数字でない文字か、\" \\ [ ] ^ のどれか）があります",
+        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に書いたフォルダか、KUREHA_CALENDAR に書いたファイルのフォルダの名前に、確かに守れない文字（日本語など英数字でない文字か、\" \\ [ ] ^ のどれか）があります",
     ),
     e(
         "no_model_todo_name",
@@ -1125,7 +1209,7 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "no_model_found_name_recorded",
-        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に今か前に書いたフォルダの名前に、確かに守れない文字（日本語など英数字でない文字か、\" \\ [ ] ^ のどれか）があります",
+        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に今か前に書いたフォルダか、KUREHA_CALENDAR に今か前に書いたファイルのフォルダの名前に、確かに守れない文字（日本語など英数字でない文字か、\" \\ [ ] ^ のどれか）があります",
     ),
     e(
         "no_model_todo_name_recorded",
@@ -1133,7 +1217,7 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "no_model_found_unlisted",
-        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に今か前に書いたフォルダの中を確かめられません",
+        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に今か前に書いたフォルダか、KUREHA_CALENDAR に今か前に書いたファイルのフォルダの中を確かめられません",
     ),
     e(
         "no_model_todo_unlisted",
@@ -1141,12 +1225,12 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "no_model_found_second_name",
-        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に今か前に書いたフォルダのファイルに、フォルダの外にも名前（ハードリンク）があり、そこから読めてしまいます",
+        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に今か前に書いたフォルダか、KUREHA_CALENDAR に今か前に書いたファイルのフォルダのファイルに、フォルダの外にも名前（ハードリンク）があり、そこから読めてしまいます",
     ),
     e("no_model_todo_second_name", "外の名前を消してください"),
     e(
         "no_model_found_opened",
-        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に今か前に書いたフォルダを、隔離した試しの子プロセスが開けました",
+        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に今か前に書いたフォルダか、KUREHA_CALENDAR に今か前に書いたファイルのフォルダを、隔離した試しの子プロセスが開けました",
     ),
     e(
         "no_model_todo_opened",
@@ -1154,7 +1238,7 @@ const TABLE: &[Entry] = &[
     ),
     e(
         "no_model_found_unproven",
-        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に今か前に書いたフォルダをモデルから守れるか、確かめられませんでした",
+        "KUREHA_DESK_DIR か KUREHA_MAIL_DIR に今か前に書いたフォルダか、KUREHA_CALENDAR に今か前に書いたファイルのフォルダをモデルから守れるか、確かめられませんでした",
     ),
     e(
         "no_model_todo_unproven",
