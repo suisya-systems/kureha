@@ -139,6 +139,12 @@ pub fn run() -> Vec<Check> {
         }
         checks.push(service.check);
     }
+    #[cfg(target_os = "linux")]
+    if let Err(e) = bot::isolate::landlock_ready() {
+        for line in checks.iter_mut().filter(|c| c.what == "KUREHA_MODEL") {
+            cannot_isolate_line(line, e.to_string());
+        }
+    }
     checks.extend(desk_known(&shell));
     checks.extend(last_start(&shell));
     checks
@@ -205,6 +211,10 @@ const BOUND_TODO: &str = if cfg!(target_os = "linux") {
 } else {
     "/usr/bin/sandbox-exec と /usr/bin/perl が使える Mac の、サンドボックスの外のターミナルで、もう一度 `kureha doctor` を実行してください"
 };
+
+/// What to do when the kernel cannot isolate the model child.
+#[cfg(any(target_os = "linux", test))]
+const LANDLOCK_TODO: &str = "Landlock ABI 3 以上の Linux（カーネル 6.2 以降）で kureha を動かしてください。カーネルが新しいのに使えないときは、起動時の設定 lsm= で Landlock が外されていないかを確かめてください";
 
 /// The setting the bot's runtime reads for itself: one that is there and is no number from 1 to
 /// [`MOST_WORKERS`] is refused.
@@ -1023,6 +1033,22 @@ fn person() -> Check {
     }
 }
 
+/// Makes `line`, the `KUREHA_MODEL` one, say that the kernel cannot isolate the model child, for
+/// `why`: a failure whatever the settings are, since none of this shell or of the service makes up
+/// for it (kureha#459). What else the line failed for stays. It is the last word on the line, after
+/// the `service` line has had its say on it.
+#[cfg(any(target_os = "linux", test))]
+fn cannot_isolate_line(line: &mut Check, why: String) {
+    let (found, todo) = match line.todo.take() {
+        Some(todo) => (
+            format!("{why}ほかに：{}", line.found),
+            format!("{LANDLOCK_TODO}。ほかに：{todo}"),
+        ),
+        None => (why, LANDLOCK_TODO.to_string()),
+    };
+    *line = fail(line.what, found, todo);
+}
+
 fn model() -> Check {
     const WHAT: &str = "KUREHA_MODEL";
     let argv = match bot::config::model_argv() {
@@ -1399,6 +1425,30 @@ mod tests {
         ] {
             let got = refused_at_start(&|_| None, Some(OsStr::new(value)));
             assert_eq!(!got.is_empty(), refused, "{value:?}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn the_line_of_a_kernel_that_cannot_isolate_keeps_what_else_is_wrong() {
+        const WHY: &str = "隔離できません。";
+        let missing = || fail("KUREHA_MODEL", "x is not an executable", "put x on PATH");
+
+        let mut check = missing();
+        cannot_isolate_line(&mut check, WHY.to_string());
+        let line = check.line();
+        assert!(line.starts_with("FAIL KUREHA_MODEL: 隔離"), "{line}");
+        assert!(line.contains("x is not an executable"), "{line}");
+        assert!(line.contains("put x on PATH"), "{line}");
+
+        // A line that passed, or that the `service` line turned into a warning, adds nothing.
+        let mut warned = pass("KUREHA_MODEL", "only this shell");
+        warned.warn = true;
+        for mut check in [pass("KUREHA_MODEL", "x is executable"), warned] {
+            cannot_isolate_line(&mut check, WHY.to_string());
+            assert_eq!(
+                check.line(),
+                format!("FAIL KUREHA_MODEL: {WHY} -- {LANDLOCK_TODO}")
+            );
         }
     }
 }
