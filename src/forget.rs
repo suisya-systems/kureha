@@ -82,6 +82,9 @@ pub struct WithMethod {
 pub enum Refused {
     /// There is no such source row.
     NotFound,
+    /// A mail's file name that more than one stored mail has (kureha#254): these, the one stored
+    /// under the name alone first.
+    Held { name: String, mails: Vec<Holder> },
     /// The record failed; everything is as it was.
     Store(Error),
 }
@@ -99,7 +102,7 @@ impl From<rusqlite::Error> for Refused {
 }
 
 /// Whether any of the `source_observation` rows `ids` of `account` was forgotten: the row is gone
-/// (only [`forget`] deletes one, and an id is never used again) or has its `deleted` row. Asked
+/// (only [`forget`] and [`forget_exact`] delete one, and an id is never used again) or has its `deleted` row. Asked
 /// in the transaction that stores what a model answered about those rows (kureha#190).
 pub fn any_forgotten(conn: &Connection, account: i64, ids: &[i64]) -> rusqlite::Result<bool> {
     let mut kept = conn.prepare(
@@ -117,7 +120,45 @@ pub fn any_forgotten(conn: &Connection, account: i64, ids: &[i64]) -> rusqlite::
     Ok(false)
 }
 
-/// Forgets the source row `source`/`source_ref` of `account`, all in one transaction.
+/// One of the mails stored under one file name, with what tells it apart, from its latest version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    pub source_ref: String,
+    /// The folder it was read from, where that is known.
+    pub folder: Option<String>,
+    /// Its `Date` header, where that can be read.
+    pub date: Option<String>,
+    /// When that version was read in.
+    pub read_at: String,
+}
+
+/// The mails stored under the file name `name`: as `name`, or as `name#<mark>` (`bot::mail`).
+fn holders(conn: &Connection, account: i64, name: &str) -> rusqlite::Result<Vec<Holder>> {
+    let mut stmt = conn.prepare(
+        "SELECT source_ref, json_extract(detail, '$.folder'), json_extract(detail, '$.date'),
+                observed_at
+         FROM source_observation
+         WHERE id IN (SELECT max(id) FROM source_observation
+                      WHERE account = ?1 AND source = 'mail'
+                        AND (source_ref = ?2
+                             OR (length(source_ref) = length(?2) + 1 + ?3
+                                 AND substr(source_ref, 1, length(?2) + 1) = ?2 || '#'))
+                      GROUP BY source_ref)
+         ORDER BY source_ref <> ?2, source_ref",
+    )?;
+    stmt.query_map(params![account, name, super::mail::MARK as i64], |r| {
+        Ok(Holder {
+            source_ref: r.get(0)?,
+            folder: r.get(1)?,
+            date: r.get(2)?,
+            read_at: r.get(3)?,
+        })
+    })?
+    .collect()
+}
+
+/// Forgets the source row `source`/`source_ref` of `account`, all in one transaction. A mail's
+/// file name that several stored mails have names none of them: nothing is deleted.
 pub fn forget(
     conn: &mut Connection,
     account: i64,
@@ -125,9 +166,41 @@ pub fn forget(
     source_ref: &str,
     now: Timestamp,
 ) -> Result<Forgotten, Refused> {
+    forget_row(conn, account, source, source_ref, false, now)
+}
+
+/// [`forget`] of the row stored under exactly `source_ref`, also when other mails have that file
+/// name.
+pub fn forget_exact(
+    conn: &mut Connection,
+    account: i64,
+    source: &str,
+    source_ref: &str,
+    now: Timestamp,
+) -> Result<Forgotten, Refused> {
+    forget_row(conn, account, source, source_ref, true, now)
+}
+
+fn forget_row(
+    conn: &mut Connection,
+    account: i64,
+    source: &str,
+    source_ref: &str,
+    exact: bool,
+    now: Timestamp,
+) -> Result<Forgotten, Refused> {
     // The write lock from the start: an approval is either in before this reads, or finds its
-    // draft gone.
+    // draft gone; and no read of mail adds a second holder of the name after the look for one.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !exact && source == "mail" {
+        let held = holders(&tx, account, source_ref)?;
+        if held.len() > 1 {
+            return Err(Refused::Held {
+                name: source_ref.to_string(),
+                mails: held,
+            });
+        }
+    }
     // Each version, with what is kept of its `Message-ID` (kureha#231).
     let rows: Vec<(i64, String, Option<String>)> = {
         let mut stmt = tx.prepare(
@@ -820,21 +893,50 @@ pub fn request_words(e: &super::request::Erased) -> String {
 pub fn refused_words(r: &Refused) -> String {
     match r {
         Refused::NotFound => "その記録は見つかりませんでした。何も削除していません。".to_string(),
+        Refused::Held { name, mails } => held_words(name, mails),
         Refused::Store(_) => {
             "削除の途中で失敗したため、何も削除していません。もう一度お試しください。".to_string()
         }
     }
 }
 
-/// `kureha forget --source <source> --ref <ref>`: forgets the row and prints the answer.
-pub fn run(db: &Path, source: &str, source_ref: &str) -> Result<(), Error> {
+/// The mails that have one file name, each with the command that deletes it.
+fn held_words(name: &str, mails: &[Holder]) -> String {
+    let mut text = format!(
+        "このファイル名のメールは {} 通あります。まだ何も削除していません。削除するメールのコマンドを打ってください：\n",
+        mails.len()
+    );
+    for h in mails {
+        let folder = h.folder.as_deref().unwrap_or("記録なし");
+        let date = match &h.date {
+            Some(d) => d.clone(),
+            None => format!("記録なし（{} に読み込み）", h.read_at),
+        };
+        let exact = if h.source_ref == name { " --exact" } else { "" };
+        let quoted = h.source_ref.replace('\'', r"'\''");
+        text.push_str(&format!(
+            "- 「{}」フォルダ：{folder}、日付：{date}\n    kureha forget --source mail --ref '{quoted}'{exact}\n",
+            h.source_ref
+        ));
+    }
+    text
+}
+
+/// `kureha forget --source <source> --ref <ref> [--exact]`: forgets the row and prints the
+/// answer.
+pub fn run(db: &Path, source: &str, source_ref: &str, exact: bool) -> Result<(), Error> {
     let mut conn = crate::store::open(db)?;
-    match forget(&mut conn, ACCOUNT, source, source_ref, Timestamp::now()) {
+    let forgetting = if exact { forget_exact } else { forget };
+    match forgetting(&mut conn, ACCOUNT, source, source_ref, Timestamp::now()) {
         Ok(f) => println!("{}", words(&f)),
         Err(r) => {
             println!("{}", refused_words(&r));
-            if let Refused::Store(e) = r {
-                return Err(e);
+            match r {
+                Refused::Store(e) => return Err(e),
+                Refused::Held { .. } => {
+                    return Err(Error::Command("nothing was forgotten yet".into()));
+                }
+                Refused::NotFound => {}
             }
         }
     }

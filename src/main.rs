@@ -16,6 +16,10 @@
 //! names it and wants the same command with `--and-those <code>`, or with `--keep-those <code>` to keep
 //! those that only a later talk made.
 //!
+//! `kureha forget --source <source> --ref <ref>`: delete one source row and what was derived from
+//! it. When several stored mails have the file name `<ref>`, it deletes nothing and lists them;
+//! `--exact` takes the one stored under exactly `<ref>`.
+//!
 //! `kureha decisions`: list what the person decided, from the record. `kureha forget --decision
 //! <number>` forgets one, with every answer that may hold its words, and asks in the same way.
 //!
@@ -138,7 +142,12 @@ fn main() -> ExitCode {
             run_forget(flag, what, others)
         }
         [a, f1, s, f2, r] if a == "forget" && f1 == "--source" && f2 == "--ref" => {
-            db_path().and_then(|p| bot::forget::run(&p, s, r))
+            db_path().and_then(|p| bot::forget::run(&p, s, r, false))
+        }
+        [a, f1, s, f2, r, f3]
+            if a == "forget" && f1 == "--source" && f2 == "--ref" && f3 == "--exact" =>
+        {
+            db_path().and_then(|p| bot::forget::run(&p, s, r, true))
         }
         [a] if a == "talk" => talk_permission::show(&desk_caller()),
         [a, b, bounds @ ..] if a == "talk" && b == "offer" => {
@@ -153,6 +162,7 @@ fn main() -> ExitCode {
             eprintln!(
                 "usage: kureha [order | bot | doctor | events [--since <time>] | \
                  week [--json] [--until <time>] | ready | decisions | forget (--before <time> | --decision <number>) [--and-those <code> | --keep-those <code>] | \
+                 forget --source <source> --ref <ref> [--exact] | \
                  talk [offer --days <n> --minutes <n> --cost <amount> --month <amount> --chars <n> | end] | spend | sends | checks | pin set | pin unlock | schema proposal | service install | \
                  service uninstall | --version]"
             );
