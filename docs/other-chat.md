@@ -29,8 +29,9 @@ presses a trial has to show it first (section 3).
   for passwords in a form. The few makiba questions that need the PIN are answered at the machine.
 - **The owner of the workspace may be able to read the DM**, by an export, and edited messages can be kept there. So
   it should be a workspace that you alone own. kureha cannot check that.
-- **What you write while the connection is down is not carried out.** When it is back, kureha looks for a "stop" in it
-  before anything goes out, stops when it cannot be sure, and asks you to send the rest again.
+- **What you write while the connection is down is not carried out.** When it is back, kureha is to look for a "stop" in
+  it before anything goes out, to stop when it cannot be sure, and to ask you to send the rest again. This part is not
+  settled yet. Even so it cannot find a stop that you deleted again, one sent in a thread, or a press on the stop button.
 - **A stolen connection key** lets a thief receive part of what you write and press, a stop too.
 
 **What it costs:** nine further slices and one trial with a real Slack workspace, before the second chat is as good
@@ -76,7 +77,7 @@ is that a chat part is one file that decides nothing, as `src/bot/discord.rs` is
 The joint is there: the trait `Discord` (`src/bot/mod.rs`), with everything outside it done by
 `src/bot/discord.rs`. Calls go through two wrappers, `Bounded` (length) and `Lived` (the record's life on every
 button). Events come in as `Incoming`, which names no type of the library. 33 files of `src/` name the trait, most only
-to call it, and 119 files of `tests/` stand in for it.
+to call it, and 120 files of `tests/` stand in for it.
 
 These know more than the name:
 
@@ -158,7 +159,7 @@ thread stops kureha when it arrives. How a thread's message shows itself is for 
 the isolation is given one path, Discord's token, which must exist. The key files of the chat in use go that way. Those of
 the other chat may not exist, so they are protected by folder and name, there or made later, as makiba's keys are already
 (`makiba_keys.rs`). So an installation with one chat alone starts as today. Two kurehas with one app would each get only
-part of the events; `README.md` says so.
+part of the events; `README.md` is to say so (slice 9).
 
 **A repeated press.** Each delivery has to be acknowledged, "so that Slack knows whether to retry" ([S1]). When and how
 often Slack repeats one in Socket Mode is not on the page. No field is documented as the id of a press: `action_ts`
@@ -198,7 +199,7 @@ Then the person is told, when there was a message:
 `接続が切れていたあいだのメッセージは、実行していません。必要なものは、もう一度送ってください。`, and after a stop:
 `接続が切れていたあいだに「停止」があったか、確かめられないところがあったため、止めました。「再開」で動きます。`
 
-What stays open, and is said in `README.md`: a stop that was deleted again, or sent in a thread, during a gap; and a press on
+What stays open, and is to be said in `README.md` (slice 9): a stop that was deleted again, or sent in a thread, during a gap; and a press on
 the stop button in a gap, which no history holds. Whether Slack then shows the person an error is **unread**; the trial
 looks. If it shows none, the text under the button says: `返事がないときは「停止」と送ってください。`
 
@@ -285,6 +286,11 @@ settings, unless it is plainly new (`is_new` in `put_back.rs`): a new one starts
 channel in Slack, as after making the app anew, is a change too: kureha sees it once it has opened the DM, writes that
 down and ends, and the next start is one after a change.
 
+**One change is not seen.** A record of today does not hold whose it was. If the person's user id is changed together with
+the first start that writes the event, kureha takes the new person for the one of before: nothing stops, and waiting sends
+and approvals stay, as at such a change today. So that first start has to be made with the old settings; the release notes
+of slice 4 are to say so. From then on the change is seen.
+
 At a change the start does in one transaction what a start on an older record does today (`put_back.rs`), which has been
 built and tested for this kind of question:
 
@@ -350,7 +356,8 @@ can be left out: slice 1 then brings the same test itself, in its final form.
 - "stop" while the chat answers nothing else.
 
 `tests/chat_change.rs` holds: a record of today keeps every row; an old record first started with another chat stands
-stopped, a new one does not; another team, and another person in Discord, is a change; and after a change, in both
+stopped, a new one does not; another team, and another person in Discord, is a change; an old record first started with
+another person in Discord goes on and holds that person from then on (the change that is not seen); and after a change, in both
 directions: no old button but stop, no send and no approval counts, one DM says so, a `再開` sent before it opens nothing,
 a new message that was edited has buttons that work, a reminder pressed before takes a press, and an approval and its
 track record say by which kind of button they came.
