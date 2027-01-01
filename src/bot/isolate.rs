@@ -851,9 +851,9 @@ fn restrict_self(ruleset: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-/// Every place a mount shows `folder` at now, itself among them, for `kureha folders` (kureha#342).
-pub(super) fn shown_at(folder: &Path) -> io::Result<BTreeSet<PathBuf>> {
-    Ok(Mounts::read()?.shown(folder))
+/// Whether no mount has a part in `folder` now, for `kureha folders` (kureha#342).
+pub(super) fn no_mount_in(folder: &Path) -> io::Result<bool> {
+    Ok(Mounts::read()?.leave_alone(folder))
 }
 
 /// One mount, from `/proc/self/mountinfo`.
@@ -939,6 +939,12 @@ impl Mounts {
             }
         }
         out
+    }
+
+    /// Whether `folder` is shown at its own path alone, with nothing mounted on it, which would hide
+    /// what is in it, or in it.
+    fn leave_alone(&self, folder: &Path) -> bool {
+        self.shown(folder).iter().eq([folder]) && !self.0.iter().any(|m| m.point == folder)
     }
 
     /// `path` and every other place a mount of the same file system shows it.
@@ -1062,18 +1068,20 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_no_mount_has_a_part_in_is_shown_at_its_own_path_alone() {
+    fn a_folder_is_left_alone_only_when_no_mount_has_a_part_in_it() {
         let mounts = Mounts::parse(
             b"1 0 8:1 / / rw - ext4 /dev/sda rw\n\
               2 1 8:1 /u/whole /srv/w rw - ext4 /dev/sda rw\n\
               3 1 8:1 /u/part/in /srv/p rw - ext4 /dev/sda rw\n\
-              4 1 8:2 / /u/holds/disk rw - ext4 /dev/sdb rw\n",
+              4 1 8:2 / /u/holds/disk rw - ext4 /dev/sdb rw\n\
+              5 1 8:3 / /u/hidden rw - ext4 /dev/sdc rw\n",
         )
         .unwrap();
-        let own = Path::new("/u/own");
-        assert_eq!(mounts.shown(own), BTreeSet::from([own.to_path_buf()]));
-        for folder in ["/u/whole", "/u/part", "/u/holds"] {
-            assert!(mounts.shown(Path::new(folder)).len() > 1, "{folder}");
+        for folder in ["/u/own", "/u/holds/disk/own", "/u/hidden/own"] {
+            assert!(mounts.leave_alone(Path::new(folder)), "{folder}");
+        }
+        for folder in ["/u/whole", "/u/part", "/u/holds", "/u/hidden"] {
+            assert!(!mounts.leave_alone(Path::new(folder)), "{folder}");
         }
     }
 

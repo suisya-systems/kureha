@@ -1444,16 +1444,16 @@ impl Record {
                 .collect::<Result<_, _>>()?;
         }
         let paths = rows.iter().map(|row| &row.path).chain(&handed);
-        let mut led = led(paths.cloned().collect())?;
+        let led = led(paths.cloned().collect())?;
         for path in handed.clone() {
             handed.extend(led[&path].as_ref().ok().map(|led| led.path.clone()));
         }
         let mut lost = BTreeMap::new();
         for row in &mut rows {
-            match led.remove(&row.path) {
-                Some(Ok(led)) => row.led = Some(led),
-                Some(Err(why)) => drop(lost.insert(row.path.clone(), why)),
-                None => {}
+            // Two rows can have one path, as `/a/desk` and `/a/desk/`.
+            match &led[&row.path] {
+                Ok(led) => row.led = Some(led.clone()),
+                Err(why) => drop(lost.insert(row.path.clone(), why.clone())),
             }
         }
         Ok(Record {
@@ -1526,16 +1526,22 @@ impl Record {
         if paths.any(near) {
             return Err(refused(NOT_HANDED));
         }
-        match alone(&led.path, shown_at(&led.path)) {
+        // Another disk mounted on the folder hides what is in it.
+        let own_disk = match led.is {
+            Some((disk, _)) => disk_around(&led.path).is_ok_and(|around| around == disk),
+            None => true,
+        };
+        match own_disk && no_mount_in(&led.path).unwrap_or(false) {
             true => Ok(()),
             false => Err(refused(NOT_MOUNTED)),
         }
     }
 }
 
-/// Whether no mount has a part in `folder`, which mounts show at `shown`. Not when that is unknown.
-fn alone(folder: &Path, shown: io::Result<BTreeSet<PathBuf>>) -> bool {
-    shown.is_ok_and(|shown| shown.iter().eq([folder]))
+/// The disk that the folder around `folder` is on.
+fn disk_around(folder: &Path) -> io::Result<u64> {
+    let around = folder.parent().unwrap_or(folder);
+    std::fs::metadata(around).map(|m| m.dev())
 }
 
 fn not_listed(number: &str, why: &str) -> String {
@@ -1543,12 +1549,13 @@ fn not_listed(number: &str, why: &str) -> String {
     words.replace("{error}", &plain(why))
 }
 
-/// Every place a mount shows `folder` at now, itself among them. Only Linux can show one at two.
-fn shown_at(folder: &Path) -> io::Result<BTreeSet<PathBuf>> {
+/// Whether the system's table of mounts has none with a part in `folder`. Linux alone can show a folder
+/// at two places; elsewhere a mount is another disk, which is looked for apart.
+fn no_mount_in(folder: &Path) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
-    return super::isolate::shown_at(folder);
+    return super::isolate::no_mount_in(folder);
     #[cfg(not(target_os = "linux"))]
-    Ok(BTreeSet::from([folder.to_path_buf()]))
+    Ok(!folder.as_os_str().is_empty())
 }
 
 /// The setting of this shell or of the service that names one of the paths of `of` or leads to its
@@ -1617,6 +1624,8 @@ fn born(folder: &Path) -> io::Result<Option<Born>> {
 struct Entry {
     path: PathBuf,
     mode: u32,
+    /// Of a folder, the disk it is on.
+    disk: Option<u64>,
 }
 
 impl Entry {
@@ -1627,6 +1636,13 @@ impl Entry {
         const OTHERS_READ: u32 = 0o044;
         self.mode & KIND == FILE && self.mode & OTHERS_READ == 0
     }
+}
+
+/// Whether a folder of `entries` is on another disk than `disk`: something is mounted on it, which hides
+/// what is in it.
+fn another_disk(disk: Option<u64>, entries: &[Entry]) -> bool {
+    let mut disks = entries.iter().filter_map(|entry| entry.disk);
+    disks.any(|other| Some(other) != disk)
 }
 
 /// All that is in `folder`, in order. No link is followed. An error when not all of it can be listed.
@@ -1647,6 +1663,7 @@ fn contents(folder: &Path) -> Result<Vec<Entry>, String> {
                 entries.push(Entry {
                     path: path.to_path_buf(),
                     mode: m.mode(),
+                    disk: m.is_dir().then(|| m.dev()),
                 });
             }
             Ok(true)
@@ -1691,6 +1708,10 @@ impl Shown {
         // Before the look inside: a folder put in its place meanwhile is another one.
         let born = born(folder).map_err(|e| not_told(e.to_string()))?;
         let entries = contents(folder).map_err(not_told)?;
+        let disk = of.led().and_then(|led| led.is).map(|(disk, _)| disk);
+        if another_disk(disk, &entries) {
+            return Err(NotDone::Refused(NOT_MOUNTED.replace("{n}", number)));
+        }
         Ok(Shown {
             number: of.number,
             born,
@@ -1877,7 +1898,12 @@ fn open(number: &str, code: Option<&str>) -> Result<String, NotDone> {
     let mut conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     match shown.take_back(&mut conn, crate::doctor::of_service)? {
         true => Ok(shown.opened_words()),
-        false => Err(again(Shown::look(&db, number, &service)?)),
+        // By the settings as they are now, which may choose another record.
+        false => {
+            let service = crate::doctor::of_service();
+            let db = record_path(&service)?;
+            Err(again(Shown::look(&db, number, &service)?))
+        }
     }
 }
 
@@ -2169,16 +2195,39 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_a_mount_has_a_part_in_is_not_alone() {
-        let folder = Path::new("/a/desk");
-        let at = |places: &[&str]| Ok(places.iter().map(PathBuf::from).collect());
-        assert!(alone(folder, at(&["/a/desk"])));
-        // Shown elsewhere, a part of it shown elsewhere, something mounted in it.
-        for more in ["/b", "/b/part", "/a/desk/in"] {
-            assert!(!alone(folder, at(&["/a/desk", more])), "{more}");
-        }
-        assert!(!alone(folder, at(&[])));
-        assert!(!alone(folder, Err(io::Error::other("no mounts"))));
+    fn a_folder_with_another_disk_on_it_or_in_it_stays() {
+        let case = Mistake::new("disks");
+        let record = Record::look(&case.db).unwrap();
+        let service = case.service(&[]);
+        assert!(record.may_go(&record.numbered()[0], &service).is_ok());
+        // As `stat` tells of a folder that something is mounted on.
+        let mut mounted = Record::look(&case.db).unwrap();
+        let is = &mut mounted.rows[0].led.as_mut().unwrap().is;
+        *is = is.map(|(disk, n)| (disk + 1, n));
+        let done = mounted.may_go(&mounted.numbered()[0], &service);
+        let told = |words: &str| words.contains("マウント");
+        assert!(matches!(&done, Err(NotDone::Refused(words)) if told(words)));
+
+        let entry = |disk| Entry {
+            path: "in".into(),
+            mode: 0,
+            disk,
+        };
+        assert!(!another_disk(Some(1), &[entry(None), entry(Some(1))]));
+        assert!(another_disk(Some(1), &[entry(Some(1)), entry(Some(2))]));
+    }
+
+    #[test]
+    fn two_spellings_of_one_path_are_one_number_and_go_together() {
+        let case = Mistake::new("spellings");
+        let add = "INSERT INTO desk_folder (account, path, at) VALUES (1, ?1, 'x')";
+        let slash = format!("{}/", case.folder.display());
+        case.open().execute(add, [slash]).unwrap();
+        let shown = case.shown();
+        assert_eq!(shown.of().unwrap().rows.len(), 2);
+        let done = shown.take_back(&mut case.open(), || case.service(&[]));
+        assert!(matches!(done, Ok(true)), "{done:?}");
+        assert_eq!(recorded(&case.open()).unwrap(), BTreeSet::new());
     }
 
     #[test]

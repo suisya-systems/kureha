@@ -1021,7 +1021,7 @@ back:
   the service's settings: put the setting right first;
 - any folder while it cannot tell the service's settings: the command says what to mend;
 - a folder in which something was handed to the outside program;
-- on Linux, a folder that a mount shows at a second place, or with something mounted in it;
+- a folder with something mounted on it or in it, or, on Linux, one that a mount shows at a second place;
 - a folder it cannot list whole within a minute: move the command out of it instead.
 
 The commands use the record that `KUREHA_DB` of your shell names, else the service's, and show its path.
