@@ -79,7 +79,9 @@ jobs:
   # The whole test suite on macOS (kureha#262), with the toolchain of rust-toolchain.toml. The
   # model child's isolation (kureha#111) is tested for real, under this machine's own
   # sandbox-exec. A test of the Linux-only network bound reports NOT RUN here and counts as
-  # passed. Whether this becomes a required check is the person's decision, not yet made.
+  # passed. The person made this a required check of `main` on 2026-12-26, beside `ci`: a worker's
+  # sandbox on macOS refuses `sandbox-exec`, so this job is the one place where the isolation on
+  # macOS is surely tested.
   macos:
     runs-on: macos-latest
     # A run without a cache must finish, or nothing is ever saved: only a job that succeeds

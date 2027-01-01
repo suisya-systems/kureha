@@ -284,9 +284,12 @@ tests/trust_paths.rs
 #
 # What a release hands out, and its tests
 scripts/apparmor-kureha
+scripts/release-check.sh
 scripts/release-pack.sh
+tests/release_check.rs
 tests/release_pack.rs
 tests/release_pack_edges.rs
+tests/version.rs
 #
 # What the tests share
 tests/common/
