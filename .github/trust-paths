@@ -111,6 +111,8 @@ tests/gate.rs
 tests/gate_retry.rs
 tests/job_card.rs
 tests/job_card_edges.rs
+tests/job_page.rs
+tests/job_page_edges.rs
 tests/job_record.rs
 tests/kind.rs
 tests/mail.rs
@@ -149,6 +151,7 @@ tests/decision_card.rs
 tests/decision_edges.rs
 tests/decision_forget.rs
 tests/decision_forget_edges.rs
+tests/decision_replace.rs
 tests/forget_about_you.rs
 tests/forget_waiting_about_you.rs
 tests/forget_shown.rs
@@ -173,6 +176,7 @@ tests/reminder_deletion_put_back.rs
 tests/reminder_list.rs
 tests/reminder_open.rs
 tests/reminder_put_back.rs
+tests/reminder_put_back_heading.rs
 tests/textarea_line_breaks.rs
 tests/track.rs
 #
@@ -212,6 +216,7 @@ tests/doctor_model_tools.rs
 tests/doctor_no_tools.rs
 tests/doctor_service_settings.rs
 tests/doctor_shell_lacks.rs
+tests/doctor_start_refusals.rs
 tests/doctor_week.rs
 tests/week_connected.rs
 tests/optional_systems.rs
@@ -237,6 +242,7 @@ tests/namespace_probe.rs
 # Tests: the stop
 tests/announce_failures.rs
 tests/conversation.rs
+tests/decision_stop_said.rs
 tests/dm_layout_notices.rs
 tests/dm_note_edges.rs
 tests/health_stop_resume.rs
@@ -251,6 +257,7 @@ tests/question_at_arrival.rs
 tests/restart.rs
 tests/stop_ack.rs
 tests/stop_before_child.rs
+tests/stop_before_queue.rs
 tests/stop_before_slot.rs
 tests/stop_button_lifecycle.rs
 tests/stop_count_at_arrival.rs
@@ -274,6 +281,12 @@ tests/source_observation_ids.rs
 #
 # Tests: this list
 tests/trust_paths.rs
+#
+# What a release hands out, and its tests
+scripts/apparmor-kureha
+scripts/release-pack.sh
+tests/release_pack.rs
+tests/release_pack_edges.rs
 #
 # What the tests share
 tests/common/
