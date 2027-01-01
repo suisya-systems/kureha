@@ -684,7 +684,7 @@ fn marked(name: &str, by: &str) -> String {
 }
 
 /// The length of the hash that tells two messages with one file name apart.
-const MARK: usize = 16;
+pub(crate) const MARK: usize = 16;
 
 /// What a `deleted` row keeps of a forgotten message's `Message-ID`, so that another copy of the
 /// message is not read in again.
