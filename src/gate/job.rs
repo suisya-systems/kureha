@@ -13,6 +13,8 @@
 //!   transaction. With one of them set no answer opens a row or stores a page.
 //! - **An end is told once** (kureha#320, `job_page.rs`). [`DUE`] alone says which rows are still to be
 //!   told, and [`Jobs::told`] alone writes `told_at`, by that same condition. It is never taken back.
+//! - **The person's `中止` is one write** (kureha#322, [`Jobs::cancel`]): the mark on a job under way, or
+//!   `withheld_at` on one that is done and not told, whose page it empties. Neither is ever taken back.
 //! - No lock and no transaction is held while a command runs.
 //! - Events and the log hold numbers, states and reasons: no text, key, desk or folder.
 
@@ -53,10 +55,10 @@ const ENDED_AT_ONCE: usize = 8;
 const EVERY: Duration = Duration::from_secs(1);
 
 /// The rows whose end the person is still to be told: a page, or that there is none. A cancel that kureha
-/// itself asked for is on the card alone.
+/// or the person asked for is on the card alone, and a page held back is told no more.
 const DUE: &str =
     "(state IN ('done', 'failed') OR (state = 'cancelled' AND cancel_asked_at IS NULL))
-    AND told_at IS NULL AND forgotten_at IS NULL
+    AND told_at IS NULL AND withheld_at IS NULL AND forgotten_at IS NULL
     AND EXISTS (SELECT 1 FROM job_card WHERE job_card.job_id = job.id)";
 
 /// The state of a row.
@@ -170,6 +172,25 @@ impl From<rusqlite::Error> for Held {
     }
 }
 
+/// `cancel_why` of a cancel that the person asked for, and of kureha's own for a job the desk did not know.
+const PERSON: &str = "person";
+const MISSING: &str = "missing";
+
+/// What became of [`Jobs::cancel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cancel {
+    /// It is written: the card says what it came to.
+    Written,
+    /// The person had cancelled it before.
+    Already,
+    /// The card had been dismissed.
+    Dismissed,
+    /// It has ended, and there is nothing to hold back.
+    Over,
+    /// It is not there, or is forgotten.
+    Gone,
+}
+
 /// What became of [`Jobs::forget`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Forgot {
@@ -238,6 +259,8 @@ struct Row {
     told_at: Option<Timestamp>,
     /// The month's sum and its amount as the real cost came to be known, where it had passed it.
     passed: Option<(i64, i64)>,
+    /// The person's cancel came when the page was there and not told.
+    withheld_at: Option<Timestamp>,
 }
 
 /// The id of a row, and the row where it reads.
@@ -247,7 +270,7 @@ const COLUMNS: &str =
     "id, key, state, minutes, cost_limit_micros, currency, wait_hours, desk, folder,
     command, called_at, wait_from, taken, worked_seconds, cost_micros, cost_final, reason, ended_at,
     cancel_asked_at, cancel_why, forgotten_at, asked_no, asked_at, progress, told_at,
-    passed_sum, passed_month";
+    passed_sum, passed_month, withheld_at";
 
 impl Row {
     /// The rows of which `which`, a condition, is true, each with its id.
@@ -303,6 +326,7 @@ impl Row {
             progress: r.get(23)?,
             told_at: time(24)?,
             passed: r.get::<_, Option<i64>>(25)?.zip(r.get(26)?),
+            withheld_at: time(27)?,
         })
     }
 
@@ -310,8 +334,8 @@ impl Row {
         Ok(Row::all(conn, &format!("id = {id}"))?.pop())
     }
 
-    /// Writes what may change after the row was made, but for `forgotten_at`, `told_at` and `passed`, which
-    /// have writers of their own. `page` is written with `done` alone.
+    /// Writes what may change after the row was made, but for `forgotten_at`, `told_at`, `withheld_at` and
+    /// `passed`, which have writers of their own. `page` is written with `done` alone.
     fn save(&self, tx: &Transaction, page: Option<&str>) -> Result<(), Error> {
         let time = |at: Option<Timestamp>| at.map(|t| t.to_string());
         tx.execute(
@@ -345,6 +369,11 @@ impl Row {
 
     fn marked(&self) -> bool {
         self.cancel_asked_at.is_some() || self.forgotten_at.is_some()
+    }
+
+    /// Whether the person asked for its end.
+    fn by_person(&self) -> bool {
+        self.cancel_asked_at.is_some() && self.cancel_why.as_deref() == Some(PERSON)
     }
 
     /// Whether another question has the row at `now`.
@@ -418,7 +447,7 @@ impl Row {
                 let waited = self.wait_from.map(|from| began.duration_since(from));
                 if waited.is_some_and(|w| w >= WAIT) {
                     self.cancel_asked_at = Some(now);
-                    self.cancel_why = Some("missing".to_string());
+                    self.cancel_why = Some(MISSING.to_string());
                 }
             }
             State::Waiting | State::Working | State::Question => {
@@ -594,7 +623,12 @@ pub struct Shown {
     pub reason: Option<String>,
     /// It was cancelled since the desk did not know it at first.
     pub missing: bool,
+    /// Its end was asked for, by whomever.
     pub cancelled: bool,
+    /// The person asked for it.
+    pub by_person: bool,
+    /// The person held its page back.
+    pub withheld: bool,
     pub forgotten: bool,
     /// While it is under way: waiting, working or question, once the desk said so.
     pub progress: Option<String>,
@@ -613,10 +647,19 @@ impl Shown {
         self.stage == Stage::Offered && !self.cancelled && !self.forgotten
     }
 
+    /// Whether the person can still end it or hold its page back.
+    pub fn may_cancel(&self) -> bool {
+        !self.forgotten
+            && match self.stage {
+                Stage::Done => !self.told && !self.withheld,
+                stage => stage.under_way() && !self.by_person,
+            }
+    }
+
     /// Whether nothing on the card can change any more. An end that is told in a message of its own is
     /// not over before that.
     pub fn over(&self) -> bool {
-        let told = self.told || (self.stage == Stage::Cancelled && self.cancelled);
+        let told = self.told || self.withheld || (self.stage == Stage::Cancelled && self.cancelled);
         match self.stage {
             _ if self.waits() => false,
             stage if stage.ended() => told && self.cost_final,
@@ -843,10 +886,52 @@ impl Jobs {
             let Some(mut row) = row.filter(|r| r.state == Stage::Offered) else {
                 return Ok(false);
             };
-            row.go(tx, self.now(), Stage::Dismissed, "person")?;
+            row.go(tx, self.now(), Stage::Dismissed, PERSON)?;
             row.save(tx, None)?;
             Ok(true)
         })
+    }
+
+    /// Ends the job `id` for the person, by the state it is in at this moment (kureha#322). It asks for no
+    /// setting and no desk: the next pass calls `cancel` for a job under way, until the desk has
+    /// answered.
+    pub fn cancel(&self, id: i64) -> Result<Cancel, Error> {
+        let done = self.write(|tx| {
+            let now = self.now();
+            let Some(mut row) = Row::one(tx, id)?.filter(|r| r.forgotten_at.is_none()) else {
+                return Ok::<_, Error>(Cancel::Gone);
+            };
+            Ok(match row.state {
+                _ if row.by_person() || row.withheld_at.is_some() => Cancel::Already,
+                stage if stage.under_way() => {
+                    // A mark of kureha's own keeps its time: it was never taken back.
+                    row.cancel_asked_at.get_or_insert(now);
+                    row.cancel_why = Some(PERSON.to_string());
+                    row.save(tx, None)?;
+                    Cancel::Written
+                }
+                Stage::Done if row.told_at.is_none() => {
+                    tx.execute(
+                        "UPDATE job SET withheld_at = ?2, page = NULL WHERE id = ?1",
+                        params![id, now.to_string()],
+                    )?;
+                    Cancel::Written
+                }
+                // Its command did not start, so the card waits for a press again.
+                Stage::Offered if !row.marked() => {
+                    row.go(tx, now, Stage::Dismissed, PERSON)?;
+                    row.save(tx, None)?;
+                    Cancel::Written
+                }
+                Stage::Offered | Stage::Dismissed => Cancel::Dismissed,
+                _ => Cancel::Over,
+            })
+        })?;
+        if done == Cancel::Written {
+            // No rest since the last question: the `cancel` follows at once.
+            lock(&self.memory).last.remove(&id);
+        }
+        Ok(done)
     }
 
     /// What a card shows of the row `id`.
@@ -859,13 +944,15 @@ impl Jobs {
         Ok(Some(Shown {
             id,
             text,
+            by_person: row.by_person(),
+            withheld: row.withheld_at.is_some(),
             stage: row.state,
             minutes: row.minutes,
             cost_micros: row.limit,
             currency: row.currency,
             wait_hours: row.wait_hours,
             reason: row.reason,
-            missing: row.cancel_why.as_deref() == Some("missing"),
+            missing: row.cancel_why.as_deref() == Some(MISSING),
             cancelled: row.cancel_asked_at.is_some(),
             forgotten: row.forgotten_at.is_some(),
             progress: row.progress,
@@ -1443,8 +1530,8 @@ impl Jobs {
         }))
     }
 
-    /// Writes that Discord has taken all that the person is told of the end of `id`. One that was told or
-    /// forgotten meanwhile stays as it is.
+    /// Writes that Discord has taken all that the person is told of the end of `id`. One that was told,
+    /// held back or forgotten meanwhile stays as it is.
     pub fn told(&self, id: i64) -> Result<(), Error> {
         self.write(|tx| {
             tx.execute(

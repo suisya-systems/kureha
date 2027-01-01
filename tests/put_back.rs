@@ -668,6 +668,26 @@ fn look_up(c: &Connection) {
     .unwrap();
 }
 
+/// A look-up whose text was handed over, and that has not ended; the loop sends its card too.
+fn look_up_under_way(c: &Connection) {
+    c.execute(
+        "INSERT INTO job (account, key, request, state, made_at, minutes, cost_limit_micros,
+             currency, wait_hours, stop_work_minutes, stop_hours, desk, folder, command, called_at,
+             wait_from, taken, worked_seconds, cost_micros, cost_final, asked_no)
+         VALUES (1, 'k2', '潮の満ち引きは何で決まるか', 'open', '2026-12-26T00:00:00Z', 20, 1000000,
+             'USD', 24, 30, 26, 'd', '/f', '[\"/nowhere/desk\"]', '2026-12-26T00:00:00Z',
+             '2026-12-26T00:00:00Z', 1, 0, 0, 0, 1)",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO job_card (job_id, account, name, channel, form)
+         VALUES (?1, 1, 'fedcba9876543210fedcba9876543210', ?2, 'laid')",
+        params![c.last_insert_rowid(), DM as i64],
+    )
+    .unwrap();
+}
+
 /// Reminders called `name` in the state `state`; one that was deleted can be taken back by its name.
 fn reminder(c: &Connection, name: &str, state: &str) {
     c.execute(
@@ -698,6 +718,7 @@ struct Button {
 /// every kind there is but stop.
 async fn every_kind<M: Model>(run: &mut Run<M>) -> Vec<Button> {
     look_up(&run.conn());
+    look_up_under_way(&run.conn());
     run.loops();
     let cancel = run.remembered(TODAY).await;
     let more = added(&cancel);
@@ -803,6 +824,11 @@ async fn every_kind<M: Model>(run: &mut Run<M>) -> Vec<Button> {
         ),
         ("take a look-up", sent("kureha:lookup:take:"), None),
         ("no look-up", sent("kureha:lookup:no:"), Some("job")),
+        (
+            "cancel a look-up",
+            sent("kureha:lookup:cancel:"),
+            Some("job"),
+        ),
         ("cancel a reminder", cancel, Some("reminder")),
         (
             "take a time",

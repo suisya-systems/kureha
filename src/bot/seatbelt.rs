@@ -14,7 +14,7 @@
 //! the file operations that are allowed elsewhere, and it stands last. launchd starts a job for
 //! a sandboxed program only where the profile grants `job-creation`: this one does not.
 
-use super::makiba_keys::is_file;
+use super::path_walk::is_file;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io;
@@ -140,7 +140,7 @@ impl Protected {
         })
     }
 
-    /// The same, with makiba's keys (`makiba_keys.rs`), by paths with no link in them. They need
+    /// The same, with makiba's keys (`src/makiba/keys.rs`), by paths with no link in them. They need
     /// not exist.
     pub fn with_keys<'a>(
         mut self,
@@ -330,7 +330,7 @@ pub fn other_place(path: &str) -> String {
 ///
 /// A part of the path that holds a character outside ASCII is matched by any whole part: such a name
 /// opens under other cases and forms that no pattern lists. Refusing too much is chosen over too
-/// little; `makiba_keys.rs` says what follows from it.
+/// little; `src/makiba/keys.rs` says what follows from it.
 fn any_case(path: &str) -> String {
     let parts = path.split('/').map(|part| {
         if !part.is_ascii() {

@@ -16,29 +16,12 @@ use super::outbox::{Hold, Notice, NoticeKind};
 use super::text::{Text, pending_line, with_why};
 use super::{Began, Bot, Discord, Model, ModelError, Outgoing, later, why};
 use super::{awaited, needs_reply, remind};
+pub use crate::makiba::screen::{MakibaSource, Source};
 use crate::{Error, order, screen, store};
 use jiff::Timestamp;
 use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
-
-/// Where the bot reads makiba's pending entries: the text of one `makiba screen model` output.
-pub trait Source: Send + Sync + 'static {
-    fn read(&self) -> Result<String, Error>;
-    /// What the source is called, to keep when it was last read well.
-    fn name(&self) -> &'static str {
-        "makiba screen model"
-    }
-}
-
-/// The real source: runs `makiba screen model`.
-pub struct MakibaSource;
-
-impl Source for MakibaSource {
-    fn read(&self) -> Result<String, Error> {
-        screen::read_from_makiba()
-    }
-}
 
 /// Discord refuses message content over this many characters.
 const LIMIT: usize = 2000;

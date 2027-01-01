@@ -14,8 +14,9 @@
 //! same way, once for an entry and version, and answers nothing: yes and no stay as they are. The
 //! explanation itself comes with a later read, on a DM of its own (`store::explained_notice`).
 //!
-//! This file alone writes `person_action` and builds the arguments of the answer command, from a
-//! button or form event that passed the filter on the person's id. No model's words reach either.
+//! This file alone writes `person_action` and makes the [`Call`] and the [`ExplainCall`] the answer
+//! command is built from (`src/makiba/answer.rs`), from a button or form event that passed the
+//! filter on the person's id. No model's words reach either.
 
 use super::later;
 use super::layout::{self, Asking, LaidError, Layout};
@@ -24,17 +25,18 @@ use super::pin::{self, Tried, Typed};
 use super::text;
 use super::{Bot, Discord, Form, Incoming, Inner, InteractionRef, Model, Outgoing};
 use crate::Error;
+pub use crate::makiba::answer::{
+    ANSWER_DEADLINE, Call, ExplainCall, Makiba, MakibaCommand, Outcome, Running, state_of,
+};
 use crate::screen::{self, Offer, View};
 use crate::store::{self, EventLog};
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::task::JoinHandle;
 
 /// The prefix of an answer button's custom id: `kureha:answer:<yes|no>:<card name>`.
@@ -48,13 +50,6 @@ const FORM_PREFIX: &str = "kureha:answer-form:";
 const EXPLAIN_PREFIX: &str = "kureha:explain:";
 /// How many opened forms are remembered: the newest.
 const FORMS: usize = 32;
-
-/// How long one `makiba answer` may take before it is killed and its result is unknown.
-pub const ANSWER_DEADLINE: Duration = Duration::from_secs(60);
-
-/// What makiba writes before its reason when the entry is no longer in the version shown. Its
-/// exit alone (7) also stands for other reasons.
-const NOT_OPEN: &str = "ANSWER_VERSION_NOT_OPEN: ";
 
 fn word(yes: bool) -> &'static str {
     if yes { "yes" } else { "no" }
@@ -117,147 +112,6 @@ fn parse_after<'a>(prefix: &str, custom_id: &'a str) -> Option<(bool, &'a str)> 
     }
 }
 
-// ---- makiba
-
-/// One answer, as makiba is asked to record it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Call {
-    pub entry_id: i64,
-    pub yes: bool,
-    /// The version the person was shown.
-    pub version: String,
-    /// The number of the press, `person_action.id`.
-    pub action: i64,
-    /// makiba's person key, as this start protected it.
-    pub person_key: PathBuf,
-}
-
-/// One request for more explanation of an entry, as makiba is asked to record it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExplainCall {
-    pub entry_id: i64,
-    /// The version the person was shown.
-    pub version: String,
-    /// The number of the press, `person_action.id`.
-    pub action: i64,
-    /// makiba's person key, as this start protected it.
-    pub person_key: PathBuf,
-}
-
-/// How an answer command ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Outcome {
-    /// `None` for a signal, or an end that came too late.
-    pub exit: Option<i32>,
-    /// What it wrote to its standard error.
-    pub said: String,
-}
-
-/// A started answer command.
-pub trait Running: Send {
-    /// Waits for its end, within its deadline.
-    fn finish(self: Box<Self>) -> Outcome;
-}
-
-/// makiba as a press uses it.
-pub trait Makiba: Send + Sync + 'static {
-    /// The output of `makiba screen model`.
-    fn screen(&self) -> Result<String, Error>;
-    /// Starts the answer command. An error means that it did not start at all.
-    fn start(&self, call: &Call) -> std::io::Result<Box<dyn Running>>;
-    /// The same for the command that asks for more explanation. A makiba without it is one whose
-    /// command does not start.
-    fn start_explain(&self, _: &ExplainCall) -> std::io::Result<Box<dyn Running>> {
-        Err(std::io::ErrorKind::Unsupported.into())
-    }
-}
-
-/// The `makiba` on this machine.
-pub struct MakibaCommand {
-    program: Vec<OsString>,
-    deadline: Duration,
-}
-
-impl MakibaCommand {
-    pub fn new() -> Self {
-        Self::with(vec!["makiba".into()], ANSWER_DEADLINE)
-    }
-
-    /// The same for another program with its first arguments; for tests against a stand-in.
-    pub fn with(program: Vec<OsString>, deadline: Duration) -> Self {
-        MakibaCommand { program, deadline }
-    }
-
-    /// The one command a press may run.
-    fn command(&self, entry_id: i64, wish: Wish, version: &str, key: &Path) -> Command {
-        let mut command = Command::new(&self.program[0]);
-        command
-            .args(&self.program[1..])
-            .arg("answer")
-            .arg(entry_id.to_string())
-            .arg(wish.word())
-            .arg("--shown")
-            .arg(version)
-            // With an actor named, makiba would take the answer as someone else's.
-            .env_remove("MAKIBA_ACTOR")
-            .env("MAKIBA_PERSON_KEY", key);
-        command
-    }
-
-    fn run(&self, mut command: Command) -> std::io::Result<Box<dyn Running>> {
-        let end = Instant::now() + self.deadline;
-        let run = screen::Run::start(&mut command, end)?;
-        Ok(Box::new(Started(run)))
-    }
-}
-
-impl Default for MakibaCommand {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Makiba for MakibaCommand {
-    fn screen(&self) -> Result<String, Error> {
-        screen::read_from_makiba()
-    }
-
-    fn start(&self, call: &Call) -> std::io::Result<Box<dyn Running>> {
-        let wish = Wish::Answer(call.yes);
-        let mut command = self.command(call.entry_id, wish, &call.version, &call.person_key);
-        command
-            .arg("--control")
-            .arg(format!("kureha DM button, action {}", call.action));
-        self.run(command)
-    }
-
-    fn start_explain(&self, call: &ExplainCall) -> std::io::Result<Box<dyn Running>> {
-        let wish = Wish::Explain;
-        self.run(self.command(call.entry_id, wish, &call.version, &call.person_key))
-    }
-}
-
-struct Started(screen::Run);
-
-impl Running for Started {
-    fn finish(self: Box<Self>) -> Outcome {
-        match self.0.finish() {
-            Ok(Some(ended)) => Outcome {
-                exit: ended.status.code(),
-                said: String::from_utf8_lossy(&ended.err).trim().to_string(),
-            },
-            Ok(None) => Outcome {
-                exit: None,
-                said: "no answer before the deadline".into(),
-            },
-            Err(e) => Outcome {
-                exit: None,
-                said: e.to_string(),
-            },
-        }
-    }
-}
-
 // ---- the states
 
 /// `person_action.state`.
@@ -315,19 +169,6 @@ impl State {
     /// Whether the card may be pressed again: only makiba's not having been called allows it.
     pub(super) fn reopens(self) -> bool {
         self == State::NotSent
-    }
-}
-
-/// The state an ended answer command leaves.
-pub fn state_of(outcome: &Outcome) -> State {
-    match outcome.exit {
-        Some(0) => State::Taken,
-        Some(7) if outcome.said.contains(NOT_OPEN) => State::RefusedChanged,
-        Some(3 | 5 | 7) => State::RefusedGone,
-        Some(4) => State::RefusedDenied,
-        // makibad refuses an argument it does not know, and records nothing.
-        Some(2) => State::RefusedTooOld,
-        _ => State::Unknown,
     }
 }
 

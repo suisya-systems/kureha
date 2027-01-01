@@ -10,6 +10,10 @@
 //! - **Every new message goes through [`Bot::hand_in`]**, which looks at the row, at the gate and at the
 //!   stops immediately before. A stop between two parts ends the telling, and after the resume the whole
 //!   comes again, from the frame on.
+//! - **The person's `中止` ends a telling at the next message** (kureha#322): that look at the row is by
+//!   [`super::job`]'s one condition, which knows both marks. What is on its way may still come. The card
+//!   has the button before the first message goes out, where Discord takes the card; while the record
+//!   does not read or take what the card needs, the page waits.
 //! - What Discord took is known to this run alone, so after a restart the whole comes again too. A part
 //!   can come twice; none is lost.
 //!
@@ -17,7 +21,7 @@
 //! line, `utterance` or prompt, and nothing here reads what it says.
 
 use super::card::{Made, Waits, put};
-use super::job::{Ending, Jobs};
+use super::job::{Ending, Jobs, Stage};
 use super::layout::LaidError;
 use super::layout::look_up as drawn;
 use super::{Bot, Discord, Model, Outgoing};
@@ -119,6 +123,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
             let Some(end) = aside(jobs, move |jobs| jobs.ending(id)).await? else {
                 return Ok(());
             };
+            // The button that holds the page back comes before the page, which waits while the record
+            // keeps the card from it. A press from here on is seen at each message.
+            let first = tellings.begun.get(&id).is_none_or(|b| b.taken == 0);
+            if first && end.stage == Stage::Done {
+                self.button_first(jobs, id, tellings).await?;
+            }
             if !self.tell_parts(jobs, &end, stops, tellings).await? {
                 return Ok(());
             }

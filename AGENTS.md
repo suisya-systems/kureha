@@ -54,6 +54,10 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   `tests/makiba_in_one_place.rs` holds that list, with the number of lines of each, comment lines
   left out. Put new knowledge of makiba in `src/makiba/`, not in the list. When a change takes some
   out, the test fails until the list has the lower number.
+- In it `screen.rs` runs `makiba screen model` and reads its format into kureha's own types
+  (`src/screen.rs`), `answer.rs` builds the answer command and `keys.rs` finds the key files. What they
+  use and is not makiba's is in `src/gate/`: `deadline_run.rs` runs a command to its deadline,
+  `path_walk.rs` follows a path through its links. Neither may name makiba.
 - makiba is optional, as mail is (kureha#360). `src/makiba/` decides once, at the start, whether it is
   connected: not with `KUREHA_MAKIBA=off`; with `on` or any other value, a record that shows a good
   read, or the program on `PATH`. Not connected is not unreadable: nothing reads it and nothing is told of it. Connected and
@@ -75,7 +79,7 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 - The output is `{"interface": N, "model": {...}}`. kureha reads interface 3 only and refuses any other
   (interface 2 included), and an output with no `"model"` part, saying which it got and which it
   reads (`src/error.rs`).
-- Where the fields kureha uses sit (`src/screen.rs`):
+- Where the fields kureha uses sit (`src/makiba/screen.rs`):
   - `interface`: at the top level, beside `model`.
   - `model.answers.entries[]`: the pending questions (`id`, `version`, `asked_at`, `task_id`,
     `project`, `age_s`, `recommended_answer`, `stop_kind`, `heading`, `issue`). `version` and
@@ -232,8 +236,9 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 
 - With `KUREHA_ANSWER_BUTTONS=on` the frame of a new or a returned entry carries yes and no buttons.
   A press runs `makiba answer <id> <yes|no> --shown <version>` as the person. `src/bot/answer.rs`
-  alone writes `person_action` and builds that command, from a button event; a test scans `src/`
-  for both.
+  alone writes `person_action`, and makes and starts the call, from a button event;
+  `src/makiba/answer.rs` alone builds the command from it. A test scans `src/` for this; it does not
+  see a call that `src/makiba/answer.rs` itself would start, so none may be started there.
 - Which entries: `screen::offers`, on makiba's raw lists (an entry `screen::read` drops can still
   share an id), and `Layout::offer` (a frame of its own; the question and the yes and no lines
   whole; a heading that says more than the question does not stand for it). A `stop_line` it does not know, or a field that is missing, means no buttons. Both
@@ -594,7 +599,7 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 
 - The protected files are the DB with the files named after it, the token, and makiba's five key
   files: `person.key`, `operator.key`, `approval.key`, `gate.key`, `reader.token`.
-  `src/bot/makiba_keys.rs` finds them by makiba's rule (its `src/cli.rs` at ccb3b96d; a unit test
+  `src/makiba/keys.rs` finds them by makiba's rule (its `src/cli.rs` at ccb3b96d; a unit test
   holds the table) from kureha's own environment, and follows every link on the way.
 - A key is protected by its name, with every name that begins with it: one made after the start, also
   in a folder made after it or in the place of a folder at its name, is refused too. On macOS the
@@ -606,7 +611,7 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   not (no folder for it, for one). What uses the key asks there and uses that path.
 - **Known gap on Linux, accepted by the person (kureha#272):** a file or folder that was there at the
   start and is moved to a key's name or a key folder's place keeps its reading until the next start.
-  The other limits are at the head of `src/bot/makiba_keys.rs`.
+  The other limits are at the head of `src/makiba/keys.rs`.
 
 ## The outside program's folder (kureha#317)
 
@@ -694,6 +699,9 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   `Jobs::claim`. No transaction or lock is held while a command runs.
 - `cancel_asked_at` and `forgotten_at` win over any answer, also when they were set while a question ran: no
   page is kept and no row is opened. `save` writes no `forgotten_at` and no `request`.
+- The person's `中止` is `Jobs::cancel` (kureha#322), one transaction that decides by the row's state then. It
+  alone writes `withheld_at`, in `done` and not told, and empties the page with it. Neither mark is ever
+  taken back; `cancel_why` goes from `missing` to `person` at a press and never back.
 - `called_at` puts a job in its month and never changes once the text is out; waits run from `wait_from`.
 - What a job counts with is in `counted` alone. The figures are the desk's word.
 - Which ends are still to be told is the condition `DUE` alone, and only `Jobs::told` writes `told_at`, once
@@ -717,6 +725,9 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   read.
 - Unlike a request's card (below) it stays `offered` when nothing was handed over, also after a stop and a
   restart. `やめる` asks for no setting, gate or stop.
+- `中止` (kureha#322) waits for nothing: no `gate_op`, no acknowledgement, no message on its way. The card's
+  name alone is enough for it. Before the first message of a page the loop sees to it that the card
+  has the button (`Bot::button_first`).
 - `Bot::look_up_loop` is the only sender and editor. `drawn` is NULL from before a call to Discord until
   its answer is written. **An edit without a clear answer is not made again:** it may arrive later, so the
   message is given up under `gate_op` and the card goes anew. A change of the card's words gives `ENDED`

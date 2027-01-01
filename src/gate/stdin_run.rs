@@ -1,13 +1,13 @@
 //! One command with a text on its stdin, a deadline and a bound on each output (kureha#318).
 //!
-//! `screen::Run` gives no stdin and reads both outputs without a bound. This runner is for a
+//! `deadline_run::Run` gives no stdin and reads both outputs without a bound. This runner is for a
 //! command that is handed a text: it knows neither who the command is nor what it prints.
 //!
 //! The one thing a caller must be able to tell is whether the command ran at all. So everything
 //! that can fail here is done before it is started, [`start`] fails only when nothing ran, and the
 //! caller's `may` is asked immediately before each attempt.
 
-use crate::screen::{exit_seen, kill_group};
+use super::deadline_run::{exit_seen, kill_group};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};

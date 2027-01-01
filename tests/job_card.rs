@@ -787,7 +787,7 @@ async fn the_word_makes_one_card_and_one_press_hands_exactly_its_text_over() {
         r.last_card().text == card(1, CALLING, ASK, &[])
     })
     .await;
-    assert_eq!(r.last_card().buttons, []);
+    assert_eq!(r.last_card().labels(), ["中止"]);
     r.release();
     task.await.unwrap();
     settle(2).await;
@@ -1497,7 +1497,7 @@ async fn a_way_back_that_cannot_be_written_promises_no_button() {
     press_with_no_command(&r, &offered.id(TAKE)).await;
     assert_eq!(*r.discord.replies.lock().unwrap(), [NO_WAY_BACK]);
     assert_eq!(r.last_card().text, card(1, CALLING, ASK, &[]));
-    assert_eq!(r.last_card().buttons, []);
+    assert_eq!(r.last_card().labels(), ["中止"]);
     r.mend();
     r.answers("show", NONE);
     r.answers("cancel", CANCEL_NONE);
