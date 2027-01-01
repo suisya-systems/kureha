@@ -832,8 +832,8 @@ now, names the drafts that would go with it, and gives the command to type, whic
 code. The code stands for exactly these decisions. If they changed since, or the number is another
 decision's after an older copy of the record was put back, nothing is deleted and you are shown what is
 there now. If you confirm decision 12 itself in between, the code still counts; if you confirm a draft that
-would go with it, the code no longer does. Until you type the second command, the command ends with an error here too. The conversation the
-decision was made from stays.
+would go with it, the code no longer does. Until you type the second command, the command ends with an error
+here too. The conversation the decision was made from stays.
 
 With a decision, by either command, goes every answer of kureha's in the record that was written with it at
 hand, or with such an answer in the conversation before it: each may hold its words. An answer still being
