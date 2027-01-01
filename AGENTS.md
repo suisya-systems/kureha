@@ -623,8 +623,19 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   (`service::hold_early`), ends before it and writes no folder, so that it changes nothing. Such a
   start makes no isolation, runs no model and prints no folder line.
 - `Isolation::for_bot_or_no_model` alone makes the bot's isolation. It writes the same paths again before
-  the rules are built (a link may have turned), and refuses every path of that table. No row is ever
-  changed or removed, so taking the setting away opens nothing. No event, DM, page or prompt holds a path of it.
+  the rules are built (a link may have turned), and refuses every path of that table. No start, setting,
+  DM or model changes or removes a row, so taking the setting away opens nothing. No event, DM, page or prompt holds a path of it.
+- **One thing alone removes a row (kureha#342): `kureha folders --open <number> --code <code>`, typed by the
+  person while no bot runs** (`desk_folder::folders`). The code is made of what the step before showed, and
+  all of it is looked at again in the transaction that deletes. Every row that leads to the folder goes at
+  once; an event `folder_opened` holds the number and the count. It refuses a folder that a setting of the
+  shell or of the service names, that a look-up was handed to (a row of `job` with `called_at`), that a
+  mount has a part in, or that cannot be listed whole, and every folder while the service's settings cannot
+  be told (`doctor::of_service`). It is no guard against a program that runs as the person. A new setting
+  that names such a folder is asked there too: it comes from `config::desk` and `config::fetched_into`.
+  `tests/folder_way_back.rs`.
+- The model's command counts at every place it could come to be at, there or not: each folder of `PATH` up to
+  the first full path that has it (`Kept::found`). So its folder is refused also during its update.
 - The start says that the folder set is known, and doctor's `desk folder` lines say it for the service's
   settings and for the shell's, with one check code (`desk_folder::code`). `ok` there is what the person
   waits for before a key goes in (`README.md`, "The outside program's folder"): whatever cannot be told

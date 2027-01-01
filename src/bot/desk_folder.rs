@@ -9,10 +9,18 @@
 //!
 //! Every path ever given stays refused, also with the setting gone: at each start, before the rules
 //! are built, the path as given and the folder it leads to with every link followed are written into
-//! the table `desk_folder`, whose rows nothing changes or removes. So are the places where the paths
-//! of the table lead by then. A folder that could never be let go of again without harm is refused
-//! instead, and not written: one that holds what the model needs or what kureha is made of, and one
-//! whose own name the macOS rule could only take as any name (`any_case` in `seatbelt.rs`).
+//! the table `desk_folder`, whose rows no start and no setting changes or removes. So are the places
+//! where the paths of the table lead by then. A folder that could never be let go of again without harm
+//! is refused instead, and not written: one that holds what the model needs or what kureha is made of,
+//! and one whose own name the macOS rule could only take as any name (`any_case` in `seatbelt.rs`). The
+//! model's command counts at each place it could come to be at, also while it is missing (kureha#342).
+//!
+//! One thing takes a folder out of the table: the person's own `kureha folders --open <number> --code
+//! <code>`, with no bot running (kureha#342; "the way back" below). The code binds it to what the step
+//! before showed: the record, every row and where it leads, the folder itself and the names in it. It is
+//! no proof that a person typed it: another program that runs as the person can type both steps. It
+//! refuses a folder that a setting still names, that a look-up was handed to, or that mounts show
+//! elsewhere, and every folder while the service's settings cannot be told.
 //!
 //! When a folder cannot be kept from the model and nothing else is wrong, the bot starts and starts
 //! no model child in that run (`for_bot_or_no_model`, kureha#335); `no_model.rs` tells the person.
@@ -35,10 +43,13 @@
 //!   `kureha doctor` says on its `desk folder` line whether it is known. No key belongs in the folder
 //!   before both say so with one check code (`README.md`, "The outside program's folder");
 //! - a link turned twice with no start in between: nobody saw the folder in the middle;
-//! - a model command that is not known at the start (`KUREHA_MODEL` missing or unreadable, or a bare
-//!   name that is not on `PATH`): its folder may be written down as the outside program's, and no
-//!   start has a model once the command is known, until it is moved out of it. The same goes for the
-//!   token, the temp folder, the DB and the home when their settings are wrong at a start;
+//! - a model command whose place is not known at the start (`KUREHA_MODEL` missing or unreadable, or a
+//!   `PATH` changed later): its folder may be written down as the outside program's, and no start has a
+//!   model once the command is known, until it is moved out of it or the folder taken out of the record.
+//!   The same goes for the token, the temp folder, the DB and the home when their settings are wrong at
+//!   a start;
+//! - a file put into a folder between the last look of `kureha folders` and the next start, or written
+//!   anew under its old name between the two steps: nobody is shown it;
 //! - a folder refused as too wide or by its name: it is not written, so with the setting taken away
 //!   kureha does not know it;
 //! - another record (another `KUREHA_DB`, or an old copy put back), which does not know the folders
@@ -54,23 +65,26 @@
 
 use super::config::{self, Desk};
 use super::isolate::Isolation;
+use super::layout::{Place, hidden_in};
 use super::makiba_keys::{End, MAX_BUILDS, absent, walk};
 use super::no_model::Why;
 use super::seatbelt::{ANY_CHARACTER, DATA_VOLUME};
 use super::workroot::{PREPARE_DEADLINE, WORK_ROOT_PREFIX, within};
+use crate::doctor::OfService;
 use crate::{Error, store};
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, ffi, params};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 /// The one account there is (see `docs/design-concept.md`: every row carries its account).
 const ACCOUNT: i64 = 1;
@@ -119,8 +133,10 @@ impl Fault {
                     "モデルに読ませないフォルダ {} は {held} を含むので、守るとモデルが動けません",
                     path.display()
                 ),
-                "KUREHA_MAIL_DIR にはメールだけのフォルダを、KUREHA_DESK_DIR には調べもの係だけのフォルダを書いてください。KUREHA_CALENDAR のファイルは、予定だけの専用のフォルダに移し、そのファイルの場所を書いてください"
-                    .into(),
+                {
+                    let more = if *held == COMMAND_PLACE { COMMAND_TODO } else { "" };
+                    format!("KUREHA_MAIL_DIR にはメールだけのフォルダを、KUREHA_DESK_DIR には調べもの係だけのフォルダを書いてください。KUREHA_CALENDAR のファイルは、予定だけの専用のフォルダに移し、そのファイルの場所を書いてください{more}")
+                },
             ),
             Fault::Within(path, place) => (
                 format!(
@@ -155,6 +171,17 @@ impl Fault {
                 "隔離した試しの子プロセスが、読ませないはずのフォルダを開けました".into(),
                 "フォルダが別の場所からも見えていないか（マウントや共有）を確かめてください".into(),
             ),
+        }
+    }
+
+    /// What to do about a folder of the record, which no setting lets go of: `None` for a fault that is
+    /// repaired in the same way as one of a folder that is not in it.
+    fn todo_recorded(&self) -> Option<&'static str> {
+        match self {
+            Fault::TooWide(..) => Some(TOO_WIDE_RECORDED_TODO),
+            Fault::Within(..) => Some(WITHIN_RECORDED_TODO),
+            Fault::Name(_) => Some(NAME_RECORDED_TODO),
+            _ => None,
         }
     }
 
@@ -201,9 +228,19 @@ struct Found {
     recorded: bool,
 }
 
+impl Found {
+    /// What to do, when the folder is one of the record and that makes the repair another one.
+    fn todo_recorded(&self) -> Option<&'static str> {
+        self.fault.todo_recorded().filter(|_| self.recorded)
+    }
+}
+
 impl std::fmt::Display for Found {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.fault.fmt(f)
+        match self.todo_recorded() {
+            Some(todo) => write!(f, "{}。{todo}", self.fault.told().0),
+            None => self.fault.fmt(f),
+        }
     }
 }
 
@@ -226,12 +263,25 @@ fn of_the_record(mut e: io::Error) -> io::Error {
     e
 }
 
+/// The fault `e` carries.
+fn found_in(e: &io::Error) -> Option<&Found> {
+    e.get_ref().and_then(|e| e.downcast_ref::<Found>())
+}
+
 /// The reason the person is told of `e`.
 fn why(e: &io::Error) -> Why {
-    e.get_ref()
-        .and_then(|e| e.downcast_ref::<Found>())
-        .map_or(Why::Unproven, |found| found.fault.why(found.recorded))
+    found_in(e).map_or(Why::Unproven, |found| found.fault.why(found.recorded))
 }
+
+/// The model's command, and a place it could be at while it is not there (kureha#342).
+const COMMAND: &str = "モデルのコマンド";
+const COMMAND_PLACE: &str = "モデルのコマンドが入るはずの場所（PATH のフォルダ）";
+const COMMAND_TODO: &str = "。または、KUREHA_MODEL の最初の語を、コマンドのフルパスにしてください";
+
+// What to do about a folder of the record (kureha#342). The DM's words are in `text.rs`.
+const TOO_WIDE_RECORDED_TODO: &str = "このフォルダは kureha の記録にあるので、設定を変えても直りません。含まれているものを外へ移すか、パスの途中のリンクやマウントを元に戻すか外してください。間違って記録したフォルダなら、kureha folders で記録から外せます";
+const WITHIN_RECORDED_TODO: &str = "このフォルダは kureha の記録にあるので、設定を変えても直りません。パスの途中のリンクやマウントを元に戻すか外してください。間違って記録したフォルダなら、kureha folders で記録から外せます";
+const NAME_RECORDED_TODO: &str = "このフォルダは kureha の記録にあるので、設定を変えても直りません。パスの途中のリンクを元に戻すか外してください。間違って記録したフォルダなら、kureha folders で記録から外せます";
 
 const CHANGED: &str = "モデルに読ませないフォルダの記録が、確かめている間に何度も変わりました。ほかに動いている kureha bot を止めてください";
 
@@ -240,6 +290,7 @@ const CHANGED: &str = "モデルに読ませないフォルダの記録が、確
 const KNOWN: &str = "調べもの係のフォルダは、この kureha の記録にあります（照合番号 {code}）。この行は {at} に起動したプロセス {process} のものです。";
 const NOT_NOTED: &str = "調べもの係のフォルダを記録できませんでした：{reason}。kureha doctor の desk folder の行が ok になるまで、そこに鍵を置かないでください。";
 const FETCHED_NOT_NOTED: &str = "メールや予定のフォルダ（KUREHA_MAIL_DIR、KUREHA_CALENDAR）の全部または一部を、モデルに読ませないフォルダとして記録できませんでした：{reason}。記録できないうちにこれらの設定を消したり変えたりすると、モデルの子プロセスがそのフォルダの中を読めます。";
+const RECORDED_NOT_KEPT: &str = "kureha の記録にあるフォルダを、モデルから守れません：{reason}。";
 const NO_HOME: &str = "HOME が設定されていないため、モデルに読ませないフォルダがホームフォルダを含まないか確かめられません。HOME を設定してください";
 const KEPT_NOT_FOUND: &str = "モデルに読ませないフォルダに含めてはいけない場所（ホームフォルダなど）を、時間内に確かめられませんでした";
 const NO_THREAD: &str = "モデルに読ませないフォルダを確かめるスレッドを作れませんでした（{error}）";
@@ -273,24 +324,19 @@ pub(crate) struct Kept(Vec<(&'static str, String)>);
 impl Kept {
     /// From the settings `get` gives; a relative path is read from `root`.
     pub(crate) fn found(get: &dyn Fn(&str) -> Option<OsString>, root: &Path) -> Kept {
-        let model = config::model_argv_by(get).ok().and_then(|argv| {
-            // As the service would find it, which `kureha doctor` judges from another folder.
-            let executable =
-                |p: PathBuf| crate::doctor::find_executable(&p.to_string_lossy(), OsStr::new(""));
-            // One given by its path is kept there also while it is missing: it may come back.
-            if argv[0].contains('/') {
-                return Some(root.join(&argv[0]));
-            }
-            let path = get("PATH").unwrap_or_default();
-            std::env::split_paths(&path).find_map(|dir| executable(root.join(dir).join(&argv[0])))
-        });
         // Without the setting launchd gives a service the folder a shell has too, systemd none.
         let temp = get("TMPDIR").map(PathBuf::from);
         let temp = temp.unwrap_or_else(|| match cfg!(target_os = "macos") {
             true => std::env::temp_dir(),
             false => "/tmp".into(),
         });
-        let named = [
+        let commands = config::model_argv_by(get).ok().map(|argv| {
+            // A child's own folder in a work root (`WorkRoot`), which a relative path is read from.
+            let child = format!("{WORK_ROOT_PREFIX}0-0/0");
+            let from = [root, &root.join(&temp).join(child)];
+            command_places(&argv[0], &get("PATH").unwrap_or_default(), from)
+        });
+        let mut named = vec![
             ("ルート（/）", Some(PathBuf::from("/"))),
             ("ホームフォルダ", get("HOME").map(PathBuf::from)),
             ("一時フォルダ", Some(temp)),
@@ -299,8 +345,9 @@ impl Kept {
                 "Discord のトークンファイル",
                 config::token_path_by(get).ok(),
             ),
-            ("モデルのコマンド", model),
         ];
+        let commands = commands.into_iter().flatten();
+        named.extend(commands.map(|(what, path)| (what, Some(path))));
         let mut out = Vec::new();
         for (what, path) in named {
             let Some(path) = path.map(|p| root.join(p)) else {
@@ -342,6 +389,30 @@ impl Kept {
         }
         Ok(())
     }
+}
+
+/// Every place the model's command `name` is or could come to be at, there or not (kureha#342): it may
+/// be missing for a moment, as during its update, and a folder written down then would hold it for
+/// good. A bare name is looked for in each folder of `path`, up to the first that has it: no child looks
+/// further. A relative place counts from where the bot runs and from a child's own folder, the two of
+/// `from`, and ends no search, since what is there for one need not be there for the other.
+fn command_places(name: &str, path: &OsStr, from: [&Path; 2]) -> Vec<(&'static str, PathBuf)> {
+    if name.contains('/') {
+        return from.map(|dir| (COMMAND, dir.join(name))).into();
+    }
+    let mut out = Vec::new();
+    for dir in std::env::split_paths(path) {
+        let mut runs = false;
+        for place in from.map(|from| from.join(&dir).join(name)) {
+            let found = crate::doctor::find_executable(&place.to_string_lossy(), OsStr::new(""));
+            runs = found.is_some();
+            out.push((if runs { COMMAND } else { COMMAND_PLACE }, place));
+        }
+        if runs && dir.is_absolute() {
+            break;
+        }
+    }
+    out
 }
 
 /// Whether `WorkRoot::make` may give this name, in any letter case, or the proof at the start: the
@@ -687,6 +758,8 @@ struct Wrong {
     desk: Vec<String>,
     /// Of the folders things are fetched into.
     fetched: Vec<String>,
+    /// Of a folder that is in the record already, and can no longer be refused (kureha#342).
+    recorded: Vec<String>,
 }
 
 impl Wrong {
@@ -703,7 +776,7 @@ impl Wrong {
 
     #[cfg(test)]
     fn is_empty(&self) -> bool {
-        self.desk.is_empty() && self.fetched.is_empty()
+        self.desk.is_empty() && self.fetched.is_empty() && self.recorded.is_empty()
     }
 }
 
@@ -756,7 +829,10 @@ where
     };
     let desk = said(NOT_NOTED, wrong.desk);
     let fetched = said(FETCHED_NOT_NOTED, wrong.fetched);
-    known.into_iter().chain(desk).chain(fetched).collect()
+    let recorded = wrong.recorded.into_iter();
+    let recorded = recorded.map(|why| RECORDED_NOT_KEPT.replace("{reason}", &why));
+    let known = known.into_iter().chain(desk).chain(fetched);
+    known.chain(recorded).collect()
 }
 
 /// Writes down the desk's folder `dir`, the folders things are fetched into and where the record's
@@ -774,8 +850,9 @@ where
     }
     let mut conn = store::open(db)?;
     let fetched = fetched_now();
+    let rows = recorded(&conn)?;
     let mut paths: Vec<PathBuf> = dir.iter().cloned().collect();
-    for path in fetched.iter().cloned().chain(recorded(&conn)?) {
+    for path in fetched.iter().chain(&rows).cloned() {
         if !paths.contains(&path) {
             paths.push(path);
         }
@@ -797,6 +874,16 @@ where
     let left = each_beside(paths, until, &mut spawn, one, |path, found| {
         let is_desk = dir.as_deref() == Some(path);
         let is_fetched = fetched.iter().any(|p| p == path);
+        let found = match found {
+            Err(e) if rows.contains(path) => {
+                let e = of_the_record(e);
+                if found_in(&e).is_some_and(|found| found.todo_recorded().is_some()) {
+                    return put(&mut wrong.recorded, &e.to_string());
+                }
+                Err(e)
+            }
+            found => found,
+        };
         let mut say = |why: String| match is_desk || is_fetched {
             true => wrong.of_all(&why, is_desk, is_fetched),
             false => wrong.of_all(&why, desk_set, fetched_set),
@@ -1089,6 +1176,711 @@ impl Names {
     }
 }
 
+// ---- the way back (kureha#342) ----
+//
+// `kureha folders` alone takes a folder out of the record, by the person's own hand: no setting, DM,
+// message or model is read for it. What it shows first is bound to a code, and the record is changed
+// only while all of that still holds.
+
+const LIST_HEAD: &str = "モデルに読ませないフォルダの記録です（記録: {db}）。設定を消しても、モデルのプロセスには読ませません。\n";
+const LIST_NONE: &str = "モデルに読ませないフォルダは、記録にありません（記録: {db}）。\n";
+const LIST_LINK: &str = "     {path} からも、ここにつながっています\n";
+const LIST_NOT_FOLLOWED: &str = "（いまは、つながる先を確かめられません）";
+const LIST_HOW: &str = "間違って記録したフォルダを外したいときは、次のように打つと、中身と注意が出ます。それだけでは何も変わりません：\n  kureha folders --open <番号>\n";
+
+const SHOWN_NOT_YET: &str = "まだ何も変えていません（記録: {db}）。\n";
+const SHOWN_WHAT: &str = "番号 {n} を記録から外すと、次に kureha を起動したときから、モデルのプロセスがこのフォルダの中を読めるようになります：\n";
+const SHOWN_HANDED: &str = "モデルが読んだものはモデル提供元に渡ることがあり、取り消せません。\n";
+const SHOWN_ENTRIES: &str =
+    "中にあるもの {n} 件のうち、{m} 件です（本人だけが読めるファイルが先）：\n";
+const SHOWN_OWN: &str = "（本人だけが読めるファイル。鍵のことがあります）";
+const SHOWN_MORE_OWN: &str = "本人だけが読めるファイルは、ほかに {k} 件あります。\n";
+const SHOWN_EMPTY: &str = "中には何もありません。\n";
+const SHOWN_ABSENT: &str = "いまは、そこに何もありません。あとからできたものも、モデルのプロセスが読めるようになります。\n";
+const SHOWN_CARE: &str = "kureha には、どれが鍵かは分かりません。調べもの係の鍵やメールがあるなら、外さないでください。\n鍵があるフォルダを外すときは、先にその鍵を発行元で無効にし、鍵のファイルを消してください。\nこのコマンドは、あなたの権限で動くほかのプログラムや AI エージェントにも打てます。中身は自分で確かめ、次のコマンドは自分で打ってください。\n";
+const SHOWN_OUTER: &str = "このフォルダは、記録にある {path} の中にもあります。そちらが記録にあるあいだは、外しても読ませません。\n";
+const SHOWN_INNER: &str = "中にある {path} は記録に残るので、引き続き読ませません。\n";
+const SHOWN_HOW: &str = "間違って記録したフォルダで、鍵もメールもないことを自分で確かめたら、kureha を止めてから、次のように打ってください：\n  kureha folders --open {n} --code {code}\n";
+const SHOWN_AGAIN: &str = "前に見せたときと、フォルダの中身か記録が変わっています。\n";
+
+const OPENED: &str = "番号 {n} を記録から外しました：\n";
+const OPENED_READ: &str = "次に kureha を起動したときから、モデルのプロセスがこの中を読めます。ほかに記録にあるフォルダは、引き続き読ませません。\n";
+const OPENED_OUTER: &str = "ただし、この中は、記録にある {path} の中にもあるので、まだ読ませません。ほかに記録にあるフォルダも、引き続き読ませません。\n";
+
+const NOT_RUNNING: &str = "kureha bot が動いているので、何も変えていません。kureha を止めてから、もう一度同じように打ってください。";
+const NOT_SET: &str = "番号 {n} のフォルダは、いまの設定（{setting}）に書いてあります。先に設定を直してください。何も変えていません。";
+const NOT_SERVICE: &str = "kureha のサービスの設定を確かめられないので、番号 {n} を記録から外せません。何も変えていません。{why}。";
+const NOT_HANDED: &str = "番号 {n} は、調べものを渡したことがある調べもの係のフォルダです。鍵があるかもしれないので、記録から外せません。何も変えていません。";
+const NOT_MOUNTED: &str = "番号 {n} のフォルダは、マウントで別の場所からも見えているか、中に別のものがマウントされています。何が読めるようになるかを確かめられないので、記録から外せません。何も変えていません。先にマウントを外してください。";
+const NOT_NEWER: &str =
+    "この記録は新しい kureha のものなので、読めません（{db}）。何も変えていません。";
+const NOT_LISTED: &str = "番号 {n} のフォルダの中を確かめられないので、記録から外せません（{error}）。何も変えていません。";
+const NOT_THERE: &str = "番号 {n} のフォルダは記録にありません。何も変えていません。番号は kureha folders で確かめてください。";
+const NO_RECORD: &str = "kureha の記録がありません（{db}）。何も変えていません。";
+const NOT_IN_TIME: &str = "時間内に終わりませんでした";
+
+/// How long the look into a folder may take: it may be a large one.
+const LISTING: Duration = Duration::from_secs(60);
+/// The most names of a folder's contents that are shown.
+const SHOWN_MOST: usize = 50;
+
+/// Why nothing was done.
+#[derive(Debug)]
+enum NotDone {
+    /// In whole sentences for the person.
+    Refused(String),
+    /// The folder or the record is not as it was shown: what is shown now, with the code for it.
+    Again(String),
+    Failed(Error),
+}
+
+impl<E: Into<Error>> From<E> for NotDone {
+    fn from(e: E) -> NotDone {
+        NotDone::Failed(e.into())
+    }
+}
+
+/// Runs `kureha folders <args>`; `None` for arguments it does not know.
+pub fn folders(args: &[String]) -> Option<ExitCode> {
+    let done = match args {
+        [] => list_words(),
+        [flag, number] if flag == "--open" => open(number, None),
+        [flag, number, with, code] if flag == "--open" && with == "--code" => {
+            open(number, Some(code))
+        }
+        _ => return None,
+    };
+    let print = |text: &str| io::Write::write_all(&mut io::stdout().lock(), text.as_bytes());
+    Some(match done {
+        Ok(text) if print(&text).is_ok() => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(NotDone::Again(text)) => {
+            let _ = print(&text);
+            ExitCode::FAILURE
+        }
+        Err(NotDone::Refused(text)) => {
+            eprintln!("{text}");
+            ExitCode::FAILURE
+        }
+        Err(NotDone::Failed(e)) => {
+            eprintln!("kureha: {e}");
+            ExitCode::FAILURE
+        }
+    })
+}
+
+/// `s` with a mark in the place of each character that a terminal obeys or does not show.
+fn plain(s: &str) -> String {
+    const MARK: char = '\u{fffd}';
+    let marked = |c: char| if c.is_control() { MARK } else { c };
+    let mut s: String = s.chars().map(marked).collect();
+    // Without one of them, another may no longer be part of a sign that is drawn.
+    loop {
+        let hidden: BTreeSet<usize> = hidden_in(&s, Place::Line)
+            .into_iter()
+            .filter(|(_, c)| *c != MARK)
+            .map(|(at, _)| at)
+            .collect();
+        if hidden.is_empty() {
+            return s;
+        }
+        let drawn = |(at, c)| if hidden.contains(&at) { MARK } else { c };
+        s = s.char_indices().map(drawn).collect();
+    }
+}
+
+fn plain_path(path: &Path) -> String {
+    plain(&path.to_string_lossy())
+}
+
+/// The record the command is about: the one the shell names with `KUREHA_DB`, else the service's, else
+/// the shell's own. With no record there the error says so.
+fn record_path(service: &OfService) -> Result<PathBuf, NotDone> {
+    let db = match (var("KUREHA_DB"), service) {
+        (None, OfService::Told(gets)) => gets
+            .root
+            .join(store::db_path_by(&|name: &str| gets.get(name))?),
+        _ => store::db_path()?,
+    };
+    crate::service::plain_file(&db)?;
+    match db.is_file() {
+        true => Ok(db.canonicalize()?),
+        false => Err(NotDone::Refused(
+            NO_RECORD.replace("{db}", &plain_path(&db)),
+        )),
+    }
+}
+
+/// Which file or folder stands at a path: its device and its number there.
+type Is = (u64, u64);
+
+fn is_at(path: &Path) -> io::Result<Is> {
+    std::fs::symlink_metadata(path).map(|m| (m.dev(), m.ino()))
+}
+
+/// Where a path leads, by every link on the way.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Led {
+    path: PathBuf,
+    /// `None` when nothing is there.
+    is: Option<Is>,
+}
+
+/// Follows each of `paths`, in 10 seconds for all. The error says why one could not be followed.
+fn led(paths: BTreeSet<PathBuf>) -> Result<BTreeMap<PathBuf, Result<Led, String>>, Error> {
+    let one = |path: &Path| {
+        let path = walk(path)?.path;
+        match is_at(&path) {
+            Ok(is) => Ok(Led { path, is: Some(is) }),
+            Err(e) if absent(&e) => Ok(Led { path, is: None }),
+            Err(e) => Err(e),
+        }
+    };
+    let late = || Err(NOT_FOLLOWED.replace("{n}", "1"));
+    let mut out: BTreeMap<_, _> = paths.iter().map(|p| (p.clone(), late())).collect();
+    let until = Instant::now() + PREPARE_DEADLINE;
+    let paths = paths.into_iter().collect();
+    each_beside(paths, until, &mut spawn, one, |path, found| {
+        out.insert(path.to_path_buf(), found.map_err(|e| e.to_string()));
+    })?;
+    Ok(out)
+}
+
+/// One row of the table.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Row {
+    id: i64,
+    path: PathBuf,
+    at: String,
+    /// `None` when it cannot be told where the path leads.
+    led: Option<Led>,
+}
+
+/// The record at one moment, read and not changed.
+#[derive(Debug)]
+struct Record {
+    db: PathBuf,
+    is: Is,
+    rows: Vec<Row>,
+    /// Why the rows with no `led` have none, by their path.
+    lost: BTreeMap<PathBuf, String>,
+    /// The folder of every look-up that was handed over or may have been, as it was written then, and
+    /// where that path leads now.
+    handed: BTreeSet<PathBuf>,
+}
+
+/// The rows that lead to one folder, under the lowest of their numbers.
+#[derive(Debug)]
+struct Numbered<'a> {
+    number: i64,
+    rows: Vec<&'a Row>,
+}
+
+impl Numbered<'_> {
+    fn led(&self) -> Option<&Led> {
+        self.rows.first().and_then(|row| row.led.as_ref())
+    }
+
+    /// The folder itself, or the path as it is written where that cannot be told.
+    fn folder(&self) -> &Path {
+        self.led().map_or(&self.rows[0].path, |led| &led.path)
+    }
+
+    /// The other paths of the record that lead there.
+    fn links(&self) -> impl Iterator<Item = &Path> {
+        let paths = self.rows.iter().map(|row| row.path.as_path());
+        paths.filter(|path| *path != self.folder())
+    }
+
+    fn paths(&self) -> String {
+        let all = std::iter::once(self.folder()).chain(self.links());
+        all.map(|path| format!("  {}\n", plain_path(path)))
+            .collect()
+    }
+}
+
+impl Record {
+    /// Reads the record with a connection that makes, migrates and changes nothing.
+    fn look(db: &Path) -> Result<Record, NotDone> {
+        let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Record::read(&conn, db)
+    }
+
+    fn read(conn: &Connection, db: &Path) -> Result<Record, NotDone> {
+        let refused = |words: &str| NotDone::Refused(words.replace("{db}", &plain_path(db)));
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version == 0 {
+            return Err(refused(NO_RECORD));
+        }
+        if version > store::SCHEMA_VERSION {
+            return Err(refused(NOT_NEWER));
+        }
+        // A record of an older form may not have the table yet.
+        let has = |table: &str| -> Result<bool, Error> {
+            let there =
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)";
+            Ok(conn.query_row(there, [table], |r| r.get(0))?)
+        };
+        let mut rows: Vec<Row> = Vec::new();
+        if has("desk_folder")? {
+            let mut all = conn
+                .prepare("SELECT id, path, at FROM desk_folder WHERE account = ?1 ORDER BY id")?;
+            let all = all.query_map([ACCOUNT], |r| {
+                Ok(Row {
+                    id: r.get(0)?,
+                    path: PathBuf::from(r.get::<_, String>(1)?),
+                    at: r.get(2)?,
+                    led: None,
+                })
+            })?;
+            rows = all.collect::<Result<_, _>>()?;
+        }
+        let mut handed: BTreeSet<PathBuf> = BTreeSet::new();
+        if has("job")? {
+            let mut all = conn.prepare("SELECT folder FROM job WHERE called_at IS NOT NULL")?;
+            let all = all.query_map([], |r| r.get::<_, String>(0))?;
+            handed = all
+                .map(|r| r.map(PathBuf::from))
+                .collect::<Result<_, _>>()?;
+        }
+        let paths = rows.iter().map(|row| &row.path).chain(&handed);
+        let mut led = led(paths.cloned().collect())?;
+        for path in handed.clone() {
+            handed.extend(led[&path].as_ref().ok().map(|led| led.path.clone()));
+        }
+        let mut lost = BTreeMap::new();
+        for row in &mut rows {
+            match led.remove(&row.path) {
+                Some(Ok(led)) => row.led = Some(led),
+                Some(Err(why)) => drop(lost.insert(row.path.clone(), why)),
+                None => {}
+            }
+        }
+        Ok(Record {
+            db: db.to_path_buf(),
+            is: is_at(db)?,
+            rows,
+            lost,
+            handed,
+        })
+    }
+
+    /// Whether it is the same file with the same rows, which lead to the same places.
+    fn same(&self, other: &Record) -> bool {
+        (&self.db, self.is, &self.rows) == (&other.db, other.is, &other.rows)
+    }
+
+    fn numbered(&self) -> Vec<Numbered<'_>> {
+        let mut out: Vec<Numbered> = Vec::new();
+        for row in &self.rows {
+            let led = row.led.as_ref().map(|led| &led.path);
+            let same = |of: &&mut Numbered| led.is_some() && of.led().map(|l| &l.path) == led;
+            match out.iter_mut().find(same) {
+                Some(of) => of.rows.push(row),
+                None => out.push(Numbered {
+                    number: row.id,
+                    rows: vec![row],
+                }),
+            }
+        }
+        out
+    }
+
+    /// The other recorded folders that `folder` lies in, and those that lie in it.
+    fn around_and_in(&self, folder: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let all = self.numbered();
+        let others = all.iter().map(Numbered::folder).filter(|o| *o != folder);
+        let others: Vec<&Path> = others.collect();
+        let of = |want: &dyn Fn(&Path) -> bool| {
+            let found = others.iter().filter(|other| want(other));
+            found.map(|other| other.to_path_buf()).collect()
+        };
+        (
+            of(&|other| folder.starts_with(other)),
+            of(&|other| other.starts_with(folder)),
+        )
+    }
+
+    /// Refuses a folder that a setting still names, whose look-ups were handed over, or that mounts
+    /// show elsewhere, and any while the service's settings are not known.
+    fn may_go(&self, of: &Numbered, service: &OfService) -> Result<(), NotDone> {
+        let n = of.number.to_string();
+        let refused = |words: &str| NotDone::Refused(words.replace("{n}", &n));
+        let not_told = |why: &str| NotDone::Refused(not_listed(&n, why));
+        let Some(led) = of.led() else {
+            let why = self.lost.get(&of.rows[0].path);
+            return Err(not_told(why.map_or(NOT_IN_TIME, String::as_str)));
+        };
+        if let OfService::Untold(why) = service {
+            let why = plain(why.trim_end_matches('。'));
+            return Err(refused(&NOT_SERVICE.replace("{why}", &why)));
+        }
+        if let Some(setting) = named_by(of, led, service, &not_told)? {
+            return Err(refused(&NOT_SET.replace("{setting}", &setting)));
+        }
+        let mut paths = of.rows.iter().map(|row| &row.path).chain([&led.path]);
+        let near = |path: &PathBuf| {
+            let met = |job: &PathBuf| job.starts_with(path) || path.starts_with(job);
+            self.handed.iter().any(met)
+        };
+        if paths.any(near) {
+            return Err(refused(NOT_HANDED));
+        }
+        match alone(&led.path, shown_at(&led.path)) {
+            true => Ok(()),
+            false => Err(refused(NOT_MOUNTED)),
+        }
+    }
+}
+
+/// Whether no mount has a part in `folder`, which mounts show at `shown`. Not when that is unknown.
+fn alone(folder: &Path, shown: io::Result<BTreeSet<PathBuf>>) -> bool {
+    shown.is_ok_and(|shown| shown.iter().eq([folder]))
+}
+
+fn not_listed(number: &str, why: &str) -> String {
+    let words = NOT_LISTED.replace("{n}", number);
+    words.replace("{error}", &plain(why))
+}
+
+/// Every place a mount shows `folder` at now, itself among them. Only Linux can show one at two.
+fn shown_at(folder: &Path) -> io::Result<BTreeSet<PathBuf>> {
+    #[cfg(target_os = "linux")]
+    return super::isolate::shown_at(folder);
+    #[cfg(not(target_os = "linux"))]
+    Ok(BTreeSet::from([folder.to_path_buf()]))
+}
+
+/// The setting of this shell or of the service that names one of the paths of `of` or leads to its
+/// folder. One that cannot be followed may lead there: that is refused with `not_told`.
+fn named_by(
+    of: &Numbered,
+    to: &Led,
+    service: &OfService,
+    not_told: &dyn Fn(&str) -> NotDone,
+) -> Result<Option<String>, NotDone> {
+    let mut named = folders_set(&var, &std::env::current_dir()?);
+    if let OfService::Told(gets) = service {
+        let of_service = folders_set(&|name: &str| gets.get(name), &gets.root);
+        let worded = of_service.into_iter();
+        named.extend(worded.map(|(name, path)| (format!("サービスの {name}"), path)));
+    }
+    let all = led(named.iter().map(|(_, path)| path.clone()).collect())?;
+    for (name, path) in named {
+        let leads = match &all[&path] {
+            Ok(led) => led.path == to.path,
+            Err(why) => return Err(not_told(&format!("{name}：{why}"))),
+        };
+        if leads || of.rows.iter().any(|row| row.path == path) {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
+/// The folders a start with these settings writes down, each with the setting that names it.
+fn folders_set(get: &dyn Fn(&str) -> Option<OsString>, root: &Path) -> Vec<(String, PathBuf)> {
+    let desk = config::desk(get).ok().and_then(|desk| desk.dir);
+    let mail = config::mail_into(get, root);
+    let fetched = config::fetched_into(get, root).into_iter().map(|path| {
+        let setting = match mail.contains(&path) {
+            true => super::mail::SETTING,
+            false => super::calendar::SETTING,
+        };
+        (setting.to_string(), path)
+    });
+    let desk = desk.map(|path| ("KUREHA_DESK_DIR".to_string(), path));
+    desk.into_iter().chain(fetched).collect()
+}
+
+/// What tells a folder from another one made later at its path, which may get the same number: when it
+/// was made, or where the system does not say, when it last changed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Born {
+    Made(SystemTime),
+    Changed(i64, i64),
+}
+
+fn born(folder: &Path) -> io::Result<Option<Born>> {
+    match std::fs::symlink_metadata(folder) {
+        Ok(m) => Ok(Some(match m.created() {
+            Ok(made) => Born::Made(made),
+            Err(_) => Born::Changed(m.ctime(), m.ctime_nsec()),
+        })),
+        Err(e) if absent(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// One thing in a folder, at any depth: where, and what kind with which rights.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Entry {
+    path: PathBuf,
+    mode: u32,
+}
+
+impl Entry {
+    /// Whether it is a file that nobody but its owner may read by its own rights, as a key is.
+    fn own(&self) -> bool {
+        const KIND: u32 = 0o170_000;
+        const FILE: u32 = 0o100_000;
+        const OTHERS_READ: u32 = 0o044;
+        self.mode & KIND == FILE && self.mode & OTHERS_READ == 0
+    }
+}
+
+/// All that is in `folder`, in order. No link is followed. An error when not all of it can be listed.
+fn contents(folder: &Path) -> Result<Vec<Entry>, String> {
+    let list = |folder: &Path| {
+        let mut entries = Vec::new();
+        let one = Names {
+            folders: BTreeSet::from([folder.to_path_buf()]),
+            known: BTreeSet::new(),
+        };
+        one.each(|path, m| {
+            // Of something else than a folder, that itself.
+            if path != folder || !m.is_dir() {
+                let path = match path.strip_prefix(folder) {
+                    Ok(inside) if path != folder => inside,
+                    _ => path,
+                };
+                entries.push(Entry {
+                    path: path.to_path_buf(),
+                    mode: m.mode(),
+                });
+            }
+            Ok(true)
+        })?;
+        entries.sort();
+        Ok(entries)
+    };
+    let mut out = Err(NOT_IN_TIME.to_string());
+    let until = Instant::now() + LISTING;
+    let paths = vec![folder.to_path_buf()];
+    each_beside(paths, until, &mut spawn, list, |_, found| {
+        out = found.map_err(|e| match found_in(&e).map(|found| &found.fault) {
+            Some(Fault::Unlisted(path, why)) => format!("{}：{why}", path.display()),
+            _ => e.to_string(),
+        });
+    })
+    .map_err(|e| e.to_string())?;
+    out
+}
+
+/// A folder as the first step shows it: all that its code is made of.
+#[derive(Debug)]
+struct Shown {
+    number: i64,
+    record: Record,
+    born: Option<Born>,
+    entries: Vec<Entry>,
+}
+
+impl Shown {
+    fn look(db: &Path, number: &str, service: &OfService) -> Result<Shown, NotDone> {
+        let record = Record::look(db)?;
+        let all = record.numbered();
+        let of = all.iter().find(|of| of.number.to_string() == number);
+        let Some(of) = of else {
+            let words = NOT_THERE.replace("{n}", &plain(number));
+            return Err(NotDone::Refused(words));
+        };
+        record.may_go(of, service)?;
+        let not_told = |why: String| NotDone::Refused(not_listed(number, &why));
+        let folder = of.folder();
+        // Before the look inside: a folder put in its place meanwhile is another one.
+        let born = born(folder).map_err(|e| not_told(e.to_string()))?;
+        let entries = contents(folder).map_err(not_told)?;
+        Ok(Shown {
+            number: of.number,
+            born,
+            entries,
+            record,
+        })
+    }
+
+    fn of(&self) -> Option<Numbered<'_>> {
+        let mut all = self.record.numbered().into_iter();
+        all.find(|of| of.number == self.number)
+    }
+
+    /// The same for the same folder with the same things in it, in the same record with the same rows,
+    /// within one build of kureha. A guard against a change nobody saw, not a secret.
+    fn code(&self) -> String {
+        let Record { db, is, rows, .. } = &self.record;
+        let mut hasher = DefaultHasher::new();
+        (db, is, rows, self.number).hash(&mut hasher);
+        (&self.born, &self.entries).hash(&mut hasher);
+        format!("{:016x}", hasher.finish())
+    }
+
+    fn words(&self) -> String {
+        let Some(of) = self.of() else {
+            return String::new();
+        };
+        let n = self.number.to_string();
+        let mut out = SHOWN_NOT_YET.replace("{db}", &plain_path(&self.record.db));
+        out.push_str(&SHOWN_WHAT.replace("{n}", &n));
+        out.push_str(&of.paths());
+        out.push_str(SHOWN_HANDED);
+        out.push_str(&self.entries_words());
+        out.push_str(SHOWN_CARE);
+        let (around, inside) = self.record.around_and_in(of.folder());
+        for (words, folders) in [(SHOWN_OUTER, around), (SHOWN_INNER, inside)] {
+            for folder in folders {
+                out.push_str(&words.replace("{path}", &plain_path(&folder)));
+            }
+        }
+        let how = SHOWN_HOW.replace("{n}", &n);
+        out.push_str(&how.replace("{code}", &self.code()));
+        out
+    }
+
+    fn entries_words(&self) -> String {
+        if self.born.is_none() {
+            return SHOWN_ABSENT.into();
+        }
+        if self.entries.is_empty() {
+            return SHOWN_EMPTY.into();
+        }
+        let (own, others): (Vec<_>, Vec<_>) = self.entries.iter().partition(|e| e.own());
+        let more_own = own.len().saturating_sub(SHOWN_MOST);
+        let all = own.into_iter().chain(others);
+        let shown: Vec<&Entry> = all.take(SHOWN_MOST).collect();
+        let head = SHOWN_ENTRIES.replace("{n}", &self.entries.len().to_string());
+        let mut out = head.replace("{m}", &shown.len().to_string());
+        for entry in shown {
+            let mark = if entry.own() { SHOWN_OWN } else { "" };
+            out.push_str(&format!("  {}{mark}\n", plain_path(&entry.path)));
+        }
+        if more_own > 0 {
+            out.push_str(&SHOWN_MORE_OWN.replace("{k}", &more_own.to_string()));
+        }
+        out
+    }
+
+    fn opened_words(&self) -> String {
+        let Some(of) = self.of() else {
+            return String::new();
+        };
+        let head = OPENED.replace("{n}", &self.number.to_string());
+        let (around, _) = self.record.around_and_in(of.folder());
+        let last = match around.first() {
+            Some(outer) => OPENED_OUTER.replace("{path}", &plain_path(outer)),
+            None => OPENED_READ.to_string(),
+        };
+        format!("{head}{}{last}", of.paths())
+    }
+
+    /// Takes the folder out of the record that `conn` has open, and says whether it did. Nothing is
+    /// changed when anything but what is in the folder is not as it was shown, or when it may no
+    /// longer go by the settings as `service` gives them now. What is in it was compared by the code.
+    fn take_back(
+        &self,
+        conn: &mut Connection,
+        service: impl Fn() -> OfService,
+    ) -> Result<bool, NotDone> {
+        let db = &self.record.db;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The file at the path is the one that was shown, and it is the one this connection has open.
+        let same_file = || -> Result<bool, Error> {
+            Ok(is_at(db).is_ok_and(|is| is == self.record.is) && !has_moved(&tx)?)
+        };
+        if !same_file()? {
+            return Ok(false);
+        }
+        let now = Record::read(&tx, db)?;
+        let Some(of) = self.of().filter(|_| now.same(&self.record)) else {
+            return Ok(false);
+        };
+        if born(of.folder())? != self.born {
+            return Ok(false);
+        }
+        let service = service();
+        if record_path(&service)? != *db {
+            return Ok(false);
+        }
+        now.may_go(&of, &service)?;
+        for row in &of.rows {
+            tx.execute("DELETE FROM desk_folder WHERE id = ?1", [row.id])?;
+        }
+        let (number, count) = (self.number.to_string(), of.rows.len());
+        let detail = format!("paths={count}");
+        let kind = store::kind::FOLDER_OPENED;
+        store::append(&tx, Timestamp::now(), kind, &number, &detail)?;
+        if !same_file()? {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+}
+
+/// Whether the file `conn` has open is no longer the one at its path: another was put there, before
+/// the open or after it.
+fn has_moved(conn: &Connection) -> Result<bool, Error> {
+    let mut moved: std::ffi::c_int = 0;
+    // SAFETY: the connection is open while it is borrowed, the name ends with a NUL, and SQLite writes
+    // one int to the place this operation is given.
+    let code = unsafe {
+        ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_HAS_MOVED,
+            std::ptr::from_mut(&mut moved).cast(),
+        )
+    };
+    match code {
+        ffi::SQLITE_OK => Ok(moved != 0),
+        code => Err(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None).into()),
+    }
+}
+
+/// `kureha folders`.
+fn list_words() -> Result<String, NotDone> {
+    let record = Record::look(&record_path(&crate::doctor::of_service())?)?;
+    let db = plain_path(&record.db);
+    let all = record.numbered();
+    if all.is_empty() {
+        return Ok(LIST_NONE.replace("{db}", &db));
+    }
+    let mut out = LIST_HEAD.replace("{db}", &db);
+    for of in all {
+        let lost = of.led().map_or(LIST_NOT_FOLLOWED, |_| "");
+        let folder = plain_path(of.folder());
+        out.push_str(&format!("{:>3}  {folder}{lost}\n", of.number));
+        for link in of.links() {
+            out.push_str(&LIST_LINK.replace("{path}", &plain_path(link)));
+        }
+    }
+    out.push_str(LIST_HOW);
+    Ok(out)
+}
+
+/// `kureha folders --open <number>`, with `--code <code>` when the person gives one.
+fn open(number: &str, code: Option<&str>) -> Result<String, NotDone> {
+    let service = crate::doctor::of_service();
+    let db = record_path(&service)?;
+    // Held until the command ends, so that no start writes or follows a row meanwhile.
+    if code.is_some() && !crate::service::take_record(&db)? {
+        return Err(NotDone::Refused(NOT_RUNNING.into()));
+    }
+    let shown = Shown::look(&db, number, &service)?;
+    let Some(code) = code else {
+        return Ok(shown.words());
+    };
+    let again = |shown: Shown| NotDone::Again(format!("{SHOWN_AGAIN}{}", shown.words()));
+    if code != shown.code() {
+        return Err(again(shown));
+    }
+    // It makes no file and brings the record to no newer form.
+    let mut conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    match shown.take_back(&mut conn, crate::doctor::of_service)? {
+        true => Ok(shown.opened_words()),
+        false => Err(again(Shown::look(&db, number, &service)?)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1252,6 +2044,148 @@ mod tests {
             let fault = Kept::found(&get, &dir.0).not_in(&desk).unwrap_err();
             assert_eq!(fault, Fault::TooWide(desk.clone(), "モデルのコマンド"));
         }
+    }
+
+    #[test]
+    fn a_relative_place_of_the_command_counts_from_a_childs_own_folder_too() {
+        let dir = Scratch::new("command-child");
+        let desk = dir.0.join("temp/desk");
+        std::fs::create_dir_all(&desk).unwrap();
+        for (command, path, what) in [
+            ("model", "../../desk", COMMAND_PLACE),
+            ("model", ":../../desk:/nowhere", COMMAND_PLACE),
+            ("../../desk/model", "/nowhere", COMMAND),
+        ] {
+            let get = |name: &str| match name {
+                "KUREHA_MODEL" => Some(format!("[\"{command}\"]").into()),
+                "PATH" => Some(path.into()),
+                "TMPDIR" => Some(dir.0.join("temp").into()),
+                _ => None,
+            };
+            let kept = Kept::found(&get, Path::new("/"));
+            let fault = kept.not_in(&desk).unwrap_err();
+            assert_eq!(fault, Fault::TooWide(desk.clone(), what), "{path}");
+            assert_eq!(kept.not_in(&dir.0.join("temp/other")), Ok(()));
+        }
+    }
+
+    /// A record with one folder, which the service uses.
+    struct Mistake {
+        dir: Scratch,
+        db: PathBuf,
+        folder: PathBuf,
+    }
+
+    impl Mistake {
+        fn new(name: &str) -> Mistake {
+            let dir = Scratch::new(name);
+            let (db, folder) = (dir.0.join("db"), dir.0.join("folder"));
+            std::fs::create_dir(&folder).unwrap();
+            let mut conn = store::open(&db).unwrap();
+            let folders = BTreeSet::from([folder.clone()]);
+            record(&mut conn, &folders, Timestamp::now()).unwrap();
+            Mistake { dir, db, folder }
+        }
+
+        fn service(&self, more: &[(&str, &Path)]) -> OfService {
+            let vars = [&[("KUREHA_DB", self.db.as_path())], more].concat();
+            OfService::Told(crate::doctor::Gets::of(&vars))
+        }
+
+        fn shown(&self) -> Shown {
+            Shown::look(&self.db, "1", &self.service(&[])).unwrap()
+        }
+
+        fn open(&self) -> Connection {
+            Connection::open_with_flags(&self.db, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_record_put_in_the_others_place_is_not_written() {
+        for back in [false, true] {
+            let case = Mistake::new(&format!("swap-{back}"));
+            let shown = case.shown();
+            let first = case.dir.0.join("first");
+            std::fs::rename(&case.db, &first).unwrap();
+            std::fs::copy(&first, &case.db).unwrap();
+            let before = std::fs::read(&case.db).unwrap();
+            let mut conn = case.open();
+            // SQLite opens the file at the first read.
+            recorded(&conn).unwrap();
+            let mut copy = case.db.clone();
+            if back {
+                copy = case.dir.0.join("copy");
+                std::fs::rename(&case.db, &copy).unwrap();
+                std::fs::rename(&first, &case.db).unwrap();
+            }
+            let done = shown.take_back(&mut conn, || case.service(&[]));
+            assert!(matches!(done, Ok(false)), "{back}: {done:?}");
+            drop(conn);
+            assert!(std::fs::read(copy).unwrap() == before, "{back}");
+            assert_eq!(recorded(&case.open()).unwrap().len(), 1);
+        }
+        let case = Mistake::new("swap-none");
+        let done = case
+            .shown()
+            .take_back(&mut case.open(), || case.service(&[]));
+        assert!(matches!(done, Ok(true)), "{done:?}");
+        assert_eq!(recorded(&case.open()).unwrap(), BTreeSet::new());
+    }
+
+    #[test]
+    fn a_setting_written_after_the_look_inside_keeps_the_folder() {
+        let case = Mistake::new("late-setting");
+        let shown = case.shown();
+        let late = || case.service(&[("KUREHA_DESK_DIR", &case.folder)]);
+        let done = shown.take_back(&mut case.open(), late);
+        let named = |words: &str| words.contains("サービスの KUREHA_DESK_DIR");
+        assert!(
+            matches!(&done, Err(NotDone::Refused(words)) if named(words)),
+            "{done:?}"
+        );
+        let done = shown.take_back(&mut case.open(), || OfService::Untold("x".into()));
+        assert!(done.is_err() || matches!(done, Ok(false)), "{done:?}");
+        // The service uses another record by now.
+        let other = case.dir.0.join("other");
+        drop(store::open(&other).unwrap());
+        let moved = || OfService::Told(crate::doctor::Gets::of(&[("KUREHA_DB", &other)]));
+        let done = shown.take_back(&mut case.open(), moved);
+        assert!(matches!(done, Ok(false)), "{done:?}");
+        assert_eq!(recorded(&case.open()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_folder_made_again_with_the_same_number_gives_another_code() {
+        let case = Mistake::new("made-again");
+        let mut shown = case.shown();
+        let code = shown.code();
+        assert_eq!(case.shown().code(), code);
+        let made = SystemTime::UNIX_EPOCH;
+        for other in [None, Some(Born::Made(made)), Some(Born::Changed(1, 2))] {
+            shown.born = other;
+            assert_ne!(shown.code(), code);
+        }
+    }
+
+    #[test]
+    fn a_folder_a_mount_has_a_part_in_is_not_alone() {
+        let folder = Path::new("/a/desk");
+        let at = |places: &[&str]| Ok(places.iter().map(PathBuf::from).collect());
+        assert!(alone(folder, at(&["/a/desk"])));
+        // Shown elsewhere, a part of it shown elsewhere, something mounted in it.
+        for more in ["/b", "/b/part", "/a/desk/in"] {
+            assert!(!alone(folder, at(&["/a/desk", more])), "{more}");
+        }
+        assert!(!alone(folder, at(&[])));
+        assert!(!alone(folder, Err(io::Error::other("no mounts"))));
+    }
+
+    #[test]
+    fn nothing_a_terminal_obeys_is_shown() {
+        let shown = "a\u{fffd}[31m\u{fffd}b\u{fffd}c";
+        assert_eq!(plain("a\u{1b}[31m\nb\u{202e}c"), shown);
+        assert_eq!(plain("予定 1.json"), "予定 1.json");
     }
 
     #[test]

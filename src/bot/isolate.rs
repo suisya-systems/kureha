@@ -851,6 +851,11 @@ fn restrict_self(ruleset: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+/// Every place a mount shows `folder` at now, itself among them, for `kureha folders` (kureha#342).
+pub(super) fn shown_at(folder: &Path) -> io::Result<BTreeSet<PathBuf>> {
+    Ok(Mounts::read()?.shown(folder))
+}
+
 /// One mount, from `/proc/self/mountinfo`.
 struct Mount {
     device: String,
@@ -1054,6 +1059,22 @@ mod tests {
                 PathBuf::from("/mnt/h/u/.local/state/kureha"),
             ])
         );
+    }
+
+    #[test]
+    fn a_folder_no_mount_has_a_part_in_is_shown_at_its_own_path_alone() {
+        let mounts = Mounts::parse(
+            b"1 0 8:1 / / rw - ext4 /dev/sda rw\n\
+              2 1 8:1 /u/whole /srv/w rw - ext4 /dev/sda rw\n\
+              3 1 8:1 /u/part/in /srv/p rw - ext4 /dev/sda rw\n\
+              4 1 8:2 / /u/holds/disk rw - ext4 /dev/sdb rw\n",
+        )
+        .unwrap();
+        let own = Path::new("/u/own");
+        assert_eq!(mounts.shown(own), BTreeSet::from([own.to_path_buf()]));
+        for folder in ["/u/whole", "/u/part", "/u/holds"] {
+            assert!(mounts.shown(Path::new(folder)).len() > 1, "{folder}");
+        }
     }
 
     #[test]

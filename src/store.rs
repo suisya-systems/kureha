@@ -310,7 +310,8 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX IF NOT EXISTS explained_notice_action ON explained_notice (action_id);",
     // kureha#317: every path the outside program's folder was ever given by or led to. The model
-    // children are refused each (`desk_folder.rs`), so no row is ever changed or removed. As above,
+    // children are refused each (`desk_folder.rs`), so no row is ever changed, and the person's own
+    // command alone removes one (`kureha folders`, kureha#342). As above,
     // `account` is in no key and a database put back to an older version may have the table.
     "CREATE TABLE IF NOT EXISTS desk_folder (
         id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1005,6 +1006,9 @@ pub mod kind {
     pub const PROMISE_GONE: &str = "promise_gone";
     /// `kureha forget` deleted utterances; its detail is the count and the cut-off time.
     pub const FORGET: &str = "forget";
+    /// The person took a folder out of `desk_folder` with `kureha folders` (kureha#342). Its ref is the
+    /// number shown, its detail how many rows went; no path.
+    pub const FOLDER_OPENED: &str = "folder_opened";
     /// A non-urgent notice (a morning list, a return of a put-off entry) was not sent because
     /// the day's cap of them was used up.
     pub const CAPPED: &str = "capped";
