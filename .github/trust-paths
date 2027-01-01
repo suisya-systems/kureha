@@ -17,6 +17,7 @@ src/bot/event.rs
 src/bot/mail.rs
 src/bot/mail_text.rs
 src/bot/awaited.rs
+src/bot/calendar.rs
 src/bot/morning.rs
 #
 # What the model may hand in, with no field for an approval
@@ -90,6 +91,7 @@ Cargo.lock
 #
 # Tests: sending, and who it goes to
 tests/announce.rs
+tests/calendar_file.rs
 tests/checks.rs
 tests/checks_gate.rs
 tests/checks_gate_unused.rs
@@ -105,6 +107,7 @@ tests/dm_size_replay.rs
 tests/draft.rs
 tests/draft_pass.rs
 tests/forget_answer.rs
+tests/forget_handed_time.rs
 tests/forget_meanwhile.rs
 tests/forget_offer_205.rs
 tests/gate.rs
@@ -147,7 +150,9 @@ tests/approval_shown.rs
 tests/approval_take_out.rs
 tests/approval_take_out_label.rs
 tests/decision_answer.rs
+tests/decision_beneath_look.rs
 tests/decision_card.rs
+tests/decision_decline_handed.rs
 tests/decision_edges.rs
 tests/decision_forget.rs
 tests/decision_forget_edges.rs
@@ -177,6 +182,8 @@ tests/reminder_list.rs
 tests/reminder_open.rs
 tests/reminder_put_back.rs
 tests/reminder_put_back_heading.rs
+tests/talk_permission.rs
+tests/talk_permission_edges.rs
 tests/textarea_line_breaks.rs
 tests/track.rs
 #
@@ -273,6 +280,8 @@ tests/backup.rs
 tests/draft_claim.rs
 tests/events.rs
 tests/forget_ids.rs
+tests/forget_ref.rs
+tests/forget_ref_mark.rs
 tests/observation_unique.rs
 tests/observe.rs
 tests/schema.rs
