@@ -237,7 +237,8 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 - With `KUREHA_ANSWER_BUTTONS=on` the frame of a new or a returned entry carries yes and no buttons.
   A press runs `makiba answer <id> <yes|no> --shown <version>` as the person. `src/bot/answer.rs`
   alone writes `person_action`, and makes and starts the call, from a button event;
-  `src/makiba/answer.rs` alone builds the command from it. A test scans `src/` for all of it.
+  `src/makiba/answer.rs` alone builds the command from it. A test scans `src/` for this; it does not
+  see a call that `src/makiba/answer.rs` itself would start, so none may be started there.
 - Which entries: `screen::offers`, on makiba's raw lists (an entry `screen::read` drops can still
   share an id), and `Layout::offer` (a frame of its own; the question and the yes and no lines
   whole; a heading that says more than the question does not stand for it). A `stop_line` it does not know, or a field that is missing, means no buttons. Both
