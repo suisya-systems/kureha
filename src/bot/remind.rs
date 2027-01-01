@@ -43,6 +43,7 @@ use super::mark::{Dropped, Mark, Taken, Word};
 use super::outbox::{Hold, Made, Notice, NoticeKind};
 use super::pin;
 use super::remind_read::{self, Due, Missing, Proposal, Read};
+use super::request;
 use super::stop::{self, Ack, Origin};
 use super::text::{Text, laid};
 use super::{Began, Bot, Button, Discord, Incoming, Inner, InteractionRef, Model};
@@ -541,6 +542,8 @@ async fn message<D: Discord, M: Model>(
     // With a record the model may read it, and `hear` says what came of that.
     let seen = matches!(read, Read::NotTaken) && inner.events.is_some();
     let talk = matches!(read, Read::Both(_) | Read::NotTaken);
+    // The card of a message that the model answers too.
+    let mut beside = None;
     let written = match read {
         Read::NotTaken if seen => Ok(Some(None)),
         Read::Clear(body, due) => {
@@ -548,8 +551,15 @@ async fn message<D: Discord, M: Model>(
             let act = move |c: &Connection, now| remember_once(c, &body, due, &zone, now);
             write(&inner, stops, act).await
         }
-        Read::Card(p) => write(&inner, stops, move |c, now| propose(c, &p, false, now)).await,
-        Read::Both(p) => write(&inner, stops, move |c, now| propose(c, &p, true, now)).await,
+        Read::Card(p) => {
+            let card = write(&inner, stops, move |c, now| propose(c, &p, false, now)).await;
+            card.map(|card| card.map(|_| None))
+        }
+        Read::Both(p) => {
+            let card = write(&inner, stops, move |c, now| propose(c, &p, true, now)).await;
+            beside = card.as_ref().ok().copied().flatten();
+            card.map(|card| card.map(|_| None))
+        }
         Read::Ask(missing) => {
             let lacks = said::reminder_lacks(missing == Missing::Date);
             return say(&inner, channel, lacks).await;
@@ -582,7 +592,7 @@ async fn message<D: Discord, M: Model>(
     let offer = if seen {
         Offer::Mark(told)
     } else {
-        Offer::Answered
+        Offer::Answered(beside)
     };
     // Where a request was seen, `hear` says once what a stop left of it (kureha#488).
     let question = stop::Question::new(&inner, channel, &text, stops.map(Began::from));
@@ -601,7 +611,7 @@ async fn message<D: Discord, M: Model>(
             None
         } else {
             work.retain(|h| !h.is_finished());
-            let task = super::run_work(inner.clone(), text, offer, question);
+            let task = super::run_work(inner.clone(), text, offer, question, stops);
             let task = tokio::spawn(task);
             work.push(task.abort_handle());
             Some(task)
@@ -625,8 +635,8 @@ async fn message<D: Discord, M: Model>(
 pub(super) enum Offer {
     /// Nothing: there is no record to remember in.
     Nothing,
-    /// The program has answered that part.
-    Answered,
+    /// The program has answered that part, with the card of this reminder if it wrote one.
+    Answered(Option<i64>),
     /// How to hand a reminder in, and where what comes of it goes.
     Mark(oneshot::Sender<Heard>),
 }
@@ -635,8 +645,15 @@ pub(super) enum Offer {
 pub(super) enum Heard {
     /// The answer, whose parts are all queued by now, the turns the model was handed (none when the
     /// message could not be recorded), and the decisions whose words may be in it. With the question
-    /// when the answer had no words: what comes of its lines is then all that is said to it.
-    Answer(Taken, Vec<Asked>, Vec<i64>, Option<Box<stop::Question>>),
+    /// when the answer had no words: what comes of its lines is then all that is said to it. Last, who
+    /// waits for the reminder's number, and for the drop when there is none (kureha#377).
+    Answer(
+        Taken,
+        Vec<Asked>,
+        Vec<i64>,
+        Option<Box<stop::Question>>,
+        Option<oneshot::Sender<i64>>,
+    ),
     /// The model gave no answer, and the person was told so.
     NoAnswer,
     /// It was not asked, and there is nothing to say of a reminder.
@@ -704,7 +721,8 @@ fn read_mark(mark: &Mark) -> Option<(String, Vec<DateTime>)> {
 
 /// What came of writing a card for a mark.
 enum Card {
-    Written,
+    /// With the reminder's number.
+    Written(i64),
     /// Every time is over, or skipped by the clock.
     Over,
     /// A turn or a decision that the model was handed is no longer in the record.
@@ -771,8 +789,10 @@ async fn hear_out<D: Discord, M: Model>(
         }
         stop
     };
-    let (taken, turns, decisions, question) = match heard.await {
-        Ok(Heard::Answer(taken, turns, decisions, question)) => (taken, turns, decisions, question),
+    let (taken, turns, decisions, question, beside) = match heard.await {
+        Ok(Heard::Answer(taken, turns, decisions, question, beside)) => {
+            (taken, turns, decisions, question, beside)
+        }
         Ok(Heard::NoAnswer) => return seen && unless_stopped(said::reminder_unread()).await,
         Ok(Heard::NotAsked) => return false,
         Err(_) => return stopped().await,
@@ -781,7 +801,8 @@ async fn hear_out<D: Discord, M: Model>(
         inner.log.line(&dropped_line(dropped));
     }
     // One of an unknown kind may have been a reminder.
-    let other = |d: &Dropped| d.kind.as_deref() == Some(decision_answer::KIND);
+    let others = [decision_answer::KIND, request::KIND];
+    let other = |d: &Dropped| d.kind.as_deref().is_some_and(|k| others.contains(&k));
     let dropped = !taken.dropped.iter().all(other);
     let mark = taken.marks.iter().find(|m| m.kind() == KIND);
     let read = mark.and_then(read_mark);
@@ -803,6 +824,7 @@ async fn hear_out<D: Discord, M: Model>(
         seen && over.await.is_err() && stopped().await
     };
     let Some((what, times)) = read else {
+        drop(beside);
         return (seen || mark.is_some() || dropped) && not_yet(question).await;
     };
     let written = if turns.is_empty() {
@@ -815,6 +837,11 @@ async fn hear_out<D: Discord, M: Model>(
         };
         write(inner, stops, card).await
     };
+    // Before anything is said, which can wait for Discord.
+    match (beside, &written) {
+        (Some(beside), Ok(Some(Card::Written(id)))) => drop(beside.send(*id)),
+        (beside, _) => drop(beside),
+    }
     match written {
         Ok(Some(Card::Over)) => {
             inner
@@ -824,7 +851,7 @@ async fn hear_out<D: Discord, M: Model>(
         }
         // The question goes with it.
         Ok(None) => return stopped().await,
-        Ok(Some(Card::Written)) => inner.promise_wake.notify_one(),
+        Ok(Some(Card::Written(_))) => inner.promise_wake.notify_one(),
         Ok(Some(Card::Forgotten)) => inner
             .log
             .line("a reminder the model handed in was dropped: what it was read from is forgotten"),
@@ -889,8 +916,8 @@ fn propose_read(
         replaces: None,
     };
     let choices = serde_json::to_string(&choices)?;
-    insert(conn, &what, "asked", &choices, None, asked.at(), now)?;
-    Ok(Card::Written)
+    let id = insert(conn, &what, "asked", &choices, None, asked.at(), now)?;
+    Ok(Card::Written(id))
 }
 
 /// Writes with `f` in one transaction, unless a stop came with or since the arrival whose count is
@@ -1198,6 +1225,14 @@ const OWED: &str = "r.state IN ('asked', 'waiting', 'told') AND NOT EXISTS (
       AND k.what = CASE r.state WHEN 'asked' THEN 'card' WHEN 'waiting' THEN 'receipt' ELSE 'due' END
       AND k.due_at = CASE r.state WHEN 'asked' THEN '' ELSE r.due_at END)";
 
+/// Whether reminder `id` is a card that still waits and that Discord has not taken yet.
+pub(super) fn card_owed(conn: &Connection, id: i64) -> Result<bool, Error> {
+    let owed = format!(
+        "SELECT EXISTS (SELECT 1 FROM reminder r WHERE r.id = ?1 AND r.state = 'asked' AND {OWED})"
+    );
+    Ok(conn.query_row(&owed, [id], |r| r.get(0))?)
+}
+
 /// Writes down that reminder `id` is `state` now, and why or until when.
 fn note(conn: &Connection, now: Timestamp, id: i64, state: &str, more: &str) -> Result<(), Error> {
     let detail = format!("{state} {more}");
@@ -1205,7 +1240,7 @@ fn note(conn: &Connection, now: Timestamp, id: i64, state: &str, more: &str) -> 
     store::append(conn, now, REMINDER, &reference, detail.trim_end())
 }
 
-/// `made` is the time of the person's message, by which a forget and a card's age go.
+/// `made` is the time of the person's message, by which a forget and a card's age go. Returns the number.
 fn insert(
     conn: &Connection,
     body: &str,
@@ -1214,7 +1249,7 @@ fn insert(
     at: Option<At>,
     made: Timestamp,
     now: Timestamp,
-) -> Result<(), Error> {
+) -> Result<i64, Error> {
     let due = at.map(|a| a.0.to_string());
     conn.execute(
         "INSERT INTO reminder
@@ -1232,7 +1267,9 @@ fn insert(
         ],
     )?;
     let until = due.map(|d| format!("due={d}")).unwrap_or_default();
-    note(conn, now, conn.last_insert_rowid(), state, &until)
+    let id = conn.last_insert_rowid();
+    note(conn, now, id, state, &until)?;
+    Ok(id)
 }
 
 /// Whether a reminder of the same words waits for the same time, one that was put off too. Of two
@@ -1275,13 +1312,8 @@ fn remember(conn: &Connection, body: &str, due: Due, now: Timestamp) -> Result<O
     Ok(None)
 }
 
-/// Writes a card down.
-fn propose(
-    conn: &Connection,
-    p: &Proposal,
-    both: bool,
-    now: Timestamp,
-) -> Result<Option<At>, Error> {
+/// Writes a card down; its number.
+fn propose(conn: &Connection, p: &Proposal, both: bool, now: Timestamp) -> Result<i64, Error> {
     let choices = Choices {
         times: p.times.iter().map(Choice::of).collect(),
         past: p.past.map(|p| p.to_string()),
@@ -1290,8 +1322,7 @@ fn propose(
         replaces: None,
     };
     let choices = serde_json::to_string(&choices)?;
-    insert(conn, &p.body, "asked", &choices, None, now, now)?;
-    Ok(None)
+    insert(conn, &p.body, "asked", &choices, None, now, now)
 }
 
 /// The DMs of reminder `id` still `queued`, those of a kind only or all: none is to go any more.
