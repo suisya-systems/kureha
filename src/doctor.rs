@@ -139,6 +139,12 @@ pub fn run() -> Vec<Check> {
         }
         checks.push(service.check);
     }
+    #[cfg(target_os = "linux")]
+    if let Err(e) = bot::isolate::landlock_ready() {
+        for line in checks.iter_mut().filter(|c| c.what == "KUREHA_MODEL") {
+            cannot_isolate_line(line, e.to_string());
+        }
+    }
     checks.extend(desk_known(&shell));
     checks.extend(last_start(&shell));
     checks
@@ -1025,33 +1031,23 @@ fn person() -> Check {
     }
 }
 
-/// The `KUREHA_MODEL` line.
-fn model() -> Check {
-    #[cfg(target_os = "linux")]
-    if let Err(e) = bot::isolate::landlock_ready() {
-        return cannot_isolate_line(e.to_string(), model_settings());
-    }
-    model_settings()
-}
-
-/// The `KUREHA_MODEL` line where the kernel cannot isolate the model child, for `why`: a failure
-/// whatever the settings are, since none of this shell or of the service makes up for it
-/// (kureha#459). What `settings`, the line of the settings alone, says is wrong stays, unless it
-/// is only that this shell has no value for one.
+/// Makes `line`, the `KUREHA_MODEL` one, say that the kernel cannot isolate the model child, for
+/// `why`: a failure whatever the settings are, since none of this shell or of the service makes up
+/// for it (kureha#459). What else the line failed for stays. It is the last word on the line, after
+/// the `service` line has had its say on it.
 #[cfg(any(target_os = "linux", test))]
-fn cannot_isolate_line(why: String, settings: Check) -> Check {
-    let (found, todo) = match settings.todo {
-        Some(todo) if !settings.shell_lacks => (
-            format!("{why}ほかに：{}", settings.found),
+fn cannot_isolate_line(line: &mut Check, why: String) {
+    let (found, todo) = match line.todo.take() {
+        Some(todo) => (
+            format!("{why}ほかに：{}", line.found),
             format!("{LANDLOCK_TODO}。ほかに：{todo}"),
         ),
-        _ => (why, LANDLOCK_TODO.to_string()),
+        None => (why, LANDLOCK_TODO.to_string()),
     };
-    fail(settings.what, found, todo)
+    *line = fail(line.what, found, todo);
 }
 
-/// What the `KUREHA_MODEL` line says of the settings and of the network bound.
-fn model_settings() -> Check {
+fn model() -> Check {
     const WHAT: &str = "KUREHA_MODEL";
     let argv = match bot::config::model_argv() {
         Ok(a) => a,
@@ -1435,18 +1431,18 @@ mod tests {
         const WHY: &str = "隔離できません。";
         let missing = || fail("KUREHA_MODEL", "x is not an executable", "put x on PATH");
 
-        let line = cannot_isolate_line(WHY.to_string(), missing()).line();
+        let mut check = missing();
+        cannot_isolate_line(&mut check, WHY.to_string());
+        let line = check.line();
         assert!(line.starts_with("FAIL KUREHA_MODEL: 隔離"), "{line}");
         assert!(line.contains("x is not an executable"), "{line}");
         assert!(line.contains("put x on PATH"), "{line}");
 
-        // What is fine, or only lacking in this shell, adds nothing and takes nothing away.
-        for settings in [
-            pass("KUREHA_MODEL", "x is executable"),
-            mark(missing(), true),
-        ] {
-            let check = cannot_isolate_line(WHY.to_string(), settings);
-            assert!(!check.passed() && !check.shell_lacks);
+        // A line that passed, or that the `service` line turned into a warning, adds nothing.
+        let mut warned = pass("KUREHA_MODEL", "only this shell");
+        warned.warn = true;
+        for mut check in [pass("KUREHA_MODEL", "x is executable"), warned] {
+            cannot_isolate_line(&mut check, WHY.to_string());
             assert_eq!(
                 check.line(),
                 format!("FAIL KUREHA_MODEL: {WHY} -- {LANDLOCK_TODO}")
