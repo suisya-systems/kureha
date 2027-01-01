@@ -111,7 +111,7 @@ fn every_screen_fixture_carries_its_capture_line_and_the_wrapper() {
     assert!(seen >= 1);
 }
 
-/// Fields `src/screen.rs` reads that no real capture carries yet: they exist only in fixtures
+/// Fields `src/makiba/screen.rs` reads that no real capture carries yet: they exist only in fixtures
 /// whose `_captured` line says "set by hand". Each names the work that will make it real.
 const ONLY_IN_HAND_SET_FIXTURES: &[(&str, &str)] = &[
     (
@@ -131,11 +131,12 @@ const ONLY_IN_HAND_SET_FIXTURES: &[(&str, &str)] = &[
     ),
 ];
 
-/// Every field name `src/screen.rs` reads: the fields of its serde structs and each literal key
-/// given to `.get("...")`.
+/// Every field name `src/makiba/screen.rs` reads: the fields of its serde structs and each literal
+/// key given to `.get("...")`.
 fn fields_read() -> std::collections::BTreeSet<String> {
-    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/screen.rs"))
-        .unwrap();
+    let reader = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/makiba/screen.rs");
+    assert!(reader.is_file(), "src/makiba/screen.rs is not there");
+    let src = std::fs::read_to_string(reader).unwrap();
     let mut out = std::collections::BTreeSet::new();
     for name in ["Output", "Model", "Answers", "Entry"] {
         let head = format!("struct {name} {{");
@@ -206,7 +207,7 @@ fn every_field_read_is_in_a_real_capture() {
         .collect();
     assert!(
         missing.is_empty(),
-        "read by src/screen.rs but in no real capture (and not in the allow-list): {missing:?}"
+        "read by src/makiba/screen.rs but in no real capture (and not in the allow-list): {missing:?}"
     );
     for (field, issue) in ONLY_IN_HAND_SET_FIXTURES {
         assert!(
