@@ -59,6 +59,9 @@ by the gate from the content, never from fields the AI wrote.
 - **Person**: approves only through Discord buttons (revocable kinds) or the local screen
   (irreversible acts), with the four exceptions named below.
 
+Where this document says Discord, a Discord button or the Discord bot, it means the chat in use and kureha's part
+for it (kureha#364). Today that is Discord alone.
+
 ### What crosses between the bands
 
 - Outside world to program: connectors read; nothing is written outside by a connector.
@@ -245,6 +248,7 @@ Added after research:
 - 2026-12-06: The connectors are fixed by AI, run through makiba's triage.
 - 2026-12-10: Conversation entry is Discord through a small own bot, the person's DM only;
   revocable approvals by Discord buttons. Not Hermes, not the Claude Code Discord plugin.
+  Since 2027-01-01 (kureha#364) Discord is the first chat, not the only one there may be.
 - 2026-12-10: "Delegated" sends carry an AI-drafted disclosure; human-edited approved ones do not.
 - 2026-12-23 (kureha#227): The phases at the top of this document.
 - 2026-12-23 (kureha#227): The first use is makiba and one real mailbox. A program of the person's
@@ -294,6 +298,15 @@ Added after research:
     write releases, and it runs no build.
   - After an update that changed the form of the record, the way back to the older kureha is open only
     until the new one has been used.
+- 2027-01-01 (kureha#364): The chat the person talks in can be another than Discord, designed in
+  `docs/other-chat.md`. Nothing is built before the person chooses the second chat; Slack is the candidate.
+  - The part that joins a chat stays inside kureha, one file for each chat, and decides nothing: whoever holds the
+    connection to the chat could press the person's buttons.
+  - One chat at a time, set at the machine; Discord when nothing is set. After a change kureha starts stopped, and no
+    button but stop, no waiting send and no unused approval of before counts.
+  - Only the person's own direct message is listened to, in every chat. A chat that cannot give a guard does not
+    offer the act it belongs to, and `kureha doctor` says so. In Slack that is the PIN.
+  - Slack is meant for a workspace that the person alone owns; kureha cannot check that.
 
 ## Open
 

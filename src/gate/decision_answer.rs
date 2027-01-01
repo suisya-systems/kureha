@@ -647,20 +647,33 @@ pub(super) fn beneath(
     zone: &TimeZone,
     log: &dyn super::Log,
 ) -> Vec<Dm> {
+    // One transaction, so one look: a title and whether it is still kept come from one state of the record.
     let now = events.with_conn(|c| {
+        let tx = c.unchecked_transaction()?;
         let mut found = Vec::new();
         for d in &given.found {
-            found.extend(read(c, d.id, given.today)?);
+            found.extend(read(&tx, d.id, given.today)?);
         }
-        Ok((found, !all_kept(c, &given.names)?))
+        Ok((found, !all_kept(&tx, &given.names)?))
     });
-    let (found, gone) = now.unwrap_or_else(|e: Error| {
-        log.line(&format!(
-            "the decisions of an answer could not be read again, shown as they were handed: {e}"
-        ));
-        (given.found.clone(), false)
-    });
-    let (about, shown): (_, Vec<Found>) = match says(taken, &given.found) {
+    let said = says(taken, &given.found);
+    let (found, gone) = match now {
+        Ok(now) => now,
+        Err::<_, Error>(e) => {
+            log.line(&format!(
+                "the decisions of an answer could not be read again, none is shown: {e}"
+            ));
+            // Any of them may have been forgotten since it was handed over: none is named.
+            let about = match said {
+                Says::Absent => said::About::Absent,
+                Says::Unrelated => return Vec::new(),
+                Says::These(_) | Says::LeftOut if !given.found.is_empty() => said::About::Unread,
+                Says::These(_) | Says::LeftOut => return Vec::new(),
+            };
+            return said::decisions(Some(about), false, &[], zone);
+        }
+    };
+    let (about, shown): (_, Vec<Found>) = match said {
         Says::These(ids) => {
             let these = found.into_iter().filter(|d| ids.contains(&d.id));
             (None, these.collect())
