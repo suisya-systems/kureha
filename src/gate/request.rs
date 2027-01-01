@@ -897,10 +897,12 @@ async fn hear_out<D: Discord, M: Model>(
             match blocking(inner, move |c| remind::card_owed(c, reminder)).await {
                 Ok(true) => tokio::time::sleep(LOOK).await,
                 Ok(false) => break,
+                // Whether that card is out is not known, so this one may not go.
                 Err(e) => {
-                    let line = format!("a request waits for no reminder, which was not read: {e}");
-                    inner.log.line(&line);
-                    break;
+                    inner.log.line(&format!(
+                        "a request gets no card: the reminder's before it could not be read: {e}"
+                    ));
+                    return End::Say(no_card(inner.requests.word().unwrap_or_default()));
                 }
             }
         }
