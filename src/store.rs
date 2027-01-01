@@ -566,7 +566,38 @@ const MIGRATIONS: &[&str] = &[
         ended_at     TEXT,
         ended_why    TEXT
     );",
+    // kureha#451: `add_handover_row_state` adds `handover.row_state`. Null: written before this version.
+    // 0, as every writer leaves it: the row it names has not been deleted since. 1: it has
+    // (`bot::forget::rows_gone`). The ids of `utterance` and `about_you` are used again after a delete, so
+    // an id alone does not say that a handover is of the row that has it now.
+    "",
 ];
+
+/// The version whose migration adds the column of [`add_handover_row_state`].
+const HANDOVER_ROW_VERSION: i64 = 35;
+
+/// Adds `handover.row_state`; where it is there already (a database put back to an older version) the
+/// rows keep theirs. A handover of an id that no row has now is of a deleted one.
+fn add_handover_row_state(tx: &rusqlite::Transaction) -> Result<(), Error> {
+    let there: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('handover') WHERE name = 'row_state')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !there {
+        // The default is for the rows written from here on; those there are were before it.
+        tx.execute_batch(
+            "ALTER TABLE handover ADD COLUMN row_state INTEGER DEFAULT 0;
+             UPDATE handover SET row_state = NULL;",
+        )?;
+    }
+    tx.execute_batch(
+        "UPDATE handover SET row_state = 1
+         WHERE (source_table = 'utterance' AND source_id NOT IN (SELECT id FROM utterance))
+            OR (source_table = 'about_you' AND source_id NOT IN (SELECT id FROM about_you));",
+    )?;
+    Ok(())
+}
 
 /// The version whose migration adds the columns of [`add_telling_columns`].
 const TELLING_VERSION: i64 = 33;
@@ -1170,6 +1201,8 @@ pub fn forget_talk(
     for id in &ids {
         tx.execute("DELETE FROM utterance WHERE id = ?1", params![id])?;
     }
+    // After the handovers were read, in `forget_reached`.
+    crate::bot::forget::rows_gone(&tx, "utterance", &ids)?;
     crate::bot::decision_answer::drop_left(&tx)?;
     append(
         &tx,
@@ -2672,6 +2705,9 @@ fn apply(conn: &mut Connection, current: i64, migrations: &[&str]) -> Result<(),
         if version == TELLING_VERSION {
             add_telling_columns(&tx)?;
         }
+        if version == HANDOVER_ROW_VERSION {
+            add_handover_row_state(&tx)?;
+        }
         tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;
     }
@@ -3318,6 +3354,47 @@ mod tests {
         drop(conn);
         std::fs::remove_file(&path).unwrap();
         let _ = std::fs::remove_file(crate::backup::before_path(&path, SCHEMA_VERSION));
+    }
+
+    /// A database in use, of the version before the mark of deleted rows (kureha#451), gets its column. The
+    /// migration before it is named, as below.
+    #[test]
+    fn a_database_from_before_the_mark_of_deleted_rows_gets_its_column() {
+        let path = std::env::temp_dir().join(format!("kureha-rows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        let db = path.join("kureha.db");
+        let before = MIGRATIONS
+            .iter()
+            .position(|sql| sql.contains("TABLE IF NOT EXISTS talk_permission"))
+            .unwrap()
+            + 1;
+        assert_eq!(before as i64 + 1, HANDOVER_ROW_VERSION);
+        let mut old = Connection::open(&db).unwrap();
+        apply(&mut old, 0, &MIGRATIONS[..before]).unwrap();
+        let columns = "SELECT count(*) FROM pragma_table_info('handover') WHERE name = 'row_state'";
+        let count = |conn: &Connection| conn.query_row(columns, [], |r| r.get::<_, i64>(0));
+        assert_eq!(count(&old).unwrap(), 0);
+        // An id that a proposal took again while its pass was under way, dated as that pass, and a row
+        // whose time does not read: neither handover can be settled by the times.
+        old.execute_batch(
+            "INSERT INTO about_you (id, account, body, state, proposed_by, proposed_at, confirmed_at)
+             VALUES (1, 1, 'x', 'confirmed', 'ai', '2026-12-01T00:00:00Z', '2026-12-03T00:00:00Z'),
+                    (2, 1, 'y', 'confirmed', 'ai', '2026-12-01T00:00:00Z', 'unreadable');
+             INSERT INTO handover (account, at, provider, model, source_table, source_id)
+             VALUES (1, '2026-12-01T00:00:00Z', 'p', NULL, 'about_you', 1),
+                    (1, '2026-12-05T00:00:00Z', 'p', NULL, 'about_you', 2);",
+        )
+        .unwrap();
+        drop(old);
+        let conn = open(&db).unwrap();
+        assert_eq!(count(&conn).unwrap(), 1);
+        for id in [1, 2] {
+            let handed = crate::bot::forget::handed_of(&conn, 1, "about_you", &[id]).unwrap();
+            assert_eq!(handed.len(), 1, "{id}");
+            assert!(handed[0].uncertain, "{id}");
+        }
+        std::fs::remove_dir_all(&path).unwrap();
     }
 
     /// A database in use, of the version before the permission to talk outside (kureha#354), gets its table.

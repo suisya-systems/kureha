@@ -464,10 +464,13 @@ pub(super) fn naming(conn: &Connection, gone: &BTreeSet<i64>) -> Result<Vec<Answ
 /// Deletes every answer whose list names decision `id`, which loses its text in this transaction.
 pub(super) fn delete_naming(tx: &Connection, id: i64) -> Result<(), Error> {
     for answer in naming(tx, &BTreeSet::from([id]))? {
-        tx.execute(
+        let gone = tx.execute(
             "DELETE FROM utterance WHERE id = ?1 AND at = ?2 AND who = 'kureha'",
             params![answer.id, answer.at],
         )?;
+        if gone > 0 {
+            super::forget::rows_gone(tx, "utterance", &[answer.id])?;
+        }
     }
     drop_left(tx)
 }

@@ -35,6 +35,9 @@ pub struct Handed {
     pub provider: String,
     pub model: Option<String>,
     pub rows: usize,
+    /// The record cannot tell whether it was these rows that were handed, or earlier ones that had
+    /// their ids (kureha#451).
+    pub uncertain: bool,
 }
 
 /// What a forget did.
@@ -263,6 +266,8 @@ fn forget_row(
                 provider: r.get(1)?,
                 model: r.get(2)?,
                 rows: r.get::<_, i64>(3)? as usize,
+                // None of these ids is used again, but a method's, whose rows are never deleted.
+                uncertain: false,
             })
         })?
         .collect::<Result<_, _>>()?
@@ -513,8 +518,23 @@ pub fn words(f: &Forgotten) -> String {
     text
 }
 
+/// Marks the handovers of the rows `ids` of `table` as those of deleted rows (kureha#451): every
+/// delete of an `utterance` or `about_you` row calls it, in its transaction and after its handovers
+/// were read. A later row with the same id is not the one they name.
+pub(crate) fn rows_gone(conn: &Connection, table: &str, ids: &[i64]) -> rusqlite::Result<()> {
+    let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+    conn.execute(
+        &format!(
+            "UPDATE handover SET row_state = 1 WHERE source_table = ?1 AND source_id IN ({list})"
+        ),
+        [table],
+    )?;
+    Ok(())
+}
+
 /// The handovers of `ids` of one source table (`handover.source_table`), oldest first; one entry
-/// per provider, model and time (kureha#181: `forget --before` and the page's delete use it).
+/// per provider, model and time, and apart from it one for those of them that are not certain
+/// (kureha#181: `forget --before` and the page's delete use it).
 pub fn handed_of(
     conn: &Connection,
     account: i64,
@@ -538,7 +558,7 @@ pub fn handed_of_all(
     Ok(groups.into_values().collect())
 }
 
-type Groups = std::collections::BTreeMap<(Timestamp, String, Option<String>), Handed>;
+type Groups = std::collections::BTreeMap<(Timestamp, String, Option<String>, bool), Handed>;
 
 fn add_handed(
     conn: &Connection,
@@ -548,21 +568,25 @@ fn add_handed(
     groups: &mut Groups,
 ) -> Result<(), Error> {
     let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-    // `utterance` and `about_you` ids are reused after a delete (no AUTOINCREMENT, and no
-    // migration here), so a handover counts only when it was written at or after the row it
-    // names was made; an older handover of the same id was of a row long gone. The rows must
-    // still be there: call this before deleting them.
+    // `utterance` and `about_you` ids are reused after a delete (no AUTOINCREMENT), so a delete
+    // marks the handovers of its rows (`rows_gone`), and those are left out. One not marked is of the
+    // row that has the id now, whatever its time: a writer may have taken its time before the row was
+    // recorded (kureha#451). One written before there was the mark (null) is certain only when it was
+    // written at or after the row could first be handed, which for an "about you" row is its
+    // confirmation. The rows must still be there: call this before deleting them.
     // The instants are compared parsed, not as text (a fractional second sorts wrongly as text).
     let born = match table {
         "utterance" => "(SELECT at FROM utterance WHERE id = h.source_id)",
         "about_you" => {
-            "(SELECT proposed_at FROM about_you WHERE id = h.source_id AND account = h.account)"
+            "(SELECT coalesce(confirmed_at, proposed_at) FROM about_you
+              WHERE id = h.source_id AND account = h.account)"
         }
         _ => "NULL",
     };
     let mut stmt = conn.prepare(&format!(
-        "SELECT h.at, h.provider, h.model, {born} FROM handover h
-         WHERE h.account = ?1 AND h.source_table = ?2 AND h.source_id IN ({list})"
+        "SELECT h.at, h.provider, h.model, {born}, h.row_state IS NULL FROM handover h
+         WHERE h.account = ?1 AND h.source_table = ?2 AND h.source_id IN ({list})
+           AND h.row_state IS NOT 1"
     ))?;
     let rows = stmt.query_map(params![account, table], |r| {
         Ok((
@@ -570,25 +594,25 @@ fn add_handed(
             r.get::<_, String>(1)?,
             r.get::<_, Option<String>>(2)?,
             r.get::<_, Option<String>>(3)?,
+            r.get::<_, bool>(4)?,
         ))
     })?;
     for row in rows {
-        let (at, provider, model, born) = row?;
+        let (at, provider, model, born, unmarked) = row?;
         let instant: Timestamp = at
             .parse()
             .map_err(|e: jiff::Error| Error::Command(format!("stored time {at:?}: {e}")))?;
-        if let Some(b) = born.and_then(|b| b.parse::<Timestamp>().ok())
-            && instant < b
-        {
-            continue;
-        }
+        // A row's time that does not read settles nothing.
+        let uncertain =
+            unmarked && born.is_some_and(|b| b.parse::<Timestamp>().map_or(true, |b| instant < b));
         groups
-            .entry((instant, provider.clone(), model.clone()))
+            .entry((instant, provider.clone(), model.clone(), uncertain))
             .or_insert(Handed {
                 at,
                 provider,
                 model,
                 rows: 0,
+                uncertain,
             })
             .rows += 1;
     }
@@ -601,10 +625,24 @@ pub fn handed_words(handed: &[Handed]) -> String {
     if handed.is_empty() {
         return "この内容は、モデル提供元には渡していません。".to_string();
     }
-    let mut text = String::from(
-        "次のモデル提供元には、すでに渡してあります。渡した分は kureha からは削除できません：\n",
-    );
-    text.push_str(&handed_lines(handed));
+    handed_parts(
+        handed,
+        "次のモデル提供元には、すでに渡してあります。渡した分は kureha からは削除できません：",
+        "次の記録は、この内容を渡したときのものか、前に削除した別の内容のものか、確かめられません。渡していた場合、渡した分は kureha からは削除できません：",
+    )
+}
+
+/// The lines of the certain handovers under `certain`, and those of the others under `unsure`; a head
+/// with no line under it is left out.
+pub(super) fn handed_parts(handed: &[Handed], certain: &str, unsure: &str) -> String {
+    let (others, sure): (Vec<Handed>, Vec<Handed>) =
+        handed.iter().cloned().partition(|h| h.uncertain);
+    let mut text = String::new();
+    for (head, part) in [(certain, sure), (unsure, others)] {
+        if !part.is_empty() {
+            text.push_str(&format!("{head}\n{}", handed_lines(&part)));
+        }
+    }
     text
 }
 
@@ -792,24 +830,45 @@ fn calls_words(handed: &[Handed], zone: &TimeZone) -> Result<String, Error> {
     if handed.is_empty() {
         return Ok(String::new());
     }
-    let mut calls: std::collections::BTreeMap<_, (Date, Date, usize)> = Default::default();
+    // One call is one time, provider and model; one certain row of it makes the call certain.
+    let mut each: std::collections::BTreeMap<_, bool> = Default::default();
     for h in handed {
-        let day = zone.to_datetime(crate::store::parse_time(&h.at)?).date();
+        let at = crate::store::parse_time(&h.at)?;
+        *each
+            .entry((at, h.provider.as_str(), h.model.as_deref()))
+            .or_insert(true) &= h.uncertain;
+    }
+    let mut calls: std::collections::BTreeMap<_, (Date, Date, usize)> = Default::default();
+    for ((at, provider, model), uncertain) in each {
+        let day = zone.to_datetime(at).date();
         let (from, to, count) = calls
-            .entry((&h.provider, h.model.as_deref()))
+            .entry((uncertain, provider, model))
             .or_insert((day, day, 0));
         *from = day.min(*from);
         *to = day.max(*to);
         *count += 1;
     }
-    let mut text = String::from(
-        "この決めごとと答えは、次のモデル提供元に渡しました。渡した分は kureha からは削除できません（渡す直前に止まった分も、数に入っていることがあります）：\n",
-    );
-    for ((provider, model), (from, to, count)) in calls {
-        let model = model.map(|m| format!("（{m}）")).unwrap_or_default();
-        text.push_str(&format!(
-            "- {provider}{model}、{from} から {to} まで、{count}回\n"
-        ));
+    let mut text = String::new();
+    for (unsure, head) in [
+        (
+            false,
+            "この決めごとと答えは、次のモデル提供元に渡しました。渡した分は kureha からは削除できません（渡す直前に止まった分も、数に入っていることがあります）：",
+        ),
+        (
+            true,
+            "次の記録は、この決めごとと答えを渡したときのものか、前に削除した別の内容のものか、確かめられません。渡していた場合、渡した分は kureha からは削除できません：",
+        ),
+    ] {
+        let mut part = calls.iter().filter(|(key, _)| key.0 == unsure).peekable();
+        if part.peek().is_some() {
+            text.push_str(&format!("{head}\n"));
+        }
+        for (&(_, provider, model), &(from, to, count)) in part {
+            let model = model.map(|m| format!("（{m}）")).unwrap_or_default();
+            text.push_str(&format!(
+                "- {provider}{model}、{from} から {to} まで、{count}回\n"
+            ));
+        }
     }
     text.push_str(MAY_HOLD);
     Ok(text)
