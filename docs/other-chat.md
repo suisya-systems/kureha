@@ -194,6 +194,8 @@ it: **nothing of a gap is carried out, and where kureha cannot be sure, it stand
    answered `接続が戻ったところで、まだ確認中です。少し待って、もう一度「再開」と送ってください。` Everything else waits for
    step 4 and is then taken in its order, unless it was sent before the fixed moment or a stop came: then it belongs to what
    is not carried out.
+6. **After step 4 too, a message from before `heard` is not carried out when it arrives late**, a `再開` least of all. A stop
+   and `外に聞かない` still act, whenever they arrive.
 
 Then the person is told, when there was a message:
 `接続が切れていたあいだのメッセージは、実行していません。必要なものは、もう一度送ってください。`, and after a stop:
@@ -365,8 +367,9 @@ track record say by which kind of button they came.
 `tests/chat_gap.rs` holds: a send that falls due in a gap waits, and is cancelled by a stop found there, also when the stop's
 write is slow or fails at first, and after a kill between a live stop and its write; a stop older than a message that
 arrived live is still found; `再開` then `停止`, and `停止` then `再開`, both end stopped, in the gap and while it is being
-read; an edited message, and a history that is not whole, stop; `外に聞かない` in a gap ends the permission; no other
-message of the gap is carried out.
+read; a `再開` of the gap that is delivered only after the read has finished opens nothing, and a stop so delivered stops;
+an edited message, and a history that is not whole, stop; `外に聞かない` in a gap ends the permission; no other message of
+the gap is carried out.
 
 Until slice 8 has landed, `KUREHA_CHAT=slack` ends the start with `Slack はまだ使えません。`, so no half a guard is ever in use.
 
