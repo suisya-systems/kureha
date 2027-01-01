@@ -1829,6 +1829,12 @@ impl Shown {
         if contents(of.folder()).ok().as_ref() != Some(&self.entries) {
             return Ok(false);
         }
+        // All of that took time, in which a link can turn or the folder be replaced. What is left is the
+        // moment from this look to the commit, and the same after it until the next start: no look closes
+        // that.
+        if !Record::read(&tx, db)?.same(&self.record) || born(of.folder())? != self.born {
+            return Ok(false);
+        }
         for row in &of.rows {
             tx.execute("DELETE FROM desk_folder WHERE id = ?1", [row.id])?;
         }
@@ -2174,6 +2180,44 @@ mod tests {
         let done = shown.take_back(&mut case.open(), || case.service(&[]));
         assert!(matches!(done, Ok(false)), "{done:?}");
         assert_eq!(recorded(&case.open()).unwrap().len(), 1);
+    }
+
+    /// The folder is not taken back when `change` is made while the settings are read, after the first
+    /// comparison.
+    #[track_caller]
+    fn stays_after(case: &Mistake, change: impl Fn()) {
+        let rows = recorded(&case.open()).unwrap();
+        let done = case.shown().take_back(&mut case.open(), || {
+            change();
+            case.service(&[])
+        });
+        assert!(matches!(done, Ok(false)), "{done:?}");
+        assert_eq!(recorded(&case.open()).unwrap(), rows);
+    }
+
+    #[test]
+    fn a_link_turned_while_the_settings_are_read_keeps_the_folder() {
+        use std::os::unix::fs::symlink;
+        let case = Mistake::new("late-link");
+        let (link, other) = (case.dir.0.join("link"), case.dir.0.join("other"));
+        std::fs::create_dir(&other).unwrap();
+        symlink(&case.folder, &link).unwrap();
+        let links = BTreeSet::from([link.clone()]);
+        record(&mut case.open(), &links, Timestamp::now()).unwrap();
+        stays_after(&case, || {
+            std::fs::remove_file(&link).unwrap();
+            symlink(&other, &link).unwrap();
+        });
+    }
+
+    #[test]
+    fn an_empty_folder_replaced_while_the_settings_are_read_stays() {
+        let case = Mistake::new("late-folder");
+        stays_after(&case, || {
+            // The first one stays, so that its number is not given again.
+            std::fs::rename(&case.folder, case.dir.0.join("old")).unwrap();
+            std::fs::create_dir(&case.folder).unwrap();
+        });
     }
 
     #[test]
