@@ -5,7 +5,7 @@
 //! which never prints it.
 
 use super::desk_folder::Fault;
-use super::mail;
+use super::{calendar, mail};
 use crate::Error;
 use std::fmt;
 use std::os::unix::fs::PermissionsExt;
@@ -230,6 +230,12 @@ pub(crate) fn mail_silent_limit_by(var: Var) -> Result<std::time::Duration, Erro
 /// `KUREHA_MAIL_STATUS` (`mail_fetch.rs`); `None` when the person set none.
 pub fn mail_status() -> Option<PathBuf> {
     var("KUREHA_MAIL_STATUS").map(PathBuf::from)
+}
+
+/// The file in which a program outside puts the events it fetched, from `KUREHA_CALENDAR`
+/// (`calendar.rs`); `None` when the person set none.
+pub fn calendar() -> Option<PathBuf> {
+    var(calendar::SETTING).map(PathBuf::from)
 }
 
 /// How often the mail folder is read, from `KUREHA_MAIL_MINUTES` (a whole number of minutes, at
@@ -621,10 +627,23 @@ pub(crate) fn desk(var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Result<D
 }
 
 /// The folders that programs outside put what they fetched in, from the settings `var` gives
-/// (kureha#441): no model child reads them (`desk_folder.rs`). Today those of `KUREHA_MAIL_DIR`, a
-/// relative one read from `root`, each with its `cur`, `new` and `tmp`: any of these may be a link,
-/// and then what is in it lies outside the folder. They are named whether they are there or not.
+/// (kureha#441): no model child reads them (`desk_folder.rs`). Today those of the mail, and the one
+/// that the file of `KUREHA_CALENDAR` is in (kureha#444). A path of that file that is not full is never
+/// read (`calendar.rs`), so it has no folder. They are named whether they are there or not.
 pub(crate) fn fetched_into(
+    var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    root: &Path,
+) -> Vec<PathBuf> {
+    let mut out = mail_into(var, root);
+    let file = var(calendar::SETTING).map(PathBuf::from);
+    let file = file.filter(|f| f.is_absolute());
+    out.extend(file.and_then(|f| f.parent().map(Path::to_path_buf)));
+    out
+}
+
+/// The folders of `KUREHA_MAIL_DIR`, a relative one read from `root`, each with its `cur`, `new` and
+/// `tmp`: any of these may be a link, and then what is in it lies outside the folder.
+pub(crate) fn mail_into(
     var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
     root: &Path,
 ) -> Vec<PathBuf> {

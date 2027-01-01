@@ -49,7 +49,7 @@ which runs only at its own version):
 CREATE TABLE source_observation (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,  -- never reused: forget keeps rows naming it
     account         INTEGER NOT NULL DEFAULT 1,
-    source          TEXT NOT NULL,          -- 'mail', later 'calendar', 'documents'
+    source          TEXT NOT NULL,          -- 'mail', 'calendar', later 'documents'
     source_ref      TEXT NOT NULL,          -- the source's own text id
     version         TEXT NOT NULL,          -- changes when the item changes
     body            TEXT NOT NULL,          -- '' once expired
@@ -181,8 +181,9 @@ already in the record is not deleted for its age.
 
 ## What a second and a third source add
 
-A calendar: `source = 'calendar'`, `source_ref` the event id, `version` its `etag` or update
-time, `body` the title and notes, `detail` the start, end and attendees. Documents: `source =
+A calendar (kureha#444): `source = 'calendar'`, `source_ref` a hash of the calendar's id and the
+event's, `version` a hash of its content, `body` the notes alone, `detail` the title, place, start and
+end, so that an event is still listed once its body expired. Documents: `source =
 'documents'`, `source_ref` the file id, `version` the revision, `body` the text. Each adds a
 connector module, its `connector_read` row and its own `detail` shape. **No migration**, no change
 to matter, forget or expiry: they act on `source_observation` as a whole.

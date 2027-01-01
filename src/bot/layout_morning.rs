@@ -2,13 +2,14 @@
 //! entry. Both are a [`Layout`] with an [`Own`] part, so that a replay, a refused layout and the
 //! edit once the entries are gone go the way of the DM of new entries.
 //!
-//! The morning list has a frame for the reminders that are told and not done (kureha#375), one for the
-//! pending entries and one for the mail sections. The
+//! The morning list has a frame for the day's events (kureha#444), one for the reminders that are told
+//! and not done (kureha#375), one for the pending entries and one for the mail sections. The
 //! smallest form of every section (its heading, its first row and its "more" line) is set aside
 //! before anything longer is laid out.
 
 use super::*;
 use crate::bot::awaited::Awaited;
+use crate::bot::calendar::{Listed, Today};
 use crate::bot::needs_reply::{Open, UNREAD_SHOWN, Unread};
 use crate::bot::notify::AwaitedPart;
 use crate::bot::remind;
@@ -19,8 +20,12 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 const MAIL: u32 = 0x1A_BC9C;
-/// The most rows of a mail section that are kept.
-const ROWS: usize = 20;
+const EVENTS: u32 = 0xEB_459E;
+/// The most rows of a section that are kept.
+pub(in crate::bot) const ROWS: usize = 20;
+/// The events that get their room before the pending entries get more than one: a cut entry can be read
+/// elsewhere, a cut event nowhere here.
+pub(in crate::bot) const EVENTS_FIRST: usize = 5;
 /// The most a subject or a sender takes, escaped, in UTF-16 units.
 const MAIL_NAME: usize = 60;
 
@@ -64,16 +69,38 @@ pub(super) struct List {
     stalled: BTreeMap<usize, String>,
     /// The sections beside makiba's that hold anything, in their order.
     sections: Vec<Section>,
+    /// In place of the events, that those of the day are not known (kureha#444).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unknown: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Kind {
-    /// The person's reminders; all others are of mail.
+    Events,
+    /// The person's reminders.
     Reminders,
     Replies,
     Unread,
     Unjudged,
     Awaited,
+}
+
+/// The frame a section is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Events,
+    Reminders,
+    Mail,
+}
+
+impl Kind {
+    fn place(self) -> Place {
+        match self {
+            Kind::Events => Place::Events,
+            Kind::Reminders => Place::Reminders,
+            Kind::Replies | Kind::Unread | Kind::Unjudged | Kind::Awaited => Place::Mail,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,9 +110,13 @@ struct Section {
     /// After how many days a thread is awaited.
     days: i64,
     rows: Vec<Row>,
+    /// Of events from an old file: as of when they are, in kureha's own words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    as_of: Option<String>,
 }
 
-/// One mail or one reminder. The subject and the sender are words from outside.
+/// One mail, one reminder or one event. The subject and the sender, or the title and the place, are
+/// words from outside.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Row {
     /// The words of a reminder.
@@ -98,6 +129,9 @@ struct Row {
     told: Option<String>,
     /// How many days its answer is awaited, for a mail of the person's.
     awaited: Option<i64>,
+    /// Of an event: when it is, in kureha's own words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    when: Option<String>,
 }
 
 impl Row {
@@ -114,10 +148,28 @@ impl Row {
             at,
             told: None,
             awaited: None,
+            when: None,
         }
     }
 
+    /// An event: its times and title, and its place under them.
+    fn event(&self, when: &str) -> Md {
+        let title = if self.name.is_empty() {
+            Md::word("laid_event_unnamed").0
+        } else {
+            fitted(&self.name, "", MAIL_NAME).text.0
+        };
+        let mut out = vec![Md(format!("- {when} **{title}**"))];
+        if !self.who.is_empty() {
+            out.push(Md(fitted(&self.who, "", MAIL_NAME).text.0).after("-# "));
+        }
+        Md::lines(out)
+    }
+
     fn md(&self) -> Md {
+        if let Some(when) = &self.when {
+            return self.event(when);
+        }
         let name = if self.name.is_empty() {
             Md::word("laid_mail_unnamed").0
         } else {
@@ -151,7 +203,25 @@ impl Section {
             total,
             days,
             rows,
+            as_of: None,
         })
+    }
+
+    fn events(today: &Today) -> Option<Section> {
+        let row = |e: &Listed| Row {
+            when: Some(e.when.clone()),
+            ..Row::of("", Some(&e.title), Some(&e.place), String::new())
+        };
+        let rows = today.events.iter().take(ROWS).map(row).collect();
+        let section = Section::new(Kind::Events, today.events.len(), 0, rows)?;
+        let old = today.old.clone().map(|at| {
+            let at = Hole::Md(Md(at));
+            Md::fixed("laid_events_as_of", vec![("at", at)]).0
+        });
+        let partial = (!today.whole).then(|| Md::word("laid_events_partial").0);
+        let as_of: String = old.into_iter().chain(partial).collect();
+        let as_of = Some(as_of).filter(|s| !s.is_empty());
+        Some(Section { as_of, ..section })
     }
 
     fn all(mail: &AwaitedPart) -> Vec<Section> {
@@ -196,6 +266,7 @@ impl Section {
     /// Its heading, the words under it, and its name and count in the list's first lines.
     fn names(&self) -> (&'static str, Option<&'static str>, &'static str) {
         match self.kind {
+            Kind::Events => ("laid_events", None, "laid_count_events"),
             Kind::Reminders => ("laid_open", Some("laid_open_about"), "laid_count_open"),
             Kind::Replies => ("laid_mail_replies", None, "laid_count_replies"),
             Kind::Unread => (
@@ -228,6 +299,7 @@ impl Section {
             let days = Hole::Md(Md(self.days.to_string()));
             out.push(Md::fixed(about, vec![("days", days)]).after("-# "));
         }
+        out.extend(self.as_of.clone().map(|as_of| Md(as_of).after("-# ")));
         out.extend(rows.iter().cloned());
         let left = self.total.saturating_sub(rows.len());
         if !self.rows.is_empty() && left > 0 {
@@ -235,6 +307,28 @@ impl Section {
         }
         Md::lines(out)
     }
+}
+
+/// That the events of the day are not known: no fetch of it went well lately, and none of today is
+/// known from before.
+fn unknown(today: &Today) -> Option<String> {
+    if !today.events.is_empty() {
+        return None;
+    }
+    if let Some(at) = today.old.clone() {
+        let at = Hole::Md(Md(at));
+        return Some(Md::fixed("laid_events_unknown_since", vec![("at", at)]).0);
+    }
+    (!today.whole).then(|| Md::word("laid_events_unknown").0)
+}
+
+/// What the plain morning list says of the day's events, with at most `rows` of them.
+pub(in crate::bot) fn events_text(today: &Today, rows: usize) -> Option<String> {
+    let Some(section) = Section::events(today) else {
+        return unknown(today);
+    };
+    let rows: Vec<Md> = section.rows.iter().take(rows).map(Row::md).collect();
+    Some(section.md(&rows).0)
 }
 
 fn day_of(t: Timestamp, zone: &TimeZone) -> String {
@@ -268,27 +362,42 @@ impl List {
         }
     }
 
-    /// The mail sections with the rows in `shown`, or that of the reminders.
+    /// The sections of the frame `place`, with the rows in `shown`.
     fn sections<'a>(
         &'a self,
         drawn: &'a Drawn,
         shown: &'a Shown,
-        reminders: bool,
+        place: Place,
     ) -> impl Iterator<Item = Md> + 'a {
         let rows = drawn.rows.iter().zip(&shown.rows);
         let sections = self.sections.iter().zip(rows);
         sections
-            .filter(move |(section, _)| (section.kind == Kind::Reminders) == reminders)
+            .filter(move |(section, _)| section.kind.place() == place)
             .map(|(section, (rows, n))| section.md(&rows[..*n]))
     }
 
-    /// The most that fits, as `fits` tells: the entries, then the folds, then the further rows.
+    /// The events of the day, or that they are not known.
+    fn events<'a>(&'a self, drawn: &'a Drawn, shown: &'a Shown) -> impl Iterator<Item = Md> + 'a {
+        let unknown = self.unknown.iter().cloned().map(Md);
+        self.sections(drawn, shown, Place::Events).chain(unknown)
+    }
+
+    /// The most that fits, as `fits` tells: the first events beside one entry, the entries, then the
+    /// folds, then the further rows.
     fn most(&self, entries: usize, folds: usize, fits: impl Fn(&Shown) -> bool) -> Shown {
         let mut shown = Shown {
-            listed: entries,
+            listed: entries.min(1),
             folded: 0,
             rows: self.sections.iter().map(|s| s.rows.len().min(1)).collect(),
         };
+        let events = self.sections.iter().position(|s| s.kind == Kind::Events);
+        if let Some(n) = events {
+            shown.rows[n] = self.sections[n].rows.len().min(EVENTS_FIRST);
+            while shown.rows[n] > 1 && !fits(&shown) {
+                shown.rows[n] -= 1;
+            }
+        }
+        shown.listed = entries;
         while shown.listed > 0 && !fits(&shown) {
             shown.listed -= 1;
         }
@@ -357,8 +466,18 @@ impl Layout {
                     .filter_map(stalled)
                     .collect(),
                 sections: Section::all(mail),
+                unknown: None,
             })),
         }
+    }
+
+    /// The same list with the day's events before all else (kureha#444).
+    pub(in crate::bot) fn with_events(mut self, today: &Today) -> Layout {
+        if let Some(Own::List(list)) = &mut self.own {
+            list.sections.splice(0..0, Section::events(today));
+            list.unknown = unknown(today);
+        }
+        self
     }
 
     /// The return of the put-off entry recorded as `o`, in makiba's words of it in `held`, the
@@ -522,7 +641,9 @@ impl Layout {
         shown: &Shown,
     ) -> Vec<Value> {
         let mut parts = vec![text_display(self.list_head(list))];
-        let own = list.sections(drawn, shown, true);
+        let events = list.events(drawn, shown);
+        parts.extend(events.map(|section| frame(EVENTS, vec![text_display(section)])));
+        let own = list.sections(drawn, shown, Place::Reminders);
         parts.extend(own.map(|section| frame(WAITING, vec![text_display(section)])));
         if let State::Gone(at) = &self.state {
             parts.push(frame(OVER, vec![text_display(Self::list_gone(at))]));
@@ -544,7 +665,7 @@ impl Layout {
             parts.push(frame(WAITING, inner));
         }
         let mut mail = Vec::new();
-        for (n, section) in list.sections(drawn, shown, false).enumerate() {
+        for (n, section) in list.sections(drawn, shown, Place::Mail).enumerate() {
             if n > 0 {
                 mail.push(separator());
             }
@@ -573,7 +694,8 @@ impl Layout {
 
     fn list_lines(&self, list: &List, drawn: &Drawn, buttons: &[Button], shown: &Shown) -> String {
         let mut parts = vec![self.list_head(list)];
-        parts.extend(list.sections(drawn, shown, true));
+        parts.extend(list.events(drawn, shown));
+        parts.extend(list.sections(drawn, shown, Place::Reminders));
         if let State::Gone(at) = &self.state {
             parts.push(Self::list_gone(at));
         } else if self.total > 0 {
@@ -582,7 +704,7 @@ impl Layout {
             let left = drawn.folded[..shown.listed].iter().flatten().count();
             parts.extend(self.left_out(shown.listed, left));
         }
-        parts.extend(list.sections(drawn, shown, false));
+        parts.extend(list.sections(drawn, shown, Place::Mail));
         if !buttons.is_empty() {
             parts.push(self.list_later());
         }
@@ -603,9 +725,13 @@ impl Layout {
         let entries = self
             .waits()
             .then(|| Md::fixed("laid_count_entries", vec![("n", Hole::N(self.total))]));
-        let counts: Vec<String> = entries
-            .into_iter()
-            .chain(list.sections.iter().map(Section::count))
+        let of_events = |s: &&Section| s.kind == Kind::Events;
+        let events = list.sections.iter().filter(of_events);
+        let others = list.sections.iter().filter(|s| !of_events(s));
+        let counts: Vec<String> = events
+            .map(Section::count)
+            .chain(entries)
+            .chain(others.map(Section::count))
             .map(|c| c.0)
             .collect();
         if !counts.is_empty() {
@@ -876,6 +1002,46 @@ mod tests {
             assert_eq!(Layout::read(&layout.stored().unwrap()), Some(layout));
         }
         assert!(remind::section(&reminders, 0).chars().count() < 200);
+    }
+
+    /// Events that were fetched for a part of the day alone are not shown as all there are.
+    #[test]
+    fn events_of_a_part_of_the_day_say_that_others_can_be_missing() {
+        let mail = AwaitedPart {
+            reminders: &[],
+            list: &[],
+            days: 3,
+            zone: &TimeZone::UTC,
+            replies: &[],
+            unread: &[],
+            unjudged: 0,
+        };
+        for (old, whole) in [(false, false), (false, true), (true, false), (true, true)] {
+            let event = Listed {
+                when: "10:00〜11:00".into(),
+                title: "made-up".into(),
+                place: String::new(),
+            };
+            let events = vec![event];
+            let at = old.then(|| "1月3日 21:10".to_string());
+            let today = Today {
+                events,
+                old: at,
+                whole,
+            };
+            let layout = Layout::list(&[], &BTreeMap::new(), &mail, now()).with_events(&today);
+            let laid = layout.laid(plain()).components;
+            check(&laid).unwrap();
+            let stand_in = layout.stand_in(buttons()).text;
+            let text = events_text(&today, 1).unwrap();
+            for shown in [readable(&laid), readable_text(&stand_in), text] {
+                assert!(shown.contains("made-up"), "{shown}");
+                let said = shown.contains("ほかにもあるかもしれません");
+                assert_eq!(said, !whole, "{shown}");
+                let said = shown.contains("1月3日 21:10 に取ってきた内容です");
+                assert_eq!(said, old, "{shown}");
+            }
+        }
     }
 
     /// An id of two lists: the put-off names the id alone, so neither question is shown.

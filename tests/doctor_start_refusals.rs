@@ -102,6 +102,7 @@ const STEPS: &[(&str, &[&str])] = &[
 /// the rest runs.
 const NEVER: &[&str] = &[
     "KUREHA_ANSWER_BUTTONS",
+    "KUREHA_CALENDAR",
     "KUREHA_DESK",
     "KUREHA_DESK_CURRENCY",
     "KUREHA_DESK_DIR",
