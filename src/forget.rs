@@ -82,8 +82,8 @@ pub struct WithMethod {
 pub enum Refused {
     /// There is no such source row.
     NotFound,
-    /// A mail's file name that more than one stored mail has (kureha#254): these, the one stored
-    /// under the name alone first.
+    /// A mail's file name that does not name one stored mail (kureha#254): several have it, or only
+    /// one stored with a mark after it. These, the one stored under the name alone first.
     Held { name: String, mails: Vec<Holder> },
     /// The record failed; everything is as it was.
     Store(Error),
@@ -159,7 +159,8 @@ fn holders(conn: &Connection, account: i64, name: &str) -> rusqlite::Result<Vec<
 }
 
 /// Forgets the source row `source`/`source_ref` of `account`, all in one transaction. A mail's
-/// file name that several stored mails have names none of them: nothing is deleted.
+/// file name that several stored mails have names none of them: nothing is deleted. Nor when the
+/// only mail with the name is stored with a mark after it.
 pub fn forget(
     conn: &mut Connection,
     account: i64,
@@ -195,7 +196,8 @@ fn forget_row(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if !exact && source == "mail" {
         let held = holders(&tx, account, source_ref)?;
-        if held.len() > 1 {
+        // Also one mail that is not stored under the name alone: "not found" would say it is gone.
+        if held.len() > 1 || held.iter().any(|h| h.source_ref != source_ref) {
             return Err(Refused::Held {
                 name: source_ref.to_string(),
                 mails: held,
@@ -903,8 +905,12 @@ pub fn refused_words(r: &Refused) -> String {
 
 /// The mails that have one file name, each with the command that deletes it.
 fn held_words(name: &str, mails: &[Holder]) -> String {
+    let which = match mails.len() {
+        1 => "削除するには、次のコマンドを打ってください",
+        _ => "削除するメールのコマンドを打ってください",
+    };
     let mut text = format!(
-        "このファイル名のメールは {} 通あります。まだ何も削除していません。削除するメールのコマンドを打ってください：\n",
+        "このファイル名のメールは {} 通あります。まだ何も削除していません。{which}：\n",
         mails.len()
     );
     for h in mails {

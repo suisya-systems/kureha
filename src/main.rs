@@ -17,8 +17,8 @@
 //! those that only a later talk made.
 //!
 //! `kureha forget --source <source> --ref <ref>`: delete one source row and what was derived from
-//! it. When several stored mails have the file name `<ref>`, it deletes nothing and lists them;
-//! `--exact` takes the one stored under exactly `<ref>`.
+//! it. When several stored mails have the file name `<ref>`, or only mails stored with a mark after
+//! it, it deletes nothing and lists them; `--exact` takes the one stored under exactly `<ref>`.
 //!
 //! `kureha decisions`: list what the person decided, from the record. `kureha forget --decision
 //! <number>` forgets one, with every answer that may hold its words, and asks in the same way.
