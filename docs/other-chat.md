@@ -170,8 +170,9 @@ stands only in the examples ([S16]). So the design holds on two legs:
 2. What counts stays once by the record, whatever the chat repeats: one answer for an entry and version, one
    approval for a draft, one press for a card of a request.
 
-A press whose `action_ts` is more than 60 seconds away from now is refused, except "stop": a yes given before a break
-in the connection is not acted on later. The reply: `このボタンは、押されてから届くまでに時間がかかりすぎたため、何もしていません。もう一度押してください。`
+A press is refused, except "stop", when its `action_ts` is more than 60 seconds away from now, or lies before the last
+new connection after a gap (the mark `heard`, below): a yes given before a break is not acted on later, however short the
+break was. The reply: `このボタンは、押されてから届くまでに時間がかかりすぎたため、何もしていません。もう一度押してください。`
 
 **A form** carries no `action_ts` ([S18]). It counts with the number of the press that opened it, which changed nothing
 itself. Its ticket works once, so a repeat does nothing. A later press on the same reminder wins over a form sent after it.
@@ -194,8 +195,8 @@ it: **nothing of a gap is carried out, and where kureha cannot be sure, it stand
    answered `接続が戻ったところで、まだ確認中です。少し待って、もう一度「再開」と送ってください。` Everything else waits for
    step 4 and is then taken in its order, unless it was sent before the fixed moment or a stop came: then it belongs to what
    is not carried out.
-6. **After step 4 too, a message from before `heard` is not carried out when it arrives late**, a `再開` least of all. A stop
-   and `外に聞かない` still act, whenever they arrive.
+6. **After step 4 too, a message or a press from before `heard` is not carried out when it arrives late**, a `再開` or a yes
+   least of all. A stop and `外に聞かない` still act, whenever they arrive. A press that arrives before step 4 is refused.
 
 Then the person is told, when there was a message:
 `接続が切れていたあいだのメッセージは、実行していません。必要なものは、もう一度送ってください。`, and after a stop:
@@ -368,6 +369,7 @@ track record say by which kind of button they came.
 write is slow or fails at first, and after a kill between a live stop and its write; a stop older than a message that
 arrived live is still found; `再開` then `停止`, and `停止` then `再開`, both end stopped, in the gap and while it is being
 read; a `再開` of the gap that is delivered only after the read has finished opens nothing, and a stop so delivered stops;
+a yes pressed before a break and delivered after it, within the 60 seconds, approves nothing;
 an edited message, and a history that is not whole, stop; `外に聞かない` in a gap ends the permission; no other message of
 the gap is carried out.
 
