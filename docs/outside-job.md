@@ -71,8 +71,8 @@ The new repository was chosen: `suisya-systems/shirabe`. The contract below woul
 place.
 
 The desk is resident with a service of its own. A worker started by kureha's call would not do: kureha
-kills the whole process group of each command it runs once that command ends (`src/screen.rs`,
-`Run::finish`).
+kills the whole process group of each command it runs once that command ends
+(`src/gate/deadline_run.rs`, `Run::finish`).
 
 ## 4. The contract, for this one job
 
@@ -140,8 +140,8 @@ off (section 7).
 - K is random, made by kureha and written down **before** the call, so after a crash it can ask what
   became of it. K never appears in Discord or in a log.
 - Texts go by stdin, never as an argument, since any program of the machine may list arguments.
-- Each call has a 30 s deadline with its whole group killed. `Run` in `src/screen.rs` cannot be used
-  as it is: it gives no stdin and reads both outputs without a bound (`read_to_end`). The desk's
+- Each call has a 30 s deadline with its whole group killed. `Run` in
+  `src/gate/deadline_run.rs` cannot be used as it is: it gives no stdin and reads both outputs without a bound (`read_to_end`). The desk's
   caller writes stdin on a thread of its own under the same deadline, and reads each output to
   256 KiB at most; one byte more ends the call as failed. The child's environment is `PATH`, `HOME`
   and `LANG` alone.

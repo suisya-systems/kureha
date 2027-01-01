@@ -54,6 +54,10 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   `tests/makiba_in_one_place.rs` holds that list, with the number of lines of each, comment lines
   left out. Put new knowledge of makiba in `src/makiba/`, not in the list. When a change takes some
   out, the test fails until the list has the lower number.
+- In it `screen.rs` runs `makiba screen model` and reads its format into kureha's own types
+  (`src/screen.rs`), `answer.rs` builds the answer command and `keys.rs` finds the key files. What they
+  use and is not makiba's is in `src/gate/`: `deadline_run.rs` runs a command to its deadline,
+  `path_walk.rs` follows a path through its links. Neither may name makiba.
 - makiba is optional, as mail is (kureha#360). `src/makiba/` decides once, at the start, whether it is
   connected: not with `KUREHA_MAKIBA=off`; with `on` or any other value, a record that shows a good
   read, or the program on `PATH`. Not connected is not unreadable: nothing reads it and nothing is told of it. Connected and
@@ -75,7 +79,7 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 - The output is `{"interface": N, "model": {...}}`. kureha reads interface 3 only and refuses any other
   (interface 2 included), and an output with no `"model"` part, saying which it got and which it
   reads (`src/error.rs`).
-- Where the fields kureha uses sit (`src/screen.rs`):
+- Where the fields kureha uses sit (`src/makiba/screen.rs`):
   - `interface`: at the top level, beside `model`.
   - `model.answers.entries[]`: the pending questions (`id`, `version`, `asked_at`, `task_id`,
     `project`, `age_s`, `recommended_answer`, `stop_kind`, `heading`, `issue`). `version` and
@@ -232,8 +236,8 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 
 - With `KUREHA_ANSWER_BUTTONS=on` the frame of a new or a returned entry carries yes and no buttons.
   A press runs `makiba answer <id> <yes|no> --shown <version>` as the person. `src/bot/answer.rs`
-  alone writes `person_action` and builds that command, from a button event; a test scans `src/`
-  for both.
+  alone writes `person_action`, and makes and starts the call, from a button event;
+  `src/makiba/answer.rs` alone builds the command from it. A test scans `src/` for all of it.
 - Which entries: `screen::offers`, on makiba's raw lists (an entry `screen::read` drops can still
   share an id), and `Layout::offer` (a frame of its own; the question and the yes and no lines
   whole; a heading that says more than the question does not stand for it). A `stop_line` it does not know, or a field that is missing, means no buttons. Both
@@ -594,7 +598,7 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 
 - The protected files are the DB with the files named after it, the token, and makiba's five key
   files: `person.key`, `operator.key`, `approval.key`, `gate.key`, `reader.token`.
-  `src/bot/makiba_keys.rs` finds them by makiba's rule (its `src/cli.rs` at ccb3b96d; a unit test
+  `src/makiba/keys.rs` finds them by makiba's rule (its `src/cli.rs` at ccb3b96d; a unit test
   holds the table) from kureha's own environment, and follows every link on the way.
 - A key is protected by its name, with every name that begins with it: one made after the start, also
   in a folder made after it or in the place of a folder at its name, is refused too. On macOS the
@@ -606,7 +610,7 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   not (no folder for it, for one). What uses the key asks there and uses that path.
 - **Known gap on Linux, accepted by the person (kureha#272):** a file or folder that was there at the
   start and is moved to a key's name or a key folder's place keeps its reading until the next start.
-  The other limits are at the head of `src/bot/makiba_keys.rs`.
+  The other limits are at the head of `src/makiba/keys.rs`.
 
 ## The outside program's folder (kureha#317)
 

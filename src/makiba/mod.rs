@@ -11,6 +11,13 @@
 //! its entries is old, so nothing is told, returned, listed, put off or answered from it, also when a
 //! later start has connected makiba and no read has succeeded yet. That first read tells every entry
 //! that still waits as new.
+//!
+//! The parts below it know makiba's command and files: [`screen`] reads its entries, [`answer`] runs
+//! its answer command, [`keys`] finds its key files.
+
+pub mod answer;
+pub mod keys;
+pub mod screen;
 
 use crate::store::{self, EventLog, kind};
 use crate::{Error, doctor};
