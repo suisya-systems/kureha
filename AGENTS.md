@@ -38,8 +38,9 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   start: `bot::start` reads the caps after the isolation and the network bound are proven, and before
   the connection to Discord. Keep that order.
 - It knows kureha by its words: the start of `CANNOT_ISOLATE` in both `isolate` modules, the end of
-  that and of `CANNOT_BOUND`, the line of a start with no model, and doctor's `ok   KUREHA_MODEL:`. A
-  change of one of these changes the script with it.
+  that and of `CANNOT_BOUND`, the start of the line `kureha bot` says once the network bound held
+  (`src/main.rs`), the line of a start with no model, and doctor's `ok   KUREHA_MODEL:`. A change of
+  one of these changes the script with it.
 - `kureha --version` takes the release's name from `RELEASED_AS` when it is built. Only the release
   workflow sets it, and not for the tests.
 - `scripts/release-pack.sh` makes the archive (kureha#458). It stops at a library with no licence file
