@@ -2,9 +2,9 @@
 
 Status: the design of kureha#362, approved by the person on 2026-12-28. NOT a description of what is
 built. Built are slice A, `kureha --version` and the check that starts a finished file (section 4,
-point 2), slice B, the script that makes the archive (section 6), and slice F. There is no release yet,
-and the steps of section 5 are not in the README yet. The other slices are Issues of their own
-(section 7).
+point 2), slice B, the script that makes the archive (section 6), slice C, the workflow, whose
+rehearsal has not been run yet, and slice F. There is no release yet, and the steps of section 5 are
+not in the README yet. The other slices are Issues of their own (section 7).
 
 What rests on a page that could not be read, or on a run that only GitHub can do, is marked
 **unproven**. The rehearsal (section 6) settles it before anything is published.
@@ -24,6 +24,9 @@ Four files, each built and tested on a machine of its own kind:
 - **Intel Macs have an end.** GitHub: it "will no longer support this architecture on macOS after the
   macOS 15 runner image is retired in Fall 2027". From then on an Intel file could not be started on
   its own kind of machine, so it is no longer released.
+- **The Ubuntu 22.04 runners have an end too.** GitHub removes `ubuntu-22.04` and `ubuntu-22.04-arm` on
+  2027-04-17, and jobs on them already fail on 2027-03-23, 03-30, 04-06 and 04-13 (actions/runner-images,
+  issue 14254). What the Linux files are built on afterwards is decided in kureha#528.
 - **Linux: glibc, built on Ubuntu 22.04**, so the file needs glibc 2.35 or later. The bigger limit is
   not the file but the kernel: the model child's isolation needs Landlock ABI 3 (kernel 6.2,
   `MIN_ABI` in `src/bot/isolate.rs`), in a file built on the machine as well.
@@ -247,6 +250,10 @@ this design. They are read in a design round of their own before they go into th
   compiler comes with. `<system>` is `macos-arm64`, `macos-x86_64`, `linux-x86_64` or `linux-arm64`.
 - Before the first tag, the workflow is run once by hand and its log is read: four suites, eight
   starts, four archives. The workflow can be started by hand only once it is on `main`.
+- In that log, read the line `FAIL KUREHA_MODEL:` that the step "See the file refused without the
+  AppArmor profile" printed on both Ubuntu 24.04 machines. The step accepts a permission error at any
+  of three stages (the namespaces, the id maps, the loopback). If both lines name the same stage, the
+  step is narrowed to that one.
 
 ## 7. The slices
 
@@ -254,7 +261,7 @@ this design. They are read in a design round of their own before they go into th
 | --- | --- |
 | A, built with this document | `kureha --version`; `scripts/release-check.sh` |
 | B, built (kureha#458) | `scripts/release-pack.sh`: the archive, the licences and the AppArmor profile |
-| C, after A and B | `.github/workflows/release.yml`, landed by the person's own hand; its proof is the rehearsal |
+| C, built (kureha#461) | `.github/workflows/release.yml`, landed by the person's own hand; its proof is the rehearsal |
 | D, after C and the first draft release | README: install, check, update, go back, each command run as written on the draft release |
 | E | `kureha doctor` tries Landlock on Linux |
 | F, built (kureha#460) | A button never acts on another record than its own after an older record was put back |
