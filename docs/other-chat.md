@@ -4,9 +4,10 @@ Status: a design, approved by the person on 2027-01-01 with Q1 to Q5 answered as
 is built: nothing of it is, and which chat comes second is not chosen. Written against 28cd485.
 
 **Not settled yet:** the part on a gap in the connection (section 3, and slice 6) was corrected after the last design
-review, and no reviewer has read those corrections. It is settled only in that slice's own reviewed design. Four smaller
-corrections of the same moment were read by no reviewer either: that another person in Discord is a change, and that
-only a `再開` sent after a change opens the gate (both section 5, slice 4); that `approval.rs` writes the word
+review, and no design review has read those corrections. The review of this document as a change found further holes in
+it, one after the other, and each was closed in the text; there may be more. It is settled only in that slice's own
+reviewed design. Four smaller corrections had no design review either: that another person in Discord is a change, and
+that only a `再開` sent after a change opens the gate (both section 5, slice 4); that `approval.rs` writes the word
 `chat_button` (section 4, slice 4); and which reminders slice 7 has.
 
 What a later slice needs is settled here as far as it decides what the person gets. Each slice has a design of its own
@@ -175,7 +176,7 @@ new connection after a gap (the mark `heard`, below): a yes given before a break
 break was. The reply: `このボタンは、押されてから届くまでに時間がかかりすぎたため、何もしていません。もう一度押してください。`
 
 **A form** carries no `action_ts` ([S18]). It counts with the number of the press that opened it, which changed nothing
-itself. Its ticket works once, so a repeat does nothing. A later press on the same reminder wins over a form sent after it.
+itself. Its ticket works once, so a repeat does nothing, and every open ticket ends when a gap begins. A later press on the same reminder wins over a form sent after it.
 
 **A gap in the connection** (not settled yet, see the status at the top). Slack wants the connection renewed every few
 hours ([S1]). kureha opens the new one before it leaves the old. A start, and every other break, is a gap. The rule for
@@ -192,11 +193,12 @@ it: **nothing of a gap is carried out, and where kureha cannot be sure, it stand
 4. Only when what was found stands in the record, or nothing was, the mark moves and "all heard" is said, in this order. A
    read or a write that fails leaves both as they were, is tried again, and is found again after a restart.
 5. What arrives meanwhile: a stop and `外に聞かない` act at once. **A `再開` is never kept for later**: it does nothing and is
-   answered `接続が戻ったところで、まだ確認中です。少し待って、もう一度「再開」と送ってください。` Everything else waits for
-   step 4 and is then taken in its order, unless it was sent before the fixed moment or a stop came: then it belongs to what
-   is not carried out.
-6. **After step 4 too, a message or a press from before `heard` is not carried out when it arrives late**, a `再開` or a yes
-   least of all. A stop and `外に聞かない` still act, whenever they arrive. A press that arrives before step 4 is refused.
+   answered `接続が戻ったところで、まだ確認中です。少し待って、もう一度「再開」と送ってください。` Any other press, and a form, is
+   refused at once. Any other message waits for step 4 and is then taken in its order, unless it was sent before the fixed
+   moment or a stop came: then it belongs to what is not carried out.
+6. **After step 4 too, whatever the person sent before `heard` is not carried out when it arrives late**: no message, a
+   `再開` least of all; no press, a yes least of all; and no form, since its ticket ended with the gap. A stop, by word or by
+   button, and `外に聞かない` still act, whenever they arrive.
 
 Then the person is told, when there was a message:
 `接続が切れていたあいだのメッセージは、実行していません。必要なものは、もう一度送ってください。`, and after a stop:
@@ -369,7 +371,8 @@ track record say by which kind of button they came.
 write is slow or fails at first, and after a kill between a live stop and its write; a stop older than a message that
 arrived live is still found; `再開` then `停止`, and `停止` then `再開`, both end stopped, in the gap and while it is being
 read; a `再開` of the gap that is delivered only after the read has finished opens nothing, and a stop so delivered stops;
-a yes pressed before a break and delivered after it, within the 60 seconds, approves nothing;
+a yes pressed before a break and delivered after it, within the 60 seconds, approves nothing; a form opened before a break
+and sent during or after it changes nothing; a press and a form that arrive during the read are refused at once;
 an edited message, and a history that is not whole, stop; `外に聞かない` in a gap ends the permission; no other message of
 the gap is carried out.
 
