@@ -12,7 +12,8 @@
 //!   comes again, from the frame on.
 //! - **The person's `中止` ends a telling at the next message** (kureha#322): that look at the row is by
 //!   [`super::job`]'s one condition, which knows both marks. What is on its way may still come. The card
-//!   has the button before the first message goes out, where Discord takes the card.
+//!   has the button before the first message goes out, where Discord takes the card; while the record
+//!   does not read or take what the card needs, the page waits.
 //! - What Discord took is known to this run alone, so after a restart the whole comes again too. A part
 //!   can come twice; none is lost.
 //!
@@ -75,13 +76,7 @@ async fn aside<T: Send + 'static>(
 
 impl<D: Discord, M: Model> Bot<D, M> {
     /// Tells each end that is still to be told, as far as it goes now.
-    /// `cards` is when a card that failed is tried again.
-    pub(super) async fn tell_ends(
-        &self,
-        jobs: &Arc<Jobs>,
-        tellings: &mut Tellings,
-        cards: &mut Waits,
-    ) {
+    pub(super) async fn tell_ends(&self, jobs: &Arc<Jobs>, tellings: &mut Tellings) {
         let log = &self.inner.log;
         let due = match aside(jobs, |jobs| jobs.to_tell()).await {
             Ok(due) => due,
@@ -91,7 +86,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         tellings.waits.keep(&due);
         for id in due {
             // The same words for each fault: one that lasts is tried again ever later.
-            match self.tell_end(jobs, id, tellings, cards).await {
+            match self.tell_end(jobs, id, tellings).await {
                 Ok(()) => {}
                 Err(e) => {
                     log.line(&format!("look-up {id}: its end is not told yet: {e}"));
@@ -106,7 +101,6 @@ impl<D: Discord, M: Model> Bot<D, M> {
         jobs: &Arc<Jobs>,
         id: i64,
         tellings: &mut Tellings,
-        cards: &mut Waits,
     ) -> Result<(), String> {
         let inner = &self.inner;
         // Read before the gate is, so a stop from here on is seen at each message.
@@ -126,9 +120,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
             if !inner.may_send() {
                 return Ok(());
             }
-            // The button that holds the page back comes before the page.
+            // The button that holds the page back comes before the page, which waits while the record
+            // keeps the card from it.
             if tellings.begun.get(&id).is_none_or(|b| b.taken == 0) {
-                self.button_first(jobs, id, cards, tellings).await;
+                self.button_first(jobs, id, tellings).await?;
             }
             let Some(end) = aside(jobs, move |jobs| jobs.ending(id)).await? else {
                 return Ok(());

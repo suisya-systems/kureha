@@ -299,7 +299,7 @@ again, also after a restart or a resume. Each part, and each retry of one, compa
 before it is handed to Discord. A part already on its way cannot be called back, as at a stop today;
 the card then says a part may still have come. From the press on the card says that what was spent, and
 what has gone out, cannot be taken back. The button is there before the first part goes out, unless
-Discord does not take the card. The press counts by the name of its card alone, also while that message
+Discord does not take the card; while kureha's own record fails at the card, the page waits. The press counts by the name of its card alone, also while that message
 is being given up (section 5, point 6): a name belongs to one job, and ending it is never the unsafe
 side. Where the command did not start and the row is `offered` again, the press dismisses it. A press on
 a job that kureha itself is closing (section 8, `none`) leaves the mark as it is, and the card then says

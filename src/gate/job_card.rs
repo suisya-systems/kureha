@@ -886,6 +886,8 @@ enum Went {
     Well,
     /// To be tried again, ever later: what it was to show, and why it does not.
     Badly(String, String),
+    /// The same, but it is the record that did not take what was to be written.
+    Unwritten(String, String),
     /// Its message is to be given up, and whether the next one is plain.
     Lost(bool, String),
 }
@@ -911,7 +913,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
             if let Some(jobs) = self.inner.look_ups.jobs() {
                 let ready = self.edits_cut_off().await;
                 // First, so that the card says at once that the page came.
-                self.tell_ends(&jobs, &mut tellings, &mut waits).await;
+                self.tell_ends(&jobs, &mut tellings).await;
                 if ready {
                     self.show_look_ups(&jobs, &mut waits, &mut tellings).await;
                 }
@@ -945,32 +947,41 @@ impl<D: Discord, M: Model> Bot<D, M> {
 
     /// Before the first message of the end of job `id`: where its page can still be held back and its
     /// card is not known to have the button for it, that card is drawn first. One that Discord does not
-    /// take holds no page back.
+    /// take holds no page back. An error, when the record stands in the way: the page is to wait.
     pub(super) async fn button_first(
         &self,
         jobs: &Arc<Jobs>,
         id: i64,
-        waits: &mut Waits,
         tellings: &mut Tellings,
-    ) {
-        if !self.inner.look_ups.to_give_up.lock().unwrap().began {
-            return;
+    ) -> Result<(), String> {
+        let inner = &self.inner;
+        if inner.events.is_none() {
+            return Ok(());
         }
+        // Not the waits of the cards: one that waits after the record failed would look done here. How
+        // often this is tried is for the telling.
+        let mut waits = Waits::default();
         // A message given up, one refused as a layout, and the plain one.
         for _ in 0..3 {
             let jobs_ = jobs.clone();
             let shown = tokio::task::spawn_blocking(move || jobs_.shown(id)).await;
-            if !matches!(shown, Ok(Ok(Some(shown))) if shown.may_cancel()) {
-                return;
+            let shown = shown.map_err(|e| e.to_string())?;
+            let shown = shown.map_err(|e| e.to_string())?;
+            if !shown.is_some_and(|shown| shown.may_cancel()) {
+                return Ok(());
             }
-            let card = blocking(&self.inner, move |c| card(c, id)).await;
-            if !matches!(card, Ok(Some(card)) if !shows_cancel(card.drawn.as_deref())) {
-                return;
+            let card = blocking(inner, move |c| card(c, id)).await?;
+            if card.is_none_or(|card| shows_cancel(card.drawn.as_deref())) {
+                return Ok(());
             }
-            if !self.bring_up(jobs, id, waits, tellings).await {
-                return;
+            if !inner.look_ups.to_give_up.lock().unwrap().began {
+                return Err("its card could not be looked at".to_string());
+            }
+            if !self.bring_up(jobs, id, &mut waits, tellings).await? {
+                return Ok(());
             }
         }
+        Ok(())
     }
 
     async fn show_look_ups(&self, jobs: &Arc<Jobs>, waits: &mut Waits, tellings: &mut Tellings) {
@@ -993,29 +1004,36 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         waits.keep(&cards);
         for id in cards {
-            self.bring_up(jobs, id, waits, tellings).await;
+            // What failed is in the log, and is tried again.
+            let _ = self.bring_up(jobs, id, waits, tellings).await;
         }
     }
 
     /// Brings the card of job `id` up to its row, or gives its message up where that is due; whether it
-    /// was given up, so that the card is now to be sent anew.
+    /// was given up, so that the card is now to be sent anew. An error, when the record did not give or
+    /// take what it was asked; what Discord did not take is none.
     async fn bring_up(
         &self,
         jobs: &Arc<Jobs>,
         id: i64,
         waits: &mut Waits,
         tellings: &mut Tellings,
-    ) -> bool {
+    ) -> Result<bool, String> {
         let inner = &self.inner;
         let to_give_up = &inner.look_ups.to_give_up;
         let lost = to_give_up.lock().unwrap().lost.contains_key(&id);
         if !lost {
             match self.show_look_up(jobs, id, waits, tellings).await {
-                Ok(Went::Well) => return false,
+                Ok(Went::Well) => return Ok(false),
                 Ok(Went::Badly(look, e)) => {
                     inner.log.line(&format!("look-up {id}: not shown yet: {e}"));
                     waits.failed(id, &look);
-                    return false;
+                    return Ok(false);
+                }
+                Ok(Went::Unwritten(look, e)) => {
+                    inner.log.line(&format!("look-up {id}: not shown yet: {e}"));
+                    waits.failed(id, &look);
+                    return Err(e);
                 }
                 Ok(Went::Lost(plain, e)) => {
                     to_give_up.lock().unwrap().lost.insert(id, plain);
@@ -1028,7 +1046,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                         inner.log.line(&format!("look-up {id}: not shown yet: {e}"));
                         waits.failed(id, "");
                     }
-                    return false;
+                    return Err(e);
                 }
             }
         }
@@ -1039,12 +1057,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 to_give_up.lock().unwrap().lost.remove(&id);
                 waits.done(id);
                 inner.look_ups.wake.notify_one();
-                true
+                Ok(true)
             }
             Err(e) => {
                 let line = format!("look-up {id}: its message is not given up yet: {e}");
                 inner.log.line(&line);
-                false
+                Err(e)
             }
         }
     }
@@ -1145,7 +1163,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         match ready.await {
             Ok(true) if card.message.is_some() || inner.may_send() => {}
             Ok(_) => return Ok(Went::Well),
-            Err(e) => return Ok(Went::Badly(look, e)),
+            Err(e) => return Ok(Went::Unwritten(look, e)),
         }
         let view = View {
             card: &shown,
@@ -1186,7 +1204,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 waits.done(id);
                 Went::Well
             }
-            Err(e) => Went::Badly(look, e),
+            Err(e) => Went::Unwritten(look, e),
         })
     }
 }
