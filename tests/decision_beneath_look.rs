@@ -30,19 +30,16 @@ static FORGET: Mutex<Option<Waiting>> = Mutex::new(None);
 /// At that moment: whether nothing of the answer was sent yet, and how the forget ended.
 static CAME: Mutex<Option<(bool, bool, String)>> = Mutex::new(None);
 
-// It works on the record alone and ends by itself.
-#[allow(clippy::disallowed_methods)]
+/// Types the number, and then the command that it shows (kureha#482). The record can be locked at either:
+/// whether the decision went, and what was printed as an error.
 fn forget(path: &Path) -> (bool, String) {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_kureha"))
-        .args(["forget", "--decision", "1"])
-        .env_clear()
-        .env("HOME", path.parent().unwrap())
-        .env("KUREHA_DB", path)
-        .env("KUREHA_TIME_ZONE", "Asia/Tokyo")
-        .output()
-        .unwrap();
-    let err = String::from_utf8_lossy(&out.stderr).into_owned();
-    (out.status.success(), err)
+    let (asked, err, code) = ran(path, &["forget", "--decision", "1"]);
+    assert_ne!(code, 0, "the number alone is not enough: {asked}");
+    if err.contains("database is locked") {
+        return (false, err);
+    }
+    let (_, err, code) = ran(path, &given(&asked, "--this"));
+    (code == 0, err)
 }
 
 /// Runs before each statement of every connection opened after [`watch`].
