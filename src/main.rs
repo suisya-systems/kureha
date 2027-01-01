@@ -35,6 +35,10 @@
 //! into the record, so that no model child ever reads it (kureha#341). When that folder alone cannot
 //! be kept from the model, the bot runs without a model (kureha#335).
 //!
+//! `kureha folders`: list the folders the record keeps from the model; `kureha folders --open <number>`
+//! shows what is in one and a code, and with `--code <code>` takes that one out of the record, by the
+//! person's own hand and while no bot runs on it (`bot::folders`, kureha#342).
+//!
 //! `kureha doctor`: check, in one run, everything the bot needs to start; one line per check.
 //!
 //! `kureha pin set`: set the PIN that answers an entry which lets something through from Discord;
@@ -112,6 +116,12 @@ fn main() -> ExitCode {
     {
         return code;
     }
+    if let [a, rest @ ..] = args.as_slice()
+        && a == "folders"
+        && let Some(code) = bot::folders(rest)
+    {
+        return code;
+    }
     let result = match args.as_slice() {
         [] => run(false),
         [a] if a == "order" => run(true),
@@ -168,6 +178,7 @@ fn main() -> ExitCode {
                 "usage: kureha [order | bot | doctor | events [--since <time>] | \
                  week [--json] [--until <time>] | ready | decisions | calendar | forget (--before <time> | --decision <number>) [--and-those <code> | --keep-those <code>] | \
                  forget --source <source> --ref <ref> [--exact] | \
+                 folders [--open <number> [--code <code>]] | \
                  talk [offer --days <n> --minutes <n> --cost <amount> --month <amount> --chars <n> | end] | spend | sends | checks | pin set | pin unlock | schema proposal | service install | \
                  service uninstall | --version]"
             );

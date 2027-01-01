@@ -119,7 +119,7 @@ pub mod weekly;
 pub mod why;
 mod workroot;
 
-pub use desk_folder::ForBot;
+pub use desk_folder::{ForBot, folders};
 pub use event::{Button, Field, Form, Incoming, InteractionRef, Outgoing, WordsForm};
 pub use filter::{Ignored, filter};
 pub use later::{Clock, SystemClock};
