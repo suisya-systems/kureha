@@ -250,6 +250,10 @@ this design. They are read in a design round of their own before they go into th
   compiler comes with. `<system>` is `macos-arm64`, `macos-x86_64`, `linux-x86_64` or `linux-arm64`.
 - Before the first tag, the workflow is run once by hand and its log is read: four suites, eight
   starts, four archives. The workflow can be started by hand only once it is on `main`.
+- In that log, read the line `FAIL KUREHA_MODEL:` that the step "See the file refused without the
+  AppArmor profile" printed on both Ubuntu 24.04 machines. The step accepts a permission error at any
+  of three stages (the namespaces, the id maps, the loopback). If both lines name the same stage, the
+  step is narrowed to that one.
 
 ## 7. The slices
 

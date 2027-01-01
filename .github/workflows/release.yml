@@ -221,6 +221,13 @@ jobs:
       # show nothing of the profile. 名前空間 (namespace) is in each such refusal of
       # src/bot/netns.rs. The same words tell of a child that could not be made, so the error must be
       # the one of a permission, EPERM (1) or EACCES (13).
+      #
+      # All three stages are accepted: the namespaces, the id maps and the loopback. Ubuntu 24.04 may
+      # let `unshare` itself through and refuse what comes after it; Qualys' advisory "Three bypasses
+      # of Ubuntu's unprivileged user namespace restrictions" (2025) shows the write of uid_map
+      # refused. Which line kureha gives here is not proven before the rehearsal. What shows that the
+      # profile works is the pair in this one job: the same file refused with a permission error
+      # before the profile is loaded, and started after it.
       - name: See the file refused without the AppArmor profile
         if: startsWith(matrix.runner, 'ubuntu-24.04')
         run: |
