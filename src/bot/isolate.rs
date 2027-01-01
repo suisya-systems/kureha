@@ -269,6 +269,27 @@ fn cannot_isolate(reason: impl std::fmt::Display) -> Error {
     ))
 }
 
+/// The ABI `found` of the kernel's Landlock, when the isolation can be built on it; else the
+/// reason alone.
+fn usable_abi(found: io::Result<i64>) -> io::Result<i64> {
+    let abi =
+        found.map_err(|e| io::Error::other(UNAVAILABLE.replace("{error}", &e.to_string())))?;
+    if abi < MIN_ABI {
+        return Err(io::Error::other(
+            TOO_OLD
+                .replace("{abi}", &abi.to_string())
+                .replace("{min}", &MIN_ABI.to_string()),
+        ));
+    }
+    Ok(abi)
+}
+
+/// Whether this kernel's Landlock is one the start can isolate the model child with, judged as
+/// the start judges it, with its error. It applies and makes nothing.
+pub fn landlock_ready() -> Result<(), Error> {
+    usable_abi(abi()).map(|_| ()).map_err(cannot_isolate)
+}
+
 /// The Landlock base layer the model children are put under, built once at startup, and the
 /// work root their own folders are made in.
 #[derive(Debug, Clone)]
@@ -328,15 +349,7 @@ impl Isolation {
             let folders = || desk.resolve(|folder| mounts.shown(folder));
             // First of all: a start that fails below has written the folders down.
             folders()?;
-            let abi = abi()
-                .map_err(|e| io::Error::other(UNAVAILABLE.replace("{error}", &e.to_string())))?;
-            if abi < MIN_ABI {
-                return Err(io::Error::other(
-                    TOO_OLD
-                        .replace("{abi}", &abi.to_string())
-                        .replace("{min}", &MIN_ABI.to_string()),
-                ));
-            }
+            let abi = usable_abi(abi())?;
             let root = WorkRoot::make()?;
             let ((keys, folders), (ruleset, proof)) = settled(
                 || Ok((keys.resolve()?, folders()?)),
@@ -984,6 +997,16 @@ mod tests {
             unsafe { libc::_exit(f()) };
         }
         pid
+    }
+
+    #[test]
+    fn a_landlock_too_old_or_not_there_is_refused_with_what_is_needed() {
+        let old = usable_abi(Ok(MIN_ABI - 1)).unwrap_err().to_string();
+        assert!(old.contains("ABI 2") && old.contains("ABI 3"), "{old}");
+        let none = usable_abi(Err(io::Error::from_raw_os_error(libc::ENOSYS)));
+        let none = none.unwrap_err().to_string();
+        assert!(none.contains("Landlock を使えません"), "{none}");
+        assert_eq!(usable_abi(Ok(MIN_ABI)).unwrap(), MIN_ABI);
     }
 
     #[test]

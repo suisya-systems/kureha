@@ -206,6 +206,10 @@ const BOUND_TODO: &str = if cfg!(target_os = "linux") {
     "/usr/bin/sandbox-exec と /usr/bin/perl が使える Mac の、サンドボックスの外のターミナルで、もう一度 `kureha doctor` を実行してください"
 };
 
+/// What to do when the kernel cannot isolate the model child.
+#[cfg(target_os = "linux")]
+const LANDLOCK_TODO: &str = "Landlock ABI 3 以上の Linux（カーネル 6.2 以降）で kureha を動かしてください。カーネルが新しいのに使えないときは、起動時の設定 lsm= で Landlock が外されていないかを確かめてください";
+
 /// The setting the bot's runtime reads for itself: one that is there and is no number from 1 to
 /// [`MOST_WORKERS`] is refused.
 const TOKIO_WORKERS: &str = "TOKIO_WORKER_THREADS";
@@ -1023,6 +1027,11 @@ fn person() -> Check {
 
 fn model() -> Check {
     const WHAT: &str = "KUREHA_MODEL";
+    // Before any setting: no setting of this shell or of the service makes up for it (kureha#459).
+    #[cfg(target_os = "linux")]
+    if let Err(e) = bot::isolate::landlock_ready() {
+        return fail(WHAT, e.to_string(), LANDLOCK_TODO);
+    }
     let argv = match bot::config::model_argv() {
         Ok(a) => a,
         Err(e) => {
