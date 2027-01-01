@@ -19,6 +19,10 @@
 //! `kureha decisions`: list what the person decided, from the record. `kureha forget --decision
 //! <number>` forgets one, with every answer that may hold its words, and asks in the same way.
 //!
+//! `kureha talk`: say whether the permission to ask an AI outside in a talk is in force; `kureha talk
+//! offer` writes an offer of one, which allows nothing until the person presses on the local page, and
+//! `kureha talk end` ends it (`bot::talk_permission`).
+//!
 //! `kureha bot`: run the Discord bot (the person's DM only, with stop). Its first act, before any
 //! setting that may end the start, is to write the outside program's folder (`KUREHA_DESK_DIR`)
 //! into the record, so that no model child ever reads it (kureha#341). When that folder alone cannot
@@ -77,7 +81,7 @@
 
 use jiff::Timestamp;
 use kureha::bot::decision::Others;
-use kureha::bot::{self, ChildModel, StderrLog};
+use kureha::bot::{self, ChildModel, StderrLog, talk_permission};
 use kureha::{Error, doctor, launchd, makiba, order, screen, store};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -136,6 +140,11 @@ fn main() -> ExitCode {
         [a, f1, s, f2, r] if a == "forget" && f1 == "--source" && f2 == "--ref" => {
             db_path().and_then(|p| bot::forget::run(&p, s, r))
         }
+        [a] if a == "talk" => talk_permission::show(&desk_caller()),
+        [a, b, bounds @ ..] if a == "talk" && b == "offer" => {
+            talk_permission::offer(bounds, &desk_caller())
+        }
+        [a, b] if a == "talk" && b == "end" => talk_permission::end_by_command(),
         [a, b] if a == "schema" && b == "proposal" => print_proposal_schema(),
         [a] if a == "--version" => print_version(),
         [a, b] if a == "service" && b == "install" => service_install(),
@@ -143,7 +152,8 @@ fn main() -> ExitCode {
         _ => {
             eprintln!(
                 "usage: kureha [order | bot | doctor | events [--since <time>] | \
-                 week [--json] [--until <time>] | ready | decisions | forget (--before <time> | --decision <number>) [--and-those <code> | --keep-those <code>] | spend | sends | checks | pin set | pin unlock | schema proposal | service install | \
+                 week [--json] [--until <time>] | ready | decisions | forget (--before <time> | --decision <number>) [--and-those <code> | --keep-those <code>] | \
+                 talk [offer --days <n> --minutes <n> --cost <amount> --month <amount> --chars <n> | end] | spend | sends | checks | pin set | pin unlock | schema proposal | service install | \
                  service uninstall | --version]"
             );
             return ExitCode::from(2);
@@ -273,6 +283,11 @@ fn run_week(args: &[String]) -> Result<(), Error> {
     let text = bot::track::append(&conn, &week, json, text)?;
     std::io::Write::write_all(&mut std::io::stdout().lock(), text.as_bytes())?;
     Ok(())
+}
+
+/// What runs the outside program's command.
+fn desk_caller() -> bot::desk::Caller {
+    bot::desk::Caller::new(Arc::new(StderrLog))
 }
 
 /// Prints what the person decided, from the record only.
@@ -520,7 +535,7 @@ fn run_bot() -> Result<(), Error> {
     let conn = store::open(&db)?;
     bot::expire::spawn(db.clone(), bot::expire::days()?);
     // Follows the jobs of the record, with look-ups off as well (kureha#390).
-    let caller = bot::desk::Caller::new(Arc::new(StderrLog));
+    let caller = desk_caller();
     let jobs = bot::job::Jobs::new(&db, look_ups, zone.clone(), caller, Arc::new(StderrLog))?
         .with_month(bot::desk::month_at_start())
         .spawn();

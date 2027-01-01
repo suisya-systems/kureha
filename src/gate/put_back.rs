@@ -4,7 +4,8 @@
 //! An older record does not know what was done after it was copied: a send that waited in it may have
 //! been cancelled or sent since, an approval sent, the gate closed. So such a start ([`renew`], in the
 //! transaction that writes [`super::life::PUT_BACK`]) cancels every waiting send, revokes every approval
-//! that could still lead to one, closes the gate, and writes [`HELD`] with the two numbers. The person
+//! that could still lead to one, ends the permission to talk outside and an offer of one
+//! (`talk_permission.rs`), closes the gate, and writes [`HELD`] with the two numbers. The person
 //! opens the gate with the resume word; then the drafts are shown again (`approval::run`).
 //!
 //! The person is told with one DM ([`tell`]), which goes past the closed gate. [`TOLD`] is written once
@@ -14,7 +15,9 @@
 //! ([`is_new`]) starts open and brings no DM.
 
 use super::layout::said;
-use super::{Bot, Discord, Model, answer_past_stop, approval, gate, life, pin, remind, stop};
+use super::{
+    Bot, Discord, Model, answer_past_stop, approval, gate, life, pin, remind, stop, talk_permission,
+};
 use crate::Error;
 use crate::store::{self, EventLog};
 use jiff::Timestamp;
@@ -40,6 +43,7 @@ pub(super) fn renew(
     now: Timestamp,
 ) -> Result<(), Error> {
     let new = is_new(conn, db, started)?;
+    talk_permission::end_put_back(conn, now)?;
     remind::renew(conn, now)?;
     let sends = gate::cancel_put_back(conn, now)?;
     let approvals = approval::revoke_unsent(conn, now)?;
@@ -78,7 +82,8 @@ fn is_new(conn: &Connection, db: &Path, started: Option<i64>) -> Result<bool, Er
              OR EXISTS (SELECT 1 FROM approval) OR EXISTS (SELECT 1 FROM send)
              OR EXISTS (SELECT 1 FROM answer_pin) OR EXISTS (SELECT 1 FROM source_observation)
              OR EXISTS (SELECT 1 FROM reminder) OR EXISTS (SELECT 1 FROM request)
-             OR EXISTS (SELECT 1 FROM job) OR EXISTS (SELECT 1 FROM decision)",
+             OR EXISTS (SELECT 1 FROM job) OR EXISTS (SELECT 1 FROM decision)
+             OR EXISTS (SELECT 1 FROM talk_permission)",
         [],
         |r| r.get(0),
     )?;

@@ -16,6 +16,7 @@ use crate::bot::decision_answer::Found;
 use crate::bot::event::{Button, Outgoing};
 use crate::bot::mail_fetch::{Failing, Unknown};
 use crate::bot::no_model::Why;
+use crate::bot::talk_permission::Bounds;
 use crate::bot::text::{self, Text};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -937,6 +938,51 @@ pub(in crate::bot) fn link(waits: Waits, forwarded: bool, url: &str, plain: Stri
             vec![("page_words", Hole::Md(Md(text::page_words_quoted())))],
         ))
         .dm(Outgoing::composed(plain))
+}
+
+/// The permission to ask outside was given on the page (kureha#354): each of its bounds, and how it is
+/// ended.
+pub(in crate::bot) fn talk_given(bounds: &Bounds) -> Dm {
+    let mut said =
+        Said::new(Tone::Good, Md::word("talk_state_given")).title(Md::word("talk_title_given"));
+    // The program's own words and numbers.
+    for line in bounds.lines() {
+        said = said.item(Md(line));
+    }
+    // Each space and each character that does not show is drawn: `name` alone drops them.
+    let folder = bounds.folder.escape_debug().to_string().replace(' ', "␣");
+    let desk = vec![
+        ("desk", name(&bounds.desk, NAME)),
+        ("folder", name(&folder, NAMES)),
+    ];
+    said.item(Md::fixed("talk_desk", desk))
+        .word("talk_amounts")
+        .word("talk_not_used")
+        .word("talk_withdraw")
+        .alone()
+}
+
+/// The one-time link to the page where that permission is given.
+pub(in crate::bot) fn talk_link(forwarded: bool, url: &str) -> Dm {
+    let place = if forwarded {
+        "say_link_forwarded"
+    } else {
+        "say_link_here"
+    };
+    Said::new(Tone::Now, Md::word("talk_state"))
+        .title(Md::word("talk_link_title"))
+        .word(place)
+        .word("say_link_once")
+        // kureha's own address, as in `link`.
+        .line(Md(url.to_string()))
+        .alone()
+}
+
+/// Another answer about that permission, the entry `name` of the text table.
+pub(in crate::bot) fn talk_word(name: &str) -> Dm {
+    Said::new(Tone::Now, Md::word("talk_state"))
+        .word(name)
+        .alone()
 }
 
 /// Whether an address with a scheme (`https:`) begins `target`, the only kind Discord opens. `<`
