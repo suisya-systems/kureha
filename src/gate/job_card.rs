@@ -13,6 +13,9 @@
 //!   held to the stops counted as they arrived, compared under `gate_op`.
 //! - **"Nothing was handed over" is said of this press alone, or of a row that was read.** The look at the
 //!   row, [`Jobs::begin`] and the look after an error are one hold of `gate_op`.
+//! - **`中止` is written at once** (kureha#322): it waits for no lock, no acknowledgement and no message on its
+//!   way, and asks for no setting, desk, gate or stop. The card's name alone is enough for it, also
+//!   while the message is to be given up: ending a job is never the unsafe side.
 //! - **One loop sends and edits the cards** ([`Bot::look_up_loop`]). `job_card.drawn` is taken away
 //!   before each call to Discord and written after it. An edit without a clear answer may still arrive
 //!   later, so its message is given up and the card goes anew.
@@ -26,7 +29,7 @@ use super::card::{
     Made, WAKE, Waits, acknowledged, after_word, begin, blocking, put, say, thousands,
 };
 use super::desk::{self, Limits, Most, Settings, Who};
-use super::job::{Held, Jobs, Room, Shown, Stage};
+use super::job::{Cancel, Held, Jobs, Room, Shown, Stage};
 use super::job_page::Tellings;
 use super::layout::look_up::{self as drawn, View, money};
 use super::layout::{LaidError, Place, hidden_in};
@@ -49,12 +52,14 @@ const WORD: &str = "調べて";
 
 pub(super) const TAKE_PREFIX: &str = "kureha:lookup:take:";
 const NO_PREFIX: &str = "kureha:lookup:no:";
+pub(super) const CANCEL_PREFIX: &str = "kureha:lookup:cancel:";
 
 /// How `job_card.drawn` begins for a card that never changes again. A change of the card's words gives
-/// both of these a new name, so that each card there is is drawn once more. The first ones (kureha#319)
+/// both of these a new name, so that each card there is is drawn once more; one of the cards that go on
+/// alone (kureha#322, their new button) gives the second one a new name. The first ones (kureha#319)
 /// were `end:` and nothing.
 const ENDED: &str = "over2:";
-const GOES_ON: &str = "2:";
+const GOES_ON: &str = "3:";
 
 /// What the bot keeps for look-ups.
 #[derive(Default)]
@@ -92,6 +97,7 @@ impl LookUps {
 enum Press {
     Take,
     No,
+    Cancel,
 }
 
 enum What {
@@ -138,10 +144,13 @@ pub(super) fn at_arrival<D: Discord, M: Model>(
             custom_id,
             ..
         } => {
-            let (press, name) = match custom_id.strip_prefix(TAKE_PREFIX) {
-                Some(name) => (Press::Take, name),
-                None => (Press::No, custom_id.strip_prefix(NO_PREFIX)?),
-            };
+            let (press, name) = [
+                (Press::Take, TAKE_PREFIX),
+                (Press::No, NO_PREFIX),
+                (Press::Cancel, CANCEL_PREFIX),
+            ]
+            .into_iter()
+            .find_map(|(press, prefix)| Some((press, custom_id.strip_prefix(prefix)?)))?;
             let what = What::Press(interaction.clone(), press, name.to_string());
             (what, answer::stops_on_arrival(inner))
         }
@@ -173,16 +182,35 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, arrived: 
         }
         What::Press(interaction, press, name) => (interaction, press, name),
     };
-    if let Err(e) = acknowledged(&inner, &interaction).await {
-        return inner.log.line(&format!("a look-up's card: no press: {e}"));
-    }
-    let words = match press {
-        Press::Take => take(&inner, jobs, name, stops).await,
-        Press::No => dismiss(&inner, jobs, name).await,
+    let (words, known) = if press == Press::Cancel {
+        // Neither waits for the other.
+        let (words, known) = tokio::join!(
+            cancel(&inner, jobs, name),
+            acknowledged(&inner, &interaction)
+        );
+        if let Err(e) = &known {
+            inner
+                .log
+                .line(&format!("a look-up's card: a cancel, and then: {e}"));
+        }
+        (words, known.is_ok())
+    } else {
+        if let Err(e) = acknowledged(&inner, &interaction).await {
+            return inner.log.line(&format!("a look-up's card: no press: {e}"));
+        }
+        let words = match press {
+            Press::Take => take(&inner, jobs, name, stops).await,
+            _ => dismiss(&inner, jobs, name).await,
+        };
+        inner.look_ups.wake.notify_one();
+        (words, true)
     };
-    inner.look_ups.wake.notify_one();
     if let Some(words) = words {
-        let to = Origin::Interaction(interaction, channel);
+        // Discord takes no reply to a press that it did not hear of in time.
+        let to = match known {
+            true => Origin::Interaction(interaction, channel),
+            false => Origin::Channel(channel),
+        };
         let dm = Outgoing::composed(words).into();
         if let Err(e) = super::answer_past_stop(&inner, &to, dm).await {
             inner.log.line(&format!("reply to the press failed: {e}"));
@@ -405,6 +433,8 @@ async fn message<D: Discord, M: Model>(
         reason: None,
         missing: false,
         cancelled: false,
+        by_person: false,
+        withheld: false,
         forgotten: false,
         progress: None,
         spent_micros: 0,
@@ -711,6 +741,50 @@ async fn dismiss<D: Discord, M: Model>(
         .unwrap_or_else(|| Some(word("look_up_press_not_dismissed")))
 }
 
+/// Carries `中止` out, and wakes the loop as soon as it is written. Gives what to reply; `None` when the
+/// card says what became of it.
+async fn cancel<D: Discord, M: Model>(
+    inner: &Arc<Inner<D, M>>,
+    jobs: Arc<Jobs>,
+    name: String,
+) -> Option<String> {
+    let Some(events) = inner.events.clone() else {
+        return Some(word("look_up_press_unread"));
+    };
+    let inner_ = inner.clone();
+    let done = aside(inner, move || {
+        let found: Result<Option<i64>, Error> = events.with_conn(|c| {
+            let found = c.query_row(
+                "SELECT job_id FROM job_card WHERE account = ?1 AND name = ?2",
+                params![ACCOUNT, name],
+                |r| r.get(0),
+            );
+            Ok(found.optional()?)
+        });
+        let id = match found {
+            Ok(Some(id)) => id,
+            Ok(None) => return Some("look_up_press_old"),
+            Err(_) => return Some("look_up_press_unread"),
+        };
+        match jobs.cancel(id) {
+            Ok(Cancel::Written) => None,
+            Ok(Cancel::Already) => Some("look_up_press_cancelled"),
+            Ok(Cancel::Dismissed) => Some("look_up_press_dismissed"),
+            Ok(Cancel::Over) => Some("look_up_press_over"),
+            Ok(Cancel::Gone) => Some("look_up_press_old"),
+            Err(e) => {
+                inner_
+                    .log
+                    .line(&format!("look-up {id}: not cancelled: {e}"));
+                Some("look_up_press_not_cancelled")
+            }
+        }
+    });
+    let said = done.await.unwrap_or(Some("look_up_press_not_cancelled"));
+    inner.look_ups.wake.notify_one();
+    said.map(word)
+}
+
 // ---- the loop
 
 /// One row of `job_card`, without what it was drawn from.
@@ -757,7 +831,8 @@ fn look(card: &Shown, room: Room, pressed: Option<&str>) -> String {
     let begin = if card.over() { ENDED } else { GOES_ON };
     let (stage, missing) = (card.stage.name(), card.missing);
     let reason = card.reason.as_deref().unwrap_or("");
-    let mut look = format!("{begin}{stage}:{reason}:{missing}");
+    let (by_person, withheld) = (card.by_person, card.withheld);
+    let mut look = format!("{begin}{stage}:{reason}:{missing}:{by_person}:{withheld}");
     match card.stage {
         Stage::Open => look += &format!(":{}", card.progress.as_deref().unwrap_or("")),
         Stage::Done | Stage::Failed | Stage::Cancelled => {
@@ -780,14 +855,25 @@ fn look(card: &Shown, room: Room, pressed: Option<&str>) -> String {
     look
 }
 
+/// Whether a card of a job that was handed over is known to have the button `中止`, by what
+/// `job_card.drawn` holds.
+fn shows_cancel(drawn: Option<&str>) -> bool {
+    drawn
+        .and_then(|look| look.strip_prefix(GOES_ON))
+        .is_some_and(|look| !look.starts_with(Stage::Offered.name()))
+}
+
 fn buttons(card: &Shown, room: Room, name: &str) -> Vec<Button> {
-    if !card.waits() {
-        return Vec::new();
-    }
     let button = |prefix, label| Button {
         custom_id: format!("{prefix}{name}"),
         label: word(label),
     };
+    if card.may_cancel() {
+        return vec![button(CANCEL_PREFIX, "look_up_cancel_label")];
+    }
+    if !card.waits() {
+        return Vec::new();
+    }
     let take = matches!(room, Room::Fits | Room::NotAsked)
         .then(|| button(TAKE_PREFIX, "look_up_take_label"));
     let no = button(NO_PREFIX, "look_up_no_label");
@@ -823,32 +909,72 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let (mut waits, mut tellings) = (Waits::default(), Tellings::default());
         loop {
             if let Some(jobs) = self.inner.look_ups.jobs() {
+                let ready = self.edits_cut_off().await;
                 // First, so that the card says at once that the page came.
-                self.tell_ends(&jobs, &mut tellings).await;
-                self.show_look_ups(&jobs, &mut waits, &mut tellings).await;
+                self.tell_ends(&jobs, &mut tellings, &mut waits).await;
+                if ready {
+                    self.show_look_ups(&jobs, &mut waits, &mut tellings).await;
+                }
             }
             let _ = tokio::time::timeout(WAKE, self.inner.look_ups.wake.notified()).await;
         }
     }
 
-    async fn show_look_ups(&self, jobs: &Arc<Jobs>, waits: &mut Waits, tellings: &mut Tellings) {
+    /// Gives up, once in a run, the known messages of which nothing is known of what they show: an edit was
+    /// cut off by the end of that run, and may have been taken, or arrive yet. Whether that is done: no
+    /// card is sent or edited before.
+    async fn edits_cut_off(&self) -> bool {
         let inner = &self.inner;
         if inner.events.is_none() {
-            return;
+            return false;
         }
         let to_give_up = &inner.look_ups.to_give_up;
-        let began = to_give_up.lock().unwrap().began;
-        if !began {
-            // Known messages with nothing known of what they show: an edit was cut off by the end of
-            // that run, and may have been taken, or arrive yet.
-            let given_up = self.give_up("message_id IS NOT NULL AND drawn IS NULL", None, false);
-            if let Err(e) = given_up.await {
-                return inner
-                    .log
-                    .line(&format!("the look-ups could not be looked at: {e}"));
-            }
-            to_give_up.lock().unwrap().began = true;
+        if to_give_up.lock().unwrap().began {
+            return true;
         }
+        let given_up = self.give_up("message_id IS NOT NULL AND drawn IS NULL", None, false);
+        if let Err(e) = given_up.await {
+            inner
+                .log
+                .line(&format!("the look-ups could not be looked at: {e}"));
+            return false;
+        }
+        to_give_up.lock().unwrap().began = true;
+        true
+    }
+
+    /// Before the first message of the end of job `id`: where its page can still be held back and its
+    /// card is not known to have the button for it, that card is drawn first. One that Discord does not
+    /// take holds no page back.
+    pub(super) async fn button_first(
+        &self,
+        jobs: &Arc<Jobs>,
+        id: i64,
+        waits: &mut Waits,
+        tellings: &mut Tellings,
+    ) {
+        if !self.inner.look_ups.to_give_up.lock().unwrap().began {
+            return;
+        }
+        // A message given up, one refused as a layout, and the plain one.
+        for _ in 0..3 {
+            let jobs_ = jobs.clone();
+            let shown = tokio::task::spawn_blocking(move || jobs_.shown(id)).await;
+            if !matches!(shown, Ok(Ok(Some(shown))) if shown.may_cancel()) {
+                return;
+            }
+            let card = blocking(&self.inner, move |c| card(c, id)).await;
+            if !matches!(card, Ok(Some(card)) if !shows_cancel(card.drawn.as_deref())) {
+                return;
+            }
+            if !self.bring_up(jobs, id, waits, tellings).await {
+                return;
+            }
+        }
+    }
+
+    async fn show_look_ups(&self, jobs: &Arc<Jobs>, waits: &mut Waits, tellings: &mut Tellings) {
+        let inner = &self.inner;
         let cards = blocking(inner, |c| {
             let mut stmt = c.prepare(
                 "SELECT job_id FROM job_card WHERE drawn IS NULL OR drawn NOT LIKE ?1 || '%'
@@ -867,42 +993,58 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         waits.keep(&cards);
         for id in cards {
-            let lost = to_give_up.lock().unwrap().lost.contains_key(&id);
-            if !lost {
-                match self.show_look_up(jobs, id, waits, tellings).await {
-                    Ok(Went::Well) => continue,
-                    Ok(Went::Badly(look, e)) => {
-                        inner.log.line(&format!("look-up {id}: not shown yet: {e}"));
-                        waits.failed(id, &look);
-                        continue;
-                    }
-                    Ok(Went::Lost(plain, e)) => {
-                        to_give_up.lock().unwrap().lost.insert(id, plain);
-                        let line = format!("look-up {id}: its card goes anew: {e}");
-                        inner.log.line(&line);
-                    }
-                    // The record does not read; the look it should have is not known.
-                    Err(e) => {
-                        if !waits.waits(id, "") {
-                            inner.log.line(&format!("look-up {id}: not shown yet: {e}"));
-                            waits.failed(id, "");
-                        }
-                        continue;
-                    }
+            self.bring_up(jobs, id, waits, tellings).await;
+        }
+    }
+
+    /// Brings the card of job `id` up to its row, or gives its message up where that is due; whether it
+    /// was given up, so that the card is now to be sent anew.
+    async fn bring_up(
+        &self,
+        jobs: &Arc<Jobs>,
+        id: i64,
+        waits: &mut Waits,
+        tellings: &mut Tellings,
+    ) -> bool {
+        let inner = &self.inner;
+        let to_give_up = &inner.look_ups.to_give_up;
+        let lost = to_give_up.lock().unwrap().lost.contains_key(&id);
+        if !lost {
+            match self.show_look_up(jobs, id, waits, tellings).await {
+                Ok(Went::Well) => return false,
+                Ok(Went::Badly(look, e)) => {
+                    inner.log.line(&format!("look-up {id}: not shown yet: {e}"));
+                    waits.failed(id, &look);
+                    return false;
                 }
-            }
-            let plain = to_give_up.lock().unwrap().lost.get(&id).copied();
-            let plain = plain.unwrap_or(false);
-            match self.give_up("job_id = ?1", Some(id), plain).await {
-                Ok(()) => {
-                    to_give_up.lock().unwrap().lost.remove(&id);
-                    waits.done(id);
-                    inner.look_ups.wake.notify_one();
-                }
-                Err(e) => {
-                    let line = format!("look-up {id}: its message is not given up yet: {e}");
+                Ok(Went::Lost(plain, e)) => {
+                    to_give_up.lock().unwrap().lost.insert(id, plain);
+                    let line = format!("look-up {id}: its card goes anew: {e}");
                     inner.log.line(&line);
                 }
+                // The record does not read; the look it should have is not known.
+                Err(e) => {
+                    if !waits.waits(id, "") {
+                        inner.log.line(&format!("look-up {id}: not shown yet: {e}"));
+                        waits.failed(id, "");
+                    }
+                    return false;
+                }
+            }
+        }
+        let plain = to_give_up.lock().unwrap().lost.get(&id).copied();
+        let plain = plain.unwrap_or(false);
+        match self.give_up("job_id = ?1", Some(id), plain).await {
+            Ok(()) => {
+                to_give_up.lock().unwrap().lost.remove(&id);
+                waits.done(id);
+                inner.look_ups.wake.notify_one();
+                true
+            }
+            Err(e) => {
+                let line = format!("look-up {id}: its message is not given up yet: {e}");
+                inner.log.line(&line);
+                false
             }
         }
     }

@@ -694,6 +694,9 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   `Jobs::claim`. No transaction or lock is held while a command runs.
 - `cancel_asked_at` and `forgotten_at` win over any answer, also when they were set while a question ran: no
   page is kept and no row is opened. `save` writes no `forgotten_at` and no `request`.
+- The person's `中止` is `Jobs::cancel` (kureha#322), one transaction that decides by the row's state then. It
+  alone writes `withheld_at`, in `done` and not told, and empties the page with it. Neither mark is ever
+  taken back; `cancel_why` goes from `missing` to `person` at a press and never back.
 - `called_at` puts a job in its month and never changes once the text is out; waits run from `wait_from`.
 - What a job counts with is in `counted` alone. The figures are the desk's word.
 - Which ends are still to be told is the condition `DUE` alone, and only `Jobs::told` writes `told_at`, once
@@ -717,6 +720,9 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   read.
 - Unlike a request's card (below) it stays `offered` when nothing was handed over, also after a stop and a
   restart. `やめる` asks for no setting, gate or stop.
+- `中止` (kureha#322) waits for nothing: no `gate_op`, no acknowledgement, no message on its way. The card's
+  name alone is enough for it. Before the first message of a page the loop sees to it that the card
+  has the button (`Bot::button_first`).
 - `Bot::look_up_loop` is the only sender and editor. `drawn` is NULL from before a call to Discord until
   its answer is written. **An edit without a clear answer is not made again:** it may arrive later, so the
   message is given up under `gate_op` and the card goes anew. A change of the card's words gives `ENDED`

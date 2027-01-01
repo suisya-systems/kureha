@@ -217,7 +217,8 @@ off (section 7).
    (`answer::before_send`), each time the card is sent it gets a new name, written down before, and
    the message's id and form are written when Discord took it. A press counts only with the name of
    the message that was written down so. A copy that Discord took without kureha knowing has buttons
-   that find nothing. The month's cost and "one at a time" are checked again at the press.
+   that find nothing. The month's cost and "one at a time" are checked again at the press. For `中止`
+   alone the name is enough (section 6).
 7. The person's own text may hold a pasted mail. kureha cannot know that. The card shows it whole and
    says so.
 
@@ -296,7 +297,13 @@ not wait for Discord. For a job under way `desk cancel` is then called until the
 For a job that is `done` and not told, `withheld_at` is written and the page emptied: it is never due
 again, also after a restart or a resume. Each part, and each retry of one, compares both marks just
 before it is handed to Discord. A part already on its way cannot be called back, as at a stop today;
-the card then says a part may still have come. The card says that what was spent cannot be taken back.
+the card then says a part may still have come. From the press on the card says that what was spent, and
+what has gone out, cannot be taken back. The button is there before the first part goes out, unless
+Discord does not take the card. The press counts by the name of its card alone, also while that message
+is being given up (section 5, point 6): a name belongs to one job, and ending it is never the unsafe
+side. Where the command did not start and the row is `offered` again, the press dismisses it. A press on
+a job that kureha itself is closing (section 8, `none`) leaves the mark as it is, and the card then says
+what it says after the person's own cancel.
 
 **Stop** ends outside jobs too:
 
@@ -509,6 +516,7 @@ kureha's local one.
 | ...`show` knows the job | It goes on as taken | The usual course |
 | ...`show` says `none`, at least 60 s after the call | `desk cancel` until the desk has answered. Until then the job keeps its place and cost. A later `ask` with the key is refused | See the next two |
 | ......the desk answers `taken` false | `not_taken`; stops counting | `届いていませんでした。もう一度頼むときは、同じ文を送ってください` |
+| ......the same, after the person's `中止` | `not_taken`; stops counting | `中止しました`, that the look-up has not begun, and that the text may have reached the desk's program |
 | ......`taken` true: the call landed between | `cancelled`; counts as section 7 says | `届いていましたが、確かめられなかったので中止しました。文は外に渡っています` |
 | The desk's service does not run | `runner_seen_at` is `null`, or older than `KUREHA_UNREADABLE_MINUTES` (a setting kureha has today, default 10) | One DM, one when it is back |
 | `show` fails | Again every 30 s; the job stays open | After `KUREHA_UNREADABLE_MINUTES` one DM, one when it is back. The minutes start anew with each job (`src/bot/health.rs` counts from the last good read, and between jobs nothing is read once the final cost is known) |

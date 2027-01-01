@@ -375,7 +375,13 @@ pub(super) fn button_style(custom_id: &str) -> u8 {
         return if yes { 3 } else { 4 };
     }
     let is = |prefixes: &[&str]| prefixes.iter().any(|p| custom_id.starts_with(p));
-    if custom_id == super::STOP_ID || is(&[gate::CANCEL_PREFIX, gate::ANYWAY_PREFIX]) {
+    if custom_id == super::STOP_ID
+        || is(&[
+            gate::CANCEL_PREFIX,
+            gate::ANYWAY_PREFIX,
+            super::job_card::CANCEL_PREFIX,
+        ])
+    {
         4
     } else if is(&[
         approval::APPROVE_PREFIX,

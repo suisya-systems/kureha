@@ -571,7 +571,26 @@ const MIGRATIONS: &[&str] = &[
     // (`bot::forget::rows_gone`). The ids of `utterance` and `about_you` are used again after a delete, so
     // an id alone does not say that a handover is of the row that has it now.
     "",
+    // kureha#322: `add_withheld_column` adds `job.withheld_at`, when the person held back the page of a job
+    // that was done and not told. Written once and never taken back; `page` is emptied with it.
+    "",
 ];
+
+/// The version whose migration adds `job.withheld_at`.
+const WITHHELD_VERSION: i64 = 36;
+
+/// Adds the column; one that is there already (a database put back to an older version) is left as it is.
+fn add_withheld_column(tx: &rusqlite::Transaction) -> Result<(), Error> {
+    let there: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('job') WHERE name = 'withheld_at')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !there {
+        tx.execute_batch("ALTER TABLE job ADD COLUMN withheld_at TEXT;")?;
+    }
+    Ok(())
+}
 
 /// The version whose migration adds the column of [`add_handover_row_state`].
 const HANDOVER_ROW_VERSION: i64 = 35;
@@ -2708,6 +2727,9 @@ fn apply(conn: &mut Connection, current: i64, migrations: &[&str]) -> Result<(),
         if version == HANDOVER_ROW_VERSION {
             add_handover_row_state(&tx)?;
         }
+        if version == WITHHELD_VERSION {
+            add_withheld_column(&tx)?;
+        }
         tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;
     }
@@ -3416,6 +3438,32 @@ mod tests {
         let count = |conn: &Connection| conn.query_row(tables, [], |r| r.get::<_, i64>(0));
         assert_eq!(count(&old).unwrap(), 0);
         drop(old);
+        assert_eq!(count(&open(&db).unwrap()).unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    /// A database in use, of the version before pages could be held back (kureha#322), gets its column, also
+    /// where an older version was put back beside it. The migration before it, of kureha#451, is named.
+    #[test]
+    fn a_database_from_before_pages_were_held_back_gets_its_column() {
+        let path = std::env::temp_dir().join(format!("kureha-withheld-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        let db = path.join("kureha.db");
+        let before = WITHHELD_VERSION as usize - 1;
+        assert_eq!(before as i64, HANDOVER_ROW_VERSION);
+        assert!(MIGRATIONS[before].is_empty());
+        let mut old = Connection::open(&db).unwrap();
+        apply(&mut old, 0, &MIGRATIONS[..before]).unwrap();
+        let columns = "SELECT count(*) FROM pragma_table_info('job') WHERE name = 'withheld_at'";
+        let count = |conn: &Connection| conn.query_row(columns, [], |r| r.get::<_, i64>(0));
+        assert_eq!(count(&old).unwrap(), 0);
+        drop(old);
+        let now = open(&db).unwrap();
+        assert_eq!(count(&now).unwrap(), 1);
+        now.pragma_update(None, "user_version", before as i64)
+            .unwrap();
+        drop(now);
         assert_eq!(count(&open(&db).unwrap()).unwrap(), 1);
         let _ = std::fs::remove_dir_all(&path);
     }

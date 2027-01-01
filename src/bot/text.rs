@@ -1894,6 +1894,7 @@ const TABLE: &[Entry] = &[
     ),
     e("look_up_take_label", "この内容で渡す"),
     e("look_up_no_label", "やめる"),
+    e("look_up_cancel_label", "中止"),
     e("look_up_open", "🟡 まだ渡していません"),
     e("look_up_calling", "🟠 渡しています"),
     e("look_up_taken", "🟢 渡しました"),
@@ -2036,6 +2037,24 @@ const TABLE: &[Entry] = &[
     e(
         "look_up_refused_rest",
         "調べものは始まっていません。文は調べもの係のプログラムに届いたかもしれませんが、係は受け付けず、残していません。",
+    ),
+    // After the person's `中止`.
+    e(
+        "look_up_cancelling",
+        "🟠 中止しています ・ 調べもの係に中止を頼んでいます。答えがあるまで、くり返します。",
+    ),
+    e(
+        "look_up_cancelled",
+        "⚪ 中止しました ・ ページは送りません。",
+    ),
+    e(
+        "look_up_withheld",
+        "⚪ 中止しました ・ 返ってきたページは、もう送りません。送り始めていた分は、届いているか、このあと届くことがあります。",
+    ),
+    e("look_up_cancelled_not_taken", "⚪ 中止しました ・ {rest}"),
+    e(
+        "look_up_cancel_for_good",
+        "それまでに使った費用と、外に渡した文は、取り戻せません。",
     ),
     // The replies to the message that asks for one.
     e(
@@ -2181,6 +2200,18 @@ const TABLE: &[Entry] = &[
     e(
         "look_up_press_not_dismissed",
         "記録に書けなかったため、やめられませんでした。もう一度押してください。",
+    ),
+    e(
+        "look_up_press_cancelled",
+        "この調べものの中止は、もう受け付けています。いまの状態はカードにあります。",
+    ),
+    e(
+        "look_up_press_over",
+        "この調べものは、もう終わっています。中止するものはありません。いまの状態はカードにあります。",
+    ),
+    e(
+        "look_up_press_not_cancelled",
+        "記録に書けなかったため、中止できませんでした。もう一度押してください。",
     ),
     e(
         "look_up_press_no_way_back",
