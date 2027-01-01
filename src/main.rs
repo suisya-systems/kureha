@@ -571,6 +571,13 @@ fn run_bot() -> Result<(), Error> {
         let isolated = bot::isolate::Isolation::for_bot_or_no_model()?;
         let child = |isolation| {
             let bound = bot::netns::Bound::for_bot(api_hosts.clone())?;
+            // Said here, before `bot::start` reads the money caps: scripts/release-check.sh
+            // requires this line of the start (kureha#469).
+            eprintln!(
+                "kureha bot: モデルの子プロセスのネットワーク制限が、試しの子プロセスで効くことを\
+                 確かめました（つながるのは {} だけ）。",
+                bound.hosts().join(", ")
+            );
             Ok(ChildModel::isolated(argv, isolation)
                 .with_bound(bound)
                 .with_env(model_env))
