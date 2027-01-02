@@ -1409,7 +1409,11 @@ async fn a_stop_after_the_start_is_too_late_and_waits_for_nothing() {
     r.release();
     task.await.unwrap();
     settle(2).await;
-    assert_eq!(r.cards()[0].text, card(1, TAKEN, ASK, &[]));
+    // The stop ends the job (kureha#324), and the text went out.
+    let ends =
+        "🟠 中止しています ・ 調べもの係に中止を頼んでいます。答えがあるまで、くり返します。";
+    let for_good = "- それまでに使った費用と、外に渡した文は、取り戻せません。";
+    assert_eq!(r.cards()[0].text, card(1, ends, ASK, &[for_good]));
     assert_eq!(r.runs("ask"), 1);
 }
 

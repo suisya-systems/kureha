@@ -15,6 +15,11 @@
 //!   told, and [`Jobs::told`] alone writes `told_at`, by that same condition. It is never taken back.
 //! - **The person's `中止` is one write** (kureha#322, [`Jobs::cancel`]): the mark on a job under way, or
 //!   `withheld_at` on one that is done and not told, whose page it empties. Neither is ever taken back.
+//! - **A stop ends every job under way** (kureha#324): [`stop_all`] marks them in the transaction that
+//!   closes the gate. A mark that the record refuses is owed: every later write here makes it first, and
+//!   until then the desk is asked from memory ([`Known`]). No gate opens over an owed one.
+//! - The lock of [`Jobs`]' connection is taken before the one of its memory and that of the
+//!   [`store::EventLog`], never after.
 //! - No lock and no transaction is held while a command runs.
 //! - Events and the log hold numbers, states and reasons: no text, key, desk or folder.
 
@@ -26,7 +31,7 @@ use super::{Children, Log, money};
 use crate::{Error, store};
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -40,6 +45,8 @@ const PROVIDER: &str = "desk";
 /// The event of a row's change of state, and of its cost.
 pub const STATE: &str = "job_state";
 pub const COST: &str = "job_cost";
+/// The event of a job under way that a stop ends.
+pub const STOPPED: &str = "job_stop";
 
 /// From here on a call has ended in whichever process it ran, and a job the desk does not know is
 /// closed.
@@ -172,9 +179,70 @@ impl From<rusqlite::Error> for Held {
     }
 }
 
-/// `cancel_why` of a cancel that the person asked for, and of kureha's own for a job the desk did not know.
+/// `cancel_why` of a cancel that the person asked for, of a stop's, and of kureha's own for a job the desk
+/// did not know.
 const PERSON: &str = "person";
+const STOP: &str = "stop";
 const MISSING: &str = "missing";
+
+/// Marks every job under way as ended by a stop that came `at`, and gives those it marked. One that the
+/// person or a stop ended before stays as it is. No row is read as a whole, so that one that does not read
+/// keeps no gate from being written.
+pub(crate) fn stop_all(tx: &Connection, at: Timestamp) -> Result<Vec<i64>, Error> {
+    let mut stmt = tx.prepare(
+        "UPDATE job SET cancel_asked_at = COALESCE(cancel_asked_at, ?2), cancel_why = ?3
+         WHERE account = ?1 AND state IN ('calling', 'unknown', 'open')
+           AND COALESCE(cancel_why, '') NOT IN (?3, ?4)
+         RETURNING id",
+    )?;
+    let marked = stmt.query_map(params![ACCOUNT, at.to_string(), STOP, PERSON], |r| r.get(0))?;
+    let marked: Vec<i64> = marked.collect::<Result<_, _>>()?;
+    for id in &marked {
+        store::append(tx, at, STOPPED, &format!("job@{id}"), "")?;
+    }
+    Ok(marked)
+}
+
+/// A job that a stop ended, for the reply to the resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stopped {
+    pub(crate) id: i64,
+    /// `None` when it does not read.
+    pub(crate) stage: Option<Stage>,
+    /// The desk said that it has ended, and the row does not say so.
+    pub(crate) unwritten: bool,
+}
+
+/// The jobs that stops ended since the last resume, the oldest first.
+pub(crate) fn stopped_since_resume(conn: &Connection) -> Result<Vec<Stopped>, Error> {
+    // The events since then are read once, and each names its row.
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT job.id, job.state FROM event
+             CROSS JOIN job ON job.id = CAST(substr(event.\"ref\", 5) AS INTEGER)
+         WHERE event.kind = ?2 AND job.account = ?1 AND event.id >
+             COALESCE((SELECT max(id) FROM event WHERE kind = ?3), 0)
+         ORDER BY job.id",
+    )?;
+    let all = stmt.query_map(params![ACCOUNT, STOPPED, store::kind::RESUME], |r| {
+        let state: Result<String, _> = r.get(1);
+        Ok(Stopped {
+            id: r.get(0)?,
+            stage: state.ok().and_then(|s| Stage::of(&s).ok()),
+            unwritten: false,
+        })
+    })?;
+    Ok(all.collect::<Result<_, _>>()?)
+}
+
+/// What a stop wrote, or could not.
+pub(crate) struct Closed {
+    /// How many waiting sends were cancelled with the gate; an error when it could not be written closed.
+    pub(crate) gate: Result<usize, Error>,
+    /// How many jobs under way it ends.
+    pub(crate) jobs: usize,
+    /// Whether that is written.
+    pub(crate) written: bool,
+}
 
 /// What became of [`Jobs::cancel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +275,7 @@ pub struct HandOver {
     began: Timestamp,
     command: Vec<String>,
     asking: Asking,
+    running: Running,
 }
 
 /// A question that has its row, and what it needs to be asked.
@@ -218,6 +287,8 @@ struct Question {
     desk: String,
     key: String,
     command: Vec<String>,
+    /// Held until the answer is written.
+    _running: Running,
 }
 
 /// What came back.
@@ -297,7 +368,7 @@ impl Row {
             let text: Option<String> = r.get(at)?;
             text.map(|t| store::parse_time(&t)).transpose()
         };
-        let command: String = r.get(9)?;
+        let stored: String = r.get(9)?;
         Ok(Row {
             id: r.get(0)?,
             key: r.get(1)?,
@@ -308,8 +379,8 @@ impl Row {
             wait_hours: r.get(6)?,
             desk: r.get(7)?,
             folder: r.get(8)?,
-            command: serde_json::from_str(&command)
-                .map_err(|_| Error::Command("a stored job command does not read".into()))?,
+            command: command(&stored)
+                .ok_or_else(|| Error::Command("a stored job command does not read".into()))?,
             called_at: time(10)?,
             wait_from: time(11)?,
             taken: r.get(12)?,
@@ -371,9 +442,10 @@ impl Row {
         self.cancel_asked_at.is_some() || self.forgotten_at.is_some()
     }
 
-    /// Whether the person asked for its end.
+    /// Whether the person asked for its end, by `中止` or by a stop.
     fn by_person(&self) -> bool {
-        self.cancel_asked_at.is_some() && self.cancel_why.as_deref() == Some(PERSON)
+        let theirs = matches!(self.cancel_why.as_deref(), Some(PERSON | STOP));
+        self.cancel_asked_at.is_some() && theirs
     }
 
     /// Whether another question has the row at `now`.
@@ -487,8 +559,91 @@ impl Row {
     }
 }
 
+/// What a `cancel` needs of a row under way when the row does not read or takes no write. Each column is read
+/// by itself: one that does not read is `None`.
+#[derive(Clone)]
+struct Known {
+    key: Option<String>,
+    desk: Option<String>,
+    command: Option<Vec<String>>,
+    calling: bool,
+    wait_from: Option<Timestamp>,
+    asked_no: Option<i64>,
+    asked_at: Option<Timestamp>,
+    /// Its end was asked for, by whomever.
+    marked: bool,
+    /// The person or a stop asked for it.
+    by_person: bool,
+}
+
+/// A row that was written, and what is known of it while it is under way.
+type Note = (i64, Option<Known>);
+
+impl Known {
+    fn of(row: &Row) -> Note {
+        let known = row.state.under_way().then(|| Known {
+            key: Some(row.key.clone()),
+            desk: Some(row.desk.clone()),
+            command: Some(row.command.clone()),
+            calling: row.state == Stage::Calling,
+            wait_from: row.wait_from,
+            asked_no: Some(row.asked_no),
+            asked_at: row.asked_at,
+            marked: row.marked(),
+            by_person: row.by_person(),
+        });
+        (row.id, known)
+    }
+
+    /// Every row under way.
+    fn all(conn: &Connection) -> Result<BTreeMap<i64, Known>, Error> {
+        let mut stmt = conn.prepare(
+            "SELECT id, key, desk, command, state = 'calling', wait_from, asked_no, asked_at,
+                 cancel_asked_at IS NOT NULL OR forgotten_at IS NOT NULL,
+                 COALESCE(cancel_why, '') IN (?2, ?3)
+             FROM job WHERE account = ?1 AND state IN ('calling', 'unknown', 'open')",
+        )?;
+        let all = stmt.query_map(params![ACCOUNT, PERSON, STOP], |r| {
+            let text = |at: usize| r.get::<_, String>(at).ok();
+            let time = |at: usize| text(at).and_then(|t| store::parse_time(&t).ok());
+            let known = Known {
+                key: text(1),
+                desk: text(2),
+                command: text(3).and_then(|c| command(&c)),
+                calling: r.get(4)?,
+                wait_from: time(5),
+                asked_no: r.get(6).ok(),
+                asked_at: time(7),
+                marked: r.get(8)?,
+                by_person: r.get(9)?,
+            };
+            Ok((r.get(0)?, known))
+        })?;
+        Ok(all.collect::<Result<_, _>>()?)
+    }
+
+    /// Whether a command that began in an earlier run may still be at it at `now`. `left` as in
+    /// [`Row::claimed`].
+    fn waits(&self, now: Timestamp, left: Option<&i64>) -> bool {
+        let (from, long) = if self.calling {
+            (self.wait_from, WAIT)
+        } else {
+            (self.asked_at, CLAIM)
+        };
+        let over = left.is_some() && left == self.asked_no.as_ref();
+        !over && from.is_some_and(|from| from <= now && now.duration_since(from) < long)
+    }
+}
+
 fn words(command: &[String]) -> String {
     serde_json::to_string(command).expect("words are JSON")
+}
+
+/// A stored command, where it can name a program: what the setting has to hold too (`desk.rs`).
+fn command(stored: &str) -> Option<Vec<String>> {
+    let words: Vec<String> = serde_json::from_str(stored).ok()?;
+    let runs = words.first().is_some_and(|w| !w.is_empty());
+    (runs && !words.iter().any(|w| w.contains('\0'))).then_some(words)
 }
 
 fn progress(state: State) -> Option<&'static str> {
@@ -625,7 +780,7 @@ pub struct Shown {
     pub missing: bool,
     /// Its end was asked for, by whomever.
     pub cancelled: bool,
-    /// The person asked for it.
+    /// The person asked for it, by `中止` or by a stop.
     pub by_person: bool,
     /// The person held its page back.
     pub withheld: bool,
@@ -728,6 +883,59 @@ struct Memory {
     ended: usize,
     /// The rows that do not read, of which the log was told.
     unread: HashSet<i64>,
+    /// When the stop came whose mark the record did not take yet.
+    owed: Option<Timestamp>,
+    /// The rows under way, as they were read last.
+    known: BTreeMap<i64, Known>,
+    /// The commands of this process that run about a row.
+    running: HashMap<i64, Vec<Kind>>,
+    /// The rows of which the desk said to such a `cancel` that the job has ended.
+    ended_there: HashSet<i64>,
+}
+
+/// What a command about a row is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    HandOver,
+    /// It took the row, as [`Jobs::claim`] does.
+    Question,
+    /// A `cancel` from memory: nothing of the usual way is started beside it.
+    FromMemory,
+}
+
+/// One command about a row, until it is dropped.
+struct Running {
+    memory: Arc<Mutex<Memory>>,
+    id: i64,
+    kind: Kind,
+}
+
+impl Running {
+    /// For a command of the usual way; none while a `cancel` from memory runs.
+    fn usual(memory: &Arc<Mutex<Memory>>, id: i64, kind: Kind) -> Option<Running> {
+        let mut all = lock(memory);
+        let now = all.running.entry(id).or_default();
+        if now.contains(&Kind::FromMemory) {
+            return None;
+        }
+        now.push(kind);
+        let memory = memory.clone();
+        Some(Running { memory, id, kind })
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut all = lock(&self.memory);
+        if let Some(now) = all.running.get_mut(&self.id) {
+            if let Some(at) = now.iter().position(|kind| *kind == self.kind) {
+                now.swap_remove(at);
+            }
+            if now.is_empty() {
+                all.running.remove(&self.id);
+            }
+        }
+    }
 }
 
 type Clock = Box<dyn Fn() -> Timestamp + Send + Sync>;
@@ -742,7 +950,7 @@ pub struct Jobs {
     caller: Caller,
     log: Arc<dyn Log>,
     clock: Clock,
-    memory: Mutex<Memory>,
+    memory: Arc<Mutex<Memory>>,
 }
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -758,15 +966,22 @@ impl Jobs {
         caller: Caller,
         log: Arc<dyn Log>,
     ) -> Result<Jobs, Error> {
+        let conn = store::open(db)?;
+        // Before the first stop can come: one that the record refuses ends them from here.
+        let known = Known::all(&conn)?;
+        let memory = Memory {
+            known,
+            ..Memory::default()
+        };
         Ok(Jobs {
-            conn: Mutex::new(store::open(db)?),
+            conn: Mutex::new(conn),
             settings,
             month: None,
             zone,
             caller,
             log,
             clock: Box::new(Timestamp::now),
-            memory: Mutex::default(),
+            memory: Arc::new(Mutex::new(memory)),
         })
     }
 
@@ -804,16 +1019,139 @@ impl Jobs {
         }
     }
 
-    /// Runs `f` in one immediate transaction and commits what it wrote, unless it fails.
-    fn write<T, E: From<rusqlite::Error>>(
+    /// Runs `f` in one immediate transaction and commits what it wrote, unless it fails. The mark of a
+    /// stop that is owed comes first, so that `f` writes nothing past it.
+    fn write<T, E: From<rusqlite::Error> + From<Error>>(
         &self,
         f: impl FnOnce(&Transaction) -> Result<T, E>,
     ) -> Result<T, E> {
+        self.write_noting(|tx, _| f(tx))
+    }
+
+    /// The same for a write of a row whose state or mark changes: what `f` leaves as the [`Note`] goes into
+    /// memory with the commit, since the record may not be readable when the next pass looks.
+    fn write_noting<T, E: From<rusqlite::Error> + From<Error>>(
+        &self,
+        f: impl FnOnce(&Transaction, &mut Option<Note>) -> Result<T, E>,
+    ) -> Result<T, E> {
         let mut conn = lock(&self.conn);
+        let owed = lock(&self.memory).owed;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let out = f(&tx)?;
+        let marked = owed.map(|at| stop_all(&tx, at)).transpose()?;
+        let mut note = None;
+        let out = f(&tx, &mut note)?;
         tx.commit()?;
+        // With the connection still held, so that no stop comes between.
+        if let Some(marked) = marked {
+            self.stop_written(&marked);
+        }
+        if let Some((id, known)) = note {
+            let all = &mut lock(&self.memory).known;
+            match known {
+                Some(known) => all.insert(id, known),
+                None => all.remove(&id),
+            };
+        }
         Ok(out)
+    }
+
+    // ---- the stop ----
+
+    /// The mark of the last stop is written, on the rows `marked`. To be called with the connection held.
+    fn stop_written(&self, marked: &[i64]) {
+        let mut memory = lock(&self.memory);
+        memory.owed = None;
+        for id in marked {
+            // Noted at once: the record may not be readable when the next pass looks.
+            if let Some(known) = memory.known.get_mut(id) {
+                (known.marked, known.by_person) = (true, true);
+            }
+            // No rest since the last question: the `cancel` follows at once.
+            memory.last.remove(id);
+        }
+    }
+
+    /// Reads anew which rows are under way; what was known stays when that fails.
+    fn learn(&self, conn: &Connection) {
+        if let Ok(mut known) = Known::all(conn) {
+            let mut memory = lock(&self.memory);
+            // Nor is it lost with a column that no longer reads.
+            for (id, now) in &mut known {
+                if let Some(before) = memory.known.get(id) {
+                    now.key = now.key.take().or(before.key.clone());
+                    now.desk = now.desk.take().or(before.desk.clone());
+                    now.command = now.command.take().or(before.command.clone());
+                }
+            }
+            memory.ended_there.retain(|id| known.contains_key(id));
+            memory.known = known;
+        }
+    }
+
+    /// Ends every job under way for a stop (kureha#324). `write` writes the gate closed and, given a time,
+    /// marks the jobs in the same transaction; it gives the cancelled sends and the marked jobs. When
+    /// that fails, the gate alone is tried once more, and the mark is owed. An answer of the desk is
+    /// written wholly before all of this or finds the mark or the owed one. It waits for no command.
+    pub(crate) fn stop(
+        &self,
+        write: impl Fn(Option<Timestamp>) -> Result<(usize, Vec<i64>), Error>,
+    ) -> Closed {
+        let conn = lock(&self.conn);
+        let at = lock(&self.memory).owed.unwrap_or_else(|| self.now());
+        match write(Some(at)) {
+            Ok((sends, marked)) => {
+                self.stop_written(&marked);
+                Closed {
+                    gate: Ok(sends),
+                    jobs: marked.len(),
+                    written: true,
+                }
+            }
+            Err(e) => {
+                self.log.line(&format!(
+                    "停止で終える調べものを、まだ記録できません：{}",
+                    fault(&e)
+                ));
+                self.learn(&conn);
+                let jobs = {
+                    let mut memory = lock(&self.memory);
+                    memory.owed = Some(at);
+                    let ends: Vec<i64> = memory
+                        .known
+                        .iter()
+                        .filter_map(|(id, known)| (!known.by_person).then_some(*id))
+                        .collect();
+                    for id in &ends {
+                        memory.last.remove(id);
+                    }
+                    ends.len()
+                };
+                Closed {
+                    gate: write(None).map(|(sends, _)| sends),
+                    jobs,
+                    written: false,
+                }
+            }
+        }
+    }
+
+    /// Writes the gate open by `write`, which marks the jobs of an owed stop first, in the same
+    /// transaction, so that the gate never opens without it. It gives the jobs it marked and all that
+    /// stops ended since the last resume; of those comes here what the desk has said since.
+    pub(crate) fn resume<T>(
+        &self,
+        write: impl FnOnce(Option<Timestamp>) -> Result<(T, Vec<i64>, Vec<Stopped>), Error>,
+    ) -> Result<(T, Vec<Stopped>), Error> {
+        let _conn = lock(&self.conn);
+        let owed = lock(&self.memory).owed;
+        let (out, marked, mut stopped) = write(owed)?;
+        self.stop_written(&marked);
+        let memory = lock(&self.memory);
+        for job in &mut stopped {
+            let open = job.stage.is_none_or(Stage::under_way);
+            job.unwritten = open && memory.ended_there.contains(&job.id);
+        }
+        Ok((out, stopped))
     }
 
     // ---- the hand-over ----
@@ -896,7 +1234,7 @@ impl Jobs {
     /// setting and no desk: the next pass calls `cancel` for a job under way, until the desk has
     /// answered.
     pub fn cancel(&self, id: i64) -> Result<Cancel, Error> {
-        let done = self.write(|tx| {
+        let done = self.write_noting(|tx, note| {
             let now = self.now();
             let Some(mut row) = Row::one(tx, id)?.filter(|r| r.forgotten_at.is_none()) else {
                 return Ok::<_, Error>(Cancel::Gone);
@@ -908,6 +1246,7 @@ impl Jobs {
                     row.cancel_asked_at.get_or_insert(now);
                     row.cancel_why = Some(PERSON.to_string());
                     row.save(tx, None)?;
+                    *note = Some(Known::of(&row));
                     Cancel::Written
                 }
                 Stage::Done if row.told_at.is_none() => {
@@ -1001,7 +1340,9 @@ impl Jobs {
         if stopped() {
             return Err(Held::Stopped);
         }
-        let (no, began, order, text) = self.write(|tx| {
+        // A row that waits for a press has no `cancel` from memory.
+        let running = Running::usual(&self.memory, id, Kind::HandOver).ok_or(Held::Busy)?;
+        let (no, began, order, text) = self.write_noting(|tx, note| {
             let now = self.now();
             let mut row = Row::one(tx, id)?.ok_or(Held::NotOffered)?;
             self.may_go(tx, now, &row, who, limits)?;
@@ -1018,6 +1359,7 @@ impl Jobs {
                  VALUES (?1, ?2, ?3, NULL, 'job', ?4)",
                 params![ACCOUNT, now.to_string(), PROVIDER, id],
             )?;
+            *note = Some(Known::of(&row));
             let order = Order {
                 desk: row.desk,
                 folder: row.folder,
@@ -1039,6 +1381,7 @@ impl Jobs {
                 began,
                 command: command.to_vec(),
                 asking,
+                running,
             }),
             Err(not) => {
                 let (held, why) = match not {
@@ -1099,7 +1442,7 @@ impl Jobs {
 
     /// Takes a row back whose command did not start.
     fn back(&self, id: i64, no: i64, why: &str) -> Result<(), Error> {
-        self.write(|tx| {
+        self.write_noting(|tx, note| {
             let now = self.now();
             let Some(mut row) = Row::one(tx, id)?.filter(|r| r.asked_no == no) else {
                 return Ok(());
@@ -1111,6 +1454,7 @@ impl Jobs {
                 (row.called_at, row.wait_from) = (None, None);
             }
             row.asked_at = None;
+            *note = Some(Known::of(&row));
             row.save(tx, None)
         })
     }
@@ -1124,6 +1468,7 @@ impl Jobs {
             began,
             command,
             asking,
+            running: _running,
         } = over;
         let asked = asking.finish();
         let word = match &asked {
@@ -1150,7 +1495,7 @@ impl Jobs {
         word: Word,
         opens: bool,
     ) -> Result<bool, Error> {
-        let wrote = self.write(|tx| {
+        let wrote = self.write_noting(|tx, note| {
             let now = self.now();
             let Some(mut row) = Row::one(tx, id)?.filter(|r| r.asked_no == no) else {
                 return Ok(None);
@@ -1175,6 +1520,7 @@ impl Jobs {
             if !was_known && row.state.ended() && row.cost_final {
                 self.keep_passed(tx, &row, now)?;
             }
+            *note = Some(Known::of(&row));
             Ok::<_, Error>(Some(opens && row.marked() && row.state.under_way()))
         });
         match wrote {
@@ -1242,6 +1588,9 @@ impl Jobs {
         id: i64,
         verb: impl FnOnce(&Row) -> Option<Verb>,
     ) -> Result<Option<Question>, Error> {
+        let Some(running) = Running::usual(&self.memory, id, Kind::Question) else {
+            return Ok(None);
+        };
         let left = lock(&self.memory).left.get(&id).copied();
         let question = self.write(|tx| {
             let now = self.now();
@@ -1251,6 +1600,15 @@ impl Jobs {
             let Some(verb) = verb(&row) else {
                 return Ok(None);
             };
+            // A clock that was set back frees the row of a question that still runs. The `cancel` waits for
+            // its end, which its deadline brings. An `ask` has had its 60 s before any `cancel`.
+            let questions = lock(&self.memory).running.get(&id).map_or(0, |now| {
+                now.iter().filter(|kind| **kind == Kind::Question).count()
+            });
+            // This one is counted too.
+            if verb == Verb::Cancel && questions > 1 {
+                return Ok(None);
+            }
             let no = row.claim(now);
             row.save(tx, None)?;
             Ok(Some(Question {
@@ -1261,6 +1619,7 @@ impl Jobs {
                 desk: row.desk,
                 key: row.key,
                 command: row.command,
+                _running: running,
             }))
         })?;
         if question.is_some() {
@@ -1329,18 +1688,39 @@ impl Jobs {
     pub fn pass(self: &Arc<Self>) -> Result<Vec<JoinHandle<()>>, Error> {
         const ASKED: &str = "state IN ('calling', 'unknown', 'open')
             OR (state IN ('done', 'failed', 'cancelled') AND cost_final = 0)";
-        let read = Row::each(&lock(&self.conn), ASKED)?;
+        // While the mark of a stop is refused, so is every claim. The log was told of it at the stop.
+        let owed = lock(&self.memory).owed;
+        let refused = owed.is_some() && self.write(|_| Ok::<_, Error>(())).is_err();
+        let read = {
+            let conn = lock(&self.conn);
+            self.learn(&conn);
+            Row::each(&conn, ASKED)
+        };
+        let all = || lock(&self.memory).known.keys().copied().collect();
+        let read = match read {
+            Ok(read) => read,
+            Err(e) => {
+                self.cancel_known(all());
+                return Err(e);
+            }
+        };
+        // The rows under way for which the usual way fails.
+        let mut failing = BTreeSet::new();
         // A row that does not read holds up no other; the log is told of it once.
         let mut rows = Vec::new();
         for (id, row) in read {
             match row {
                 Ok(row) => rows.push(row),
                 Err(e) => {
+                    failing.insert(id);
                     if lock(&self.memory).unread.insert(id) {
                         self.failed(id, &e);
                     }
                 }
             }
+        }
+        if refused {
+            return Ok(self.cancel_known(all()));
         }
         let now = self.now();
         for row in rows.iter_mut().filter(|r| r.state.under_way()) {
@@ -1350,13 +1730,17 @@ impl Jobs {
                 match self.waited(row.id) {
                     Ok(Some(new)) => *row = new,
                     Ok(None) => {}
-                    Err(e) => self.failed(row.id, &e),
+                    Err(e) => {
+                        failing.insert(row.id);
+                        self.failed(row.id, &e);
+                    }
                 }
             }
         }
         let mut due: Vec<(bool, Option<Timestamp>, i64)> = {
             let mut memory = lock(&self.memory);
-            let ids: HashSet<i64> = rows.iter().map(|r| r.id).collect();
+            let mut ids: HashSet<i64> = rows.iter().map(|r| r.id).collect();
+            ids.extend(memory.known.keys());
             memory.last.retain(|id, _| ids.contains(id));
             memory.left.retain(|id, _| ids.contains(id));
             let due = rows.iter().filter_map(|row| {
@@ -1386,10 +1770,75 @@ impl Jobs {
             match self.claim_due(id, ended) {
                 Ok(Some(q)) => threads.extend(self.ask_aside(q, slot)),
                 Ok(None) => {}
-                Err(e) => self.failed(id, &e),
+                Err(e) => {
+                    failing.insert(id);
+                    self.failed(id, &e);
+                }
             }
         }
+        threads.extend(self.cancel_known(failing));
         Ok(threads)
+    }
+
+    /// Calls `cancel` for those of `ids` that are to be ended, by what memory knows of them and with no
+    /// claim in the record, each on a thread of its own. One that a command runs about waits for it, and
+    /// one that may have a command of an earlier run waits as long as the record would make it.
+    fn cancel_known(self: &Arc<Self>, ids: BTreeSet<i64>) -> Vec<JoinHandle<()>> {
+        let now = self.now();
+        let mut threads = Vec::new();
+        for id in ids {
+            let (known, running) = {
+                let mut memory = lock(&self.memory);
+                let Some(known) = memory.known.get(&id).cloned() else {
+                    continue;
+                };
+                let rests = |at: &Timestamp| *at <= now && now.duration_since(*at) < OFTEN;
+                if !(known.marked || memory.owed.is_some())
+                    || memory.running.contains_key(&id)
+                    || memory.last.get(&id).is_some_and(rests)
+                    || known.waits(now, memory.left.get(&id))
+                {
+                    continue;
+                }
+                memory.last.insert(id, now);
+                if memory.ended_there.contains(&id) {
+                    continue;
+                }
+                let kind = Kind::FromMemory;
+                memory.running.insert(id, vec![kind]);
+                let memory = self.memory.clone();
+                (known, Running { memory, id, kind })
+            };
+            let jobs = self.clone();
+            let thread = std::thread::Builder::new().spawn(move || {
+                let _running = running;
+                jobs.cancel_from_memory(id, &known);
+            });
+            match thread {
+                Ok(thread) => threads.push(thread),
+                Err(e) => self.failed(id, &e.into()),
+            }
+        }
+        threads
+    }
+
+    fn cancel_from_memory(&self, id: i64, known: &Known) {
+        // A row whose own command does not read is tried by the one that is set.
+        let command = known.command.as_deref().or(self.set());
+        let (Some(key), Some(desk), Some(command)) = (&known.key, &known.desk, command) else {
+            // The pass told the log that the row does not read.
+            return;
+        };
+        let reached = self
+            .caller
+            .reach(self.set(), command, desk, key, Verb::Cancel);
+        let ended = |state| {
+            use State::{Cancelled, Done, Failed, Forgotten};
+            matches!(state, Done | Failed | Cancelled | Forgotten)
+        };
+        if reached.is_ok_and(|r| ended(r.job.state)) {
+            lock(&self.memory).ended_there.insert(id);
+        }
     }
 
     /// Takes a row under way whose 60 s are over from `calling` to `unknown`, and starts them anew
@@ -1759,6 +2208,375 @@ mod tests {
         let question = jobs.claim_due(1, true).unwrap().unwrap();
         assert_eq!(question.verb, Verb::Show);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// kureha#324. Between a gate that could not be written closed and the mark that is owed then, no
+    /// answer gets in.
+    #[test]
+    fn an_answer_that_meets_a_failing_stop_keeps_no_page() {
+        let (jobs, _, dir) = jobs("meets-a-stop");
+        sql(&jobs, "UPDATE job SET forgotten_at = NULL;");
+        let question = jobs.claim_due(1, false).unwrap().unwrap();
+        let done = desk::Job {
+            state: State::Done,
+            taken: true,
+            answered: None,
+            worked_seconds: 7,
+            cost_micros: 1,
+            cost_final: true,
+            runner_seen_at: None,
+            question: None,
+            page: Some("a page".to_string()),
+            reason: None,
+        };
+        let (go, gone) = std::sync::mpsc::channel();
+        let answered = std::sync::atomic::AtomicBool::new(false);
+        let closed = std::thread::scope(|s| {
+            let (jobs, done, question, answered) = (&jobs, &done, &question, &answered);
+            s.spawn(move || {
+                gone.recv().unwrap();
+                let word = Word::Job(done, &question.command);
+                jobs.settle(1, question.no, question.began, word, true)
+                    .unwrap();
+                answered.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            jobs.stop(|_| {
+                // Given time to be written, had it a way past the stop.
+                let _ = go.send(());
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(!answered.load(std::sync::atomic::Ordering::SeqCst));
+                Err(Error::Command("the disk is full".to_string()))
+            })
+        });
+        assert!(closed.gate.is_err() && !closed.written);
+        assert_eq!(closed.jobs, 1);
+        let row = Row::one(&lock(&jobs.conn), 1).unwrap().unwrap();
+        assert_eq!(row.state, Stage::Cancelled);
+        let page: Option<String> = lock(&jobs.conn)
+            .query_row("SELECT page FROM job", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(page, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// kureha#324. The record can no longer be read from the write of the hand-over on: the stop ends the
+    /// job all the same.
+    #[test]
+    fn a_job_handed_over_just_before_the_record_fails_is_ended_by_a_stop() {
+        let (made, _, dir) = jobs("handed-then-gone");
+        let (jobs, who) = offered(made, &["/bin/sh", "-c", "exit 1"]);
+        // `job` is a view that fails once the row was written.
+        sql(
+            &jobs,
+            "ALTER TABLE job RENAME TO kept;
+             CREATE TABLE gone (x INTEGER);
+             CREATE VIEW job AS SELECT * FROM kept WHERE (SELECT abs(x) FROM gone) IS NOT 0;
+             CREATE TRIGGER wrote INSTEAD OF UPDATE ON job BEGIN
+                 UPDATE kept SET state = NEW.state, command = NEW.command,
+                     called_at = NEW.called_at, wait_from = NEW.wait_from,
+                     asked_no = NEW.asked_no, asked_at = NEW.asked_at WHERE id = NEW.id;
+                 INSERT INTO gone VALUES (-9223372036854775808);
+             END;",
+        );
+        let over = jobs.begin(&Children::new(), 1, &who, &mut || false);
+        let over = over.unwrap_or_else(|held| panic!("{held:?}"));
+        assert!(Known::all(&lock(&jobs.conn)).is_err());
+        // A second press takes nothing of it back.
+        let again = jobs.begin(&Children::new(), 1, &who, &mut || false);
+        assert!(again.is_err());
+        let closed = jobs.stop(|_| Err(Error::Command("the disk is full".to_string())));
+        assert_eq!(closed.jobs, 1);
+        assert!(jobs.finish(over).is_err());
+        // The end of its `ask` could not be written, so that no longer holds the `cancel` back.
+        assert!(jobs.pass().is_err());
+        assert!(lock(&jobs.memory).last.contains_key(&1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// kureha#324. What was known of a job is not lost with a column that no longer reads, and the
+    /// `cancel` goes out by it, with look-ups unset.
+    #[test]
+    fn a_column_that_stops_reading_leaves_what_was_known_of_it() {
+        for command in ["no list", "[]", "[\"\"]", "[\"/nowhere\", \"a\\u0000b\"]"] {
+            let (jobs, _, dir) = jobs("known-before");
+            jobs.learn(&lock(&jobs.conn));
+            lock(&jobs.conn)
+                .execute(
+                    "UPDATE job SET forgotten_at = NULL, command = ?1, desk = x'00', key = x'00'",
+                    [command],
+                )
+                .unwrap();
+            assert!(Row::one(&lock(&jobs.conn), 1).is_err(), "{command}");
+            jobs.learn(&lock(&jobs.conn));
+            let known = lock(&jobs.memory).known[&1].clone();
+            assert_eq!(known.command, Some(vec!["/nowhere".to_string()]));
+            assert_eq!(known.desk.as_deref(), Some("d"));
+            assert_eq!(known.key.as_deref(), Some("k"));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        // The command alone, and the whole way of a stop.
+        let (jobs, lines, dir) = jobs("no-command");
+        jobs.learn(&lock(&jobs.conn));
+        sql(
+            &jobs,
+            "UPDATE job SET forgotten_at = NULL, cancel_asked_at = '2026-03-15T12:00:00Z',
+                 cancel_why = 'stop', command = '[]';",
+        );
+        for thread in jobs.pass().unwrap() {
+            thread.join().unwrap();
+        }
+        assert!(lock(&jobs.memory).last.contains_key(&1));
+        let said = lock(&lines.0).join("\n");
+        assert!(said.contains("cancel"), "the known command was run: {said}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// kureha#324. A hand-over whose command did not start leaves nothing to be ended: the card can be
+    /// pressed again, and its key stays open at the desk.
+    #[test]
+    fn a_job_that_did_not_start_is_not_ended_by_a_stop() {
+        let (made, _, dir) = jobs("not-started");
+        let (jobs, who) = offered(made, &["/nowhere"]);
+        let over = jobs.begin(&Children::new(), 1, &who, &mut || false);
+        assert!(over.is_err());
+        let row = Row::one(&lock(&jobs.conn), 1).unwrap().unwrap();
+        assert_eq!(row.state, Stage::Offered);
+        sql(&jobs, "ALTER TABLE job RENAME TO gone;");
+        let closed = jobs.stop(|_| Err(Error::Command("the disk is full".to_string())));
+        assert_eq!(closed.jobs, 0);
+        assert!(jobs.pass().is_err());
+        assert!(!lock(&jobs.memory).running.contains_key(&1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// kureha#324. The resume's words go by the events after the last resume, each job once.
+    #[test]
+    fn the_jobs_of_the_stops_since_the_last_resume_are_found_once_each() {
+        let (jobs, _, dir) = jobs("since-resume");
+        sql(
+            &jobs,
+            "CREATE TEMP TABLE other AS SELECT * FROM job;
+             UPDATE other SET id = 11, key = 'k11'; INSERT INTO job SELECT * FROM other;
+             UPDATE other SET id = 2, key = 'k2'; INSERT INTO job SELECT * FROM other;",
+        );
+        let conn = lock(&jobs.conn);
+        let all = [
+            (STOPPED, "job@1"),
+            (store::kind::RESUME, "bot"),
+            (STOPPED, "job@11"),
+            (STATE, "job@1"),
+            (STOPPED, "job@2"),
+            (STOPPED, "job@2"),
+            (STOPPED, "job@9"),
+        ];
+        for (kind, of) in all {
+            store::append(&conn, Timestamp::UNIX_EPOCH, kind, of, "").unwrap();
+        }
+        let found = stopped_since_resume(&conn).unwrap();
+        let ids: Vec<i64> = found.iter().map(|s| s.id).collect();
+        assert_eq!(ids, [2, 11]);
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// kureha#324. A `cancel` from memory outlives its kureha, and the next run asks beside it: the row
+    /// ends once, and the end of the older command changes nothing.
+    #[test]
+    fn a_cancel_that_outlives_a_crash_does_no_harm_beside_that_of_the_next_run() {
+        let (old, lines, dir) = jobs("outlives");
+        // Each `cancel` is noted. The first waits for `go`, and then finds the job ended.
+        let answer = include_str!("../../tests/fixtures/desk/cancel-working.json");
+        std::fs::write(dir.join("answer"), answer).unwrap();
+        let script = format!(
+            "cd '{}' || exit 9; echo \"$0\" >> runs; if mkdir first 2>/dev/null; then
+                 while [ ! -f go ]; do sleep 0.02; done; [ -f ended ] || exit 1; fi
+             : > ended; cat answer",
+            dir.display()
+        );
+        let command = words(&["/bin/sh", "-c", &script].map(String::from));
+        lock(&old.conn)
+            .execute(
+                "UPDATE job SET forgotten_at = NULL, command = ?1,
+                     desk = '0123456789abcdef0123456789abcdef'",
+                [command],
+            )
+            .unwrap();
+        let fails = || Err(Error::Command("the disk is full".to_string()));
+        let refuse = "CREATE TRIGGER refused BEFORE UPDATE ON job
+                      BEGIN SELECT RAISE(ABORT, 'full'); END;";
+        sql(&old, refuse);
+        assert!(!old.stop(|_| fails()).written);
+        let orphan = old.pass().unwrap();
+        assert_eq!(orphan.len(), 1);
+        let started = std::time::Instant::now();
+        while !dir.join("first").exists() {
+            assert!(started.elapsed() < Duration::from_secs(20), "it hangs");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let caller = Caller::within(lines.clone(), Duration::from_secs(30));
+        let db = dir.join("kureha.db");
+        let next = Jobs::new(&db, Settings::Unset, TimeZone::UTC, caller, lines).unwrap();
+        let next = Arc::new(next);
+        sql(&next, "DROP TRIGGER refused;");
+        assert_eq!(next.cancel(1).unwrap(), Cancel::Written);
+        for thread in next.pass().unwrap() {
+            thread.join().unwrap();
+        }
+        let row = || {
+            let conn = lock(&next.conn);
+            let what = "SELECT state || ' ' || cost_micros || ' ' || cost_final || ' ' || taken
+                 || ' ' || asked_no || ' ' || (page IS NULL) || ' ' || ended_at FROM job";
+            conn.query_row(what, [], |r| r.get::<_, String>(0)).unwrap()
+        };
+        let ended = row();
+        assert!(ended.starts_with("cancelled 250000 0 1 1 1 "), "{ended}");
+
+        std::fs::write(dir.join("go"), "").unwrap();
+        for thread in orphan {
+            thread.join().unwrap();
+        }
+        assert_eq!(row(), ended);
+        let runs = std::fs::read_to_string(dir.join("runs")).unwrap();
+        assert_eq!(runs.lines().count(), 2, "{runs}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// kureha#324. Whoever wrote the mark, the record can fail right after it: no row was read since.
+    #[test]
+    fn a_mark_written_just_before_the_record_fails_still_has_the_desk_asked() {
+        for by in ["stop", "person", "missing"] {
+            let (jobs, _, dir) = jobs(&format!("marked-then-gone-{by}"));
+            sql(&jobs, "UPDATE job SET forgotten_at = NULL;");
+            if by == "missing" {
+                sql(&jobs, "UPDATE job SET state = 'unknown', taken = 0;");
+            }
+            jobs.learn(&lock(&jobs.conn));
+            match by {
+                "stop" => {
+                    let other = Mutex::new(store::open(&dir.join("kureha.db")).unwrap());
+                    let closed = jobs.stop(|at| {
+                        let mut conn = lock(&other);
+                        let tx = conn.transaction()?;
+                        let marked = stop_all(&tx, at.unwrap())?;
+                        tx.commit()?;
+                        Ok((0, marked))
+                    });
+                    assert!(closed.written);
+                    assert_eq!(closed.jobs, 1);
+                }
+                "person" => assert_eq!(jobs.cancel(1).unwrap(), Cancel::Written),
+                _ => {
+                    let question = jobs.claim_due(1, false).unwrap().unwrap();
+                    let none = job(State::None);
+                    let word = Word::Job(&none, &question.command);
+                    jobs.settle(1, question.no, question.began, word, true)
+                        .unwrap();
+                }
+            }
+            sql(&jobs, "ALTER TABLE job RENAME TO gone;");
+            assert!(jobs.pass().is_err(), "{by}");
+            let asked = lock(&jobs.memory).last.contains_key(&1);
+            assert!(asked, "{by}: a `cancel` went out from memory");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// kureha#324. A clock that is set back frees the row of a `show` that still runs; the `cancel` waits
+    /// for that command all the same.
+    #[test]
+    fn a_cancel_waits_for_a_command_whose_row_a_clock_set_back_freed() {
+        let (made, _, dir) = jobs("set-back-cancel");
+        let clock = Arc::new(Mutex::new(
+            store::parse_time("2026-03-15T12:00:10Z").unwrap(),
+        ));
+        let its = clock.clone();
+        let made = Arc::try_unwrap(made).ok().unwrap();
+        let jobs = Arc::new(made.with_clock(move || *lock(&its)));
+        sql(&jobs, "UPDATE job SET forgotten_at = NULL;");
+        let show = jobs.claim_due(1, false).unwrap().unwrap();
+        *lock(&clock) = store::parse_time("2026-03-15T11:00:00Z").unwrap();
+        assert!(jobs.waited(1).unwrap().is_some());
+        assert_eq!(jobs.cancel(1).unwrap(), Cancel::Written);
+        assert!(jobs.claim_due(1, false).unwrap().is_none());
+        drop(show);
+        let cancel = jobs.claim_due(1, false).unwrap().unwrap();
+        assert_eq!(cancel.verb, Verb::Cancel);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// kureha#324. While a stop is owed as well, the log still names a row that does not read, once.
+    #[test]
+    fn a_row_that_does_not_read_is_named_while_a_stop_is_owed() {
+        let (jobs, lines, dir) = jobs("unread-owed");
+        sql(
+            &jobs,
+            "UPDATE job SET forgotten_at = NULL, ended_at = 'a stored text';
+             CREATE TRIGGER refused BEFORE UPDATE ON job
+             BEGIN SELECT RAISE(ABORT, 'a stored text'); END;",
+        );
+        let closed = jobs.stop(|_| Err(Error::Command("the disk is full".to_string())));
+        assert!(!closed.written);
+        for _ in 0..2 {
+            for thread in jobs.pass().unwrap() {
+                thread.join().unwrap();
+            }
+        }
+        let said = lock(&lines.0).clone();
+        let of_it = said.iter().filter(|l| l.contains("調べもの 1 "));
+        assert_eq!(of_it.count(), 1, "{said:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The row of `made` waits for a press, which `command` takes and the desk allows.
+    fn offered(made: Arc<Jobs>, command: &[&str]) -> (Arc<Jobs>, Who) {
+        let limits = Limits {
+            job_minutes: 1,
+            job_cost_micros: 1,
+            wait_hours: 1,
+            month_cost_micros: 9,
+            currency: "USD".to_string(),
+            stop_work_minutes: 2,
+            stop_hours: 3,
+        };
+        let command = command.iter().map(|w| w.to_string()).collect();
+        let jobs = Jobs {
+            settings: Settings::On { command, limits },
+            ..Arc::try_unwrap(made).ok().unwrap()
+        };
+        sql(
+            &jobs,
+            "INSERT INTO desk_folder (account, path, at) VALUES (1, '/f', '2026-01-01T00:00:00Z');
+             UPDATE job SET state = 'offered', called_at = NULL, wait_from = NULL, taken = 0,
+                 forgotten_at = NULL;",
+        );
+        let who = Who {
+            desk: "d".to_string(),
+            folder: "/f".to_string(),
+            most: Most {
+                minutes: 1,
+                cost_micros: 1,
+                currency: "USD".to_string(),
+                wait_hours: 1,
+            },
+        };
+        (Arc::new(jobs), who)
+    }
+
+    /// What the desk says of a job in `state`, with nothing spent.
+    fn job(state: State) -> desk::Job {
+        desk::Job {
+            state,
+            taken: false,
+            answered: None,
+            worked_seconds: 0,
+            cost_micros: 0,
+            cost_final: false,
+            runner_seen_at: None,
+            question: None,
+            page: None,
+            reason: None,
+        }
     }
 
     #[test]

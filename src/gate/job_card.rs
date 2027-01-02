@@ -29,16 +29,16 @@ use super::card::{
     Made, WAKE, Waits, acknowledged, after_word, begin, blocking, put, say, thousands,
 };
 use super::desk::{self, Limits, Most, Settings, Who};
-use super::job::{Cancel, Held, Jobs, Room, Shown, Stage};
+use super::job::{Cancel, Closed, Held, Jobs, Room, Shown, Stage, Stopped};
 use super::job_page::Tellings;
 use super::layout::look_up::{self as drawn, View, money};
-use super::layout::{LaidError, Place, hidden_in};
+use super::layout::{Dm, LaidError, Place, hidden_in, said};
 use super::no_model::Why;
 use super::stop::Origin;
 use super::text::laid;
 use super::{Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, Outgoing, pin};
 use crate::Error;
-use crate::store::{self, EventLog, parse_time};
+use crate::store::{self, Dropped, EventLog, parse_time};
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
@@ -94,6 +94,69 @@ impl LookUps {
         let all = self.to_give_up.lock().unwrap();
         all.lost.contains_key(&id) || (!all.began && !drawn)
     }
+}
+
+// ---- a stop and a resume (kureha#324)
+
+/// How many of the jobs that stops ended the reply to a resume names.
+const NAMED: usize = 3;
+
+/// Writes the gate closed for a stop, and with it that the look-ups under way end.
+pub(super) fn close_gate<D, M>(inner: &Inner<D, M>, events: &EventLog) -> Closed {
+    let Some(jobs) = inner.look_ups.jobs() else {
+        return Closed {
+            gate: events.gate_closed(),
+            jobs: 0,
+            written: true,
+        };
+    };
+    let closed = jobs.stop(|at| events.gate_closed_with(at));
+    if closed.jobs > 0 {
+        inner.look_ups.wake.notify_one();
+    }
+    closed
+}
+
+/// Writes the gate open, and gives the look-ups that stops ended since the last resume.
+pub(super) fn open_gate<D, M>(
+    inner: &Inner<D, M>,
+    events: &EventLog,
+) -> Result<(Dropped, Vec<Stopped>), Error> {
+    match inner.look_ups.jobs() {
+        Some(jobs) => jobs.resume(|owed| events.gate_opened_with(owed)),
+        None => Ok((events.gate_opened()?, Vec::new())),
+    }
+}
+
+/// The reply to a stop, with what it ends outside.
+pub(super) fn with_stopped(reply: Dm, jobs: usize, written: bool) -> Dm {
+    if jobs == 0 {
+        return reply;
+    }
+    let n = [("n", jobs.to_string())];
+    let reply = said::with_line(reply, "look_up_stop_ends", &n);
+    if written {
+        return reply;
+    }
+    said::with_line(reply, "look_up_stop_unsaved", &[])
+}
+
+/// The reply to a resume, with what became of the look-ups `stopped`: the newest ones by name.
+pub(super) fn with_resumed(reply: Dm, stopped: &[Stopped]) -> Dm {
+    let rest = stopped.len().saturating_sub(NAMED);
+    let reply = stopped[rest..].iter().fold(reply, |reply, job| {
+        let name = match job.stage {
+            _ if job.unwritten => "look_up_resumed_unwritten",
+            Some(Stage::NotTaken | Stage::Refused) => "look_up_resumed_not_taken",
+            None | Some(Stage::Calling | Stage::Unknown | Stage::Open) => "look_up_resumed_asking",
+            Some(_) => "look_up_resumed_ended",
+        };
+        said::with_line(reply, name, &[("id", job.id.to_string())])
+    });
+    if rest == 0 {
+        return reply;
+    }
+    said::with_line(reply, "look_up_resumed_rest", &[("n", rest.to_string())])
 }
 
 // ---- the event as it arrives

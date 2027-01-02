@@ -313,7 +313,8 @@ what it says after the person's own cancel.
   or `open` gets `cancel_asked_at`, as waiting sends are cancelled there;
 - if that write fails, kureha still has the desk cancel those jobs, from memory, and tries the mark
   again. The stop's reply says already today when the gate could not be written. Should kureha end
-  before the mark is written, a job may go on at the desk and its page be told, but no text goes out;
+  before the mark is written, a job may go on at the desk and its page be told, but no text goes out.
+  While the mark cannot be written, a resume is refused and the gate stays closed;
 - the reply does not wait for the desk; it names how many jobs it asks to end;
 - at a closed gate only `desk who`, `desk cancel`, `desk forget` and `desk show` are called: none
   carries a text;
@@ -518,7 +519,7 @@ kureha's local one.
 | ...`show` knows the job | It goes on as taken | The usual course |
 | ...`show` says `none`, at least 60 s after the call | `desk cancel` until the desk has answered. Until then the job keeps its place and cost. A later `ask` with the key is refused | See the next two |
 | ......the desk answers `taken` false | `not_taken`; stops counting | `届いていませんでした。もう一度頼むときは、同じ文を送ってください` |
-| ......the same, after the person's `中止` | `not_taken`; stops counting | `中止しました`, that the look-up has not begun, and that the text may have reached the desk's program |
+| ......the same, after the person's `中止` or a stop | `not_taken`; stops counting | `中止しました`, that the look-up has not begun, and that the text may have reached the desk's program |
 | ......`taken` true: the call landed between | `cancelled`; counts as section 7 says | `届いていましたが、確かめられなかったので中止しました。文は外に渡っています` |
 | The desk's service does not run | `runner_seen_at` is `null`, or older than `KUREHA_UNREADABLE_MINUTES` (a setting kureha has today, default 10) | One DM, one when it is back |
 | `show` fails | Again every 30 s; the job stays open | After `KUREHA_UNREADABLE_MINUTES` one DM, one when it is back. The minutes start anew with each job (`src/bot/health.rs` counts from the last good read, and between jobs nothing is read once the final cost is known) |
@@ -553,6 +554,13 @@ kureha's local one.
   with its numbers, page and command at once. A question that was cut off keeps the row 90 s at most. The
   hand-over takes the row as well; a `calling` that becomes `unknown` after 60 s raises the number, so a
   later answer to its `ask` changes nothing and `show` tells what became of the job.
+- A cancel from memory, where the record fails for a job that is to be ended (section 6, "Stop"; kureha#324),
+  takes no number. It waits out the same 60 s and 90 s by what kureha last knew of the row, but for no time
+  that lies ahead of the clock: a `cancel` that overtakes an `ask` closes its key. It runs beside no
+  other command about the job in the same process, and writes nothing. That no second kureha runs on the record
+  is held by the lock its start takes. When kureha dies during such a `cancel`, the command can outlive it, and
+  the next run may ask about the job beside it. That is safe by section 4: a further `cancel` leaves an ended
+  job as it ended, `show` changes nothing, and no `ask` goes out for a job that was handed over.
 - The two waits of 60 s run from `wait_from`: the time of the hand-over, or the moment kureha finds that the
   clock was set back behind it. The second is counted to the begin of the question that said `none`. When
   the waits start anew, `asked_no` is raised too, except in `calling`: an answer from before is dropped.

@@ -185,6 +185,16 @@ pub(in crate::bot) fn fixed(text: Text) -> Dm {
     }
 }
 
+/// `dm` with the entry `name` as one line more, in its frame and in its plain text.
+pub(in crate::bot) fn with_line(mut dm: Dm, name: &str, holes: &[(&str, String)]) -> Dm {
+    let line = text::laid(name, holes);
+    dm.plain.text = format!("{}\n{line}", dm.plain.text);
+    if let Laying::Said(said) = &mut dm.laying {
+        said.lines.push(Md(line));
+    }
+    dm
+}
+
 /// The reply to a stop word that was read back from the DM, sent there at `when`: that comes first.
 pub(in crate::bot) fn stopped_late(when: &str, reply: Text) -> Dm {
     let late = Md::fixed("stopped_late", vec![("when", n(when))]);

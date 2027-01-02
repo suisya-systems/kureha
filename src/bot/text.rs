@@ -2100,6 +2100,35 @@ const TABLE: &[Entry] = &[
         "look_up_cancel_for_good",
         "それまでに使った費用と、外に渡した文は、取り戻せません。",
     ),
+    // In the reply to a stop that ends one, and in the reply to the resume after it.
+    e(
+        "look_up_stop_ends",
+        "外に頼んだ調べもの{n}件の中止を、調べもの係に頼みます。使った費用と、外に渡した文は、取り戻せません。",
+    ),
+    e(
+        "look_up_stop_unsaved",
+        "ただし、記録できていません。記録できる前に kureha が終わると、調べものが続き、ページが届くことがあります。",
+    ),
+    e(
+        "look_up_resumed_ended",
+        "調べもの #{id}：停止で中止しました。ページは送りません。",
+    ),
+    e(
+        "look_up_resumed_not_taken",
+        "調べもの #{id}：停止で中止しました。調べものは始まっていません。",
+    ),
+    e(
+        "look_up_resumed_asking",
+        "調べもの #{id}：停止で中止を頼みました。調べもの係の答えがまだないので、答えがあるまでくり返します。",
+    ),
+    e(
+        "look_up_resumed_unwritten",
+        "調べもの #{id}：停止で中止し、調べもの係は終わったと答えました。kureha の記録には、まだ書けていません。",
+    ),
+    e(
+        "look_up_resumed_rest",
+        "ほかに、停止で中止を頼んだ調べものが{n}件あります。",
+    ),
     // The replies to the message that asks for one.
     e(
         "look_up_stopped",
