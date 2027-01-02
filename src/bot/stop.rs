@@ -986,4 +986,30 @@ mod tests {
         says(&bot, 11, "停止").await.unwrap();
         assert!(!bot.children().is_open());
     }
+
+    /// A stop that was read back holds the acts from before its resume, as one that arrived does.
+    #[tokio::test]
+    async fn an_act_from_before_the_resume_of_a_stop_read_back_is_held() {
+        let (bot, _) = rig(vec![past(10, "停止")]);
+        let held = |at| {
+            let counts = crate::bot::answer::stops_on_arrival(&bot.inner);
+            assert!(counts.is_some(), "the gate is open and no stop on its way");
+            (bot.inner.stops)
+                .unless_late(Some(id(at)), counts)
+                .is_none()
+        };
+        // At an open gate that no resume opened, nothing is held, and the look changes none of that.
+        assert!(!held(5));
+        bot.new_session().await.unwrap();
+        assert!(!bot.children().is_open());
+        assert_eq!(bot.inner.stops.reopened.load(Ordering::SeqCst), 0);
+        says(&bot, 20, "再開").await.unwrap();
+        assert!(bot.children().is_open());
+        assert_eq!([5, 15, 21].map(held), [true, true, false]);
+        // A resume at the open gate, and a look after it, divide nothing.
+        says(&bot, 30, "再開").await.unwrap();
+        bot.new_session().await.unwrap();
+        assert!(bot.children().is_open());
+        assert_eq!([15, 21].map(held), [true, false]);
+    }
 }
