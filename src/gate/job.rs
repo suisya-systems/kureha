@@ -860,46 +860,64 @@ struct Memory {
     owed: Option<Timestamp>,
     /// The rows under way, as they were read last.
     known: BTreeMap<i64, Known>,
-    /// How many commands of this process run about a row.
-    running: HashMap<i64, usize>,
-    /// The rows of which one of them is a `cancel` from memory: no question is put beside it.
-    aside: HashSet<i64>,
+    /// The commands of this process that run about a row.
+    running: HashMap<i64, Vec<Kind>>,
     /// The rows of which the desk said to such a `cancel` that the job has ended.
     ended_there: HashSet<i64>,
+}
+
+impl Memory {
+    /// The end of the row `id` is asked for in the record now. Noted at once: the record may not be
+    /// readable when the next pass looks.
+    fn marked(&mut self, id: i64, by_person: bool) {
+        if let Some(known) = self.known.get_mut(&id) {
+            known.marked = true;
+            known.by_person |= by_person;
+        }
+    }
+}
+
+/// What a command about a row is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    HandOver,
+    /// It took the row, as [`Jobs::claim`] does.
+    Question,
+    /// A `cancel` from memory: nothing of the usual way is started beside it.
+    FromMemory,
 }
 
 /// One command about a row, until it is dropped.
 struct Running {
     memory: Arc<Mutex<Memory>>,
     id: i64,
-    aside: bool,
+    kind: Kind,
 }
 
 impl Running {
     /// For a command of the usual way; none while a `cancel` from memory runs.
-    fn usual(memory: &Arc<Mutex<Memory>>, id: i64) -> Option<Running> {
+    fn usual(memory: &Arc<Mutex<Memory>>, id: i64, kind: Kind) -> Option<Running> {
         let mut all = lock(memory);
-        if all.aside.contains(&id) {
+        let now = all.running.entry(id).or_default();
+        if now.contains(&Kind::FromMemory) {
             return None;
         }
-        *all.running.entry(id).or_default() += 1;
+        now.push(kind);
         let memory = memory.clone();
-        let aside = false;
-        Some(Running { memory, id, aside })
+        Some(Running { memory, id, kind })
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         let mut all = lock(&self.memory);
-        if let Some(n) = all.running.get_mut(&self.id) {
-            *n -= 1;
-            if *n == 0 {
+        if let Some(now) = all.running.get_mut(&self.id) {
+            if let Some(at) = now.iter().position(|kind| *kind == self.kind) {
+                now.swap_remove(at);
+            }
+            if now.is_empty() {
                 all.running.remove(&self.id);
             }
-        }
-        if self.aside {
-            all.aside.remove(&self.id);
         }
     }
 }
@@ -1010,6 +1028,7 @@ impl Jobs {
         let mut memory = lock(&self.memory);
         memory.owed = None;
         for id in marked {
+            memory.marked(*id, true);
             // No rest since the last question: the `cancel` follows at once.
             memory.last.remove(id);
         }
@@ -1202,8 +1221,10 @@ impl Jobs {
             })
         })?;
         if done == Cancel::Written {
+            let mut memory = lock(&self.memory);
+            memory.marked(id, true);
             // No rest since the last question: the `cancel` follows at once.
-            lock(&self.memory).last.remove(&id);
+            memory.last.remove(&id);
         }
         Ok(done)
     }
@@ -1276,7 +1297,7 @@ impl Jobs {
             return Err(Held::Stopped);
         }
         // A row that waits for a press has no `cancel` from memory.
-        let running = Running::usual(&self.memory, id).ok_or(Held::Busy)?;
+        let running = Running::usual(&self.memory, id, Kind::HandOver).ok_or(Held::Busy)?;
         let (no, began, order, text) = self.write(|tx| {
             let now = self.now();
             let mut row = Row::one(tx, id)?.ok_or(Held::NotOffered)?;
@@ -1454,12 +1475,17 @@ impl Jobs {
             if !was_known && row.state.ended() && row.cost_final {
                 self.keep_passed(tx, &row, now)?;
             }
-            Ok::<_, Error>(Some(opens && row.marked() && row.state.under_way()))
+            let ends = row.marked() && row.state.under_way();
+            Ok::<_, Error>(Some(ends.then(|| row.by_person())))
         });
         match wrote {
-            Ok(Some(cancel)) => {
-                if cancel {
-                    lock(&self.memory).last.remove(&id);
+            Ok(Some(ends)) => {
+                if let Some(by_person) = ends {
+                    let mut memory = lock(&self.memory);
+                    memory.marked(id, by_person);
+                    if opens {
+                        memory.last.remove(&id);
+                    }
                 }
                 Ok(true)
             }
@@ -1521,7 +1547,7 @@ impl Jobs {
         id: i64,
         verb: impl FnOnce(&Row) -> Option<Verb>,
     ) -> Result<Option<Question>, Error> {
-        let Some(running) = Running::usual(&self.memory, id) else {
+        let Some(running) = Running::usual(&self.memory, id, Kind::Question) else {
             return Ok(None);
         };
         let left = lock(&self.memory).left.get(&id).copied();
@@ -1533,6 +1559,15 @@ impl Jobs {
             let Some(verb) = verb(&row) else {
                 return Ok(None);
             };
+            // A clock that was set back frees the row of a question that still runs. The `cancel` waits for
+            // its end, which its deadline brings. An `ask` has had its 60 s before any `cancel`.
+            let questions = lock(&self.memory).running.get(&id).map_or(0, |now| {
+                now.iter().filter(|kind| **kind == Kind::Question).count()
+            });
+            // This one is counted too.
+            if verb == Verb::Cancel && questions > 1 {
+                return Ok(None);
+            }
             let no = row.claim(now);
             row.save(tx, None)?;
             Ok(Some(Question {
@@ -1620,12 +1655,12 @@ impl Jobs {
             self.learn(&conn);
             Row::each(&conn, ASKED)
         };
+        let all = || lock(&self.memory).known.keys().copied().collect();
         let read = match read {
-            Ok(read) if !refused => read,
-            other => {
-                let all: BTreeSet<i64> = lock(&self.memory).known.keys().copied().collect();
-                let threads = self.cancel_known(all);
-                return other.map(|_| threads);
+            Ok(read) => read,
+            Err(e) => {
+                self.cancel_known(all());
+                return Err(e);
             }
         };
         // The rows under way for which the usual way fails.
@@ -1642,6 +1677,9 @@ impl Jobs {
                     }
                 }
             }
+        }
+        if refused {
+            return Ok(self.cancel_known(all()));
         }
         let now = self.now();
         for row in rows.iter_mut().filter(|r| r.state.under_way()) {
@@ -1725,11 +1763,10 @@ impl Jobs {
                 if memory.ended_there.contains(&id) {
                     continue;
                 }
-                memory.running.insert(id, 1);
-                memory.aside.insert(id);
+                let kind = Kind::FromMemory;
+                memory.running.insert(id, vec![kind]);
                 let memory = self.memory.clone();
-                let aside = true;
-                (known, Running { memory, id, aside })
+                (known, Running { memory, id, kind })
             };
             let jobs = self.clone();
             let thread = std::thread::Builder::new().spawn(move || {
@@ -2179,6 +2216,108 @@ mod tests {
             .unwrap();
         assert_eq!(page, None);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// kureha#324. Whoever wrote the mark, the record can fail right after it: no row was read since.
+    #[test]
+    fn a_mark_written_just_before_the_record_fails_still_has_the_desk_asked() {
+        for by in ["stop", "person", "missing"] {
+            let (jobs, _, dir) = jobs(&format!("marked-then-gone-{by}"));
+            sql(&jobs, "UPDATE job SET forgotten_at = NULL;");
+            if by == "missing" {
+                sql(&jobs, "UPDATE job SET state = 'unknown', taken = 0;");
+            }
+            jobs.learn(&lock(&jobs.conn));
+            match by {
+                "stop" => {
+                    let other = Mutex::new(store::open(&dir.join("kureha.db")).unwrap());
+                    let closed = jobs.stop(|at| {
+                        let mut conn = lock(&other);
+                        let tx = conn.transaction()?;
+                        let marked = stop_all(&tx, at.unwrap())?;
+                        tx.commit()?;
+                        Ok((0, marked))
+                    });
+                    assert!(closed.written);
+                    assert_eq!(closed.jobs, 1);
+                }
+                "person" => assert_eq!(jobs.cancel(1).unwrap(), Cancel::Written),
+                _ => {
+                    let question = jobs.claim_due(1, false).unwrap().unwrap();
+                    let none = job(State::None);
+                    let word = Word::Job(&none, &question.command);
+                    jobs.settle(1, question.no, question.began, word, true)
+                        .unwrap();
+                }
+            }
+            sql(&jobs, "ALTER TABLE job RENAME TO gone;");
+            assert!(jobs.pass().is_err(), "{by}");
+            let asked = lock(&jobs.memory).last.contains_key(&1);
+            assert!(asked, "{by}: a `cancel` went out from memory");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// kureha#324. A clock that is set back frees the row of a `show` that still runs; the `cancel` waits
+    /// for that command all the same.
+    #[test]
+    fn a_cancel_waits_for_a_command_whose_row_a_clock_set_back_freed() {
+        let (made, _, dir) = jobs("set-back-cancel");
+        let clock = Arc::new(Mutex::new(
+            store::parse_time("2026-03-15T12:00:10Z").unwrap(),
+        ));
+        let its = clock.clone();
+        let made = Arc::try_unwrap(made).ok().unwrap();
+        let jobs = Arc::new(made.with_clock(move || *lock(&its)));
+        sql(&jobs, "UPDATE job SET forgotten_at = NULL;");
+        let show = jobs.claim_due(1, false).unwrap().unwrap();
+        *lock(&clock) = store::parse_time("2026-03-15T11:00:00Z").unwrap();
+        assert!(jobs.waited(1).unwrap().is_some());
+        assert_eq!(jobs.cancel(1).unwrap(), Cancel::Written);
+        assert!(jobs.claim_due(1, false).unwrap().is_none());
+        drop(show);
+        let cancel = jobs.claim_due(1, false).unwrap().unwrap();
+        assert_eq!(cancel.verb, Verb::Cancel);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// kureha#324. While a stop is owed as well, the log still names a row that does not read, once.
+    #[test]
+    fn a_row_that_does_not_read_is_named_while_a_stop_is_owed() {
+        let (jobs, lines, dir) = jobs("unread-owed");
+        sql(
+            &jobs,
+            "UPDATE job SET forgotten_at = NULL, ended_at = 'a stored text';
+             CREATE TRIGGER refused BEFORE UPDATE ON job
+             BEGIN SELECT RAISE(ABORT, 'a stored text'); END;",
+        );
+        let closed = jobs.stop(|_| Err(Error::Command("the disk is full".to_string())));
+        assert!(!closed.written);
+        for _ in 0..2 {
+            for thread in jobs.pass().unwrap() {
+                thread.join().unwrap();
+            }
+        }
+        let said = lock(&lines.0).clone();
+        let of_it = said.iter().filter(|l| l.contains("調べもの 1 "));
+        assert_eq!(of_it.count(), 1, "{said:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What the desk says of a job in `state`, with nothing spent.
+    fn job(state: State) -> desk::Job {
+        desk::Job {
+            state,
+            taken: false,
+            answered: None,
+            worked_seconds: 0,
+            cost_micros: 0,
+            cost_final: false,
+            runner_seen_at: None,
+            question: None,
+            page: None,
+            reason: None,
+        }
     }
 
     #[test]
