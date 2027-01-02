@@ -1326,14 +1326,18 @@ pub(super) async fn settle<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, id: i6
     let mut wait = Duration::from_millis(100);
     loop {
         let (now, run) = (inner.now(), inner.requests.run.clone());
-        let bot = inner.clone();
+        let (bot, limit) = (inner.clone(), inner.health.lock().unwrap().limit());
         let written = blocking(&inner, move |c| {
             let tx = begin(c)?;
             let others = "id = ?1 AND state = 'calling' AND run <> ?2";
             if ids(&tx, others, params![id, run])?.is_empty() {
                 match end {
                     PressEnd::In(end) => {
-                        go(&tx, id, &[State::Offered, State::Calling], end, now).map(drop)
+                        let moved = go(&tx, id, &[State::Offered, State::Calling], end, now)?;
+                        match moved && end == State::Unknown {
+                            true => request_news::seen_already(&tx, &bot.requests, id, limit, now),
+                            false => Ok(()),
+                        }
                     }
                     PressEnd::NotStarted(n) if bot.requests.repeats.newest(id) != n => Ok(()),
                     PressEnd::NotStarted(_) => back(&tx, id, now),

@@ -112,10 +112,13 @@ impl Clock for Wall {
     }
 }
 
-struct Screen(Vec<Value>);
+/// The model of a screen; `None` is a read that fails.
+struct Screen(Option<Value>);
 impl Source for Screen {
     fn read(&self) -> Result<String, Error> {
-        Ok(json!({"interface": 3, "model": {"requests": self.0}}).to_string())
+        let failed = || Error::Command("no screen".to_string());
+        let model = self.0.as_ref().ok_or_else(failed)?;
+        Ok(json!({"interface": 3, "model": model}).to_string())
     }
 }
 
@@ -128,9 +131,10 @@ impl Waiting for End {
     }
 }
 
-/// Loses the first hand-over and does `again` at the repeat.
+/// Loses the first hand-over, or does `first`, and does `again` at the repeat.
 #[derive(Default)]
 struct Taker {
+    first: Mutex<Option<Start>>,
     again: Mutex<Option<Start>>,
 }
 impl Receiver for Taker {
@@ -148,7 +152,11 @@ impl Receiver for Taker {
         _: &str,
         _: &mut dyn FnMut() -> bool,
     ) -> Result<Box<dyn Waiting>, NotStarted> {
-        Ok(Box::new(End(Box::new(|| Outcome::Unknown))))
+        let first = self.first.lock().unwrap().take();
+        first.map_or_else(
+            || Ok(Box::new(End(Box::new(|| Outcome::Unknown))) as Box<dyn Waiting>),
+            |first| first(),
+        )
     }
     fn takes_once(&self) -> bool {
         true
@@ -212,6 +220,13 @@ impl Rig {
 
     /// Hands request 1 over, whose end is not known then.
     async fn lose(&self) {
+        let take = self.ask().await;
+        self.bot.handle(button(&take)).await.unwrap();
+        self.quiet().await;
+    }
+
+    /// Brings the card of request 1 and gives its button.
+    async fn ask(&self) -> String {
         let message = Incoming::Message {
             channel: DM,
             guild: None,
@@ -222,9 +237,13 @@ impl Rig {
         self.quiet().await;
         let card = self.discord.card.lock().unwrap().clone();
         let from = card.find("kureha:request:take:").unwrap();
-        let take = card[from..].split('"').next().unwrap();
-        self.bot.handle(button(take)).await.unwrap();
-        self.quiet().await;
+        card[from..].split('"').next().unwrap().to_string()
+    }
+
+    /// makiba's row of request 1.
+    fn listed(&self, state: &str) -> Value {
+        json!({"ended_at": null, "issues": [], "key": self.row("key"), "received_at": EARLIER,
+               "state": state, "taken_at": null, "words": null})
     }
 
     fn told(&self) -> Vec<(String, Vec<String>)> {
@@ -236,10 +255,15 @@ impl Rig {
     }
 
     async fn read(&self, rows: Vec<Value>) {
-        let mut conn = store::open(&self.db).unwrap();
-        let screen = Arc::new(Screen(rows));
-        self.bot.announce_pending(&screen, &mut conn).await.unwrap();
+        let model = Some(json!({"requests": rows}));
+        self.read_of(model).await.unwrap();
         self.quiet().await;
+    }
+
+    async fn read_of(&self, model: Option<Value>) -> Result<usize, Error> {
+        let mut conn = store::open(&self.db).unwrap();
+        let screen = Arc::new(Screen(model));
+        self.bot.announce_pending(&screen, &mut conn).await
     }
 }
 
@@ -279,17 +303,22 @@ async fn a_late_dm_goes_out_only_while_the_list_says_that_it_waits() {
     let rig = Rig::new(db("late"), Arc::default(), Box::new(|| {}));
     rig.lose().await;
     assert_eq!(rig.told().len(), 1, "the end that is not known");
-    let row = |state: &str| {
-        json!({"ended_at": null, "issues": [], "key": rig.row("key"), "received_at": EARLIER,
-               "state": state, "taken_at": null, "words": null})
-    };
-    rig.discord.down.store(true, Ordering::SeqCst);
-    rig.read(vec![row("waiting")]).await;
-    assert_eq!(rig.row("trim(state || ' ' || why)"), "held late");
+    let row = |state: &str| rig.listed(state);
+    // The newest read fails, or has no list; the one before it said that the request waits.
+    for newest in [None, Some(json!({}))] {
+        rig.discord.down.store(true, Ordering::SeqCst);
+        rig.read(vec![row("waiting")]).await;
+        assert_eq!(rig.row("trim(state || ' ' || why)"), "held late");
+        assert_eq!(rig.read_of(newest.clone()).await.is_err(), newest.is_none());
+        rig.discord.down.store(false, Ordering::SeqCst);
+        // Longer than the longest wait for a next try.
+        tokio::time::sleep(Duration::from_secs(2 * 3600)).await;
+        let told = rig.told();
+        let late = |(text, _): &&(String, Vec<String>)| text.contains("渡っていません");
+        assert_eq!(told.iter().filter(late).count(), 0, "{told:?}");
+    }
     // It is not in the list any more; then its row does not read.
     rig.read(vec![]).await;
-    rig.discord.down.store(false, Ordering::SeqCst);
-    rig.quiet().await;
     assert_eq!(rig.told(), []);
     rig.read(vec![row("closed")]).await;
     assert_eq!(rig.told(), []);
@@ -304,6 +333,32 @@ async fn a_late_dm_goes_out_only_while_the_list_says_that_it_waits() {
     assert_eq!(told.len(), 1, "{told:?}");
     let late = "60分以上たっても、秘書（AI）に渡っていません";
     assert!(told[0].0.contains(late), "{told:?}");
+}
+
+/// The screen shows the request before the command that handed it over ends, and that end is not known.
+#[tokio::test(start_paused = true)]
+async fn one_that_was_seen_during_the_hand_over_is_not_told_as_unknown() {
+    let rig = Rig::new(db("seen"), Arc::default(), Box::new(|| {}));
+    let take = rig.ask().await;
+    // The end is held back, which would hold a paused time too.
+    tokio::time::resume();
+    let (end, ends) = mpsc::channel();
+    let (at_start, started) = oneshot::channel();
+    *rig.taker.first.lock().unwrap() = Some(Box::new(move || {
+        at_start.send(()).unwrap();
+        Ok(Box::new(End(Box::new(move || ends.recv().unwrap()))))
+    }));
+    let press = rig.bot.handle(button(&take));
+    started.await.unwrap();
+    let taken = json!({"requests": [rig.listed("taken")]});
+    rig.read_of(Some(taken)).await.unwrap();
+    assert_eq!(rig.row("state"), "calling");
+    end.send(Outcome::Unknown).unwrap();
+    press.await.unwrap();
+    assert_eq!(rig.row("trim(state || ' ' || why)"), "held taken");
+    tokio::time::pause();
+    rig.quiet().await;
+    assert_eq!(rig.told(), []);
 }
 
 /// Discord answers while the repeat is being started: the mark of the DM is written then, and the start

@@ -104,6 +104,12 @@ impl News {
     pub(super) fn number(&self) -> u64 {
         self.begun.fetch_add(1, Ordering::SeqCst)
     }
+
+    /// Whether no read began since the one of that number: one that fails or has no list keeps the list
+    /// of before, which then says nothing of now.
+    fn is_newest(&self, number: u64) -> bool {
+        self.begun.load(Ordering::SeqCst) == number + 1
+    }
 }
 
 /// Takes the good read `number` in: moves the rows it speaks of, and keeps it. `limit` is how long a
@@ -135,6 +141,27 @@ pub(super) fn take(
     })?;
     requests.wake.notify_one();
     Ok(())
+}
+
+/// Moves request `id`, whose end was just written as not known, by what the kept list says of it: it can have
+/// been read while the hand-over was still under way.
+pub(super) fn seen_already(
+    conn: &Connection,
+    requests: &Requests,
+    id: i64,
+    limit: Duration,
+    now: Timestamp,
+) -> Result<(), Error> {
+    let kept = requests.news.kept.lock().unwrap();
+    let Some((_, listed)) = kept.as_ref() else {
+        return Ok(());
+    };
+    let open = open(conn, listed)?;
+    let this = open.iter().find(|(open, _)| *open == id);
+    match this.and_then(|(_, key)| listed.seen.get(key)) {
+        Some(seen) => follow(conn, id, seen, limit, now),
+        None => Ok(()),
+    }
 }
 
 /// The requests that a read can move and that `listed` names, with their keys.
@@ -215,13 +242,15 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 return Ok(None);
             };
             let kept = bot.requests.news.kept.lock().unwrap();
+            let newest = |number: u64| bot.requests.news.is_newest(number);
+            let of_now = kept.as_ref().is_some_and(|(number, _)| newest(*number));
             let listed = kept.as_ref().map(|(_, listed)| listed);
             let listed = listed.filter(|l| l.who == row.receiver);
             let told = match (row.state, listed) {
                 (State::Unknown, _) => Some(Told::Unknown(button(&bot.requests, &row))),
-                // Only while the list says so, as it may have been taken since, and by the limit of now,
-                // which the words name: the one it was found late by can have been a shorter one.
-                (State::Held(Step::Late), Some(l)) => match l.seen.get(&row.key) {
+                // Only while the newest read says so, as it may have been taken since, and by the limit of
+                // now, which the words name: the one it was found late by can have been a shorter one.
+                (State::Held(Step::Late), Some(l)) if of_now => match l.seen.get(&row.key) {
                     Some(Seen::Waiting(since)) if waits_past(c, id, *since, limit, now)? => {
                         Some(Told::Fixed((l.late)(limit.as_secs() / 60)))
                     }
