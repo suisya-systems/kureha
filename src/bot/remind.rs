@@ -407,6 +407,10 @@ pub(super) fn at_arrival<D: Discord, M: Model>(
             custom_id,
             ..
         } => {
+            let counted = || {
+                let sent = Some(interaction.id);
+                (inner.stops).unless_late(sent, answer::stops_on_arrival(inner))
+            };
             if let Some((on, page, name)) = OnList::parse(custom_id) {
                 let (channel, interaction, name) =
                     (*channel, interaction.clone(), name.to_string());
@@ -417,7 +421,7 @@ pub(super) fn at_arrival<D: Discord, M: Model>(
                             interaction,
                             page,
                             name,
-                            stops: answer::stops_on_arrival(inner),
+                            stops: counted(),
                         });
                     }
                     OnList::Page => None,
@@ -433,7 +437,7 @@ pub(super) fn at_arrival<D: Discord, M: Model>(
             }
             let (press, name) = parse(custom_id)?;
             let stops = match press {
-                Press::Take(_) => answer::stops_on_arrival(inner),
+                Press::Take(_) => counted(),
                 Press::No | Press::Cancel | Press::Done | Press::Later(_) | Press::Back => None,
             };
             Some(Arrived::Press {
