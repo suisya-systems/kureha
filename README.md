@@ -812,9 +812,10 @@ kureha runs again. To end the service:
 
 After a break in which Discord did not keep what you sent, and at every start, kureha looks back through the
 DM, at most 1,000 messages. A stop word there with no `resume` more than a second after it stops kureha
-then, and the reply says when you sent it. It cannot find a stop further back, one you deleted or edited into
-something else, or a stop button you pressed, and does not tell you so: send the word again. Until it has
-looked, work goes on. If it cannot read the DM for `KUREHA_UNREADABLE_MINUTES`, it tells you once.
+then, and the reply says when you sent it. A message you edited into `resume` does not count. It cannot find
+a stop further back, one you deleted or edited into something else, or a stop button you pressed, and does
+not tell you so: send the word again. Until it has looked, work goes on. If it cannot read the DM for
+`KUREHA_UNREADABLE_MINUTES`, it tells you once, but not while it is stopped.
 
 ### Forget
 

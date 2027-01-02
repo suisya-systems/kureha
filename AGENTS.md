@@ -241,7 +241,8 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   only its time is noted, so that an older resume still on its way opens nothing, and for that the
   reading goes on past a resume word. It is decided under `gate_op`, before the stop is counted. Nothing that
   is read back opens the gate, and no other text of it goes to a log, the record or the model. A newer session
-  ends an older look, but never a stop it began. The look itself tells the person, once and past the outbox,
+  ends an older look, but never a stop it began. A stop word that is read back and arrives too is one stop,
+  by its id (`Stops::read_back`). The look itself tells the person, once and past the outbox,
   that the DM cannot be read.
 - A stop button closes the gate and ends the model's processes without waiting for Discord
   (`src/bot/stop.rs`). Its acknowledgement goes beside them, with a 3 second limit. When it is

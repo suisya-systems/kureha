@@ -842,7 +842,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
         if let Some(older) = latest.take() {
             older.abort();
         }
-        let look = tokio::spawn(stop::look_back(self.clone()));
+        let session = self.inner.stops.new_session();
+        let look = tokio::spawn(stop::look_back(self.clone(), session));
         *latest = Some(look.abort_handle());
         look
     }
