@@ -167,6 +167,7 @@ pub(super) struct Requests {
     pub(super) wake: tokio::sync::Notify,
     /// What the receiver says became of the requests.
     pub(super) news: request_news::News,
+    pub(super) repeats: request_news::Repeats,
 }
 
 impl Default for Requests {
@@ -178,6 +179,7 @@ impl Default for Requests {
             pressed: Mutex::default(),
             wake: tokio::sync::Notify::new(),
             news: request_news::News::default(),
+            repeats: request_news::Repeats::default(),
         }
     }
 }
@@ -1299,7 +1301,7 @@ async fn pressed<D: Discord, M: Model>(
             (State::Unknown, false)
         }
     };
-    let settled = settle(inner.clone(), id, Some(end));
+    let settled = settle(inner.clone(), id, PressEnd::In(end));
     if unwritten {
         // The person is told now; the card follows when the record can be written.
         tokio::spawn(settled);
@@ -1309,32 +1311,42 @@ async fn pressed<D: Discord, M: Model>(
     None
 }
 
+/// What a press ended in.
+#[derive(Clone, Copy)]
+pub(super) enum PressEnd {
+    In(State),
+    /// Nothing started of the further hand-over of that number ([`request_news::Repeats`]).
+    NotStarted(u64),
+}
+
 /// Writes the end of a press until it is written. The receiver is not called again for it; after a
 /// restart a row left `calling` is not known. One that is `calling` for another run is that run's to
-/// end: this press was not written, and the other one was. `None` is the end of a further hand-over of
-/// which nothing started.
-pub(super) async fn settle<D: Discord, M: Model>(
-    inner: Arc<Inner<D, M>>,
-    id: i64,
-    end: Option<State>,
-) {
+/// end: this press was not written, and the other one was. So it is of a newer further hand-over.
+pub(super) async fn settle<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, id: i64, end: PressEnd) {
     let mut wait = Duration::from_millis(100);
     loop {
         let (now, run) = (inner.now(), inner.requests.run.clone());
+        let bot = inner.clone();
         let written = blocking(&inner, move |c| {
             let tx = begin(c)?;
             let others = "id = ?1 AND state = 'calling' AND run <> ?2";
             if ids(&tx, others, params![id, run])?.is_empty() {
                 match end {
-                    Some(end) => go(&tx, id, &[State::Offered, State::Calling], end, now).map(drop),
-                    None => back(&tx, id, now),
+                    PressEnd::In(end) => {
+                        go(&tx, id, &[State::Offered, State::Calling], end, now).map(drop)
+                    }
+                    PressEnd::NotStarted(n) if bot.requests.repeats.newest(id) != n => Ok(()),
+                    PressEnd::NotStarted(_) => back(&tx, id, now),
                 }?;
                 tx.commit()?;
             }
             Ok(())
         });
         let Err(e) = written.await else { break };
-        let name = end.map_or("not started", |end| end.names().0);
+        let name = match end {
+            PressEnd::In(end) => end.names().0,
+            PressEnd::NotStarted(_) => "not started",
+        };
         inner.log.line(&format!(
             "request {id}: could not write that it ended as {name}, trying again: {e}"
         ));

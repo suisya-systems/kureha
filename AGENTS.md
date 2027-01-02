@@ -978,7 +978,8 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   the kept one. `told_at` is of the DM of the state the row is in (`unknown`, `held late`, `held ended`):
   every move by `request::go` empties it, but for a repeat's start, and `request::back` leaves it.
 - Names of Issues and the secretary's reason are kept in memory alone, in a type with no `Debug`: in no
-  column, event, log line or prompt. "No Issue" and "the answer is gone" are said only of a list that reads.
+  column, event, log line or prompt. "No Issue" and "the answer is gone" are said only of a list that reads,
+  "not taken yet" only while the newest list says that it waits.
 - The one further press belongs to an end that is not known: the same bytes under the same key, for a
   receiver that `takes_once`. Each such end has its own name, so one of two presses starts. There 2 and
   4 are `Outcome::Silent`, which says nothing of the earlier hand-over, and 5 is refused.

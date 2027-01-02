@@ -18,8 +18,8 @@ use super::card::{begin, blocking, in_time};
 use super::layout::LaidError;
 use super::layout::request::{self as drawn, Told};
 use super::request::{
-    self, LONGEST, NotStarted, Outcome, Requests, Row, State, Step, go, ids, in_run,
-    of_same_request, row, settle, started_today,
+    self, LONGEST, NotStarted, Outcome, PressEnd as End, Requests, Row, State, Step, go, ids,
+    in_run, of_same_request, row, settle, started_today,
 };
 use super::text::laid;
 use super::{Bot, Button, Discord, Inner, Model};
@@ -209,7 +209,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
             let listed = listed.filter(|l| l.who == row.receiver);
             let told = match (row.state, listed) {
                 (State::Unknown, _) => Some(Told::Unknown(button(&bot.requests, &row))),
-                (State::Held(Step::Late), Some(l)) => Some(Told::Fixed((l.late)(limit))),
+                // Only while the list says so: it may have been taken since.
+                (State::Held(Step::Late), Some(l)) => match l.seen.get(&row.key) {
+                    Some(Seen::Waiting(_)) => Some(Told::Fixed((l.late)(limit))),
+                    _ => None,
+                },
                 (State::Held(Step::Ended), Some(l)) => match l.seen.get(&row.key) {
                     Some(Seen::Ended(answer)) => Some(Told::Answer(answer.clone())),
                     None if l.whole => Some(Told::Fixed(l.gone.to_string())),
@@ -278,6 +282,26 @@ fn button(requests: &Requests, row: &Row) -> Option<Button> {
 
 // ---- the press on it
 
+/// The number of the newest repeat of each request that came to its write, in this run. A write that
+/// failed may be there all the same and is taken back later, when a further press can have started: what
+/// that one wrote is not the earlier one's to take back.
+#[derive(Default)]
+pub(super) struct Repeats(Mutex<HashMap<i64, u64>>);
+
+impl Repeats {
+    /// Called inside the hold of the record that writes the repeat.
+    fn next(&self, id: i64) -> u64 {
+        let mut newest = self.0.lock().unwrap();
+        let newest = newest.entry(id).or_default();
+        *newest += 1;
+        *newest
+    }
+
+    pub(super) fn newest(&self, id: i64) -> u64 {
+        self.0.lock().unwrap().get(&id).copied().unwrap_or_default()
+    }
+}
+
 pub(super) fn parse(custom_id: &str) -> Option<(i64, &str)> {
     let (id, name) = custom_id.strip_prefix(AGAIN_PREFIX)?.split_once(':')?;
     Some((id.parse().ok()?, name))
@@ -287,8 +311,8 @@ pub(super) fn parse(custom_id: &str) -> Option<(i64, &str)> {
 enum Begun {
     /// Nothing started and the record is as before: what the person is told.
     Not(String),
-    /// Nothing started, and the row is to be taken back to where it was.
-    Back(String),
+    /// Nothing started, and the row is to be taken back to where it was before the repeat of that number.
+    Back(String, u64),
     /// The hand-over started, and its end is waited for already. Whose it is, for the words.
     Started(JoinHandle<Outcome>, String),
 }
@@ -370,14 +394,14 @@ fn begun<D: Discord, M: Model>(
             let holes = [("who", row.receiver.clone()), ("n", most.to_string())];
             return Ok(Err(laid("request_again_full", &holes)));
         }
-        marked = Some(not_now(requests, &row));
+        marked = Some((not_now(requests, &row), requests.repeats.next(id)));
         go(&tx, id, &[State::Unknown], State::Calling, now)?;
         in_run(&tx, id, &requests.run)?;
         tx.commit()?;
         Ok::<_, Error>(Ok(row))
     });
-    let row = match written {
-        Ok(Ok(row)) => row,
+    let (row, repeat) = match written {
+        Ok(Ok(row)) => (row, requests.repeats.newest(id)),
         Ok(Err(words)) => return Begun::Not(words),
         Err(e) => {
             inner
@@ -385,12 +409,12 @@ fn begun<D: Discord, M: Model>(
                 .line(&format!("request {id}: not handed over again: {e}"));
             // A write that failed may be there all the same.
             return match marked {
-                Some(words) => Begun::Back(words),
+                Some((words, repeat)) => Begun::Back(words, repeat),
                 None => Begun::Not(unread(requests, id)),
             };
         }
     };
-    let not = || Begun::Back(not_now(requests, &row));
+    let not = || Begun::Back(not_now(requests, &row), repeat);
     let mut may = || !answer::stopped_since(inner, stops);
     let Some(receiver) = receiver.filter(|_| may()) else {
         return not();
@@ -425,9 +449,9 @@ pub(super) async fn pressed<D: Discord, M: Model>(
     };
     let (end, words) = match begun {
         Ok(Begun::Not(words)) => return Some(words),
-        Ok(Begun::Back(words)) => {
+        Ok(Begun::Back(words, repeat)) => {
             // The person is told soon, also while the record cannot be written.
-            let back = tokio::spawn(settle(inner.clone(), id, None));
+            let back = tokio::spawn(settle(inner.clone(), id, End::NotStarted(repeat)));
             let _ = tokio::time::timeout(Duration::from_secs(1), back).await;
             return Some(words);
         }
@@ -447,6 +471,6 @@ pub(super) async fn pressed<D: Discord, M: Model>(
             (State::Unknown, None)
         }
     };
-    settle(inner.clone(), id, Some(end)).await;
+    settle(inner.clone(), id, End::In(end)).await;
     words
 }
