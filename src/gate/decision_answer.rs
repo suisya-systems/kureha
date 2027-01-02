@@ -861,6 +861,52 @@ mod tests {
         }
     }
 
+    /// Nothing of a forgotten one stays on the frame made anew, its date neither: the whole text is
+    /// asserted (kureha#526).
+    #[test]
+    fn a_frame_whose_decisions_are_all_forgotten_holds_its_lines_alone() {
+        struct Quiet;
+        impl super::super::Log for Quiet {
+            fn line(&self, _: &str) {}
+        }
+        let name = format!("kureha-frame-{}.db", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&path);
+        let events = EventLog::open(&path).unwrap();
+        // Decision 1, of the other frame, is kept; decision 2, of this one, is gone.
+        events
+            .with_conn(|c| {
+                c.execute_batch(
+                    "INSERT INTO decision (id, account, title, what, why, words, decided_on,
+                         drafted_by, state, made_at, name, channel, form, drawn, adrift, owed)
+                     VALUES (1, 1, '残る', '', '', '[]', '2026-12-26', 'm', 'confirmed',
+                         '2026-12-26T01:00:00Z', 'a', 1, '', 'confirmed', 0, '')",
+                )?;
+                Ok::<_, Error>(())
+            })
+            .unwrap();
+        let look = Look {
+            shown: vec![2],
+            also: Vec::new(),
+            about: Some(said::About::NotSaid),
+            all_shown: vec![2, 1],
+            names: vec![1, 2],
+            today: Date::default(),
+            zone: TimeZone::UTC,
+        };
+        let made = look.again(&events, &Quiet).unwrap();
+        assert_eq!(
+            made.plain.text,
+            "-# 決めごとの記録から\n\
+             この答えのもとになった決めごとの一部は、答えているあいだに記録から消えました。\
+             この答えは記録に残しません。\n\
+             この答えが決めごとに基づくかどうかは、確かめられませんでした。\
+             AI に渡した決めごとは次のとおりです。"
+        );
+        drop(events);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn a_text_is_cut_into_pairs_within_its_runs() {
         let cut = |text| {
