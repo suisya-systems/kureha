@@ -33,6 +33,7 @@ pub(super) async fn run<D: Discord, M: Model>(
         return leave(&inner, channel).await;
     }
     let reply = if inner.children.is_open() {
+        inner.stops.resumed_by(arrived.id);
         Text::AlreadyOpen
     } else {
         let opened = match inner.events.clone() {
@@ -47,6 +48,7 @@ pub(super) async fn run<D: Discord, M: Model>(
                 // What this run's stops could not write to the gate row is added here.
                 let kept = std::mem::take(&mut *inner.dropped.lock().unwrap());
                 inner.children.set_open(true);
+                inner.stops.resumed_by(arrived.id);
                 // Promises that came due while the gate was closed return now.
                 inner.promise_wake.notify_one();
                 let dropped = Dropped {

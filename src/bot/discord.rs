@@ -7,7 +7,7 @@
 use super::pin::Typed;
 use super::{
     Bot, Discord, Field, Form, Incoming, InteractionRef, Laid, LaidError, Model, Outgoing,
-    WordsForm,
+    PAST_PAGE, Past, WordsForm,
 };
 use crate::Error;
 use crate::bot::config::Token;
@@ -16,9 +16,10 @@ use serenity::all::{
     CreateButton, CreateInputText, CreateInteractionResponse, CreateInteractionResponseFollowup,
     CreateInteractionResponseMessage, CreateMessage, CreateModal, EditMessage, EventHandler,
     GatewayIntents, Http, InputTextStyle, Interaction, InteractionId, InteractionResponseFlags,
-    Message, MessageFlags, MessageId, ModalInteraction,
+    Message, MessageFlags, MessageId, ModalInteraction, Ready,
 };
 use serenity::builder::Builder;
+use serenity::http::MessagePagination;
 use std::sync::Arc;
 
 /// Discord over serenity's HTTP client.
@@ -157,6 +158,25 @@ impl Discord for SerenityDiscord {
             .create_dm_channel(&*self.http)
             .await
             .map(|c| c.id.get())
+            .map_err(|e| e.to_string())
+    }
+
+    async fn newest_messages(
+        &self,
+        channel: u64,
+        before: Option<u64>,
+    ) -> Result<Vec<Past>, String> {
+        let before = before.map(|id| MessagePagination::Before(MessageId::new(id)));
+        let past = |m: Message| Past {
+            id: m.id.get(),
+            author: m.author.id.get(),
+            text: m.content,
+            edited: m.edited_timestamp.is_some(),
+        };
+        self.http
+            .get_messages(ChannelId::new(channel), before, Some(PAST_PAGE))
+            .await
+            .map(|page| page.into_iter().map(past).collect())
             .map_err(|e| e.to_string())
     }
 
@@ -376,6 +396,12 @@ struct Handler<M: Model> {
 
 #[serenity::async_trait]
 impl<M: Model> EventHandler for Handler<M> {
+    /// A new session, whose events begin now; after a resumed one (`resume`) Discord sends what was
+    /// missed.
+    async fn ready(&self, _ctx: Context, _: Ready) {
+        self.bot.new_session();
+    }
+
     async fn message(&self, _ctx: Context, msg: Message) {
         if msg.author.bot {
             return;
@@ -540,6 +566,67 @@ mod tests {
         let both = back(&[("when", "482913"), ("typed", "482913"), ("what", "482913")]);
         assert!(matches!(both, Incoming::Form { .. }));
         assert!(!format!("{both:?}").contains("482913"));
+    }
+
+    /// Against a local double of Discord, which answers one call after the other.
+    #[tokio::test]
+    async fn a_page_of_the_dm_is_asked_for_and_read() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let message = |id: &str, text: &str, edited: Option<&str>| {
+            serde_json::json!({"id": id, "channel_id": "1001", "content": text,
+                "author": {"id": "1", "username": "person", "discriminator": "0", "avatar": null},
+                "timestamp": "2026-01-01T00:00:00.000000+00:00", "edited_timestamp": edited,
+                "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
+                "attachments": [], "embeds": [], "pinned": false, "type": 0})
+        };
+        let page = serde_json::json!([
+            message("502", "再開", Some("2026-01-01T00:01:00.000000+00:00")),
+            message("501", "停止", None),
+        ])
+        .to_string();
+        let double = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (mut head, mut chunk) = (Vec::new(), [0u8; 4096]);
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "the call was cut off");
+                    head.extend_from_slice(&chunk[..n]);
+                }
+                let head = String::from_utf8(head).unwrap();
+                asked.push(head.lines().next().unwrap().to_string());
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{page}",
+                    page.len()
+                );
+                sock.write_all(answer.as_bytes()).await.unwrap();
+                sock.shutdown().await.unwrap();
+            }
+            asked
+        });
+        let http = serenity::http::HttpBuilder::new("test-token")
+            .proxy(base)
+            .ratelimiter_disabled(true)
+            .build();
+        let discord = SerenityDiscord {
+            http: Arc::new(http),
+        };
+        for before in [None, Some(503)] {
+            let page = discord.newest_messages(1001, before).await.unwrap();
+            let read: Vec<_> = page
+                .iter()
+                .map(|m| (m.id, m.author, m.text.as_str(), m.edited))
+                .collect();
+            assert_eq!(read, [(502, 1, "再開", true), (501, 1, "停止", false)]);
+        }
+        let asked = double.await.unwrap();
+        for (line, query) in asked.iter().zip(["limit=100", "limit=100&before=503"]) {
+            let path = format!("/channels/1001/messages?{query} ");
+            assert!(line.starts_with("GET ") && line.contains(&path), "{line}");
+        }
     }
 
     /// Discord takes five buttons in one row.

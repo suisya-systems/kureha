@@ -61,6 +61,15 @@ const TABLE: &[Entry] = &[
         "stop_count_unsaved",
         "停止で取り消したものの数を記録できませんでした。kureha を再起動してから再開すると、その返信の数は少なく出ることがあります。",
     ),
+    // Before the reply to a stop word that was read back from the DM.
+    e(
+        "stopped_late",
+        "{when}に送られた停止の言葉を、つながっていなかったため、遅れて受け取りました。",
+    ),
+    e(
+        "dm_unread",
+        "Discord の DM を{minutes}分読み返せていません。つながっていなかった間に停止の言葉が送られていても、まだ分かりません。停止するには、もう一度{stop_words}と送ってください。このあとも試し続け、停止の言葉が見つかったときだけお知らせします。",
+    ),
     e("already_open", "ゲートはすでに開いています。"),
     e(
         "resumed",

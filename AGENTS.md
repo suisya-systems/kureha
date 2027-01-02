@@ -234,6 +234,15 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   The gate may be open for that short time, but what a stop holds back is held from the stop's arrival.
   A start with a closed gate counts as a stop of that moment. A message goes in through
   `Bot::handle_message`, with its id. A stop's arrival waits for none of this.
+- A new session with Discord (`ready`, not `resume`) brings nothing that was sent before it, so
+  `Bot::new_session` reads the DM back (`stop::look_back`), page by page, to the newest stop word of the
+  person's or 1,000 messages. At an open gate that word is carried out, unless a resume word is more than a
+  second later: one in the DM that was never edited, or one taken in (`Stops::resumed`). At a closed gate
+  only its time is noted, so that an older resume still on its way opens nothing, and for that the
+  reading goes on past a resume word. It is decided under `gate_op`, before the stop is counted. Nothing that
+  is read back opens the gate, and no other text of it goes to a log, the record or the model. A newer session
+  ends an older look, but never a stop it began. The look itself tells the person, once and past the outbox,
+  that the DM cannot be read.
 - A stop button closes the gate and ends the model's processes without waiting for Discord
   (`src/bot/stop.rs`). Its acknowledgement goes beside them, with a 3 second limit. When it is
   refused or not answered for, the reply goes to the DM; only a press whose acknowledgement ran out

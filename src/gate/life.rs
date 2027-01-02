@@ -20,8 +20,8 @@
 
 use super::text::Text;
 use super::{
-    Button, Discord, Form, Incoming, InteractionRef, Laid, LaidError, Outgoing, STOP_ID, WordsForm,
-    approval,
+    Button, Discord, Form, Incoming, InteractionRef, Laid, LaidError, Outgoing, Past, STOP_ID,
+    WordsForm, approval,
 };
 use crate::{Error, service, store};
 use jiff::Timestamp;
@@ -336,6 +336,13 @@ impl<D: Discord> Discord for Lived<D> {
     }
     fn open_dm(&self, user: u64) -> impl Future<Output = Result<u64, String>> + Send {
         self.inner.open_dm(user)
+    }
+    fn newest_messages(
+        &self,
+        channel: u64,
+        before: Option<u64>,
+    ) -> impl Future<Output = Result<Vec<Past>, String>> + Send {
+        self.inner.newest_messages(channel, before)
     }
     fn send_note(
         &self,
