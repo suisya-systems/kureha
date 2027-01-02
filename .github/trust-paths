@@ -52,7 +52,6 @@ src/bot/later.rs
 #
 # Keys, settings and the start
 src/bot/config.rs
-src/bot/makiba_keys.rs
 src/launchd.rs
 src/service.rs
 src/doctor.rs
@@ -112,6 +111,8 @@ tests/forget_meanwhile.rs
 tests/forget_offer_205.rs
 tests/gate.rs
 tests/gate_retry.rs
+tests/job_cancel.rs
+tests/job_cancel_edges.rs
 tests/job_card.rs
 tests/job_card_edges.rs
 tests/job_page.rs
@@ -129,6 +130,10 @@ tests/notice.rs
 tests/proposal.rs
 tests/request_card.rs
 tests/request_card_edges.rs
+tests/request_everyday.rs
+tests/request_everyday_unread.rs
+tests/request_followed.rs
+tests/request_followed_edges.rs
 tests/request_forget.rs
 tests/request_forget_again.rs
 tests/request_makiba.rs
@@ -156,6 +161,7 @@ tests/decision_decline_handed.rs
 tests/decision_edges.rs
 tests/decision_forget.rs
 tests/decision_forget_edges.rs
+tests/decision_old_number.rs
 tests/decision_replace.rs
 tests/forget_about_you.rs
 tests/forget_waiting_about_you.rs
@@ -214,6 +220,8 @@ tests/desk_folder_early.rs
 tests/desk_folder_service_log.rs
 tests/desk_folder_signs.rs
 tests/fetched_folder.rs
+tests/folder_way_back.rs
+tests/folder_way_back_edges.rs
 tests/clippy_unbounded_child.rs
 tests/doctor.rs
 tests/doctor_last_start.rs
@@ -247,12 +255,16 @@ tests/sandbox_gate_343.rs
 tests/namespace_probe.rs
 #
 # Tests: the stop
+tests/act_ids.rs
+tests/act_ids_desk.rs
 tests/announce_failures.rs
 tests/conversation.rs
 tests/decision_stop_said.rs
 tests/dm_layout_notices.rs
 tests/dm_note_edges.rs
 tests/health_stop_resume.rs
+tests/job_stop.rs
+tests/job_stop_read_back.rs
 tests/notice_kinds.rs
 tests/not_yet.rs
 tests/notice_recovery.rs
@@ -262,6 +274,7 @@ tests/press_no_wait.rs
 tests/press_before_stop.rs
 tests/question_at_arrival.rs
 tests/restart.rs
+tests/resume_by_id.rs
 tests/stop_ack.rs
 tests/stop_before_child.rs
 tests/stop_before_queue.rs
@@ -272,6 +285,7 @@ tests/stop_question_told.rs
 tests/stop_reply_order.rs
 tests/stop_restart.rs
 tests/stop_undo_window_107.rs
+tests/stop_word_look_back.rs
 tests/stop_words.rs
 tests/texts.rs
 #
