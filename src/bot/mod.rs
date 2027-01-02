@@ -37,6 +37,8 @@ pub mod decision_answer;
 #[path = "../gate/desk.rs"]
 pub mod desk;
 pub(crate) mod desk_folder;
+#[path = "../gate/desk_watch.rs"]
+mod desk_watch;
 pub mod discord;
 pub mod dismiss;
 pub mod draft;

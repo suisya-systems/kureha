@@ -1313,9 +1313,11 @@ async fn tell_checks<D: Discord, M: Model>(bot: &Bot<D, M>) {
 /// Runs the gate for a bot: a pass every 15 seconds while the gate is open. A run's first pass
 /// stays first until one does its work. After it, and every [`PASSES_PER_LOOK`] passes, the
 /// person is told which checks are not in use. Beside the passes, and also while the gate is closed,
-/// the person is told what a start on an older record did (`put_back.rs`); neither waits for the other.
+/// the person is told what a start on an older record did (`put_back.rs`), and what is wrong with the
+/// outside program that looks into questions (`desk_watch.rs`); none waits for another.
 pub async fn run<D: Discord, M: Model>(bot: Bot<D, M>) {
-    tokio::join!(super::put_back::tell(&bot), passes(&bot));
+    let told = super::put_back::tell(&bot);
+    tokio::join!(told, super::desk_watch::run(&bot), passes(&bot));
 }
 
 async fn passes<D: Discord, M: Model>(bot: &Bot<D, M>) {

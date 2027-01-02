@@ -2595,13 +2595,15 @@ pub struct QueuedNotice {
 /// a start (`gate/gate.rs`): sent from here they would lose their buttons or go twice, and a
 /// cancel button's `sent_at` starts a window; so is the DM that the answer buttons were turned off
 /// by wrong PINs, which `Bot::pin_loop` alone sends (`bot/pin.rs`); so are the DMs of a reminder,
-/// which `Bot::promise_loop` alone sends (`bot/remind.rs`).
+/// which `Bot::promise_loop` alone sends (`bot/remind.rs`); so are the DMs that look-ups are off, or
+/// work again, which are judged anew at a start (`gate/desk_watch.rs`).
 pub fn queued_notices(conn: &Connection) -> Result<Vec<QueuedNotice>, Error> {
     let mut stmt = conn.prepare(
         "SELECT id, body, created_at FROM notice WHERE state = 'queued'
          AND id NOT IN (SELECT CAST(substr(detail, instr(detail, 'notice=') + 7) AS INTEGER)
                         FROM event
-                        WHERE kind IN ('send_offered', 'send_control', 'send_told', 'check_told'))
+                        WHERE kind IN ('send_offered', 'send_control', 'send_told', 'check_told',
+                                       'desk_told'))
          AND id NOT IN (SELECT notice_id FROM return_notice)
          AND id NOT IN (SELECT notice_id FROM list_slot WHERE notice_id IS NOT NULL)
          AND id NOT IN (SELECT CAST(substr(\"ref\", instr(\"ref\", '#') + 1) AS INTEGER) FROM event

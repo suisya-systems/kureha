@@ -518,9 +518,8 @@ that comes back, ends a job with `中止`, and ends it with `stop`
 
 Some guards are built only after the trial has begun. Until then `kureha forget` deletes neither what you
 asked nor its page, no text of a job is emptied by its age, kureha itself ends no job that takes too long,
-`kureha forget` for a mail does not name jobs, and no DM says that the outside program cannot be read or
-does not run. So put nothing private into what you ask, keep the amounts low, and stop the outside
-program's service to end a job that nothing else ends. A job that had not started yet would start when
+and `kureha forget` for a mail does not name jobs. So put nothing private into what you ask, keep the
+amounts low, and stop the outside program's service to end a job that nothing else ends. A job that had not started yet would start when
 the service starts again: press `中止` on that job, and start the service only once its card says that
 the job was cancelled. The press alone only asks the outside program for it.
 
@@ -550,7 +549,10 @@ press.
 - `stop` ends every look-up under way for good, as `中止` does, also while look-ups are off. Its reply says
   how many, and the reply to `resume` what became of each. A page that was back before the stop, and not
   sent yet, is sent after the resume, unless you press `中止` before.
-- kureha does not tell you yet when the outside program cannot be reached.
+- kureha sends you a DM when it has not been able to read where a look-up stands for
+  `KUREHA_UNREADABLE_MINUTES`, or when the outside program's service has shown no sign of itself for that
+  long, and one more when each is over. It notices these only while it still asks about a look-up.
+- When look-ups are off because of a setting, one DM names every cause, and one says when they work again.
 - Whoever holds your Discord account can press the button too.
 
 ### Permitting talk with an AI outside
@@ -950,7 +952,7 @@ All are optional.
 | `KUREHA_STALE_MINUTES` | 60 | Minutes a source may go unread before you are told |
 | `KUREHA_AWAITED_DAYS` | 3 | Days without an answer before a thread is listed as awaited |
 | `KUREHA_BODY_DAYS` | 30 | Days after which a mail body is emptied, and the text of a request, counted from when it came to its present state. A request you have not pressed by then ends |
-| `KUREHA_UNREADABLE_MINUTES` | 10 | Minutes makiba, a folder or the DM, when kureha looks back through it, may be unreadable, or a request of yours may wait at makiba for its secretary, before you are told |
+| `KUREHA_UNREADABLE_MINUTES` | 10 | Minutes makiba, a folder or the DM, when kureha looks back through it, may be unreadable, or a request of yours may wait at makiba for its secretary, before you are told; the same for the outside program of look-ups, when it cannot be read or its service does not run |
 | `KUREHA_STALLED_HOURS` | 72 | Age at which a pending entry is marked as stalled |
 | `KUREHA_HISTORY_TURNS` | 10 | Earlier DM turns the model is given |
 | `KUREHA_HISTORY_CHARS` | 4000 | Their length at most, in characters |
