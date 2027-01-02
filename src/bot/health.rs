@@ -38,6 +38,8 @@ struct Entry {
     lasted: Option<Duration>,
     /// How many reads the reader has told of it by [`Health::bad_for`] and [`Health::well`].
     reads: u64,
+    /// Nothing reads it any more ([`Health::unread`]): no warning is due until it is read again.
+    void: bool,
 }
 
 impl Entry {
@@ -100,6 +102,7 @@ impl Health {
             why: None,
             lasted: None,
             reads: 0,
+            void: false,
         })
     }
 
@@ -110,6 +113,7 @@ impl Health {
         e.readable = false;
         e.lasted = Some(lasted);
         e.reads += 1;
+        e.void = false;
     }
 
     /// A read of `source`, a source that is timed by its reader, was good.
@@ -121,10 +125,10 @@ impl Health {
     }
 
     /// Nothing reads `source` any more: a warning that was not told is no longer due. A told one
-    /// stays told until a good read.
+    /// stays told until a good read, also one that Discord takes only after this.
     pub(super) fn unread(&mut self, source: &str) {
-        if self.sources.get(source).is_some_and(|e| !e.told) {
-            self.sources.remove(source);
+        if let Some(e) = self.sources.get_mut(source) {
+            e.void = true;
         }
     }
 
@@ -169,7 +173,7 @@ impl Health {
             return false;
         };
         if dm.warning {
-            !e.told && !e.readable && e.over(now, self.limit)
+            !e.told && !e.readable && !e.void && e.over(now, self.limit)
         } else {
             e.told && e.readable
         }

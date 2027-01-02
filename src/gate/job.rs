@@ -61,6 +61,10 @@ const ENDED_AT_ONCE: usize = 8;
 /// How long the thread of [`Jobs::spawn`] sleeps between two passes.
 const EVERY: Duration = Duration::from_secs(1);
 
+/// The rows of which the desk is still to be asked something, now or later.
+const ASKED: &str = "state IN ('calling', 'unknown', 'open')
+    OR (state IN ('done', 'failed', 'cancelled') AND cost_final = 0)";
+
 /// The rows whose end the person is still to be told: a page, or that there is none. A cancel that kureha
 /// or the person asked for is on the card alone, and a page held back is told no more.
 const DUE: &str =
@@ -928,8 +932,6 @@ pub(super) enum Seen {
     },
     /// A question about a job at this desk got no answer that reads.
     Failed { desk: String, began: Timestamp },
-    /// The desks about whose jobs anything is still to be asked; about no other one is.
-    Asking(BTreeSet<String>),
 }
 
 /// What a command about a row is for.
@@ -1762,11 +1764,21 @@ impl Jobs {
         all
     }
 
+    /// The desks of which something is still asked, now or later. A row under way that does not read
+    /// is asked about from memory.
+    pub(super) fn asked(&self) -> Result<BTreeSet<String>, Error> {
+        let read = Row::each(&lock(&self.conn), ASKED)?;
+        let rows = read.into_iter().filter_map(|(_, row)| row.ok());
+        let mut desks: BTreeSet<String> = rows.map(|row| row.desk).collect();
+        let memory = lock(&self.memory);
+        let known = memory.known.values();
+        desks.extend(known.filter_map(|known| known.desk.clone()));
+        Ok(desks)
+    }
+
     /// One look: gives each row that is due a short-lived thread that asks about it, and gives
     /// those threads.
     pub fn pass(self: &Arc<Self>) -> Result<Vec<JoinHandle<()>>, Error> {
-        const ASKED: &str = "state IN ('calling', 'unknown', 'open')
-            OR (state IN ('done', 'failed', 'cancelled') AND cost_final = 0)";
         // While the mark of a stop is refused, so is every claim. The log was told of it at the stop.
         let owed = lock(&self.memory).owed;
         let refused = owed.is_some() && self.write(|_| Ok::<_, Error>(())).is_err();
@@ -1796,16 +1808,6 @@ impl Jobs {
                         self.failed(id, &e);
                     }
                 }
-            }
-        }
-        {
-            let mut memory = lock(&self.memory);
-            let mut asked: BTreeSet<String> = rows.iter().map(|r| r.desk.clone()).collect();
-            // A row under way that does not read is still asked about, from memory.
-            let known = memory.known.values();
-            asked.extend(known.filter_map(|known| known.desk.clone()));
-            if memory.watch.is_some() {
-                memory.tell(Seen::Asking(asked));
             }
         }
         if refused {

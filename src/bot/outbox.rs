@@ -355,6 +355,10 @@ pub struct Outbox {
     /// The DMs of reminders that Discord took and whose row could not be marked: the promise loop
     /// counts each as sent and marks it later (kureha#359).
     unmarked: Mutex<Vec<Sent>>,
+    /// The rows of the DMs of `gate/desk_watch.rs`, and what Discord took of them without a mark:
+    /// the watch marks each later (kureha#321).
+    desk: Mutex<std::collections::HashSet<i64>>,
+    desk_unmarked: Mutex<Vec<Sent>>,
     /// The turn of the newest link of each key. Taken after the queue's lock, never before.
     turns: Mutex<HashMap<&'static str, u64>>,
     /// The order of the replies sent past the queue; a queued link stands in it while it is sent.
@@ -389,6 +393,8 @@ impl Outbox {
             generation: AtomicU64::new(0),
             flying: Mutex::new(std::collections::HashSet::new()),
             unmarked: Mutex::default(),
+            desk: Mutex::default(),
+            desk_unmarked: Mutex::default(),
             turns: Mutex::new(HashMap::new()),
             replies: Replies::default(),
             answers: AtomicBool::new(false),
@@ -435,6 +441,21 @@ impl Outbox {
         let mut held = self.flying.lock().unwrap().clone();
         held.extend(queue.iter().filter_map(|i| i.notice.as_ref()?.id));
         held
+    }
+
+    /// The notice of the row `id` is one of the watch's.
+    pub(super) fn desk_notice(&self, id: i64) {
+        self.desk.lock().unwrap().insert(id);
+    }
+
+    /// What Discord took of the watch's DMs without a mark in the record.
+    pub(super) fn desk_unmarked(&self) -> Vec<Sent> {
+        self.desk_unmarked.lock().unwrap().clone()
+    }
+
+    /// The row `id` of the watch is marked now.
+    pub(super) fn desk_marked(&self, id: i64) {
+        self.desk_unmarked.lock().unwrap().retain(|s| s.id != id);
     }
 
     /// What Discord took of the reminders' DMs without a mark in the record.
@@ -1554,8 +1575,14 @@ pub(super) fn spawn_sender<D: Discord>(
                             let message = message.map(|m| (channel, m));
                             let marked =
                                 events.notice_sent(*id, reference, &detail, message, took.as_ref());
-                            if !marked && *kind == NoticeKind::Reminder {
-                                outbox.unmarked.lock().unwrap().push(Sent {
+                            let desk = outbox.desk.lock().unwrap().contains(id);
+                            if !marked && (*kind == NoticeKind::Reminder || desk) {
+                                let kept = if desk {
+                                    &outbox.desk_unmarked
+                                } else {
+                                    &outbox.unmarked
+                                };
+                                kept.lock().unwrap().push(Sent {
                                     id: *id,
                                     reference: reference.clone(),
                                     detail,

@@ -100,13 +100,17 @@ fn heard(desks: &Mutex<HashMap<String, Desk>>, health: &Mutex<Health>, seen: See
                 health.bad_for(&source, Duration::MAX, now);
             }
         }
-        Seen::Asking(asked) => {
-            for (desk, entry) in desks.iter_mut().filter(|d| !asked.contains(d.0)) {
-                *entry = Desk::default();
-                health.unread(&format!("{READ}{desk}"));
-                health.unread(&format!("{SERVICE}{desk}"));
-            }
-        }
+    }
+}
+
+/// Voids what is not yet told of every desk about which nothing is left to ask.
+fn asking(desks: &Mutex<HashMap<String, Desk>>, health: &Mutex<Health>, asked: &BTreeSet<String>) {
+    let mut desks = lock(desks);
+    let mut health = lock(health);
+    for (desk, entry) in desks.iter_mut().filter(|d| !asked.contains(d.0)) {
+        *entry = Desk::default();
+        health.unread(&format!("{READ}{desk}"));
+        health.unread(&format!("{SERVICE}{desk}"));
     }
 }
 
@@ -318,6 +322,11 @@ pub(super) async fn run<D: Discord, M: Model>(bot: &Bot<D, M>) {
     let mut sent: HashMap<(String, bool), (u64, (i64, u64))> = HashMap::new();
     let mut closed = 0;
     loop {
+        // Read at every look: the last answer about a desk may have come since the one before.
+        match jobs.asked() {
+            Ok(asked) => asking(&desks, &inner.health, &asked),
+            Err(e) => inner.log.line(&format!("調べものの記録が読めません：{e}")),
+        }
         if !inner.children.is_open() {
             closed += 1;
         } else if let Some(channel) = bot.dm_channel().await {
@@ -364,7 +373,15 @@ fn off<D: Discord, M: Model>(
     let inner = &bot.inner;
     // A notice the outbox no longer holds goes nowhere: one that was on its way at a stop and then
     // not taken. What it holds is read first, as it asks.
-    let held = inner.outbox.held();
+    let mut held = inner.outbox.held();
+    // One that Discord took and the record did not mark is marked now, not sent again.
+    for sent in inner.outbox.desk_unmarked() {
+        let (id, took) = (sent.id, sent.took.as_ref());
+        if events.notice_sent(id, &sent.reference, &sent.detail, sent.message, took) {
+            inner.outbox.desk_marked(id);
+        }
+        held.insert(id);
+    }
     let lost: Vec<i64> = events
         .with_conn(queued)?
         .into_iter()
@@ -376,6 +393,7 @@ fn off<D: Discord, M: Model>(
         return Ok(());
     };
     let reference = store::notice_ref(now);
+    inner.outbox.desk_notice(id);
     let notice = Notice {
         kind: NoticeKind::Gate,
         id: Some(id),
