@@ -215,11 +215,13 @@ pub(crate) struct Stopped {
 
 /// The jobs that stops ended since the last resume, the oldest first.
 pub(crate) fn stopped_since_resume(conn: &Connection) -> Result<Vec<Stopped>, Error> {
+    // The events since then are read once, and each names its row.
     let mut stmt = conn.prepare(
-        "SELECT id, state FROM job WHERE account = ?1 AND EXISTS (
-             SELECT 1 FROM event WHERE kind = ?2 AND \"ref\" = 'job@' || job.id AND event.id >
-                 COALESCE((SELECT max(id) FROM event WHERE kind = ?3), 0))
-         ORDER BY id",
+        "SELECT DISTINCT job.id, job.state FROM event
+             CROSS JOIN job ON job.id = CAST(substr(event.\"ref\", 5) AS INTEGER)
+         WHERE event.kind = ?2 AND job.account = ?1 AND event.id >
+             COALESCE((SELECT max(id) FROM event WHERE kind = ?3), 0)
+         ORDER BY job.id",
     )?;
     let all = stmt.query_map(params![ACCOUNT, STOPPED, store::kind::RESUME], |r| {
         let state: Result<String, _> = r.get(1);
@@ -366,7 +368,7 @@ impl Row {
             let text: Option<String> = r.get(at)?;
             text.map(|t| store::parse_time(&t)).transpose()
         };
-        let command: String = r.get(9)?;
+        let stored: String = r.get(9)?;
         Ok(Row {
             id: r.get(0)?,
             key: r.get(1)?,
@@ -377,8 +379,8 @@ impl Row {
             wait_hours: r.get(6)?,
             desk: r.get(7)?,
             folder: r.get(8)?,
-            command: serde_json::from_str(&command)
-                .map_err(|_| Error::Command("a stored job command does not read".into()))?,
+            command: command(&stored)
+                .ok_or_else(|| Error::Command("a stored job command does not read".into()))?,
             called_at: time(10)?,
             wait_from: time(11)?,
             taken: r.get(12)?,
@@ -574,9 +576,12 @@ struct Known {
     by_person: bool,
 }
 
+/// A row that was written, and what is known of it while it is under way.
+type Note = (i64, Option<Known>);
+
 impl Known {
-    fn of(row: &Row) -> Known {
-        Known {
+    fn of(row: &Row) -> Note {
+        let known = row.state.under_way().then(|| Known {
             key: Some(row.key.clone()),
             desk: Some(row.desk.clone()),
             command: Some(row.command.clone()),
@@ -586,7 +591,8 @@ impl Known {
             asked_at: row.asked_at,
             marked: row.marked(),
             by_person: row.by_person(),
-        }
+        });
+        (row.id, known)
     }
 
     /// Every row under way.
@@ -603,7 +609,7 @@ impl Known {
             let known = Known {
                 key: text(1),
                 desk: text(2),
-                command: text(3).and_then(|c| serde_json::from_str(&c).ok()),
+                command: text(3).and_then(|c| command(&c)),
                 calling: r.get(4)?,
                 wait_from: time(5),
                 asked_no: r.get(6).ok(),
@@ -631,6 +637,13 @@ impl Known {
 
 fn words(command: &[String]) -> String {
     serde_json::to_string(command).expect("words are JSON")
+}
+
+/// A stored command, where it can name a program: what the setting has to hold too (`desk.rs`).
+fn command(stored: &str) -> Option<Vec<String>> {
+    let words: Vec<String> = serde_json::from_str(stored).ok()?;
+    let runs = words.first().is_some_and(|w| !w.is_empty());
+    (runs && !words.iter().any(|w| w.contains('\0'))).then_some(words)
 }
 
 fn progress(state: State) -> Option<&'static str> {
@@ -880,17 +893,6 @@ struct Memory {
     ended_there: HashSet<i64>,
 }
 
-impl Memory {
-    /// The end of the row `id` is asked for in the record now. Noted at once: the record may not be
-    /// readable when the next pass looks.
-    fn marked(&mut self, id: i64, by_person: bool) {
-        if let Some(known) = self.known.get_mut(&id) {
-            known.marked = true;
-            known.by_person |= by_person;
-        }
-    }
-}
-
 /// What a command about a row is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -1023,14 +1025,32 @@ impl Jobs {
         &self,
         f: impl FnOnce(&Transaction) -> Result<T, E>,
     ) -> Result<T, E> {
+        self.write_noting(|tx, _| f(tx))
+    }
+
+    /// The same for a write of a row whose state or mark changes: what `f` leaves as the [`Note`] goes into
+    /// memory with the commit, since the record may not be readable when the next pass looks.
+    fn write_noting<T, E: From<rusqlite::Error> + From<Error>>(
+        &self,
+        f: impl FnOnce(&Transaction, &mut Option<Note>) -> Result<T, E>,
+    ) -> Result<T, E> {
         let mut conn = lock(&self.conn);
         let owed = lock(&self.memory).owed;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let marked = owed.map(|at| stop_all(&tx, at)).transpose()?;
-        let out = f(&tx)?;
+        let mut note = None;
+        let out = f(&tx, &mut note)?;
         tx.commit()?;
+        // With the connection still held, so that no stop comes between.
         if let Some(marked) = marked {
             self.stop_written(&marked);
+        }
+        if let Some((id, known)) = note {
+            let all = &mut lock(&self.memory).known;
+            match known {
+                Some(known) => all.insert(id, known),
+                None => all.remove(&id),
+            };
         }
         Ok(out)
     }
@@ -1042,7 +1062,10 @@ impl Jobs {
         let mut memory = lock(&self.memory);
         memory.owed = None;
         for id in marked {
-            memory.marked(*id, true);
+            // Noted at once: the record may not be readable when the next pass looks.
+            if let Some(known) = memory.known.get_mut(id) {
+                (known.marked, known.by_person) = (true, true);
+            }
             // No rest since the last question: the `cancel` follows at once.
             memory.last.remove(id);
         }
@@ -1211,7 +1234,7 @@ impl Jobs {
     /// setting and no desk: the next pass calls `cancel` for a job under way, until the desk has
     /// answered.
     pub fn cancel(&self, id: i64) -> Result<Cancel, Error> {
-        let done = self.write(|tx| {
+        let done = self.write_noting(|tx, note| {
             let now = self.now();
             let Some(mut row) = Row::one(tx, id)?.filter(|r| r.forgotten_at.is_none()) else {
                 return Ok::<_, Error>(Cancel::Gone);
@@ -1223,6 +1246,7 @@ impl Jobs {
                     row.cancel_asked_at.get_or_insert(now);
                     row.cancel_why = Some(PERSON.to_string());
                     row.save(tx, None)?;
+                    *note = Some(Known::of(&row));
                     Cancel::Written
                 }
                 Stage::Done if row.told_at.is_none() => {
@@ -1243,10 +1267,8 @@ impl Jobs {
             })
         })?;
         if done == Cancel::Written {
-            let mut memory = lock(&self.memory);
-            memory.marked(id, true);
             // No rest since the last question: the `cancel` follows at once.
-            memory.last.remove(&id);
+            lock(&self.memory).last.remove(&id);
         }
         Ok(done)
     }
@@ -1320,8 +1342,7 @@ impl Jobs {
         }
         // A row that waits for a press has no `cancel` from memory.
         let running = Running::usual(&self.memory, id, Kind::HandOver).ok_or(Held::Busy)?;
-        let mut noted = false;
-        let wrote = self.write(|tx| {
+        let (no, began, order, text) = self.write_noting(|tx, note| {
             let now = self.now();
             let mut row = Row::one(tx, id)?.ok_or(Held::NotOffered)?;
             self.may_go(tx, now, &row, who, limits)?;
@@ -1338,9 +1359,7 @@ impl Jobs {
                  VALUES (?1, ?2, ?3, NULL, 'job', ?4)",
                 params![ACCOUNT, now.to_string(), PROVIDER, id],
             )?;
-            // Before the commit, so before any stop can come: the record may not be readable after it.
-            lock(&self.memory).known.insert(id, Known::of(&row));
-            noted = true;
+            *note = Some(Known::of(&row));
             let order = Order {
                 desk: row.desk,
                 folder: row.folder,
@@ -1351,11 +1370,7 @@ impl Jobs {
                 wait_hours: row.wait_hours,
             };
             Ok::<_, Held>((no, now, order, text.into_bytes()))
-        });
-        if noted && wrote.is_err() {
-            lock(&self.memory).known.remove(&id);
-        }
-        let (no, began, order, text) = wrote?;
+        })?;
         // From here on the text counts as gone out, unless the command did not start.
         lock(&self.memory).last.insert(id, began);
         let mut may = || !stopped() && children.is_open() && children.no_model().is_none();
@@ -1427,7 +1442,7 @@ impl Jobs {
 
     /// Takes a row back whose command did not start.
     fn back(&self, id: i64, no: i64, why: &str) -> Result<(), Error> {
-        self.write(|tx| {
+        self.write_noting(|tx, note| {
             let now = self.now();
             let Some(mut row) = Row::one(tx, id)?.filter(|r| r.asked_no == no) else {
                 return Ok(());
@@ -1439,6 +1454,7 @@ impl Jobs {
                 (row.called_at, row.wait_from) = (None, None);
             }
             row.asked_at = None;
+            *note = Some(Known::of(&row));
             row.save(tx, None)
         })
     }
@@ -1479,7 +1495,7 @@ impl Jobs {
         word: Word,
         opens: bool,
     ) -> Result<bool, Error> {
-        let wrote = self.write(|tx| {
+        let wrote = self.write_noting(|tx, note| {
             let now = self.now();
             let Some(mut row) = Row::one(tx, id)?.filter(|r| r.asked_no == no) else {
                 return Ok(None);
@@ -1504,17 +1520,13 @@ impl Jobs {
             if !was_known && row.state.ended() && row.cost_final {
                 self.keep_passed(tx, &row, now)?;
             }
-            let ends = row.marked() && row.state.under_way();
-            Ok::<_, Error>(Some(ends.then(|| row.by_person())))
+            *note = Some(Known::of(&row));
+            Ok::<_, Error>(Some(opens && row.marked() && row.state.under_way()))
         });
         match wrote {
-            Ok(Some(ends)) => {
-                if let Some(by_person) = ends {
-                    let mut memory = lock(&self.memory);
-                    memory.marked(id, by_person);
-                    if opens {
-                        memory.last.remove(&id);
-                    }
+            Ok(Some(cancel)) => {
+                if cancel {
+                    lock(&self.memory).last.remove(&id);
                 }
                 Ok(true)
             }
@@ -2252,27 +2264,11 @@ mod tests {
     #[test]
     fn a_job_handed_over_just_before_the_record_fails_is_ended_by_a_stop() {
         let (made, _, dir) = jobs("handed-then-gone");
-        let command: Vec<String> = ["/bin/sh", "-c", "exit 1"].map(String::from).into();
-        let limits = Limits {
-            job_minutes: 1,
-            job_cost_micros: 1,
-            wait_hours: 1,
-            month_cost_micros: 9,
-            currency: "USD".to_string(),
-            stop_work_minutes: 2,
-            stop_hours: 3,
-        };
-        let jobs = Arc::new(Jobs {
-            settings: Settings::On { command, limits },
-            ..Arc::try_unwrap(made).ok().unwrap()
-        });
+        let (jobs, who) = offered(made, &["/bin/sh", "-c", "exit 1"]);
         // `job` is a view that fails once the row was written.
         sql(
             &jobs,
-            "INSERT INTO desk_folder (account, path, at) VALUES (1, '/f', '2026-01-01T00:00:00Z');
-             UPDATE job SET state = 'offered', called_at = NULL, wait_from = NULL, taken = 0,
-                 forgotten_at = NULL;
-             ALTER TABLE job RENAME TO kept;
+            "ALTER TABLE job RENAME TO kept;
              CREATE TABLE gone (x INTEGER);
              CREATE VIEW job AS SELECT * FROM kept WHERE (SELECT abs(x) FROM gone) IS NOT 0;
              CREATE TRIGGER wrote INSTEAD OF UPDATE ON job BEGIN
@@ -2282,16 +2278,6 @@ mod tests {
                  INSERT INTO gone VALUES (-9223372036854775808);
              END;",
         );
-        let who = Who {
-            desk: "d".to_string(),
-            folder: "/f".to_string(),
-            most: Most {
-                minutes: 1,
-                cost_micros: 1,
-                currency: "USD".to_string(),
-                wait_hours: 1,
-            },
-        };
         let over = jobs.begin(&Children::new(), 1, &who, &mut || false);
         let over = over.unwrap_or_else(|held| panic!("{held:?}"));
         assert!(Known::all(&lock(&jobs.conn)).is_err());
@@ -2307,20 +2293,89 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// kureha#324. What was known of a job is not lost with a column that no longer reads.
+    /// kureha#324. What was known of a job is not lost with a column that no longer reads, and the
+    /// `cancel` goes out by it, with look-ups unset.
     #[test]
     fn a_column_that_stops_reading_leaves_what_was_known_of_it() {
-        let (jobs, _, dir) = jobs("known-before");
+        for command in ["no list", "[]", "[\"\"]", "[\"/nowhere\", \"a\\u0000b\"]"] {
+            let (jobs, _, dir) = jobs("known-before");
+            jobs.learn(&lock(&jobs.conn));
+            lock(&jobs.conn)
+                .execute(
+                    "UPDATE job SET forgotten_at = NULL, command = ?1, desk = x'00', key = x'00'",
+                    [command],
+                )
+                .unwrap();
+            assert!(Row::one(&lock(&jobs.conn), 1).is_err(), "{command}");
+            jobs.learn(&lock(&jobs.conn));
+            let known = lock(&jobs.memory).known[&1].clone();
+            assert_eq!(known.command, Some(vec!["/nowhere".to_string()]));
+            assert_eq!(known.desk.as_deref(), Some("d"));
+            assert_eq!(known.key.as_deref(), Some("k"));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        // The command alone, and the whole way of a stop.
+        let (jobs, lines, dir) = jobs("no-command");
         jobs.learn(&lock(&jobs.conn));
         sql(
             &jobs,
-            "UPDATE job SET command = 'no list', desk = x'00', key = x'00';",
+            "UPDATE job SET forgotten_at = NULL, cancel_asked_at = '2026-03-15T12:00:00Z',
+                 cancel_why = 'stop', command = '[]';",
         );
-        jobs.learn(&lock(&jobs.conn));
-        let known = lock(&jobs.memory).known[&1].clone();
-        assert_eq!(known.command, Some(vec!["/nowhere".to_string()]));
-        assert_eq!(known.desk.as_deref(), Some("d"));
-        assert_eq!(known.key.as_deref(), Some("k"));
+        for thread in jobs.pass().unwrap() {
+            thread.join().unwrap();
+        }
+        assert!(lock(&jobs.memory).last.contains_key(&1));
+        let said = lock(&lines.0).join("\n");
+        assert!(said.contains("cancel"), "the known command was run: {said}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// kureha#324. A hand-over whose command did not start leaves nothing to be ended: the card can be
+    /// pressed again, and its key stays open at the desk.
+    #[test]
+    fn a_job_that_did_not_start_is_not_ended_by_a_stop() {
+        let (made, _, dir) = jobs("not-started");
+        let (jobs, who) = offered(made, &["/nowhere"]);
+        let over = jobs.begin(&Children::new(), 1, &who, &mut || false);
+        assert!(over.is_err());
+        let row = Row::one(&lock(&jobs.conn), 1).unwrap().unwrap();
+        assert_eq!(row.state, Stage::Offered);
+        sql(&jobs, "ALTER TABLE job RENAME TO gone;");
+        let closed = jobs.stop(|_| Err(Error::Command("the disk is full".to_string())));
+        assert_eq!(closed.jobs, 0);
+        assert!(jobs.pass().is_err());
+        assert!(!lock(&jobs.memory).running.contains_key(&1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// kureha#324. The resume's words go by the events after the last resume, each job once.
+    #[test]
+    fn the_jobs_of_the_stops_since_the_last_resume_are_found_once_each() {
+        let (jobs, _, dir) = jobs("since-resume");
+        sql(
+            &jobs,
+            "CREATE TEMP TABLE other AS SELECT * FROM job;
+             UPDATE other SET id = 11, key = 'k11'; INSERT INTO job SELECT * FROM other;
+             UPDATE other SET id = 2, key = 'k2'; INSERT INTO job SELECT * FROM other;",
+        );
+        let conn = lock(&jobs.conn);
+        let all = [
+            (STOPPED, "job@1"),
+            (store::kind::RESUME, "bot"),
+            (STOPPED, "job@11"),
+            (STATE, "job@1"),
+            (STOPPED, "job@2"),
+            (STOPPED, "job@2"),
+            (STOPPED, "job@9"),
+        ];
+        for (kind, of) in all {
+            store::append(&conn, Timestamp::UNIX_EPOCH, kind, of, "").unwrap();
+        }
+        let found = stopped_since_resume(&conn).unwrap();
+        let ids: Vec<i64> = found.iter().map(|s| s.id).collect();
+        assert_eq!(ids, [2, 11]);
+        drop(conn);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2471,6 +2526,41 @@ mod tests {
         let of_it = said.iter().filter(|l| l.contains("調べもの 1 "));
         assert_eq!(of_it.count(), 1, "{said:?}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The row of `made` waits for a press, which `command` takes and the desk allows.
+    fn offered(made: Arc<Jobs>, command: &[&str]) -> (Arc<Jobs>, Who) {
+        let limits = Limits {
+            job_minutes: 1,
+            job_cost_micros: 1,
+            wait_hours: 1,
+            month_cost_micros: 9,
+            currency: "USD".to_string(),
+            stop_work_minutes: 2,
+            stop_hours: 3,
+        };
+        let command = command.iter().map(|w| w.to_string()).collect();
+        let jobs = Jobs {
+            settings: Settings::On { command, limits },
+            ..Arc::try_unwrap(made).ok().unwrap()
+        };
+        sql(
+            &jobs,
+            "INSERT INTO desk_folder (account, path, at) VALUES (1, '/f', '2026-01-01T00:00:00Z');
+             UPDATE job SET state = 'offered', called_at = NULL, wait_from = NULL, taken = 0,
+                 forgotten_at = NULL;",
+        );
+        let who = Who {
+            desk: "d".to_string(),
+            folder: "/f".to_string(),
+            most: Most {
+                minutes: 1,
+                cost_micros: 1,
+                currency: "USD".to_string(),
+                wait_hours: 1,
+            },
+        };
+        (Arc::new(jobs), who)
     }
 
     /// What the desk says of a job in `state`, with nothing spent.
