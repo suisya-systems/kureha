@@ -575,6 +575,20 @@ struct Known {
 }
 
 impl Known {
+    fn of(row: &Row) -> Known {
+        Known {
+            key: Some(row.key.clone()),
+            desk: Some(row.desk.clone()),
+            command: Some(row.command.clone()),
+            calling: row.state == Stage::Calling,
+            wait_from: row.wait_from,
+            asked_no: Some(row.asked_no),
+            asked_at: row.asked_at,
+            marked: row.marked(),
+            by_person: row.by_person(),
+        }
+    }
+
     /// Every row under way.
     fn all(conn: &Connection) -> Result<BTreeMap<i64, Known>, Error> {
         let mut stmt = conn.prepare(
@@ -1036,8 +1050,16 @@ impl Jobs {
 
     /// Reads anew which rows are under way; what was known stays when that fails.
     fn learn(&self, conn: &Connection) {
-        if let Ok(known) = Known::all(conn) {
+        if let Ok(mut known) = Known::all(conn) {
             let mut memory = lock(&self.memory);
+            // Nor is it lost with a column that no longer reads.
+            for (id, now) in &mut known {
+                if let Some(before) = memory.known.get(id) {
+                    now.key = now.key.take().or(before.key.clone());
+                    now.desk = now.desk.take().or(before.desk.clone());
+                    now.command = now.command.take().or(before.command.clone());
+                }
+            }
             memory.ended_there.retain(|id| known.contains_key(id));
             memory.known = known;
         }
@@ -1298,7 +1320,8 @@ impl Jobs {
         }
         // A row that waits for a press has no `cancel` from memory.
         let running = Running::usual(&self.memory, id, Kind::HandOver).ok_or(Held::Busy)?;
-        let (no, began, order, text) = self.write(|tx| {
+        let mut noted = false;
+        let wrote = self.write(|tx| {
             let now = self.now();
             let mut row = Row::one(tx, id)?.ok_or(Held::NotOffered)?;
             self.may_go(tx, now, &row, who, limits)?;
@@ -1315,6 +1338,9 @@ impl Jobs {
                  VALUES (?1, ?2, ?3, NULL, 'job', ?4)",
                 params![ACCOUNT, now.to_string(), PROVIDER, id],
             )?;
+            // Before the commit, so before any stop can come: the record may not be readable after it.
+            lock(&self.memory).known.insert(id, Known::of(&row));
+            noted = true;
             let order = Order {
                 desk: row.desk,
                 folder: row.folder,
@@ -1325,9 +1351,12 @@ impl Jobs {
                 wait_hours: row.wait_hours,
             };
             Ok::<_, Held>((no, now, order, text.into_bytes()))
-        })?;
+        });
+        if noted && wrote.is_err() {
+            lock(&self.memory).known.remove(&id);
+        }
+        let (no, began, order, text) = wrote?;
         // From here on the text counts as gone out, unless the command did not start.
-        self.learn(&lock(&self.conn));
         lock(&self.memory).last.insert(id, began);
         let mut may = || !stopped() && children.is_open() && children.no_model().is_none();
         match self.caller.ask(command, &order, text, &mut may) {
@@ -2215,6 +2244,146 @@ mod tests {
             .query_row("SELECT page FROM job", [], |r| r.get(0))
             .unwrap();
         assert_eq!(page, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// kureha#324. The record can no longer be read from the write of the hand-over on: the stop ends the
+    /// job all the same.
+    #[test]
+    fn a_job_handed_over_just_before_the_record_fails_is_ended_by_a_stop() {
+        let (made, _, dir) = jobs("handed-then-gone");
+        let command: Vec<String> = ["/bin/sh", "-c", "exit 1"].map(String::from).into();
+        let limits = Limits {
+            job_minutes: 1,
+            job_cost_micros: 1,
+            wait_hours: 1,
+            month_cost_micros: 9,
+            currency: "USD".to_string(),
+            stop_work_minutes: 2,
+            stop_hours: 3,
+        };
+        let jobs = Arc::new(Jobs {
+            settings: Settings::On { command, limits },
+            ..Arc::try_unwrap(made).ok().unwrap()
+        });
+        // `job` is a view that fails once the row was written.
+        sql(
+            &jobs,
+            "INSERT INTO desk_folder (account, path, at) VALUES (1, '/f', '2026-01-01T00:00:00Z');
+             UPDATE job SET state = 'offered', called_at = NULL, wait_from = NULL, taken = 0,
+                 forgotten_at = NULL;
+             ALTER TABLE job RENAME TO kept;
+             CREATE TABLE gone (x INTEGER);
+             CREATE VIEW job AS SELECT * FROM kept WHERE (SELECT abs(x) FROM gone) IS NOT 0;
+             CREATE TRIGGER wrote INSTEAD OF UPDATE ON job BEGIN
+                 UPDATE kept SET state = NEW.state, command = NEW.command,
+                     called_at = NEW.called_at, wait_from = NEW.wait_from,
+                     asked_no = NEW.asked_no, asked_at = NEW.asked_at WHERE id = NEW.id;
+                 INSERT INTO gone VALUES (-9223372036854775808);
+             END;",
+        );
+        let who = Who {
+            desk: "d".to_string(),
+            folder: "/f".to_string(),
+            most: Most {
+                minutes: 1,
+                cost_micros: 1,
+                currency: "USD".to_string(),
+                wait_hours: 1,
+            },
+        };
+        let over = jobs.begin(&Children::new(), 1, &who, &mut || false);
+        let over = over.unwrap_or_else(|held| panic!("{held:?}"));
+        assert!(Known::all(&lock(&jobs.conn)).is_err());
+        // A second press takes nothing of it back.
+        let again = jobs.begin(&Children::new(), 1, &who, &mut || false);
+        assert!(again.is_err());
+        let closed = jobs.stop(|_| Err(Error::Command("the disk is full".to_string())));
+        assert_eq!(closed.jobs, 1);
+        assert!(jobs.finish(over).is_err());
+        // The end of its `ask` could not be written, so that no longer holds the `cancel` back.
+        assert!(jobs.pass().is_err());
+        assert!(lock(&jobs.memory).last.contains_key(&1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// kureha#324. What was known of a job is not lost with a column that no longer reads.
+    #[test]
+    fn a_column_that_stops_reading_leaves_what_was_known_of_it() {
+        let (jobs, _, dir) = jobs("known-before");
+        jobs.learn(&lock(&jobs.conn));
+        sql(
+            &jobs,
+            "UPDATE job SET command = 'no list', desk = x'00', key = x'00';",
+        );
+        jobs.learn(&lock(&jobs.conn));
+        let known = lock(&jobs.memory).known[&1].clone();
+        assert_eq!(known.command, Some(vec!["/nowhere".to_string()]));
+        assert_eq!(known.desk.as_deref(), Some("d"));
+        assert_eq!(known.key.as_deref(), Some("k"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// kureha#324. A `cancel` from memory outlives its kureha, and the next run asks beside it: the row
+    /// ends once, and the end of the older command changes nothing.
+    #[test]
+    fn a_cancel_that_outlives_a_crash_does_no_harm_beside_that_of_the_next_run() {
+        let (old, lines, dir) = jobs("outlives");
+        // Each `cancel` is noted. The first waits for `go`, and then finds the job ended.
+        let answer = include_str!("../../tests/fixtures/desk/cancel-working.json");
+        std::fs::write(dir.join("answer"), answer).unwrap();
+        let script = format!(
+            "cd '{}' || exit 9; echo \"$0\" >> runs; if mkdir first 2>/dev/null; then
+                 while [ ! -f go ]; do sleep 0.02; done; [ -f ended ] || exit 1; fi
+             : > ended; cat answer",
+            dir.display()
+        );
+        let command = words(&["/bin/sh", "-c", &script].map(String::from));
+        lock(&old.conn)
+            .execute(
+                "UPDATE job SET forgotten_at = NULL, command = ?1,
+                     desk = '0123456789abcdef0123456789abcdef'",
+                [command],
+            )
+            .unwrap();
+        let fails = || Err(Error::Command("the disk is full".to_string()));
+        let refuse = "CREATE TRIGGER refused BEFORE UPDATE ON job
+                      BEGIN SELECT RAISE(ABORT, 'full'); END;";
+        sql(&old, refuse);
+        assert!(!old.stop(|_| fails()).written);
+        let orphan = old.pass().unwrap();
+        assert_eq!(orphan.len(), 1);
+        let started = std::time::Instant::now();
+        while !dir.join("first").exists() {
+            assert!(started.elapsed() < Duration::from_secs(20), "it hangs");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let caller = Caller::within(lines.clone(), Duration::from_secs(30));
+        let db = dir.join("kureha.db");
+        let next = Jobs::new(&db, Settings::Unset, TimeZone::UTC, caller, lines).unwrap();
+        let next = Arc::new(next);
+        sql(&next, "DROP TRIGGER refused;");
+        assert_eq!(next.cancel(1).unwrap(), Cancel::Written);
+        for thread in next.pass().unwrap() {
+            thread.join().unwrap();
+        }
+        let row = || {
+            let conn = lock(&next.conn);
+            let what = "SELECT state || ' ' || cost_micros || ' ' || cost_final || ' ' || taken
+                 || ' ' || asked_no || ' ' || (page IS NULL) || ' ' || ended_at FROM job";
+            conn.query_row(what, [], |r| r.get::<_, String>(0)).unwrap()
+        };
+        let ended = row();
+        assert!(ended.starts_with("cancelled 250000 0 1 1 1 "), "{ended}");
+
+        std::fs::write(dir.join("go"), "").unwrap();
+        for thread in orphan {
+            thread.join().unwrap();
+        }
+        assert_eq!(row(), ended);
+        let runs = std::fs::read_to_string(dir.join("runs")).unwrap();
+        assert_eq!(runs.lines().count(), 2, "{runs}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -555,7 +555,8 @@ kureha's local one.
   hand-over takes the row as well; a `calling` that becomes `unknown` after 60 s raises the number, so a
   later answer to its `ask` changes nothing and `show` tells what became of the job.
 - A cancel from memory, where the record fails for a job that is to be ended (section 6, "Stop"; kureha#324),
-  takes no number. It waits out the same 60 s and 90 s by what kureha last knew of the row, runs beside no
+  takes no number. It waits out the same 60 s and 90 s by what kureha last knew of the row, but for no time
+  that lies ahead of the clock: a `cancel` that overtakes an `ask` closes its key. It runs beside no
   other command about the job in the same process, and writes nothing. That no second kureha runs on the record
   is held by the lock its start takes. When kureha dies during such a `cancel`, the command can outlive it, and
   the next run may ask about the job beside it. That is safe by section 4: a further `cancel` leaves an ended
