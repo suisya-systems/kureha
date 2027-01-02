@@ -2,12 +2,13 @@
 
 Status: the design of kureha#362, approved by the person on 2026-12-28. NOT a description of what is
 built. Built are slice A, `kureha --version` and the check that starts a finished file (section 4,
-point 2), slice B, the script that makes the archive (section 6), slice C, the workflow, of which
-section 6 says what a first run by hand showed at one step, and slice F. There is no release yet, and
-the steps of section 5 are not in the README yet. The other slices are Issues of their own (section 7).
+point 2), slice B, the script that makes the archive (section 6), slice C, the workflow, which has
+been rehearsed by hand (section 6), and slice F. There is no release yet, and the steps of section 5
+are not in the README yet. The other slices are Issues of their own (section 7).
 
-What rests on a page that could not be read, or on a run that only GitHub can do, is marked
-**unproven**. The rehearsal (section 6) settles it before anything is published.
+What rests on a page that could not be read, or on a run that only GitHub can do and that has not
+been done, is marked **unproven**. The rehearsal (section 6) is no release: it skips attest and
+draft.
 
 ## 1. Which machines
 
@@ -48,10 +49,11 @@ Four files, each built and tested on a machine of its own kind:
   uses. It is for one person's file: their home folder is written in it before it is loaded, by the
   command in its comment, since a rule for every home folder would let each user of the machine put a
   program of their own there. The start check loads it from the archive in the same way, and README
-  names that file. **Unproven:** its text
-  comes from Ubuntu's example for Chrome. A wrong one fails the rehearsal. If no such profile works,
-  the person is asked before README gives the switch for the whole machine. Its limit: whoever can
-  write that file as the person can use what the profile allows.
+  names that file. Its text comes from
+  Ubuntu's example for Chrome. In the rehearsal (section 6), on Ubuntu 24.04, x86-64 and ARM64, the
+  file was refused without the profile and started with it. If no such profile works, the person is
+  asked before README gives the switch for the whole machine. Its limit: whoever can write that file
+  as the person can use what the profile allows.
 - Not chosen: a static musl file. It would also start on Alpine, but musl is a libc kureha's tests
   have never run with, and those systems mostly lack the systemd that `kureha service` needs.
 
@@ -122,12 +124,13 @@ It needs GitHub's `gh` program; the manual does not say whether `gh` must be sig
 It is the same source with the same compiler (`rust-toolchain.toml`, `--locked`), and nothing in it
 is chosen by where it was built: the kernel's Landlock version, the mounts and the paths are read at
 each start. Two things can differ: the release build (CI tests a debug build), and two kinds of
-machine that CI has never run: Intel Mac and ARM Linux. Three checks:
+machine that the daily CI (`ci.yml`) does not run and the release workflow does: Intel Mac and ARM
+Linux. Three checks:
 
 1. **The whole suite, as a release build, on each of the four kinds**, in the release workflow. It
    holds the tests that try to break out. On Linux this job lifts AppArmor's hold for the whole
    runner first, with the same step as `ci.yml`: the test programs are at paths no profile names.
-   **Unproven:** the suite has never run on two of the kinds.
+   In the rehearsal (section 6) it passed on all four.
 2. **The packed file itself is started on each machine of section 1**, in jobs of their own where that
    hold stays on and only the archive's profile is loaded, by `scripts/release-check.sh`, with a
    cleared environment, a made-up token and no Rust on its `PATH`. No Discord and no model is called:
@@ -251,6 +254,10 @@ this design. They are read in a design round of their own before they go into th
   compiler comes with. `<system>` is `macos-arm64`, `macos-x86_64`, `linux-x86_64` or `linux-arm64`.
 - Before the first tag, the workflow is run once by hand and its log is read: four suites, eight
   starts, four archives. The workflow can be started by hand only once it is on `main`.
+- The rehearsal was run on `main` at 0f729d9 on 2027-01-02
+  ([run 53282857916](https://github.com/suisya-systems/kureha/actions/runs/53282857916)): the four
+  suites passed, the four archives were built, the eight starts passed, and attest and draft were
+  skipped.
 - The step "See the file refused without the AppArmor profile" was read in the log of run 53152810807.
   On both Ubuntu 24.04 machines, x86-64 and ARM64, the line `FAIL KUREHA_MODEL:` named the same stage,
   the id maps (`NO_MAPS` in `src/bot/netns.rs`), with "Permission denied (os error 13)". The step
