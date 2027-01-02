@@ -639,6 +639,76 @@ pub(super) fn is_all(taken: &Taken) -> bool {
     taken.marks.iter().all(|m| m.kind() == KIND) && taken.dropped.iter().all(is_ours)
 }
 
+/// One frame beneath an answer, as it is queued.
+pub(super) struct Beneath {
+    pub(super) dm: Dm,
+    /// With what it may be made again; `None` for one made when the record could not be read.
+    pub(super) look: Option<Look>,
+}
+
+impl From<Dm> for Beneath {
+    fn from(dm: Dm) -> Self {
+        Beneath { dm, look: None }
+    }
+}
+
+/// What a queued frame was made from, to look at the record again before it is sent (kureha#526).
+pub(super) struct Look {
+    /// The decisions it shows.
+    shown: Vec<i64>,
+    /// The other numbers it names: what each of those replaced, and what replaced it. Kept here, since a
+    /// forget takes away the link they are read from.
+    also: Vec<i64>,
+    about: Option<said::About>,
+    /// The decisions shown on all the frames beneath the answer.
+    all_shown: Vec<i64>,
+    names: Vec<i64>,
+    today: Date,
+    zone: TimeZone,
+}
+
+impl Look {
+    /// The frame to send in place of the queued one, when the text of a decision it names or rests on
+    /// left the record since, or the record cannot be read and it names one; `None` when it goes as
+    /// queued.
+    pub(super) fn again(&self, events: &EventLog, log: &dyn super::Log) -> Option<Dm> {
+        let now = events.with_conn(|c| {
+            // One look, as in `beneath`.
+            let tx = c.unchecked_transaction()?;
+            let gone = !all_kept(&tx, &self.names)?;
+            if !gone && all_kept(&tx, &self.shown)? && all_kept(&tx, &self.also)? {
+                return Ok(None);
+            }
+            let mut found = Vec::new();
+            for id in &self.shown {
+                found.extend(read(&tx, *id, self.today)?);
+            }
+            let mut listed = false;
+            for id in &self.all_shown {
+                listed |= all_kept(&tx, &[*id])?;
+            }
+            // The line that introduces a list goes with the list.
+            let about = self.about.filter(|a| *a != said::About::NotSaid || listed);
+            Ok(Some((about, gone, found)))
+        });
+        let (about, gone, found) = match now {
+            Ok(now) => now?,
+            Err::<_, Error>(e) => {
+                log.line(&format!(
+                    "the decisions of a frame could not be read again, none is shown: {e}"
+                ));
+                // One that names no decision holds nothing that may have been forgotten.
+                if self.shown.is_empty() {
+                    return None;
+                }
+                (Some(said::About::Unread), false, Vec::new())
+            }
+        };
+        // No more decisions than one message names, so it is one.
+        said::decisions(about, gone, &found, &self.zone).pop()
+    }
+}
+
 /// The program's own word beneath an answer: which decisions it rests on, that the record holds none, or
 /// all that were handed when the model did not say. None for talk about no decision.
 pub(super) fn beneath(
@@ -647,7 +717,7 @@ pub(super) fn beneath(
     taken: &Taken,
     zone: &TimeZone,
     log: &dyn super::Log,
-) -> Vec<Dm> {
+) -> Vec<Beneath> {
     // One transaction, so one look: a title and whether it is still kept come from one state of the record.
     let now = events.with_conn(|c| {
         let tx = c.unchecked_transaction()?;
@@ -671,7 +741,8 @@ pub(super) fn beneath(
                 Says::These(_) | Says::LeftOut if !given.found.is_empty() => said::About::Unread,
                 Says::These(_) | Says::LeftOut => return Vec::new(),
             };
-            return said::decisions(Some(about), false, &[], zone);
+            let frames = said::decisions(Some(about), false, &[], zone);
+            return frames.into_iter().map(Beneath::from).collect();
         }
     };
     let (about, shown): (_, Vec<Found>) = match said {
@@ -687,7 +758,39 @@ pub(super) fn beneath(
     if about.is_none() && shown.is_empty() && !gone {
         return Vec::new();
     }
-    said::decisions(about, gone, &shown, zone)
+    let look = |about, shown: &[Found]| Look {
+        shown: shown.iter().map(|d| d.id).collect(),
+        also: shown
+            .iter()
+            .flat_map(|d| [d.replaces.as_ref().map(|r| r.0), d.replaced.flatten()])
+            .flatten()
+            .collect(),
+        about,
+        all_shown: Vec::new(),
+        names: given.names.clone(),
+        today: given.today,
+        zone: zone.clone(),
+    };
+    let all_shown: Vec<i64> = shown.iter().map(|d| d.id).collect();
+    // The decisions of each frame that `said::decisions` makes, which is one also for none.
+    let mut chunks: Vec<&[Found]> = shown.chunks(said::NAMED).collect();
+    if chunks.is_empty() {
+        chunks.push(&[]);
+    }
+    let frames = said::decisions(about, gone, &shown, zone);
+    let frames = frames.into_iter().zip(chunks).enumerate();
+    let frames = frames.map(|(n, (dm, chunk))| {
+        let about = about.filter(|_| n == 0);
+        let look = Look {
+            all_shown: all_shown.clone(),
+            ..look(about, chunk)
+        };
+        Beneath {
+            dm,
+            look: Some(look),
+        }
+    });
+    frames.collect()
 }
 
 #[cfg(test)]
@@ -756,6 +859,63 @@ mod tests {
                 assert_eq!(says(answer), Says::These(vec![1]), "{other}{between}");
             }
         }
+    }
+
+    /// Of six, the five of the first frame are forgotten: their rows stay, with their dates, and
+    /// nothing of them is on the frame made anew, so the whole text is asserted (kureha#526).
+    #[test]
+    fn a_frame_whose_decisions_are_all_forgotten_holds_its_lines_alone() {
+        struct Quiet;
+        impl super::super::Log for Quiet {
+            fn line(&self, _: &str) {}
+        }
+        let name = format!("kureha-frame-{}.db", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&path);
+        let events = EventLog::open(&path).unwrap();
+        // Decision 1 is on the second frame and kept; 2 to 6 are as a forget leaves a row.
+        events
+            .with_conn(|c| {
+                for id in 1..=6 {
+                    let (title, state) = match id {
+                        1 => ("残る", "confirmed"),
+                        _ => ("", "forgotten"),
+                    };
+                    c.execute(
+                        "INSERT INTO decision (id, account, title, what, why, words, decided_on,
+                             drafted_by, state, made_at, name, channel, form, drawn, adrift, owed)
+                         VALUES (?1, 1, ?2, '', '', '[]', '2026-12-26', 'm', ?3,
+                             '2026-12-26T01:00:00Z', ?1, 1, '', ?3, 0, '')",
+                        params![id, title, state],
+                    )?;
+                }
+                Ok::<_, Error>(())
+            })
+            .unwrap();
+        let again = |shown: Vec<i64>, about| {
+            let look = Look {
+                shown,
+                also: Vec::new(),
+                about,
+                all_shown: vec![6, 5, 4, 3, 2, 1],
+                names: vec![1, 2, 3, 4, 5, 6],
+                today: Date::default(),
+                zone: TimeZone::UTC,
+            };
+            look.again(&events, &Quiet).unwrap().plain.text
+        };
+        assert_eq!(
+            again(vec![6, 5, 4, 3, 2], Some(said::About::NotSaid)),
+            "-# 決めごとの記録から\n\
+             この答えのもとになった決めごとの一部は、答えているあいだに記録から消えました。\
+             この答えは記録に残しません。\n\
+             この答えが決めごとに基づくかどうかは、確かめられませんでした。\
+             AI に渡した決めごとは次のとおりです。"
+        );
+        let second = again(vec![1], None);
+        assert!(second.contains("決めごと 1：残る"), "{second}");
+        drop(events);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
