@@ -220,7 +220,8 @@ pub(super) fn at_arrival<D: Discord, M: Model>(
             .into_iter()
             .find_map(|(press, prefix)| Some((press, custom_id.strip_prefix(prefix)?)))?;
             let what = What::Press(interaction.clone(), press, name.to_string());
-            (what, answer::stops_on_arrival(inner))
+            let (sent, stops) = (Some(interaction.id), answer::stops_on_arrival(inner));
+            (what, inner.stops.unless_late(sent, stops))
         }
         Incoming::Form { .. } | Incoming::Words { .. } => return None,
     };
