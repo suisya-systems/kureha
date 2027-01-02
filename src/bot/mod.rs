@@ -685,7 +685,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let outbox = Arc::new(Outbox::new(children.clone()));
         let health = Arc::new(Mutex::new(health::Health::new()));
         let dm = outbox::DmChannel::default();
-        let stops = stop::Stops::of(&children);
+        let stops = stop::Stops::of(&children, jiff::Timestamp::now());
         outbox::spawn_sender(
             outbox.clone(),
             discord.clone(),
@@ -810,8 +810,15 @@ impl<D: Discord, M: Model> Bot<D, M> {
         &self.inner.outbox
     }
 
+    /// [`Bot::handle`] for a message, with the id that Discord gave it: a stop and a resume go by it.
+    pub fn handle_message(&self, id: u64, ev: Incoming) -> JoinHandle<()> {
+        let message = Some(id);
+        self.handle(event::Taken { ev, message })
+    }
+
     /// Handles one event in a task of its own and returns that task.
-    pub fn handle(&self, ev: Incoming) -> JoinHandle<()> {
+    pub fn handle(&self, ev: impl Into<event::Taken>) -> JoinHandle<()> {
+        let event::Taken { ev, message } = ev.into();
         if let Err(ignored) = filter(self.inner.config.person, &ev) {
             self.inner.log.line(&ignored.to_string());
             return tokio::spawn(async {});
@@ -841,7 +848,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
         // so that no work from before it starts a model child meanwhile (kureha#483).
         let stop = match &ev {
             Incoming::Message { channel, text, .. } if is_stop_word(text) => {
-                Some(stop::Origin::Channel(*channel))
+                Some((stop::Origin::Channel(*channel), message))
             }
             Incoming::Button {
                 interaction,
@@ -849,15 +856,17 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 channel,
                 ..
             } if custom_id == STOP_ID => {
-                Some(stop::Origin::Interaction(interaction.clone(), *channel))
+                let origin = stop::Origin::Interaction(interaction.clone(), *channel);
+                Some((origin, Some(interaction.id)))
             }
             _ => None,
         };
-        if let Some(origin) = stop {
-            let task = stop::start(inner.clone(), origin);
+        if let Some((origin, id)) = stop {
+            let task = stop::start(inner.clone(), origin, id);
             acted(&inner, &ev);
             return task;
         }
+        let asked = inner.stops.asked();
         // Before anything else, and whatever the gate: a withdrawal of the permission to ask outside waits
         // for nothing (kureha#354).
         if let Incoming::Message { channel, text, .. } = &ev
@@ -921,7 +930,11 @@ impl<D: Discord, M: Model> Bot<D, M> {
         }
         match ev {
             Incoming::Message { channel, text, .. } if is_resume_word(&text) => {
-                tokio::spawn(resume::run(inner, channel))
+                let arrived = resume::Arrived {
+                    id: message,
+                    stops: asked,
+                };
+                tokio::spawn(resume::run(inner, channel, arrived))
             }
             Incoming::Message { channel, text, .. } if text::is_page_word(&text) => {
                 tokio::spawn(async move {

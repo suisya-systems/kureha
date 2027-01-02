@@ -226,6 +226,12 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   late "stopped" never follows "resumed", nor a dead link the one that opens. A reply waits 5
   seconds for those before it; behind the reply to a stop button it waits until 11 seconds after
   that stop, when that is later.
+- A stop and a resume go by the ids that Discord gives their messages and presses, whose upper bits are
+  the time (`Stops::all_before`). A stop always closes the gate. A resume first waits for the stops taken
+  in before it, and opens the gate only when its id is more than a second later than that of every stop,
+  and no stop was taken in since; else its reply says how the gate stands. A start with a closed gate
+  counts as a stop of that moment. A message goes in through `Bot::handle_message`, with its id. A stop
+  waits for none of this.
 - A stop button closes the gate and ends the model's processes without waiting for Discord
   (`src/bot/stop.rs`). Its acknowledgement goes beside them, with a 3 second limit. When it is
   refused or not answered for, the reply goes to the DM; only a press whose acknowledgement ran out

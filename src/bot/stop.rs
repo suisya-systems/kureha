@@ -143,14 +143,42 @@ pub(super) struct Stops {
     /// (kureha#483).
     asked: Arc<AtomicU64>,
     closed: watch::Sender<u64>,
+    /// When the latest stop was made ([`made_at`]). A start with a closed gate counts as one: what closed
+    /// the gate came before it. 0 with none.
+    latest: AtomicU64,
+}
+
+/// How far the clocks that Discord's ids are made by may be apart, in milliseconds.
+const CLOCKS_APART: u64 = 1_000;
+
+/// The first moment of 2015, which Discord's ids count from, in milliseconds since 1970.
+const DISCORD_EPOCH: u64 = 1_420_070_400_000;
+
+/// When Discord made `id`, in milliseconds since 1970: an id of a message and one of a press hold it
+/// alike.
+fn made_at(id: u64) -> u64 {
+    (id >> 22) + DISCORD_EPOCH
 }
 
 impl Stops {
-    pub(super) fn of(children: &Children) -> Self {
+    /// For a start at `now`, once `children` has the gate as the record holds it.
+    pub(super) fn of(children: &Children, now: jiff::Timestamp) -> Self {
+        let latest = match children.is_open() {
+            true => 0,
+            false => now.as_millisecond().max(0) as u64,
+        };
         Stops {
             asked: children.stops_asked(),
             closed: watch::Sender::new(0),
+            latest: AtomicU64::new(latest),
         }
+    }
+
+    /// Whether the resume with the id `resume` is later than every stop, by more than the clocks may be
+    /// apart. One with no id counts as made when it was taken in.
+    pub(super) fn all_before(&self, resume: Option<u64>) -> bool {
+        let latest = self.latest.load(Ordering::SeqCst);
+        resume.is_none_or(|id| made_at(id) > latest + CLOCKS_APART)
     }
 
     pub(super) fn asked(&self) -> u64 {
@@ -169,8 +197,12 @@ impl Stops {
     }
 
     /// Waits until every stop asked for by now has closed the gate; for good once the process ends.
-    async fn all_closed(&self) {
-        let asked = self.asked();
+    pub(super) async fn all_closed(&self) {
+        self.closed_by(self.asked()).await;
+    }
+
+    /// The same for the first `asked` stops.
+    pub(super) async fn closed_by(&self, asked: u64) {
         let mut closed = self.closed.subscribe();
         // The sender is `self`, so it is there.
         let _ = closed.wait_for(|closed| *closed >= asked).await;
@@ -293,12 +325,17 @@ pub(super) async fn tell_unanswered<D: Discord, M: Model>(
     }
 }
 
-/// Counts the stop at once, then carries it out in a task of its own.
+/// Counts the stop at once, then carries it out in a task of its own. `id` is Discord's, of its message
+/// or its press.
 pub(super) fn start<D: Discord, M: Model>(
     inner: Arc<Inner<D, M>>,
     origin: Origin,
+    id: Option<u64>,
 ) -> JoinHandle<()> {
     inner.stops.asked.fetch_add(1, Ordering::SeqCst);
+    if let Some(id) = id {
+        inner.stops.latest.fetch_max(made_at(id), Ordering::SeqCst);
+    }
     tokio::spawn(run(inner, origin))
 }
 

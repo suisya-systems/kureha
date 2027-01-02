@@ -45,6 +45,19 @@ pub enum Incoming {
     },
 }
 
+/// An event as it is taken in.
+pub struct Taken {
+    pub(super) ev: Incoming,
+    /// The id that Discord gave it, of a message; a press holds its own.
+    pub(super) message: Option<u64>,
+}
+
+impl From<Incoming> for Taken {
+    fn from(ev: Incoming) -> Self {
+        Taken { ev, message: None }
+    }
+}
+
 impl Incoming {
     pub fn author(&self) -> u64 {
         match self {

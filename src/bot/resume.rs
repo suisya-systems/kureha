@@ -1,8 +1,9 @@
 //! Resume: the person's resume word (`text::RESUME_WORDS`) opens a closed gate again, with no
-//! model call. The open gate is written down before it opens; when that cannot be written the
-//! gate stays closed. The reply says what the stops had dropped; nothing dropped is sent, except
-//! notices whose drop the stop could not write down and said so, and the DMs of what the person
-//! asked to be told of, which the reply then names (`remind.rs`).
+//! model call, when its message has a later id than every stop (`Stops::all_before`). The open gate
+//! is written down before it opens; when that cannot be written the gate stays closed. The reply
+//! says what the stops had dropped; nothing dropped is sent, except notices whose drop the stop could
+//! not write down and said so, and the DMs of what the person asked to be told of, which the reply then
+//! names (`remind.rs`).
 
 use super::layout::said;
 use super::text::Text;
@@ -10,8 +11,27 @@ use super::{Discord, Inner, Model};
 use crate::store::Dropped;
 use std::sync::Arc;
 
-pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: u64) {
+/// The resume word as it was taken in.
+pub(super) struct Arrived {
+    /// Discord's id of its message.
+    pub(super) id: Option<u64>,
+    /// How many stops were asked for by then.
+    pub(super) stops: u64,
+}
+
+pub(super) async fn run<D: Discord, M: Model>(
+    inner: Arc<Inner<D, M>>,
+    channel: u64,
+    arrived: Arrived,
+) {
+    // The stops taken in before it close the gate first.
+    inner.stops.closed_by(arrived.stops).await;
     let op = inner.gate_op.lock().await;
+    // One taken in since closes the gate after this, whatever its id.
+    if inner.stops.asked() != arrived.stops || !inner.stops.all_before(arrived.id) {
+        drop(op);
+        return leave(&inner, channel).await;
+    }
     let reply = if inner.children.is_open() {
         Text::AlreadyOpen
     } else {
@@ -55,6 +75,20 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, channel: 
         dm.plain.text = words;
     }
     super::send_direct(&inner, turn, channel, dm).await;
+}
+
+/// Leaves the gate as the stops and the resumes with a later id have it, and says how that is.
+async fn leave<D: Discord, M: Model>(inner: &Inner<D, M>, channel: u64) {
+    inner.stops.all_closed().await;
+    // Behind the reply of a stop, which takes its turn under the lock.
+    let op = inner.gate_op.lock().await;
+    let stands = match inner.children.is_open() {
+        true => Text::AlreadyOpen,
+        false => Text::Closed,
+    };
+    let turn = inner.outbox.replies.turn();
+    drop(op);
+    super::send_direct(inner, turn, channel, said::fixed(stands)).await;
 }
 
 /// The plain words of a resume where makiba is not connected: with no count of its list DMs
