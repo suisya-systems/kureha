@@ -771,6 +771,14 @@ async fn every_kind<M: Model>(run: &mut Run<M>) -> Vec<Button> {
     }
     // One that a put-back cut off from its button (kureha#493): the list names it, behind its first page.
     reminder(&conn, "again-deleted-d", "deleted");
+    // One that an answer in words marked done (kureha#382), which can be taken back by the answer's name.
+    reminder(&conn, "done-e", "done");
+    conn.execute(
+        "INSERT INTO reminder_answer (reminder_id, account, name, was, due_at, late, until)
+         VALUES (?1, 1, 'answer-e', 'told', '2026-12-26T00:30:00Z', 0, '2026-12-27T00:30:00Z')",
+        [conn.last_insert_rowid()],
+    )
+    .unwrap();
     run.say("お知らせ").await;
     let of_list = |what: &str| run.buttons(&format!("kureha:remind:list:{what}:"));
 
@@ -856,6 +864,11 @@ async fn every_kind<M: Model>(run: &mut Run<M>) -> Vec<Button> {
         (
             "take a deletion back from the list",
             own("kureha:remind:list:back:0:again-deleted-d".into()),
+            Some("reminder"),
+        ),
+        (
+            "take an answer back",
+            own("kureha:remind:undo:answer-e".into()),
             Some("reminder"),
         ),
         ("open the page", own("kureha:approval-page".into()), None),
