@@ -1105,6 +1105,8 @@ async fn a_stop_holds_over_a_restart() {
     let r = rig("restart");
     r.under_way("open").await;
     r.stop().await;
+    // The card follows first: an edit that the end of a run cuts off is not made again at a closed gate.
+    settle(2).await;
     let r = r.again().await;
     assert!(!r.bot.children().is_open());
     r.says(CANCELLING);
