@@ -9,6 +9,7 @@
 
 use super::approval::{self, Offer};
 use super::connector::{self, Silence, Stale};
+use super::decision_answer::{Beneath, Look};
 use super::health::{Health, HealthDm};
 use super::history::Delivery;
 use super::layout::{self, Dm, LaidError, Laying, said};
@@ -232,6 +233,8 @@ struct Part {
     of: Arc<Delivery>,
     /// It is the program's own word on the answer, which says nothing without it.
     beneath: bool,
+    /// What such a word names, to be looked at again before it is sent (kureha#526).
+    look: Option<Arc<Look>>,
 }
 
 /// Every kind of notice kureha sends to the person by itself: the one list (kureha#166). Each
@@ -850,13 +853,27 @@ impl Outbox {
         beneath: Vec<Dm>,
         answer: Arc<Delivery>,
     ) -> bool {
-        let parts = parts.into_iter().map(|dm| (dm, false));
-        let beneath = beneath.into_iter().map(|dm| (dm, true));
+        let beneath = beneath.into_iter().map(Beneath::from).collect();
+        self.enqueue_answer_looked(hold, channel, parts, beneath, answer)
+    }
+
+    /// [`Outbox::enqueue_answer_of`] with what each of `beneath` was made from: it is looked at again
+    /// right before it is sent.
+    pub(super) fn enqueue_answer_looked(
+        &self,
+        hold: Hold,
+        channel: u64,
+        parts: Vec<Dm>,
+        beneath: Vec<Beneath>,
+        answer: Arc<Delivery>,
+    ) -> bool {
+        let parts = parts.into_iter().map(|dm| (dm, false, None));
+        let beneath = beneath.into_iter().map(|b| (b.dm, true, b.look));
         let mut queue = self.queue.lock().unwrap();
         if !self.may_queue(hold) {
             return false;
         }
-        for (Dm { plain: msg, laying }, beneath) in parts.chain(beneath) {
+        for (Dm { plain: msg, laying }, beneath, look) in parts.chain(beneath) {
             queue.push_back(Item {
                 late: None,
                 turn: None,
@@ -871,6 +888,7 @@ impl Outbox {
                 answer: Some(Part {
                     of: answer.clone(),
                     beneath,
+                    look: look.map(Arc::new),
                 }),
                 offer: None,
                 unwritten: false,
@@ -1236,6 +1254,18 @@ pub(super) fn spawn_sender<D: Discord>(
             // It would stand beneath another answer, as if it spoke of that one.
             if answer.as_ref().is_some_and(|p| p.beneath && p.of.failed()) {
                 continue;
+            }
+            // What the person forgot since a frame beneath an answer was queued is not sent in it
+            // (kureha#526): asked here, the last point before Discord.
+            if let (Some(look), Some(events)) =
+                (answer.as_ref().and_then(|p| p.look.as_deref()), &events)
+                && let Some(made) = look.again(events, log.as_ref())
+            {
+                msg = made.plain;
+                // A layout that Discord refused stays its plain stand-in.
+                if !matches!(laying, Laying::StandIn) {
+                    laying = made.laying;
+                }
             }
             // A DM about a connector goes only while it is still due: the told mark is asked
             // here, the last point before Discord.
