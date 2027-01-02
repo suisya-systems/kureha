@@ -41,7 +41,7 @@ async fn a_failed_edit_of_the_state_before_does_not_begin_the_day() {
     // The clock is read between the failure of an edit and its write.
     let path = r.path.clone();
     *r.wall.act.lock().unwrap() = Some(Box::new(move || {
-        assert!(kureha(&path, &["forget", "--decision", "1"]).0);
+        assert!(forget_decision(&path, "1").0);
     }));
     for _ in 0..4 * WAKE {
         settle(1).await;
@@ -139,7 +139,7 @@ async fn an_unknown_card_is_told_of_at_the_forget_also_after_an_earlier_dm() {
     r.press(&r.button(KEEP)).await;
     settle(WAKE).await;
     assert_eq!(r.texts().len(), 3);
-    assert!(kureha(&r.path, &["forget", "--decision", "1"]).0);
+    assert!(forget_decision(&r.path, "1").0);
     settle(2 * WAKE).await;
     let texts = r.texts();
     assert_eq!(texts[0], rubbish_card(1), "the one that is not known");
@@ -162,7 +162,7 @@ async fn a_card_emptied_after_all_is_not_told_of() {
         r.rows("SELECT state, owed FROM decision"),
         ["confirmed left"]
     );
-    assert!(kureha(&r.path, &["forget", "--decision", "1"]).0);
+    assert!(forget_decision(&r.path, "1").0);
     settle(WAKE).await;
     r.say("resume").await;
     settle(WAKE).await;

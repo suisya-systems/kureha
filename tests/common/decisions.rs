@@ -471,6 +471,32 @@ impl Rig {
         rig
     }
 
+    /// Makes a copy of the record as it is now, beside it.
+    pub fn copy(&self) -> PathBuf {
+        let copy = self.path.with_file_name("copy.db");
+        let conn = Connection::open(&self.path).unwrap();
+        conn.execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+            .unwrap();
+        copy
+    }
+
+    /// Ends this run, puts `copy` in the place of the record and begins another run on it. The DM stays
+    /// as it is.
+    pub async fn put_back(self, copy: &Path) -> Rig {
+        let (path, discord) = (self.path.clone(), self.discord.clone());
+        let now = *self.wall.now.lock().unwrap();
+        drop(self);
+        settle(1).await;
+        for beside in ["kureha.db-wal", "kureha.db-shm"] {
+            let _ = std::fs::remove_file(path.with_file_name(beside));
+        }
+        std::fs::copy(copy, &path).unwrap();
+        let mut rig = on(path, discord, now);
+        rig.begin();
+        settle(3).await;
+        rig
+    }
+
     /// A stop and a resume at once, as the counts see them.
     pub fn closes_and_opens(&self) -> Act {
         let gate = self.bot.children().clone();
@@ -521,4 +547,46 @@ pub fn kureha(path: &Path, args: &[&str]) -> (bool, String) {
         .output()
         .unwrap();
     (out.status.success(), String::from_utf8(out.stdout).unwrap())
+}
+
+/// The same: what it printed, what it printed as errors, and its exit code.
+// It works on the record alone and ends by itself.
+#[allow(clippy::disallowed_methods)]
+pub fn ran(path: &Path, args: &[&str]) -> (String, String, i32) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_kureha"))
+        .args(args)
+        .env_clear()
+        .env("HOME", path.parent().unwrap())
+        .env("KUREHA_DB", path)
+        .env("KUREHA_TIME_ZONE", "Asia/Tokyo")
+        .output()
+        .unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (
+        text(out.stdout),
+        text(out.stderr),
+        out.status.code().unwrap(),
+    )
+}
+
+/// The one command that `text` gives with `word`, as the arguments of the program.
+pub fn given<'a>(text: &'a str, word: &str) -> Vec<&'a str> {
+    let mut lines = text.lines().filter_map(|l| l.strip_prefix("  kureha "));
+    let line = lines.find(|l| l.split(' ').any(|w| w == word));
+    line.unwrap_or_else(|| panic!("no {word} in: {text}"))
+        .split(' ')
+        .collect()
+}
+
+/// Forgets decision `id` as the person does (kureha#482): types the number, which deletes nothing, and
+/// then the command that it shows. Whether that succeeded, and what it printed.
+pub fn forget_decision(path: &Path, id: &str) -> (bool, String) {
+    let (ok, asked) = kureha(path, &["forget", "--decision", id]);
+    assert!(!ok, "the number alone is not enough: {asked}");
+    let there = "SELECT count(*) FROM decision
+                 WHERE id = ?1 AND state IN ('draft', 'confirmed', 'replaced')";
+    let conn = Connection::open(path).unwrap();
+    let there: i64 = conn.query_row(there, [id], |r| r.get(0)).unwrap();
+    assert_eq!(there, 1, "{asked}");
+    kureha(path, &given(&asked, "--this"))
 }

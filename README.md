@@ -391,6 +391,10 @@ what you did after the copy was made, so look at this before you resume:
 
 - A reply that was sent since can look as if it still waits.
 - What you deleted with `kureha forget` can be back. Run it again.
+- The number of a decision you made after the copy can be given to another one. So
+  `kureha forget --decision` shows which decision has the number now before it deletes anything. The card of
+  a decision made after the copy stays in Discord with its words: the record does not know it, and no forget
+  reaches it.
 - A reminder you deleted, corrected or marked done since is as it was in the copy, and you are told of it
   after `resume`. DM `お知らせ` lists them before that; `済んだ` and `消す` work there while kureha is stopped.
 - A reminder that the copy holds as deleted, less than 24 hours before, can still be taken back: the
@@ -675,11 +679,25 @@ About what is handed over, either way:
   request is a rule it follows, not a lock.
 - Every time kureha starts makiba's command counts toward the day's number, also when makiba refuses the
   text or its reply is lost. At the limit the DM says so and nothing is handed over.
-- If the reply is lost, the DM says that it is not known whether the text arrived. kureha does not send
-  it again. Ask makiba's secretary before you ask again.
+- If the reply is lost, the DM says that it is not known whether the text arrived. Its button
+  `同じ頼みごとをもう一度渡す` hands the same text over again under the same key, and makiba takes one key
+  once. That counts toward the day's number too. kureha never does it by itself. The promise is that of
+  one record of makiba: if that was lost or begun anew in between, a text can be taken twice.
 - A stop ends every card that waits. Neither a stop nor a forget calls back a text that was handed over:
   it stays in makiba's record, with the model provider and in any Issue written from it.
-- What does not come back yet: the number of the Issue, and why a request came to none.
+
+What becomes of it comes back in the DM, as long as makiba's screen can be read, which kureha does once a
+minute:
+
+- The card says when makiba's secretary got the text and when an answer came.
+- One DM brings the Issues it became, or the secretary's reason why there is none. So the name of an Issue,
+  of a private repository too, and that reason go to Discord. No such DM approves anything.
+- One DM says so when makiba holds the text and the secretary did not get it for
+  `KUREHA_UNREADABLE_MINUTES`.
+- The first start with a kureha that does this brings these DMs for earlier requests too, while makiba
+  still lists them.
+- Once, after your first request: look at a row of `model.requests` in `makiba screen model`. If its `state`
+  is none of `waiting`, `taken` and `ended`, kureha cannot follow it and its card stays as it was.
 
 Whoever holds your Discord account can do this too, with no PIN: hand over that many texts a day in your
 name. That can fill your repositories, public ones included, with Issues written from their words, use
@@ -831,7 +849,8 @@ card if you had not pressed it. A request being handed over at that moment is le
 it: run the command again a minute later. A text that was handed over is not called back: kureha cannot
 delete it at makiba, or in an Issue made from it, and the answer lists these requests. Nor does it reach
 the daily copies and those made before a change of the record's form, your own message in Discord, the DM
-that said that it is not known whether a text arrived (it shows the beginning of the text), or a card that
+that said that it is not known whether a text arrived (it shows the beginning of the text), the DM that
+brought the answer (the secretary's reason can repeat what you asked for), or a card that
 kureha cannot edit because Discord's answer was lost when it was sent: such a card can be the only one you
 see, or stand beside a newer one. Every other card is edited while kureha runs, and keeps the text for as
 long as Discord does not take the edit. `kureha forget --source` does not look into requests, also when
@@ -844,16 +863,23 @@ exactly those decisions and that time; if they changed since, it shows them agai
 confirm go without a question, and the answer names them. Until you type the second command, the command
 ends with an error, so that a script notices.
 
-`kureha forget --decision 12` forgets decision 12, confirmed or not; `kureha decisions` shows the numbers.
-The conversation it was made from stays.
+`kureha forget --decision 12` is for decision 12, confirmed or not; `kureha decisions` shows the numbers. It
+deletes nothing yet: it shows the title, what was decided and the days of the decision that has the number
+now, names the drafts that would go with it, and gives the command to type, which ends in `--this` and a
+code. The code stands for exactly these decisions. If they changed since, or the number is another
+decision's after an older copy of the record was put back, nothing is deleted and you are shown what is
+there now. If you confirm decision 12 itself in between, the code still counts; if you confirm a draft that
+would go with it, the code no longer does. Until you type the second command, the command ends with an error
+here too. The conversation the decision was made from stays.
 
 With a decision, by either command, goes every answer of kureha's in the record that was written with it at
 hand, or with such an answer in the conversation before it: each may hold its words. An answer still being
 written then is sent, says so, and is not recorded. A later decision made from a conversation with such an
 answer may hold the words too. If you confirmed one like that, nothing is deleted yet: the command names them
-and gives two ways to go on, each with a code. `--and-those` deletes them as well; `--keep-those` keeps them
-and deletes the rest, and the answer then names the ones kept, which may still hold what you forgot. The same
-goes for a later decision that was drafted with the forgotten one at hand, so for one that replaced it.
+and gives two ways to go on, each with a code, in place of `--this`. `--and-those` deletes them as well;
+`--keep-those` keeps them and deletes the rest, and the answer then names the ones kept, which may still hold
+what you forgot. The same goes for a later decision that was drafted with the forgotten one at hand, so for
+one that replaced it.
 
 What neither command reaches: the daily copies and those made before a change of the record's form, your
 messages and kureha's answers in Discord, what you wrote of the decision yourself in the DM (until
@@ -911,7 +937,7 @@ All are optional.
 | `KUREHA_STALE_MINUTES` | 60 | Minutes a source may go unread before you are told |
 | `KUREHA_AWAITED_DAYS` | 3 | Days without an answer before a thread is listed as awaited |
 | `KUREHA_BODY_DAYS` | 30 | Days after which a mail body is emptied, and the text of a request, counted from when it came to its present state. A request you have not pressed by then ends |
-| `KUREHA_UNREADABLE_MINUTES` | 10 | Minutes makiba or a folder may be unreadable before you are told |
+| `KUREHA_UNREADABLE_MINUTES` | 10 | Minutes makiba or a folder may be unreadable, or a request of yours may wait at makiba for its secretary, before you are told |
 | `KUREHA_STALLED_HOURS` | 72 | Age at which a pending entry is marked as stalled |
 | `KUREHA_HISTORY_TURNS` | 10 | Earlier DM turns the model is given |
 | `KUREHA_HISTORY_CHARS` | 4000 | Their length at most, in characters |

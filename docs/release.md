@@ -2,9 +2,9 @@
 
 Status: the design of kureha#362, approved by the person on 2026-12-28. NOT a description of what is
 built. Built are slice A, `kureha --version` and the check that starts a finished file (section 4,
-point 2), slice B, the script that makes the archive (section 6), slice C, the workflow, whose
-rehearsal has not been run yet, and slice F. There is no release yet, and the steps of section 5 are
-not in the README yet. The other slices are Issues of their own (section 7).
+point 2), slice B, the script that makes the archive (section 6), slice C, the workflow, of which
+section 6 says what a first run by hand showed at one step, and slice F. There is no release yet, and
+the steps of section 5 are not in the README yet. The other slices are Issues of their own (section 7).
 
 What rests on a page that could not be read, or on a run that only GitHub can do, is marked
 **unproven**. The rehearsal (section 6) settles it before anything is published.
@@ -251,10 +251,11 @@ this design. They are read in a design round of their own before they go into th
   compiler comes with. `<system>` is `macos-arm64`, `macos-x86_64`, `linux-x86_64` or `linux-arm64`.
 - Before the first tag, the workflow is run once by hand and its log is read: four suites, eight
   starts, four archives. The workflow can be started by hand only once it is on `main`.
-- In that log, read the line `FAIL KUREHA_MODEL:` that the step "See the file refused without the
-  AppArmor profile" printed on both Ubuntu 24.04 machines. The step accepts a permission error at any
-  of three stages (the namespaces, the id maps, the loopback). If both lines name the same stage, the
-  step is narrowed to that one.
+- The step "See the file refused without the AppArmor profile" was read in the log of run 53152810807.
+  On both Ubuntu 24.04 machines, x86-64 and ARM64, the line `FAIL KUREHA_MODEL:` named the same stage,
+  the id maps (`NO_MAPS` in `src/bot/netns.rs`), with "Permission denied (os error 13)". The step
+  accepts that stage alone. When it fails on a later Ubuntu, read that line again before the step is
+  changed.
 
 ## 7. The slices
 

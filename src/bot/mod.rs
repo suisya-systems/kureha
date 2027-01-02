@@ -101,6 +101,8 @@ mod remind_read;
 mod replies;
 #[path = "../gate/request.rs"]
 pub mod request;
+#[path = "../gate/request_news.rs"]
+pub(crate) mod request_news;
 mod resume;
 pub mod seatbelt;
 pub mod sender;

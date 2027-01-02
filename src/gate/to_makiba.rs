@@ -2,8 +2,12 @@
 //! the command and what each of its ends means; `gate/request.rs` knows a [`Receiver`] and no name.
 //!
 //! What is relied on is in `makiba request --help`. Only 0 with the promised line says that the text is
-//! held, and only 2, 4 and 5 say that nothing was written; every other end is not known, and the text is
-//! never handed over again.
+//! held, and only 2, 4 and 5 say that nothing was written; every other end is not known.
+//!
+//! A text is handed over again only by the person's press after such an end, as the help has it: the same
+//! command with the same key and the same text (kureha#381). Then 0 says that it is held, now or from
+//! before, and 5 that the key holds another text, so this one never arrived; 2 and 4 speak of the further
+//! call alone.
 //!
 //! **Not closed here.** [`waits_for_the_person`] reads what the program on `PATH` says of itself. Whether
 //! the makibad that runs is of the same build cannot be asked; the README tells the person to look.
@@ -194,6 +198,36 @@ impl ToMakiba {
             log,
         }
     }
+
+    /// Runs the command; `again` is whether an earlier run with this key ended not known.
+    fn hand_over(
+        &self,
+        key: &str,
+        text: &str,
+        again: bool,
+        may: &mut dyn FnMut() -> bool,
+    ) -> Result<Box<dyn Waiting>, NotStarted> {
+        let mut command = Command::new(&self.program[0]);
+        command
+            .args(&self.program[1..])
+            .args(["request", "--key", key])
+            .args(["--from", "kureha", "--words-by", "person"])
+            // With an actor named, makiba would take the request as someone else's.
+            .env_remove("MAKIBA_ACTOR")
+            .env("MAKIBA_PERSON_KEY", &self.key);
+        let end = Instant::now() + self.deadline;
+        let bytes = text.as_bytes().to_vec();
+        match stdin_run::start(&mut command, bytes, end, MOST, may) {
+            Ok(run) => Ok(Box::new(Started {
+                run,
+                key: key.to_string(),
+                again,
+                log: self.log.clone(),
+            })),
+            Err(stdin_run::NotStarted::Held) => Err(NotStarted::Stopped),
+            Err(stdin_run::NotStarted::Failed(e)) => Err(NotStarted::Failed(e.to_string())),
+        }
+    }
 }
 
 impl Receiver for ToMakiba {
@@ -226,31 +260,27 @@ impl Receiver for ToMakiba {
         text: &str,
         may: &mut dyn FnMut() -> bool,
     ) -> Result<Box<dyn Waiting>, NotStarted> {
-        let mut command = Command::new(&self.program[0]);
-        command
-            .args(&self.program[1..])
-            .args(["request", "--key", key])
-            .args(["--from", "kureha", "--words-by", "person"])
-            // With an actor named, makiba would take the request as someone else's.
-            .env_remove("MAKIBA_ACTOR")
-            .env("MAKIBA_PERSON_KEY", &self.key);
-        let end = Instant::now() + self.deadline;
-        let bytes = text.as_bytes().to_vec();
-        match stdin_run::start(&mut command, bytes, end, MOST, may) {
-            Ok(run) => Ok(Box::new(Started {
-                run,
-                key: key.to_string(),
-                log: self.log.clone(),
-            })),
-            Err(stdin_run::NotStarted::Held) => Err(NotStarted::Stopped),
-            Err(stdin_run::NotStarted::Failed(e)) => Err(NotStarted::Failed(e.to_string())),
-        }
+        self.hand_over(key, text, false, may)
+    }
+
+    fn takes_once(&self) -> bool {
+        true
+    }
+
+    fn start_again(
+        &self,
+        key: &str,
+        text: &str,
+        may: &mut dyn FnMut() -> bool,
+    ) -> Result<Box<dyn Waiting>, NotStarted> {
+        self.hand_over(key, text, true, may)
     }
 }
 
 struct Started {
     run: Running,
     key: String,
+    again: bool,
     log: Arc<dyn Log>,
 }
 
@@ -259,7 +289,7 @@ impl Waiting for Started {
     fn finish(self: Box<Self>) -> Outcome {
         let (outcome, how) = match self.run.finish() {
             Ok(Finished::Ended(ended)) => (
-                means(&ended, &self.key),
+                means(&ended, &self.key, self.again),
                 match ended.status.code() {
                     Some(code) => format!("exit code {code}"),
                     None => "ended by a signal".to_string(),
@@ -272,6 +302,7 @@ impl Waiting for Started {
         if outcome != Outcome::Held {
             let name = match outcome {
                 Outcome::Refused => "refused",
+                Outcome::Silent => "refused when handed over again",
                 _ => "not known",
             };
             self.log
@@ -281,9 +312,10 @@ impl Waiting for Started {
     }
 }
 
-fn means(ended: &Ended, key: &str) -> Outcome {
+fn means(ended: &Ended, key: &str, again: bool) -> Outcome {
     match ended.status.code() {
         Some(0) if ended.wrote && holds(&ended.out, key) => Outcome::Held,
+        Some(2 | 4) if again => Outcome::Silent,
         // "This call wrote no request."
         Some(2 | 4 | 5) => Outcome::Refused,
         _ => Outcome::Unknown,

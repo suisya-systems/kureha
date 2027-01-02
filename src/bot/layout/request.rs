@@ -1,18 +1,25 @@
-//! The card of a request for new work (kureha#353, `gate/request.rs`). The person's text stands in a
-//! code block, as it is handed over: whole or not at all ([`fits_whole`]). Beside that block its
-//! beginning is shown escaped, on one line. Every other word is an entry of the text table, with the
-//! receiver's name and sentences in its holes.
+//! The card of a request for new work (kureha#353, `gate/request.rs`), and the DMs that say what became of
+//! it ([`told`]). The person's text stands in a code block, as it is handed over: whole or not at all
+//! ([`fits_whole`]). Beside that block its beginning is shown escaped, on one line. Every other word is an
+//! entry of the text table, with the receiver's name and sentences in its holes, or a sentence that comes
+//! with the receiver's list; the words from outside that an answer holds are escaped.
 
 use super::{
     Hole, Laid, Md, OVER, Part, SENDING, TAKEN, UNKNOWN, button_rows, clean_heading, fits, fitted,
-    frame, text_display,
+    frame, text_display, units,
 };
 use crate::bot::event::{Button, Outgoing};
-use crate::bot::request::{State, Why, Words};
+use crate::bot::request::{State, Step, Why, Words};
+use crate::bot::request_news::{Answer, Named};
 use serde_json::Value;
 
 /// The most units of the text's beginning on one line, escaped, with its ellipsis.
 const BEGINNING: usize = 120;
+/// The most units of the words from outside in an answer's DM, so that it fits as plain text too.
+const ANSWER: usize = 1200;
+/// The most things an answer's DM names, and the most units of a name with no address.
+const NAMED: usize = 10;
+const NAME: usize = 200;
 
 /// What a message about a request is drawn from.
 pub(in crate::bot) struct View<'a> {
@@ -50,7 +57,12 @@ impl View<'_> {
         let (colour, name) = match self.state {
             State::Offered => (SENDING, "request_open"),
             State::Calling => (UNKNOWN, "request_calling"),
-            State::Held => (TAKEN, "request_held"),
+            State::Held(step) => match step {
+                Step::There => (TAKEN, "request_held"),
+                Step::Late => (UNKNOWN, "request_late"),
+                Step::Taken => (TAKEN, "request_taken"),
+                Step::Ended => (TAKEN, "request_answered"),
+            },
             State::Refused => (OVER, "request_refused"),
             State::Unknown => (UNKNOWN, "request_unknown"),
             State::Dismissed(why) => (
@@ -79,7 +91,7 @@ pub(in crate::bot) fn card(view: &View, buttons: Vec<Button>) -> Laid {
     let mut lines = vec![state, view.title()];
     if view.text.is_empty() {
         lines.push(view.md(match view.state {
-            State::Held | State::Unknown => "request_erased_handed",
+            State::Held(_) | State::Unknown => "request_erased_handed",
             _ => "request_erased",
         }));
     } else {
@@ -129,7 +141,7 @@ pub(in crate::bot) fn sentence(view: &View) -> Outgoing {
     let name = match view.state {
         State::Offered | State::Dismissed(Why::Layout) => "request_short_layout",
         State::Calling => "request_short_calling",
-        State::Held => "request_short_held",
+        State::Held(_) => "request_short_held",
         State::Refused => "request_short_refused",
         State::Unknown => "request_short_unknown",
         State::Dismissed(_) => "request_short_dismissed",
@@ -146,19 +158,104 @@ pub(in crate::bot) fn least(view: &View) -> Laid {
     }
 }
 
-/// The DM that says that it is not known whether the text arrived.
-pub(in crate::bot) fn unknown(view: &View) -> Laid {
+/// What a DM tells of a request beside its state.
+pub(in crate::bot) enum Told {
+    /// It is not known whether the text arrived; with the button that hands it over once more.
+    Unknown(Option<Button>),
+    /// A sentence of kureha's own.
+    Fixed(String),
+    Answer(Answer),
+}
+
+/// The DM that says what became of a request.
+pub(in crate::bot) fn told(view: &View, told: Told) -> Laid {
     let (colour, state) = view.state_line();
     let mut lines = vec![state, view.title()];
-    if !view.text.is_empty() {
-        let flat = Part::of(Some(&clean_heading(view.text)), usize::MAX);
-        let beginning = Md::quoted(fitted(&flat, "", BEGINNING).text);
-        lines.push(Md(format!("「{}」", beginning.0)));
+    let mut buttons = Vec::new();
+    match told {
+        Told::Unknown(button) => {
+            if !view.text.is_empty() {
+                let flat = Part::of(Some(&clean_heading(view.text)), usize::MAX);
+                let beginning = Md::quoted(fitted(&flat, "", BEGINNING).text);
+                lines.push(Md(format!("「{}」", beginning.0)));
+            }
+            lines.push(view.md(match button {
+                Some(_) => "request_unknown_again",
+                None => "request_unknown_means",
+            }));
+            buttons.extend(button);
+        }
+        Told::Fixed(words) => lines.push(Md(words)),
+        Told::Answer(answer) => lines.extend(answered(answer)),
     }
-    lines.push(view.md("request_unknown_means"));
     let text = Md::lines(lines);
+    let plain = Outgoing {
+        text: text.0.clone(),
+        buttons: buttons.clone(),
+    };
+    let mut parts = vec![frame(colour, vec![text_display(text)])];
+    parts.extend(button_rows(&buttons));
     Laid {
-        plain: Outgoing::composed(text.0.clone()),
-        components: Value::Array(vec![frame(colour, vec![text_display(text)])]),
+        components: Value::Array(parts),
+        plain,
     }
+}
+
+fn answered(answer: Answer) -> Vec<Md> {
+    let fixed = |words: &str| Md(words.to_string());
+    match answer {
+        Answer::Named {
+            head,
+            named,
+            more,
+            foot,
+        } => {
+            let mut lines = vec![fixed(head)];
+            let mut used = 0;
+            for one in named.iter().take(NAMED) {
+                let line = line(one);
+                used += units(&line.0) + 1;
+                if used > ANSWER {
+                    break;
+                }
+                lines.push(line);
+            }
+            let left = named.len() - (lines.len() - 1);
+            if left > 0 {
+                lines.push(Md(more(left)));
+            }
+            lines.push(fixed(foot));
+            lines
+        }
+        Answer::Reason {
+            head,
+            reason,
+            cut,
+            none,
+        } => {
+            let reason = Part::of(reason.as_deref(), usize::MAX);
+            let mut lines = vec![fixed(head)];
+            if reason.is_empty() {
+                lines.push(fixed(none));
+                return lines;
+            }
+            let shown = fitted(&reason, "> ", ANSWER);
+            lines.push(Md::quoted(shown.text));
+            if !shown.whole {
+                lines.push(fixed(cut));
+            }
+            lines
+        }
+    }
+}
+
+fn line(one: &Named) -> Md {
+    Md(match &one.at {
+        // Only plain characters have an address; of these one alone could be formatting.
+        Some(at) => format!("- [{}]({at})", one.name.replace('_', "\\_")),
+        None => {
+            let name = Part::of(Some(&clean_heading(&one.name)), usize::MAX);
+            format!("- {}", Md::quoted(fitted(&name, "", NAME).text).0)
+        }
+    })
 }
