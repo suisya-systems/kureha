@@ -18,8 +18,8 @@ use super::card::{begin, blocking, in_time};
 use super::layout::LaidError;
 use super::layout::request::{self as drawn, Told};
 use super::request::{
-    self, LONGEST, NotStarted, Outcome, PressEnd as End, Requests, Row, State, Step, go, ids,
-    in_run, of_same_request, row, settle, started_today,
+    self, LONGEST, NotStarted, Outcome, PressEnd as End, Requests, Row, State, Step, go, held_at,
+    ids, in_run, of_same_request, row, settle, started_today,
 };
 use super::text::laid;
 use super::{Bot, Button, Discord, Inner, Model};
@@ -166,14 +166,7 @@ fn follow(
     let from = |steps: &[Step]| steps.iter().copied().map(State::Held).collect::<Vec<_>>();
     match seen {
         Seen::Waiting(since) => {
-            let at: String =
-                conn.query_row("SELECT state_at FROM request WHERE id = ?1", [id], |r| {
-                    r.get(0)
-                })?;
-            // A time that does not read says nothing of how long it waits.
-            let since = [parse_time(&at).ok(), *since].into_iter().flatten().min();
-            let waited = since.and_then(|since| Duration::try_from(now.duration_since(since)).ok());
-            if waited.is_some_and(|waited| waited >= limit) {
+            if waits_past(conn, id, *since, limit, now)? {
                 go(conn, id, &from(&[There]), State::Held(Late), now)?;
             }
         }
@@ -189,13 +182,30 @@ fn follow(
     Ok(())
 }
 
+/// Whether request `id`, which the receiver holds, has waited for `limit`: since the receiver says it has
+/// it, or since kureha knows that, whichever is earlier. A time that does not read says nothing.
+fn waits_past(
+    conn: &Connection,
+    id: i64,
+    since: Option<Timestamp>,
+    limit: Duration,
+    now: Timestamp,
+) -> Result<bool, Error> {
+    let held = held_at(conn, id)?.and_then(|at| parse_time(&at).ok());
+    let since = [held, since].into_iter().flatten().min();
+    let waited = since.and_then(|since| Duration::try_from(now.duration_since(since)).ok());
+    Ok(waited.is_some_and(|waited| waited >= limit))
+}
+
 // ---- the DM of the state a request is in
 
 impl<D: Discord, M: Model> Bot<D, M> {
     /// Request `id` as it is now and what the person is to be told of it; `None` when that was told,
     /// when there is nothing to tell, and while the answer waits for a read.
     async fn untold(&self, id: i64) -> Result<Option<(Row, Told)>, String> {
-        let (bot, limit) = (self.inner.clone(), self.unread_limit());
+        // How long a request may wait before the person is told.
+        let limit = self.inner.health.lock().unwrap().limit();
+        let (bot, now) = (self.inner.clone(), self.inner.now());
         blocking(&self.inner, move |c| {
             let untold = format!("id = ?1 AND told_at IS NULL AND {TOLD_OF}");
             if ids(c, &untold, [id])?.is_empty() {
@@ -209,9 +219,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
             let listed = listed.filter(|l| l.who == row.receiver);
             let told = match (row.state, listed) {
                 (State::Unknown, _) => Some(Told::Unknown(button(&bot.requests, &row))),
-                // Only while the list says so: it may have been taken since.
+                // Only while the list says so, as it may have been taken since, and by the limit of now,
+                // which the words name: the one it was found late by can have been a shorter one.
                 (State::Held(Step::Late), Some(l)) => match l.seen.get(&row.key) {
-                    Some(Seen::Waiting(_)) => Some(Told::Fixed((l.late)(limit))),
+                    Some(Seen::Waiting(since)) if waits_past(c, id, *since, limit, now)? => {
+                        Some(Told::Fixed((l.late)(limit.as_secs() / 60)))
+                    }
                     _ => None,
                 },
                 (State::Held(Step::Ended), Some(l)) => match l.seen.get(&row.key) {
@@ -224,11 +237,6 @@ impl<D: Discord, M: Model> Bot<D, M> {
             Ok(told.map(|told| (row, told)))
         })
         .await
-    }
-
-    /// How many minutes a request may wait before the person is told.
-    fn unread_limit(&self) -> u64 {
-        self.inner.health.lock().unwrap().limit().as_secs() / 60
     }
 
     /// The one DM of the state request `id` is in, if it has one. It is never edited, and that of an

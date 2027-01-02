@@ -538,7 +538,7 @@ fn empty(conn: &Connection, id: i64, by: &str, now: Timestamp) -> Result<bool, E
 
 /// When the receiver took request `id`, which has come further since; the newest such event, as a number
 /// is used again once an older copy of the record was put back.
-fn held_at(conn: &Connection, id: i64) -> Result<Option<String>, Error> {
+pub(super) fn held_at(conn: &Connection, id: i64) -> Result<Option<String>, Error> {
     Ok(conn
         .query_row(
             "SELECT at FROM event WHERE kind = ?1 AND \"ref\" = ?2 AND detail = ?3

@@ -293,10 +293,17 @@ async fn a_late_dm_goes_out_only_while_the_list_says_that_it_waits() {
     assert_eq!(rig.told(), []);
     rig.read(vec![row("closed")]).await;
     assert_eq!(rig.told(), []);
+    // The limit was made longer since: it waits for an hour, and that is not long enough any more.
+    let minutes = |n: u64| Duration::from_secs(n * 60);
+    rig.bot.set_unreadable_limit(minutes(61));
+    rig.read(vec![row("waiting")]).await;
+    assert_eq!(rig.told(), []);
+    rig.bot.set_unreadable_limit(minutes(60));
     rig.read(vec![row("waiting")]).await;
     let told = rig.told();
     assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].0.contains("秘書（AI）に渡っていません"), "{told:?}");
+    let late = "60分以上たっても、秘書（AI）に渡っていません";
+    assert!(told[0].0.contains(late), "{told:?}");
 }
 
 /// Discord answers while the repeat is being started: the mark of the DM is written then, and the start
