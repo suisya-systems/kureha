@@ -10,7 +10,6 @@ src/bot/track.rs
 src/bot/ladder.rs
 src/bot/answer.rs
 src/bot/pin.rs
-src/bot/makiba_keys.rs
 src/makiba/
 src/bot/model.rs
 src/bot/isolate.rs
