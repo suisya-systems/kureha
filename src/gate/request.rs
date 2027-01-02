@@ -9,7 +9,8 @@
 //! ordinary talk. This file alone writes the table `request`. Three rules:
 //!
 //! - **A card takes one press, ever.** Whatever the press comes to is the card's end; the only way to
-//!   `offered` is the person's message.
+//!   `offered` is the person's message. What the receiver does with the text afterwards, and the one
+//!   further press when it is not known whether the text arrived, are in `request_news.rs` (kureha#381).
 //! - **A stop ends every card that still waits.** The transaction that closes the gate does it, and
 //!   the one that opens it once more, for a stop that could not be written ([`end_offered`]). A
 //!   message and a press are held to the stops counted as they arrived ([`at_arrival`]), compared
@@ -27,7 +28,7 @@
 use super::answer::{self, StopCount};
 use super::approval::random_hex;
 use super::card::{
-    Made, WAKE, Waits, acknowledged, after_word, begin, blocking, in_time, put, say, thousands,
+    Made, WAKE, Waits, acknowledged, after_word, begin, blocking, put, say, thousands,
 };
 use super::history::{self, Asked};
 use super::layout::request::{self as drawn, View};
@@ -37,6 +38,7 @@ use super::stop::{Origin, Question};
 use super::text::laid;
 use super::{
     Bot, Button, Discord, Incoming, Inner, InteractionRef, Model, Outgoing, pin, put_back, remind,
+    request_news,
 };
 use crate::Error;
 use crate::store::{self, EventLog, parse_time};
@@ -44,7 +46,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -104,6 +106,20 @@ pub trait Receiver: Send + Sync + 'static {
         text: &str,
         may: &mut dyn FnMut() -> bool,
     ) -> Result<Box<dyn Waiting>, NotStarted>;
+    /// Whether it takes a text once, however often that is handed over under one key. Only then can one
+    /// go once more when it is not known whether it arrived.
+    fn takes_once(&self) -> bool {
+        false
+    }
+    /// As [`Receiver::start`], with the key and the text of an earlier hand-over whose end is not known.
+    fn start_again(
+        &self,
+        _key: &str,
+        _text: &str,
+        _may: &mut dyn FnMut() -> bool,
+    ) -> Result<Box<dyn Waiting>, NotStarted> {
+        Err(NotStarted::Failed("it takes no text twice".to_string()))
+    }
 }
 
 /// A hand-over that started.
@@ -122,6 +138,9 @@ pub enum Outcome {
     Held,
     /// It refused, and wrote nothing.
     Refused,
+    /// It refused this further hand-over, which says nothing of the earlier one
+    /// ([`Receiver::start_again`] alone).
+    Silent,
     /// Anything else.
     Unknown,
 }
@@ -141,11 +160,14 @@ pub(super) struct Requests {
     /// The word of a receiver the person asked for that cannot be used in this run.
     off: Mutex<Option<String>>,
     /// The name of this run: a row that is `calling` for another one was left on its way.
-    run: String,
+    pub(super) run: String,
     /// The cards pressed in this run, by number and name. It holds back a second press when the first
     /// could not be written down.
     pressed: Mutex<HashSet<(i64, String)>>,
-    wake: tokio::sync::Notify,
+    pub(super) wake: tokio::sync::Notify,
+    /// What the receiver says became of the requests.
+    pub(super) news: request_news::News,
+    pub(super) repeats: request_news::Repeats,
 }
 
 impl Default for Requests {
@@ -156,12 +178,14 @@ impl Default for Requests {
             run: random_hex(),
             pressed: Mutex::default(),
             wake: tokio::sync::Notify::new(),
+            news: request_news::News::default(),
+            repeats: request_news::Repeats::default(),
         }
     }
 }
 
 impl Requests {
-    fn receiver(&self) -> Option<Arc<dyn Receiver>> {
+    pub(super) fn receiver(&self) -> Option<Arc<dyn Receiver>> {
         self.receiver.lock().unwrap().clone()
     }
 
@@ -180,7 +204,7 @@ impl Requests {
 
     /// Where to look when it is not known whether a text arrived: what the receiver says, when it is
     /// set and is the one named `who`, where that is known.
-    fn look(&self, who: Option<&str>) -> String {
+    pub(super) fn look(&self, who: Option<&str>) -> String {
         self.receiver()
             .filter(|r| who.is_none_or(|who| r.words().name == who))
             .map_or_else(|| laid("request_look_card", &[]), |r| r.look())
@@ -188,14 +212,15 @@ impl Requests {
 }
 
 /// A new part of a card's name. A name is `<of the request>.<of the send>`: the first part is made with
-/// the row and stays, the second is new for each send.
+/// the row and stays, the second is new for each send, and for each hand-over that ends not known: the
+/// button that repeats it belongs to that one end.
 fn name_part() -> String {
     random_hex()[..16].to_string()
 }
 
 /// Whether a button named `button` belongs to the request whose card is named `card`, and not to
 /// another one that had the same number before an older copy of the record was put back.
-fn of_same_request(card: &str, button: &str) -> bool {
+pub(super) fn of_same_request(card: &str, button: &str) -> bool {
     match (card.split_once('.'), button.split_once('.')) {
         (Some((card, _)), Some((button, _))) => card == button,
         _ => true,
@@ -208,10 +233,24 @@ fn of_same_request(card: &str, button: &str) -> bool {
 pub(super) enum State {
     Offered,
     Calling,
-    Held,
+    Held(Step),
     Refused,
     Unknown,
     Dismissed(Why),
+}
+
+/// How far a request that the receiver holds has come, as far as its screen was read. It only goes
+/// forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Step {
+    /// The receiver has it, and nothing more is known.
+    There,
+    /// It is still not handed on, past the limit.
+    Late,
+    /// Handed on to who answers it.
+    Taken,
+    /// Answered.
+    Ended,
 }
 
 /// Why a card ended with nothing handed over.
@@ -228,12 +267,20 @@ pub(super) enum Why {
     Erased,
 }
 
+/// The column `state` of a request that the receiver holds, in every [`Step`].
+const HELD: &str = "held";
+/// The detail of the event when a further hand-over did not start: the row is `unknown` as before.
+const AGAIN_NOT_STARTED: &str = "unknown not_started";
+
 impl State {
     /// Every state a card can come to.
-    pub(super) const ALL: [State; 11] = [
+    pub(super) const ALL: [State; 14] = [
         State::Offered,
         State::Calling,
-        State::Held,
+        State::Held(Step::There),
+        State::Held(Step::Late),
+        State::Held(Step::Taken),
+        State::Held(Step::Ended),
         State::Refused,
         State::Unknown,
         State::Dismissed(Why::Person),
@@ -245,11 +292,19 @@ impl State {
     ];
 
     /// As the columns `state` and `why` hold it.
-    fn names(self) -> (&'static str, &'static str) {
+    pub(super) fn names(self) -> (&'static str, &'static str) {
         match self {
             State::Offered => ("offered", ""),
             State::Calling => ("calling", ""),
-            State::Held => ("held", ""),
+            State::Held(step) => (
+                HELD,
+                match step {
+                    Step::There => "",
+                    Step::Late => "late",
+                    Step::Taken => "taken",
+                    Step::Ended => "ended",
+                },
+            ),
             State::Refused => ("refused", ""),
             State::Unknown => ("unknown", ""),
             State::Dismissed(why) => (
@@ -273,18 +328,18 @@ impl State {
     }
 }
 
-struct Row {
-    id: i64,
-    receiver: String,
-    key: String,
-    text: String,
+pub(super) struct Row {
+    pub(super) id: i64,
+    pub(super) receiver: String,
+    pub(super) key: String,
+    pub(super) text: String,
     taken_out: usize,
-    state: State,
-    state_at: Timestamp,
+    pub(super) state: State,
+    pub(super) state_at: Timestamp,
     /// A press was written down: its run is in the row.
     pressed: bool,
-    name: String,
-    channel: u64,
+    pub(super) name: String,
+    pub(super) channel: u64,
     message: Option<u64>,
     /// How its message is made: `laid`, `least` (the short sentence, laid out) or `plain`.
     form: String,
@@ -302,7 +357,7 @@ impl Row {
 const COLUMNS: &str = "id, receiver, key, text, taken_out, state, why, state_at, name, channel, \
                        message_id, form, run <> ''";
 
-fn row(conn: &Connection, id: i64) -> Result<Option<Row>, Error> {
+pub(super) fn row(conn: &Connection, id: i64) -> Result<Option<Row>, Error> {
     let read = conn
         .query_row(
             &format!("SELECT {COLUMNS} FROM request WHERE id = ?1"),
@@ -338,18 +393,20 @@ fn row(conn: &Connection, id: i64) -> Result<Option<Row>, Error> {
 fn note(conn: &Connection, id: i64, state: State, now: Timestamp) -> Result<(), Error> {
     let (state, why) = state.names();
     let detail = format!("{state} {why}");
-    store::append(
-        conn,
-        now,
-        REQUEST,
-        &format!("request@{id}"),
-        detail.trim_end(),
-    )
+    note_as(conn, id, detail.trim_end(), now)
+}
+
+fn note_as(conn: &Connection, id: i64, detail: &str, now: Timestamp) -> Result<(), Error> {
+    store::append(conn, now, REQUEST, &format!("request@{id}"), detail)
 }
 
 /// Moves request `id` to `to`, when its state is one of `from`; whether it did. It reads nothing else
-/// of the row, so that a damaged one holds up neither a stop nor the other cards.
-fn go(
+/// of the row, so that a damaged one holds up neither a stop nor the other cards; only of a held one the
+/// step too.
+///
+/// The DM of the state it comes to has not gone yet (`told_at`). Only a further hand-over leaves the mark
+/// of the end before it, which stands again when nothing starts ([`back`]).
+pub(super) fn go(
     conn: &Connection,
     id: i64,
     from: &[State],
@@ -359,18 +416,72 @@ fn go(
     let (state, why) = to.names();
     let mut moved = 0;
     for from in from {
+        let (was, step) = from.names();
         moved += conn.execute(
-            "UPDATE request SET state = ?2, why = ?3, state_at = ?4 WHERE id = ?1 AND state = ?5",
-            params![id, state, why, now.to_string(), from.names().0],
+            "UPDATE request SET state = ?2, why = ?3, state_at = ?4,
+                 told_at = CASE WHEN state = 'unknown' AND ?2 = 'calling' THEN told_at END
+             WHERE id = ?1 AND state = ?5 AND (state <> 'held' OR why = ?6)",
+            params![id, state, why, now.to_string(), was, step],
         )?;
     }
     if moved > 0 {
+        if to == State::Unknown {
+            rename(conn, id)?;
+        }
         note(conn, id, to, now)?;
     }
     Ok(moved > 0)
 }
 
-fn ids(conn: &Connection, which: &str, values: impl rusqlite::Params) -> Result<Vec<i64>, Error> {
+/// Gives the buttons of request `id` a new name, whose first part stays that of the request.
+fn rename(conn: &Connection, id: i64) -> Result<(), Error> {
+    conn.execute(
+        "UPDATE request SET name = substr(name, 1, instr(name, '.')) || ?2 WHERE id = ?1",
+        params![id, name_part()],
+    )?;
+    Ok(())
+}
+
+/// Takes the further hand-over of request `id` back, of which nothing started: the earlier end is not
+/// known as before, with its name and the mark of its DM.
+fn back(conn: &Connection, id: i64, now: Timestamp) -> Result<(), Error> {
+    let moved = conn.execute(
+        "UPDATE request SET state = 'unknown', why = '', state_at = ?2
+         WHERE id = ?1 AND state = 'calling'",
+        params![id, now.to_string()],
+    )?;
+    if moved > 0 {
+        note_as(conn, id, AGAIN_NOT_STARTED, now)?;
+    }
+    Ok(())
+}
+
+/// Writes down that request `id` is handed over in `run`.
+pub(super) fn in_run(conn: &Connection, id: i64, run: &str) -> Result<(), Error> {
+    conn.execute(
+        "UPDATE request SET run = ?2 WHERE id = ?1",
+        params![id, run],
+    )?;
+    Ok(())
+}
+
+/// Writes down that the DM made from `row` went, while the request has not come to another end since. A
+/// further hand-over may be under way: the mark is of the end before it.
+pub(super) fn told(conn: &Connection, row: &Row, now: Timestamp) -> Result<(), Error> {
+    let (state, why) = row.state.names();
+    conn.execute(
+        "UPDATE request SET told_at = ?2 WHERE id = ?1 AND name = ?3
+             AND ((state = ?4 AND why = ?5) OR (state = 'calling' AND ?4 = 'unknown'))",
+        params![row.id, now.to_string(), row.name, state, why],
+    )?;
+    Ok(())
+}
+
+pub(super) fn ids(
+    conn: &Connection,
+    which: &str,
+    values: impl rusqlite::Params,
+) -> Result<Vec<i64>, Error> {
     let mut stmt = conn.prepare(&format!("SELECT id FROM request WHERE {which} ORDER BY id"))?;
     let ids = stmt.query_map(values, |r| r.get(0))?;
     Ok(ids.collect::<Result<_, _>>()?)
@@ -400,6 +511,8 @@ pub struct Erased {
     pub handed_before: usize,
     /// Those that are being handed over: left as they are.
     pub calling: Vec<i64>,
+    /// How many of those without a text, by this forget or before, the receiver has answered.
+    pub answered: usize,
 }
 
 /// A request whose text the receiver has, or may have.
@@ -407,7 +520,7 @@ pub struct Erased {
 pub struct HandedOver {
     pub id: i64,
     pub receiver: String,
-    /// When it came to its state, as the record holds it.
+    /// When the receiver took it, or when its end was not known, as the record holds it.
     pub at: String,
     /// The receiver said that it has the text; else that is not known.
     pub held: bool,
@@ -423,6 +536,19 @@ fn empty(conn: &Connection, id: i64, by: &str, now: Timestamp) -> Result<bool, E
     Ok(ended)
 }
 
+/// When the receiver took request `id`, which has come further since; the newest such event, as a number
+/// is used again once an older copy of the record was put back.
+pub(super) fn held_at(conn: &Connection, id: i64) -> Result<Option<String>, Error> {
+    Ok(conn
+        .query_row(
+            "SELECT at FROM event WHERE kind = ?1 AND \"ref\" = ?2 AND detail = ?3
+             ORDER BY id DESC LIMIT 1",
+            params![REQUEST, format!("request@{id}"), HELD],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 /// Empties the text of every request made before `before`, in one transaction, except those that are
 /// being handed over.
 pub fn forget_before(
@@ -431,26 +557,31 @@ pub fn forget_before(
     now: Timestamp,
 ) -> Result<Erased, Error> {
     let tx = begin(conn)?;
-    let made: Vec<(HandedOver, String, String, bool)> = tx
+    let made: Vec<(HandedOver, (String, String), String, bool)> = tx
         .prepare(
-            "SELECT id, receiver, state_at, state, made_at, text = '' FROM request ORDER BY id",
+            "SELECT id, receiver, state_at, state, why, made_at, text = '' FROM request ORDER BY id",
         )?
         .query_map([], |r| {
-            let state: String = r.get(3)?;
+            let state: (String, String) = (r.get(3)?, r.get(4)?);
             let request = HandedOver {
                 id: r.get(0)?,
                 receiver: r.get(1)?,
                 at: r.get(2)?,
-                held: state == State::Held.names().0,
+                held: state.0 == HELD,
             };
-            Ok((request, state, r.get(4)?, r.get(5)?))
+            Ok((request, state, r.get(5)?, r.get(6)?))
         })?
         .collect::<Result<_, _>>()?;
     let mut erased = Erased::default();
-    for (request, state, made_at, empty_already) in made {
+    for (mut request, (state, step), made_at, empty_already) in made {
         if parse_time(&made_at)? >= before {
             continue;
         }
+        if request.held && !step.is_empty() {
+            request.at = held_at(&tx, request.id)?.unwrap_or(request.at);
+        }
+        let ended = State::Held(Step::Ended).names();
+        erased.answered += usize::from((state.as_str(), step.as_str()) == ended);
         if state == State::Calling.names().0 {
             erased.calling.push(request.id);
             continue;
@@ -497,11 +628,12 @@ pub(super) fn expire(conn: &Connection, cutoff: Timestamp, now: Timestamp) -> Re
 /// receiver is not `receiver`.
 fn retire(
     conn: &Connection,
-    run: &str,
+    requests: &Requests,
     receiver: Option<&str>,
+    limit: Duration,
     now: Timestamp,
 ) -> Result<(), Error> {
-    let left = |c: &Connection| ids(c, "state = 'calling' AND run <> ?1", [run]);
+    let left = |c: &Connection| ids(c, "state = 'calling' AND run <> ?1", [&requests.run]);
     let off = |c: &Connection| ids(c, "state = 'offered' AND receiver IS NOT ?1", [receiver]);
     if left(conn)?.is_empty() && off(conn)?.is_empty() {
         return Ok(());
@@ -509,6 +641,7 @@ fn retire(
     let tx = begin(conn)?;
     for id in left(&tx)? {
         go(&tx, id, &[State::Calling], State::Unknown, now)?;
+        request_news::seen_already(&tx, requests, id, limit, now)?;
     }
     for id in off(&tx)? {
         let to = State::Dismissed(Why::Off);
@@ -526,7 +659,7 @@ pub(super) enum Press {
     No,
 }
 
-/// A message that asks for work, or a press on a card.
+/// A message that asks for work, a press on a card, or one that hands a text over once more.
 pub(super) enum Arrived {
     Message {
         channel: u64,
@@ -538,6 +671,13 @@ pub(super) enum Arrived {
         channel: u64,
         interaction: InteractionRef,
         press: Press,
+        id: i64,
+        name: String,
+        stops: Option<StopCount>,
+    },
+    Again {
+        channel: u64,
+        interaction: InteractionRef,
         id: i64,
         name: String,
         stops: Option<StopCount>,
@@ -576,6 +716,15 @@ pub(super) fn at_arrival<D: Discord, M: Model>(
             custom_id,
             ..
         } => {
+            if let Some((id, name)) = request_news::parse(custom_id) {
+                return Some(Arrived::Again {
+                    channel: *channel,
+                    interaction: interaction.clone(),
+                    id,
+                    name: name.to_string(),
+                    stops: answer::stops_on_arrival(inner),
+                });
+            }
             let (press, id, name) = parse(custom_id)?;
             Some(Arrived::Press {
                 channel: *channel,
@@ -611,13 +760,36 @@ pub(super) async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, arrived: 
                 return inner.log.line(&format!("request {id}: no press: {e}"));
             }
             if let Some(words) = pressed(&inner, press, id, name, stops).await {
-                let to = Origin::Interaction(interaction, channel);
-                let dm = Outgoing::composed(words).into();
-                if let Err(e) = super::answer_past_stop(&inner, &to, dm).await {
-                    inner.log.line(&format!("reply to the press failed: {e}"));
-                }
+                reply(&inner, interaction, channel, words).await;
             }
         }
+        Arrived::Again {
+            channel,
+            interaction,
+            id,
+            name,
+            stops,
+        } => {
+            if let Err(e) = acknowledged(&inner, &interaction).await {
+                return inner.log.line(&format!("request {id}: no press: {e}"));
+            }
+            if let Some(words) = request_news::pressed(&inner, id, name, stops).await {
+                reply(&inner, interaction, channel, words).await;
+            }
+        }
+    }
+}
+
+async fn reply<D: Discord, M: Model>(
+    inner: &Arc<Inner<D, M>>,
+    interaction: InteractionRef,
+    channel: u64,
+    words: String,
+) {
+    let to = Origin::Interaction(interaction, channel);
+    let dm = Outgoing::composed(words).into();
+    if let Err(e) = super::answer_past_stop(inner, &to, dm).await {
+        inner.log.line(&format!("reply to the press failed: {e}"));
     }
 }
 
@@ -945,28 +1117,35 @@ fn unpressed(row: Option<Row>, requests: &Requests, id: i64, name: &str) -> Resu
     row.ok_or_else(unread)
 }
 
-/// How many hand-overs were started since the day of `now` began in `zone`: the requests that came to
-/// `calling`, but for those that ended `dismissed` after it, of which nothing started.
-fn started_today(conn: &Connection, zone: &TimeZone, now: Timestamp) -> Result<usize, Error> {
+/// How many hand-overs were started since the day of `now` began in `zone`: how often a request came to
+/// `calling`, but for the times that nothing started, which the step after it says.
+pub(super) fn started_today(
+    conn: &Connection,
+    zone: &TimeZone,
+    now: Timestamp,
+) -> Result<usize, Error> {
     let start = zone
         .to_timestamp(zone.to_datetime(now).date().at(0, 0, 0, 0))
         .map_err(|e| Error::Command(format!("the start of the day: {e}")))?;
     let mut stmt =
         conn.prepare("SELECT at, \"ref\", detail FROM event WHERE kind = ?1 ORDER BY id")?;
     let mut steps = stmt.query([REQUEST])?;
-    let mut started = HashSet::new();
+    // Those of each request since then, and whether its last one is of the day.
+    let mut started: HashMap<String, (usize, bool)> = HashMap::new();
     while let Some(step) = steps.next()? {
         let (at, request, detail): (String, String, String) =
             (step.get(0)?, step.get(1)?, step.get(2)?);
         if detail == State::Calling.names().0 {
-            if parse_time(&at)? >= start {
-                started.insert(request);
-            }
-        } else if detail.starts_with("dismissed") {
-            started.remove(&request);
+            let today = parse_time(&at)? >= start;
+            let of = started.entry(request).or_default();
+            *of = (of.0 + usize::from(today), today);
+        } else if (detail.starts_with("dismissed") || detail == AGAIN_NOT_STARTED)
+            && let Some(of) = started.get_mut(&request)
+        {
+            *of = (of.0 - usize::from(of.1), false);
         }
     }
-    Ok(started.len())
+    Ok(started.values().map(|of| of.0).sum())
 }
 
 /// Whether a press by `name` may go on, read before anything is marked: else what to say.
@@ -1047,10 +1226,7 @@ fn begun<D: Discord, M: Model>(
             inner.requests.pressed.lock().unwrap().insert(pressed);
             marked = true;
             go(&tx, id, &[State::Offered], to, now)?;
-            tx.execute(
-                "UPDATE request SET run = ?2 WHERE id = ?1",
-                params![id, inner.requests.run],
-            )?;
+            in_run(&tx, id, &inner.requests.run)?;
             tx.commit()?;
         }
         Ok::<_, Error>(Some(may))
@@ -1115,9 +1291,9 @@ async fn pressed<D: Discord, M: Model>(
         Ok(Begun::Started(end)) => {
             inner.requests.wake.notify_one();
             let end = match tokio::time::timeout(LONGEST, end).await {
-                Ok(Ok(Outcome::Held)) => State::Held,
+                Ok(Ok(Outcome::Held)) => State::Held(Step::There),
                 Ok(Ok(Outcome::Refused)) => State::Refused,
-                Ok(Ok(Outcome::Unknown)) | Ok(Err(_)) | Err(_) => State::Unknown,
+                Ok(Ok(Outcome::Silent | Outcome::Unknown)) | Ok(Err(_)) | Err(_) => State::Unknown,
             };
             (end, false)
         }
@@ -1127,7 +1303,7 @@ async fn pressed<D: Discord, M: Model>(
             (State::Unknown, false)
         }
     };
-    let settled = settle(inner.clone(), id, end);
+    let settled = settle(inner.clone(), id, PressEnd::In(end));
     if unwritten {
         // The person is told now; the card follows when the record can be written.
         tokio::spawn(settled);
@@ -1137,37 +1313,67 @@ async fn pressed<D: Discord, M: Model>(
     None
 }
 
+/// What a press ended in.
+#[derive(Clone, Copy)]
+pub(super) enum PressEnd {
+    In(State),
+    /// Nothing started of the further hand-over of that number ([`request_news::Repeats`]).
+    NotStarted(u64),
+}
+
 /// Writes the end of a press until it is written. The receiver is not called again for it; after a
 /// restart a row left `calling` is not known. One that is `calling` for another run is that run's to
-/// end: this press was not written, and the other one was.
-async fn settle<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, id: i64, end: State) {
+/// end: this press was not written, and the other one was. So it is of a newer further hand-over. Returns
+/// who has the request by its own list, when that shows it ([`request_news::seen_already`]).
+pub(super) async fn settle<D: Discord, M: Model>(
+    inner: Arc<Inner<D, M>>,
+    id: i64,
+    end: PressEnd,
+) -> Option<&'static str> {
     let mut wait = Duration::from_millis(100);
     loop {
         let (now, run) = (inner.now(), inner.requests.run.clone());
+        let (bot, limit) = (inner.clone(), inner.health.lock().unwrap().limit());
         let written = blocking(&inner, move |c| {
             let tx = begin(c)?;
             let others = "id = ?1 AND state = 'calling' AND run <> ?2";
             if ids(&tx, others, params![id, run])?.is_empty() {
-                go(&tx, id, &[State::Offered, State::Calling], end, now)?;
+                match end {
+                    PressEnd::In(end) => {
+                        go(&tx, id, &[State::Offered, State::Calling], end, now).map(drop)
+                    }
+                    PressEnd::NotStarted(n) if bot.requests.repeats.newest(id) != n => Ok(()),
+                    PressEnd::NotStarted(_) => back(&tx, id, now),
+                }?;
+                let seen = request_news::seen_already(&tx, &bot.requests, id, limit, now)?;
                 tx.commit()?;
+                return Ok(seen);
             }
-            Ok(())
+            Ok(None)
         });
-        let Err(e) = written.await else { break };
-        let name = end.names().0;
+        let e = match written.await {
+            Ok(seen) => {
+                inner.requests.wake.notify_one();
+                return seen;
+            }
+            Err(e) => e,
+        };
+        let name = match end {
+            PressEnd::In(end) => end.names().0,
+            PressEnd::NotStarted(_) => "not started",
+        };
         inner.log.line(&format!(
             "request {id}: could not write that it ended as {name}, trying again: {e}"
         ));
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(Duration::from_secs(60));
     }
-    inner.requests.wake.notify_one();
 }
 
 // ---- the loop
 
 impl<D: Discord, M: Model> Inner<D, M> {
-    fn view<'a>(&self, row: &'a Row, words: Option<&'a Words>) -> View<'a> {
+    pub(super) fn view<'a>(&self, row: &'a Row, words: Option<&'a Words>) -> View<'a> {
         View {
             id: row.id,
             who: &row.receiver,
@@ -1227,38 +1433,39 @@ impl<D: Discord, M: Model> Bot<D, M> {
             return;
         }
         let words = inner.requests.receiver().map(|r| r.words());
-        let (run, set) = (
-            inner.requests.run.clone(),
-            words.as_ref().map(|w| w.name.clone()),
-        );
-        let now = inner.now();
+        let (bot, set) = (inner.clone(), words.as_ref().map(|w| w.name.clone()));
+        let (now, limit) = (inner.now(), inner.health.lock().unwrap().limit());
         let behind = blocking(inner, move |c| {
-            retire(c, &run, set.as_deref(), now)?;
-            ids(
-                c,
-                "drawn <> state || ':' || why || ':' || CASE text WHEN '' THEN '' ELSE 'text' END
-                 OR (state = 'unknown' AND told_at IS NULL)",
-                [],
-            )
+            retire(c, &bot.requests, set.as_deref(), limit, now)?;
+            // With the state each has come to: what failed for an earlier one is no reason to wait.
+            let mut stmt = c.prepare(&format!(
+                "SELECT id, state || ':' || why FROM request
+                 WHERE drawn <> state || ':' || why || ':' || CASE text WHEN '' THEN '' ELSE 'text' END
+                    OR (told_at IS NULL AND {})
+                 ORDER BY id",
+                request_news::TOLD_OF
+            ))?;
+            let behind = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(behind.collect::<Result<Vec<(i64, String)>, _>>()?)
         });
         let behind = match behind.await {
-            Ok(ids) => ids,
+            Ok(behind) => behind,
             Err(e) => {
                 return inner
                     .log
                     .line(&format!("the requests could not be looked at: {e}"));
             }
         };
-        waits.keep(&behind);
-        for id in behind {
-            if waits.waits(id, "") {
+        waits.keep(&behind.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+        for (id, state) in behind {
+            if waits.waits(id, &state) {
                 continue;
             }
             match self.show(id, words.as_ref()).await {
                 Ok(()) => waits.done(id),
                 Err(e) => {
                     inner.log.line(&format!("request {id}: not shown yet: {e}"));
-                    waits.failed(id, "");
+                    waits.failed(id, &state);
                 }
             }
         }
@@ -1296,8 +1503,8 @@ impl<D: Discord, M: Model> Bot<D, M> {
         };
         // Also when the card cannot be edited, for one because the person deleted it. Not by a look that
         // began before the resume: a forget may come between its read and the DM.
-        if row.state == State::Unknown && !holds {
-            self.tell_unknown(id).await?;
+        if !holds {
+            self.tell_news(id).await?;
         }
         drawn
     }
@@ -1365,59 +1572,5 @@ impl<D: Discord, M: Model> Bot<D, M> {
         .await?;
         inner.requests.wake.notify_one();
         Ok(())
-    }
-
-    /// Request `id` as it is now, while nobody was told that its end is not known.
-    async fn untold(&self, id: i64) -> Result<Option<Row>, String> {
-        blocking(&self.inner, move |c| {
-            match ids(c, "id = ?1 AND told_at IS NULL", [id])?.is_empty() {
-                true => Ok(None),
-                false => row(c, id),
-            }
-        })
-        .await
-    }
-
-    /// The one DM that says that it is not known whether the text arrived. It shows the text's
-    /// beginning and is never edited, so the row is read right before each send: a text erased while
-    /// the one before was under way does not go out again.
-    async fn tell_unknown(&self, id: i64) -> Result<(), String> {
-        let inner = &self.inner;
-        let Some(row) = self.untold(id).await? else {
-            return Ok(());
-        };
-        if !inner.may_send() {
-            return Ok(());
-        }
-        let dm = drawn::unknown(&inner.view(&row, None));
-        match in_time(inner.discord.send_laid(row.channel, dm)).await {
-            Ok(()) => {}
-            Err(LaidError::Failed(e)) => return Err(e),
-            Err(LaidError::Refused(e)) => {
-                inner
-                    .log
-                    .line(&format!("a layout was refused, sent as plain text: {e}"));
-                let Some(row) = self.untold(id).await? else {
-                    return Ok(());
-                };
-                if !inner.may_send() {
-                    return Ok(());
-                }
-                let plain = drawn::unknown(&inner.view(&row, None)).plain;
-                let sent = inner.discord.send(row.channel, plain);
-                in_time(async { sent.await.map_err(LaidError::Failed) })
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-        let now = inner.now();
-        blocking(inner, move |c| {
-            c.execute(
-                "UPDATE request SET told_at = ?2 WHERE id = ?1",
-                params![id, now.to_string()],
-            )?;
-            Ok(())
-        })
-        .await
     }
 }

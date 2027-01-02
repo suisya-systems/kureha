@@ -392,10 +392,11 @@ const MIGRATIONS: &[&str] = &[
     // under; in no DM, log line or event. `text`: what the card shows and what is handed over.
     // `taken_out`: how many hidden characters it had. `state`: offered (a card waits for a press),
     // calling (handed over, its end not known yet), held, refused, unknown, dismissed; `why`: of the
-    // last. `run`: the run of kureha that made it calling. `name`: random, of the newest card's
-    // buttons. `message_id`: the card, NULL while none is known. `form`: how it is made. `drawn`:
-    // the state it shows. `told_at`: when the DM of an unknown end went. As above, `account` is in no
-    // key and a database put back to an older version may have the table.
+    // last, and of held how far it has come since (late, taken, ended; kureha#381). `run`: the run of
+    // kureha that made it calling. `name`: random, of the newest card's buttons or of the button that
+    // repeats an unknown end. `message_id`: the card, NULL while none is known. `form`: how it is made.
+    // `drawn`: the state it shows. `told_at`: when the DM of the state it is in went. As above,
+    // `account` is in no key and a database put back to an older version may have the table.
     "CREATE TABLE IF NOT EXISTS request (
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
         account    INTEGER NOT NULL,

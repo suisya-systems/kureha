@@ -1761,6 +1761,12 @@ const TABLE: &[Entry] = &[
     e("request_calling", "🟠 渡しています"),
     e("request_held", "🟢 {who} が預かりました（{at}）"),
     e(
+        "request_late",
+        "🟠 {who} が預かりました ・ まだ担当に渡っていません（{at}）",
+    ),
+    e("request_taken", "🟢 {who} の担当に渡りました（{at}）"),
+    e("request_answered", "🟢 {who} から返事が来ました（{at}）"),
+    e(
         "request_refused",
         "↩️ {who} が受け取りませんでした ・ 文は渡っていません。",
     ),
@@ -1802,6 +1808,31 @@ const TABLE: &[Entry] = &[
     e(
         "request_unknown_means",
         "{who} の返事が途中で切れました。届いているかもしれません。二重にしないため、kureha からは渡し直しません。{look}",
+    ),
+    e(
+        "request_unknown_again",
+        "{who} の返事が途中で切れました。届いているかもしれません。下のボタンで、同じ頼みごとをもう一度渡せます。前の分が届いていれば、{who} は1件として扱うので、二重にはなりません。1日の回数には数えます。",
+    ),
+    e("request_again_label", "同じ頼みごとをもう一度渡す"),
+    e(
+        "request_again_not",
+        "渡し直していません。前に渡した分が届いたかは、まだ分かりません。{look}",
+    ),
+    e(
+        "request_again_refused",
+        "{who} は、渡し直した分を受け取りませんでした。前に渡した分が届いたかは、まだ分かりません。",
+    ),
+    e(
+        "request_again_old",
+        "このボタンは、もう押されています。いちばん新しいお知らせのボタンを使ってください。",
+    ),
+    e(
+        "request_again_full",
+        "{who} へ渡す操作は1日{n}回までで、きょうの分を使い切りました。渡し直していません。前に渡した分が届いたかは、まだ分かりません。あした以降に、もう一度このボタンを押してください。",
+    ),
+    e(
+        "request_again_erased",
+        "この頼みごとの文は、kureha の記録から消したので、渡し直せません。前に渡した分が届いたかは、まだ分かりません。{look}",
     ),
     e(
         "request_look_card",
