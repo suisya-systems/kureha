@@ -36,6 +36,7 @@ pub(super) async fn run<D: Discord, M: Model>(
     // The look-ups outside that stops ended (kureha#324).
     let mut ended = Vec::new();
     let reply = if inner.children.is_open() {
+        inner.stops.resumed_by(arrived.id);
         Text::AlreadyOpen
     } else {
         let opened = match inner.events.clone() {
@@ -55,6 +56,7 @@ pub(super) async fn run<D: Discord, M: Model>(
                 let kept = std::mem::take(&mut *inner.dropped.lock().unwrap());
                 inner.stops.reopens(arrived.id);
                 inner.children.set_open(true);
+                inner.stops.resumed_by(arrived.id);
                 // Promises that came due while the gate was closed return now.
                 inner.promise_wake.notify_one();
                 let dropped = Dropped {

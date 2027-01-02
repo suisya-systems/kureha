@@ -8,17 +8,23 @@
 //! press that sends waits for the acknowledgement no longer than that (kureha#309).
 //!
 //! The person is told of each question that a stop left unanswered ([`Question`], kureha#488).
+//!
+//! At each new session with Discord the DM is read back for a stop word that was not taken in
+//! ([`look_back`]).
 
 use super::layout::{Dm, Sheet, said};
-use super::text::{Text, laid, stop_reply_naming};
-use super::{Began, Children, Discord, Inner, InteractionRef, Model, Outgoing};
+use super::text::{Text, is_resume_word, is_stop_word, laid, stop_reply_naming};
+use super::{Began, Bot, Children, Discord, Inner, InteractionRef, Model, Outgoing, PAST_PAGE};
 use super::{job_card, pin};
 use crate::store::{Dropped, kind};
+use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{MutexGuard, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout};
 
 pub(super) enum Origin {
     Channel(u64),
@@ -147,8 +153,18 @@ pub(super) struct Stops {
     /// When the latest stop was made ([`made_at`]). A start with a closed gate counts as one: what closed
     /// the gate came before it. 0 with none.
     latest: AtomicU64,
+    /// When the latest resume of this run that found the gate open, or opened it, was made. Written
+    /// under `gate_op`; only a stop word that was read back is held against it. 0 with none. A resume
+    /// that left the gate closed does not move it, nor does one that was read back.
+    resumed: AtomicU64,
+    /// The ids of the stop words that this run read back and carried out: a few at most. Locked while a
+    /// stop is counted, across no wait, so that a word that is read back and arrives too is counted once.
+    read_back: Mutex<HashSet<u64>>,
+    /// How many sessions with Discord began.
+    sessions: AtomicU64,
     /// The id of the latest resume that opened the closed gate; 0 with none in this run. A resume at an
-    /// open gate does not move it: what was sent before that one is wanted.
+    /// open gate does not move it: what was sent before that one is wanted. Nor does any stop, or anything
+    /// that was read back.
     reopened: AtomicU64,
 }
 
@@ -175,8 +191,62 @@ impl Stops {
             asked: children.stops_asked(),
             closed: watch::Sender::new(0),
             latest: AtomicU64::new(latest),
+            resumed: AtomicU64::new(0),
+            read_back: Mutex::default(),
+            sessions: AtomicU64::new(0),
             reopened: AtomicU64::new(0),
         }
+    }
+
+    /// Counts a stop that arrives, with Discord's `id` of it; false for a message that was read back and
+    /// carried out already.
+    fn count(&self, id: Option<u64>) -> bool {
+        let read_back = self.read_back.lock().unwrap();
+        if id.is_some_and(|id| read_back.contains(&id)) {
+            return false;
+        }
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if let Some(id) = id {
+            self.note(id);
+        }
+        true
+    }
+
+    /// Counts the stop `id` that was read back; false, only noting it, while one that arrived is on its
+    /// way, maybe the same: that one closes the gate. To be called under `gate_op`.
+    fn count_read_back(&self, id: u64) -> bool {
+        let mut read_back = self.read_back.lock().unwrap();
+        self.note(id);
+        if self.on_the_way() {
+            return false;
+        }
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        read_back.insert(id);
+        true
+    }
+
+    /// A session with Discord began; its number.
+    pub(super) fn new_session(&self) -> u64 {
+        self.sessions.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Notes when the stop `id` was made.
+    fn note(&self, id: u64) {
+        self.latest.fetch_max(made_at(id), Ordering::SeqCst);
+    }
+
+    /// The resume `id` holds: the gate is open. To be called under `gate_op`.
+    pub(super) fn resumed_by(&self, id: Option<u64>) {
+        if let Some(id) = id {
+            self.resumed.fetch_max(made_at(id), Ordering::SeqCst);
+        }
+    }
+
+    /// Whether a resume is later than the stop `stop` that was read back, as [`Stops::all_before`] has it:
+    /// `resume`, which was read back too, or one that was taken in.
+    fn is_over(&self, stop: u64, resume: Option<u64>) -> bool {
+        let resumed = self.resumed.load(Ordering::SeqCst);
+        resumed.max(resume.map_or(0, made_at)) > made_at(stop) + CLOCKS_APART
     }
 
     /// Whether the resume with the id `resume` is later than every stop, by more than the clocks may be
@@ -348,17 +418,146 @@ pub(super) async fn tell_unanswered<D: Discord, M: Model>(
 }
 
 /// Counts the stop at once, then carries it out in a task of its own. `id` is Discord's, of its message
-/// or its press.
+/// or its press. A message that was read back and carried out already is no second stop.
 pub(super) fn start<D: Discord, M: Model>(
     inner: Arc<Inner<D, M>>,
     origin: Origin,
     id: Option<u64>,
 ) -> JoinHandle<()> {
-    inner.stops.asked.fetch_add(1, Ordering::SeqCst);
-    if let Some(id) = id {
-        inner.stops.latest.fetch_max(made_at(id), Ordering::SeqCst);
+    if !inner.stops.count(id) {
+        return tokio::spawn(async {});
     }
     tokio::spawn(run(inner, origin))
+}
+
+/// How long opening the DM, and each page of it, may take.
+const READ_WAIT: Duration = Duration::from_secs(30);
+
+/// The wait after a try that failed; it doubles up to [`LONGEST_BREAK`].
+const FIRST_BREAK: Duration = Duration::from_secs(5);
+const LONGEST_BREAK: Duration = Duration::from_secs(60);
+
+/// The most pages of [`PAST_PAGE`] messages one look reads: 1,000 messages.
+const PAGES: usize = 10;
+
+/// A stop word of the person's in the DM, and the newest resume word after it.
+struct Found {
+    channel: u64,
+    stop: u64,
+    resume: Option<u64>,
+}
+
+/// Looks back at the DM once a new session with Discord began: what the person sent while there was none
+/// is not delivered. With an open gate and no later resume, a stop word there was not carried out, so it is
+/// now. It opens no gate, and what else it reads goes nowhere. A DM that cannot be read is tried until it
+/// can, and the person is told once, after the limit (`KUREHA_UNREADABLE_MINUTES`). `session` is the
+/// number of the session.
+pub(super) async fn look_back<D: Discord, M: Model>(bot: Bot<D, M>, session: u64) {
+    let inner = &bot.inner;
+    let limit = inner.health.lock().unwrap().limit();
+    let (began, mut told, mut pause) = (Instant::now(), false, FIRST_BREAK);
+    let found = loop {
+        match read_back(&bot).await {
+            Ok(found) => break found,
+            Err(e) => inner.log.line(&format!("the DM could not be read: {e}")),
+        }
+        // Here and not in the outbox, where it could wait until it is untrue.
+        let unread = began.elapsed();
+        if !told && unread >= limit {
+            told = tell_unread(inner, unread.as_secs() / 60).await;
+        }
+        tokio::time::sleep(pause).await;
+        pause = pause.saturating_mul(2).min(LONGEST_BREAK);
+    };
+    if let Some(found) = found {
+        // In a task of its own: the next session ends this look, and no stop half way.
+        let _ = tokio::spawn(carry_out(inner.clone(), found, session)).await;
+    }
+}
+
+/// The newest stop word of the person's in the DM, if it can matter. Each page is asked for by the oldest
+/// message of the one before, so that none is missed or read twice when new ones come meanwhile.
+async fn read_back<D: Discord, M: Model>(bot: &Bot<D, M>) -> Result<Option<Found>, String> {
+    let inner = &bot.inner;
+    let late = |_| "no answer in time".to_string();
+    let channel = timeout(READ_WAIT, bot.dm_channel()).await.map_err(late)?;
+    let channel = channel.ok_or("it could not be opened")?;
+    let (mut resume, mut before) = (None, None);
+    for _ in 0..PAGES {
+        let page = inner.discord.newest_messages(channel, before);
+        let mut page = timeout(READ_WAIT, page).await.map_err(late)??;
+        page.sort_unstable_by_key(|m| Reverse(m.id));
+        for m in page.iter().filter(|m| m.author == inner.config.person) {
+            if is_stop_word(&m.text) {
+                return Ok(Some(Found {
+                    channel,
+                    stop: m.id,
+                    resume,
+                }));
+            }
+            // One edited into a resume word was taken in as what it said before.
+            if resume.is_none() && !m.edited && is_resume_word(&m.text) {
+                resume = Some(m.id);
+            }
+        }
+        let Some(oldest) = page.last().map(|m| m.id) else {
+            break;
+        };
+        // No stop from before this is later than the resume. With a closed gate its time counts all the
+        // same (`carry_out`).
+        let over = resume.is_some_and(|r| made_at(r) > made_at(oldest) + CLOCKS_APART);
+        if page.len() < usize::from(PAST_PAGE) || over && inner.children.is_open() {
+            break;
+        }
+        before = Some(oldest);
+    }
+    Ok(None)
+}
+
+/// Carries out a stop word that was read back, unless it is over. That is decided before it is counted,
+/// as a count ends work and presses on their way. Once a newer session than `session` began, its look
+/// decides: it reads what was sent before it, which this one may lack.
+async fn carry_out<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, found: Found, session: u64) {
+    let op = inner.gate_op.lock().await;
+    if inner.stops.sessions.load(Ordering::SeqCst) != session {
+        return;
+    }
+    if !inner.children.is_open() {
+        // A resume from before it that is still on its way does not open the gate.
+        return inner.stops.note(found.stop);
+    }
+    if inner.stops.is_over(found.stop, found.resume) || !inner.stops.count_read_back(found.stop) {
+        return;
+    }
+    let origin = Origin::Channel(found.channel);
+    close(&inner, op, origin, None, Some(found.stop)).await;
+}
+
+/// Tells the person that the DM cannot be read back; false when Discord did not take it, or the gate is
+/// closed.
+async fn tell_unread<D: Discord, M: Model>(inner: &Inner<D, M>, minutes: u64) -> bool {
+    let open = || inner.children.is_open();
+    let Some(channel) = *inner.dm.lock().unwrap() else {
+        return false;
+    };
+    let said = || open().then(|| said::dm_unread(minutes));
+    let Some((mut turn, dm)) = inner.outbox.replies.turn_for(said) else {
+        return false;
+    };
+    turn.come().await;
+    if !open() {
+        return false;
+    }
+    let to = Origin::Channel(channel);
+    let sent = super::answer_while(inner, &to, dm, open);
+    let sent = timeout(DM_WAIT, sent).await;
+    match sent.unwrap_or_else(|_| Err("no answer in time".to_string())) {
+        Ok(sent) => sent,
+        Err(e) => {
+            inner.log.line(&format!("send failed: {e}"));
+            false
+        }
+    }
 }
 
 async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
@@ -377,7 +576,18 @@ async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
     // writes and the kill only, never across a Discord call: a resume holds it for one write,
     // and a second stop waits at most for the first one's kill.
     let op = inner.gate_op.lock().await;
+    close(&inner, op, origin, ack, None).await;
+}
 
+/// The stop itself, once it is counted and holds `gate_op`. `read_back`: the id of its message, when that
+/// was read back and not taken in; its reply then says so first.
+async fn close<D: Discord, M: Model>(
+    inner: &Arc<Inner<D, M>>,
+    op: MutexGuard<'_, ()>,
+    origin: Origin,
+    ack: Option<JoinHandle<Ack>>,
+    read_back: Option<u64>,
+) {
     // The closed gate is written down while the processes are stopped, off the async runtime,
     // so the write never delays the kill.
     // With it every look-up under way outside is marked as ended (kureha#324).
@@ -516,11 +726,15 @@ async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
     drop(op);
 
     let first = stop_reply_naming(&stopped, cancelled + record_cancelled, &unconfirmed);
-    let mut replies = vec![job_card::with_stopped(
-        said::fixed(first),
-        jobs,
-        jobs_written,
-    )];
+    let sent_at = read_back.and_then(|id| {
+        let at = jiff::Timestamp::from_millisecond(made_at(id) as i64).ok()?;
+        Some(super::later::local(at, &inner.zone()))
+    });
+    let first = match sent_at {
+        Some(at) => said::stopped_late(&at, first),
+        None => said::fixed(first),
+    };
+    let mut replies = vec![job_card::with_stopped(first, jobs, jobs_written)];
     if unsaved > 0 {
         replies.push(said::fixed(Text::StopDropUnsaved { n: unsaved }));
     }
@@ -546,9 +760,10 @@ async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
         Some(task) => task.await.unwrap_or(Ack::Refused),
         None => Ack::Taken,
     };
-    let how = match &origin {
-        Origin::Channel(_) => "stop word",
-        Origin::Interaction(..) => "stop button",
+    let how = match (&origin, read_back) {
+        (_, Some(_)) => "stop word read back",
+        (Origin::Channel(_), None) => "stop word",
+        (Origin::Interaction(..), None) => "stop button",
     };
     // A press whose acknowledgement was not taken gets no followup in the reply line: the reply
     // goes to the DM, as a stop word's does. One that ran out of time may have been taken all the
@@ -561,7 +776,7 @@ async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
         origin => (origin, None),
     };
     for reply in replies {
-        let sent = super::answer_past_stop(&inner, &to, reply).await;
+        let sent = super::answer_past_stop(inner, &to, reply).await;
         if let Err(e) = sent {
             inner.log.line(&format!("stop reply failed: {e}"));
         }
@@ -574,9 +789,231 @@ async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
         let _ = tokio::task::spawn_blocking(move || events.record(kind::STOP, "bot", how)).await;
     }
     if let Some((press, reply)) = late {
-        answer_late(&inner, &press, reply).await;
+        answer_late(inner, &press, reply).await;
     }
     for edit in edits {
         let _ = edit.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bot::{Config, Incoming, ModelError, Past, StderrLog};
+
+    /// The DM as Discord keeps it, and what was sent there.
+    #[derive(Default)]
+    struct Idle(Mutex<Vec<Past>>, Mutex<Vec<String>>);
+
+    impl Discord for Idle {
+        async fn send(&self, _: u64, msg: Outgoing) -> Result<(), String> {
+            self.1.lock().unwrap().push(msg.text);
+            Ok(())
+        }
+        async fn open_dm(&self, _: u64) -> Result<u64, String> {
+            Ok(1)
+        }
+        async fn newest_messages(&self, _: u64, _: Option<u64>) -> Result<Vec<Past>, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        async fn respond(&self, _: &InteractionRef, _: Outgoing) -> Result<(), String> {
+            Ok(())
+        }
+        async fn defer(&self, _: &InteractionRef) -> Result<(), String> {
+            Ok(())
+        }
+        async fn followup(&self, _: &InteractionRef, _: Outgoing) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl Model for Idle {
+        async fn ask(&self, _: &Arc<Children>, _: String) -> Result<String, ModelError> {
+            Ok(String::new())
+        }
+    }
+
+    fn id(seconds: u64) -> u64 {
+        (1_000_000 + seconds * 1_000) << 22
+    }
+
+    fn says(bot: &Bot<Idle, Idle>, seconds: u64, text: &str) -> JoinHandle<()> {
+        let message = Incoming::Message {
+            author: 1,
+            guild: None,
+            channel: 1,
+            text: text.into(),
+        };
+        bot.handle_message(id(seconds), message)
+    }
+
+    /// Lets every task run until it waits.
+    async fn settle() {
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn past(seconds: u64, text: &str) -> Past {
+        Past {
+            id: id(seconds),
+            author: 1,
+            text: text.into(),
+            edited: false,
+        }
+    }
+
+    /// A bot with `dm` in the DM.
+    fn rig(dm: Vec<Past>) -> (Bot<Idle, Idle>, Arc<Idle>) {
+        let config = Config {
+            person: 1,
+            defer_after: Duration::from_secs(60),
+            stop_limit: Duration::from_secs(5),
+        };
+        let discord = Arc::new(Idle(Mutex::new(dm), Mutex::default()));
+        let log = Arc::new(StderrLog);
+        let bot = Bot::new(config, discord.clone(), Idle::default(), log);
+        (bot, discord)
+    }
+
+    /// Whether the gate is open once a stop word of second 10 was read back and a resume of second
+    /// `resume` taken in, which both waited for `gate_op`.
+    async fn ends_open(open: bool, resume_first: bool, resume: u64) -> bool {
+        let (bot, _) = rig(Vec::new());
+        if !open {
+            says(&bot, 1, "停止").await.unwrap();
+        }
+        let op = bot.inner.gate_op.lock().await;
+        let found = Found {
+            channel: 1,
+            stop: id(10),
+            resume: None,
+        };
+        let read_back = carry_out(bot.inner.clone(), found, 0);
+        // The lock goes to who asked first.
+        let (one, other) = if resume_first {
+            let resumed = says(&bot, resume, "再開");
+            settle().await;
+            (resumed, tokio::spawn(read_back))
+        } else {
+            let read_back = tokio::spawn(read_back);
+            settle().await;
+            (read_back, says(&bot, resume, "再開"))
+        };
+        settle().await;
+        drop(op);
+        one.await.unwrap();
+        other.await.unwrap();
+        bot.children().is_open()
+    }
+
+    #[tokio::test]
+    async fn a_stop_read_back_and_a_resume_go_by_who_holds_the_gate_first() {
+        for (open, resume_first, resume, ends) in [
+            (true, true, 20, true),
+            (true, true, 5, false),
+            // The stop was counted since the resume arrived.
+            (true, false, 20, false),
+            (true, false, 5, false),
+            (false, true, 20, true),
+            (false, false, 20, true),
+            (false, false, 5, false),
+        ] {
+            let case = format!("open {open}, resume first {resume_first}, at {resume}");
+            assert_eq!(ends_open(open, resume_first, resume).await, ends, "{case}");
+        }
+    }
+
+    /// The look of an older session read no resume, which the newer one reads.
+    #[tokio::test]
+    async fn only_the_latest_session_decides() {
+        let (bot, discord) = rig(vec![past(10, "停止")]);
+        let op = bot.inner.gate_op.lock().await;
+        bot.new_session();
+        settle().await;
+        discord.0.lock().unwrap().push(past(20, "再開"));
+        let look = bot.new_session();
+        settle().await;
+        drop(op);
+        look.await.unwrap();
+        settle().await;
+        assert!(bot.children().is_open());
+        assert_eq!(*discord.1.lock().unwrap(), [""; 0]);
+    }
+
+    /// A stop word that the look reads and that arrives too is one stop, whichever comes first.
+    #[tokio::test]
+    async fn a_stop_read_back_and_taken_in_is_one() {
+        let counted = |bot: &Bot<Idle, Idle>| {
+            let stops = &bot.inner.stops;
+            assert!(!stops.on_the_way());
+            stops.asked()
+        };
+        for arrives_first in [false, true] {
+            let (bot, discord) = rig(vec![past(10, "停止")]);
+            let op = bot.inner.gate_op.lock().await;
+            let (one, other) = if arrives_first {
+                // It is counted as it arrives, and behind the look for the gate.
+                let look = bot.new_session();
+                settle().await;
+                (look, says(&bot, 10, "停止"))
+            } else {
+                (bot.new_session(), tokio::spawn(async {}))
+            };
+            settle().await;
+            drop(op);
+            one.await.unwrap();
+            other.await.unwrap();
+            if !arrives_first {
+                says(&bot, 10, "停止").await.unwrap();
+            }
+            assert!(!bot.children().is_open());
+            assert_eq!(counted(&bot), 1, "arrives first: {arrives_first}");
+            let sent = discord.1.lock().unwrap().clone();
+            assert_eq!(sent.len(), 1, "{sent:?}");
+        }
+
+        // Nor does it close the gate again once a resume opened it, also when another was read back
+        // since. A stop that was not does.
+        let (bot, discord) = rig(Vec::new());
+        for at in [10, 30] {
+            discord.0.lock().unwrap().push(past(at, "停止"));
+            bot.new_session().await.unwrap();
+            assert!(!bot.children().is_open());
+            says(&bot, at + 10, "再開").await.unwrap();
+            assert!(bot.children().is_open());
+        }
+        for at in [10, 30] {
+            says(&bot, at, "停止").await.unwrap();
+            assert!(bot.children().is_open(), "{at}");
+        }
+        says(&bot, 11, "停止").await.unwrap();
+        assert!(!bot.children().is_open());
+    }
+
+    /// A stop that was read back holds the acts from before its resume, as one that arrived does.
+    #[tokio::test]
+    async fn an_act_from_before_the_resume_of_a_stop_read_back_is_held() {
+        let (bot, _) = rig(vec![past(10, "停止")]);
+        let held = |at| {
+            let counts = crate::bot::answer::stops_on_arrival(&bot.inner);
+            assert!(counts.is_some(), "the gate is open and no stop on its way");
+            (bot.inner.stops)
+                .unless_late(Some(id(at)), counts)
+                .is_none()
+        };
+        // At an open gate that no resume opened, nothing is held, and the look changes none of that.
+        assert!(!held(5));
+        bot.new_session().await.unwrap();
+        assert!(!bot.children().is_open());
+        assert_eq!(bot.inner.stops.reopened.load(Ordering::SeqCst), 0);
+        says(&bot, 20, "再開").await.unwrap();
+        assert!(bot.children().is_open());
+        assert_eq!([5, 15, 21].map(held), [true, true, false]);
+        // A resume at the open gate, and a look after it, divide nothing.
+        says(&bot, 30, "再開").await.unwrap();
+        bot.new_session().await.unwrap();
+        assert!(bot.children().is_open());
+        assert_eq!([15, 21].map(held), [true, false]);
     }
 }

@@ -143,6 +143,19 @@ use tokio::task::{AbortHandle, JoinHandle};
 /// The custom id of the stop button.
 pub const STOP_ID: &str = "kureha:stop";
 
+/// The most messages one call of [`Discord::newest_messages`] gives: Discord's own limit.
+pub const PAST_PAGE: u8 = 100;
+
+/// A message as Discord keeps it, read back. Its text goes to no log, record or model.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Past {
+    pub id: u64,
+    pub author: u64,
+    pub text: String,
+    /// Whether it was edited since it was sent.
+    pub edited: bool,
+}
+
 /// The outward calls the bot makes to Discord.
 pub trait Discord: Send + Sync + 'static {
     /// Sends a message to a channel.
@@ -151,6 +164,15 @@ pub trait Discord: Send + Sync + 'static {
     /// announcer of new pending entries uses it, and only for the person.
     fn open_dm(&self, _user: u64) -> impl Future<Output = Result<u64, String>> + Send {
         async { Err("this Discord cannot open a DM".to_string()) }
+    }
+    /// A page of a channel's messages: the newest [`PAST_PAGE`] there are, or those before the message
+    /// `before`. Fewer are the last page. The default, for a transport that keeps none, has none.
+    fn newest_messages(
+        &self,
+        _channel: u64,
+        _before: Option<u64>,
+    ) -> impl Future<Output = Result<Vec<Past>, String>> + Send {
+        async { Ok(Vec::new()) }
     }
     /// Sends a message that is edited later, and returns its id when the transport has one.
     /// The default sends it plainly and knows no id, so it is never edited.
@@ -399,6 +421,8 @@ struct Inner<D, M> {
     /// Wakes the loop that follows the lock: a wrong PIN turned the answer buttons off.
     pin_wake: tokio::sync::Notify,
     stops: stop::Stops,
+    /// The look back at the DM that the latest session began (`stop::look_back`).
+    look_back: Mutex<Option<AbortHandle>>,
     /// Where the questions that a stop left unanswered are told (kureha#488).
     unanswered: stop::Unanswered,
     /// The person's requests for new work (kureha#353).
@@ -740,6 +764,7 @@ impl<D: Discord, M: Model> Bot<D, M> {
                 pin_left: pin_left.into(),
                 pin_wake: tokio::sync::Notify::new(),
                 stops,
+                look_back: Mutex::default(),
                 unanswered,
                 requests: request::Requests::default(),
                 look_ups: job_card::LookUps::default(),
@@ -808,6 +833,19 @@ impl<D: Discord, M: Model> Bot<D, M> {
     /// The queue every work send goes through.
     pub fn outbox(&self) -> &Outbox {
         &self.inner.outbox
+    }
+
+    /// A new session with Discord began: looks back at the DM for a stop word that was not taken in
+    /// (`stop::look_back`), in a task that is returned. It ends the look of the session before.
+    pub fn new_session(&self) -> JoinHandle<()> {
+        let mut latest = self.inner.look_back.lock().unwrap();
+        if let Some(older) = latest.take() {
+            older.abort();
+        }
+        let session = self.inner.stops.new_session();
+        let look = tokio::spawn(stop::look_back(self.clone(), session));
+        *latest = Some(look.abort_handle());
+        look
     }
 
     /// [`Bot::handle`] for a message, with the id that Discord gave it: a stop and a resume go by it.
