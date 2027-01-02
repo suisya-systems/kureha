@@ -143,24 +143,25 @@ pub(super) fn take(
     Ok(())
 }
 
-/// Moves request `id`, whose end was just written as not known, by what the kept list says of it: it can have
-/// been read while the hand-over was still under way.
+/// Moves request `id`, whose hand-over just ended, by what the kept list says of it: that can have been read
+/// while the hand-over was still under way, when a read moves nothing. So it is called wherever a row
+/// leaves `calling`. Returns whose list shows the request.
 pub(super) fn seen_already(
     conn: &Connection,
     requests: &Requests,
     id: i64,
     limit: Duration,
     now: Timestamp,
-) -> Result<(), Error> {
+) -> Result<Option<&'static str>, Error> {
     let kept = requests.news.kept.lock().unwrap();
     let Some((_, listed)) = kept.as_ref() else {
-        return Ok(());
+        return Ok(None);
     };
     let open = open(conn, listed)?;
     let this = open.iter().find(|(open, _)| *open == id);
     match this.and_then(|(_, key)| listed.seen.get(key)) {
-        Some(seen) => follow(conn, id, seen, limit, now),
-        None => Ok(()),
+        None | Some(Seen::Unread) => Ok(None),
+        Some(seen) => follow(conn, id, seen, limit, now).map(|()| Some(listed.who)),
     }
 }
 
@@ -478,6 +479,12 @@ pub(super) async fn pressed<D: Discord, M: Model>(
     stops: Option<StopCount>,
 ) -> Option<String> {
     let events = inner.events.clone()?;
+    let of = |entry: &str, who: &str| {
+        let holes = [("id", id.to_string()), ("who", who.to_string())];
+        Some(laid(entry, &holes))
+    };
+    // The receiver's list shows the request by now, whatever became of this press.
+    let there = |who: &'static str| of("request_short_held", who);
     let begun = {
         // As of a press on the card: a stop comes before the start or after it.
         let _op = inner.gate_op.lock().await;
@@ -489,16 +496,17 @@ pub(super) async fn pressed<D: Discord, M: Model>(
         Ok(Begun::Back(words, repeat)) => {
             // The person is told soon, also while the record cannot be written.
             let back = tokio::spawn(settle(inner.clone(), id, End::NotStarted(repeat)));
-            let _ = tokio::time::timeout(Duration::from_secs(1), back).await;
-            return Some(words);
+            return match tokio::time::timeout(Duration::from_secs(1), back).await {
+                Ok(Ok(Some(who))) => there(who),
+                _ => Some(words),
+            };
         }
         Ok(Begun::Started(end, who)) => {
             inner.requests.wake.notify_one();
-            let of = |entry: &str| Some(laid(entry, &[("id", id.to_string()), ("who", who)]));
             match tokio::time::timeout(LONGEST, end).await {
-                Ok(Ok(Outcome::Held)) => (State::Held(Step::There), of("request_short_held")),
-                Ok(Ok(Outcome::Refused)) => (State::Refused, of("request_short_refused")),
-                Ok(Ok(Outcome::Silent)) => (State::Unknown, of("request_again_refused")),
+                Ok(Ok(Outcome::Held)) => (State::Held(Step::There), of("request_short_held", &who)),
+                Ok(Ok(Outcome::Refused)) => (State::Refused, of("request_short_refused", &who)),
+                Ok(Ok(Outcome::Silent)) => (State::Unknown, of("request_again_refused", &who)),
                 Ok(Ok(Outcome::Unknown)) | Ok(Err(_)) | Err(_) => (State::Unknown, None),
             }
         }
@@ -508,6 +516,6 @@ pub(super) async fn pressed<D: Discord, M: Model>(
             (State::Unknown, None)
         }
     };
-    settle(inner.clone(), id, End::In(end)).await;
-    words
+    let seen = settle(inner.clone(), id, End::In(end)).await;
+    seen.map_or(words, there)
 }

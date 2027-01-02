@@ -628,11 +628,12 @@ pub(super) fn expire(conn: &Connection, cutoff: Timestamp, now: Timestamp) -> Re
 /// receiver is not `receiver`.
 fn retire(
     conn: &Connection,
-    run: &str,
+    requests: &Requests,
     receiver: Option<&str>,
+    limit: Duration,
     now: Timestamp,
 ) -> Result<(), Error> {
-    let left = |c: &Connection| ids(c, "state = 'calling' AND run <> ?1", [run]);
+    let left = |c: &Connection| ids(c, "state = 'calling' AND run <> ?1", [&requests.run]);
     let off = |c: &Connection| ids(c, "state = 'offered' AND receiver IS NOT ?1", [receiver]);
     if left(conn)?.is_empty() && off(conn)?.is_empty() {
         return Ok(());
@@ -640,6 +641,7 @@ fn retire(
     let tx = begin(conn)?;
     for id in left(&tx)? {
         go(&tx, id, &[State::Calling], State::Unknown, now)?;
+        request_news::seen_already(&tx, requests, id, limit, now)?;
     }
     for id in off(&tx)? {
         let to = State::Dismissed(Why::Off);
@@ -1321,8 +1323,13 @@ pub(super) enum PressEnd {
 
 /// Writes the end of a press until it is written. The receiver is not called again for it; after a
 /// restart a row left `calling` is not known. One that is `calling` for another run is that run's to
-/// end: this press was not written, and the other one was. So it is of a newer further hand-over.
-pub(super) async fn settle<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, id: i64, end: PressEnd) {
+/// end: this press was not written, and the other one was. So it is of a newer further hand-over. Returns
+/// who has the request by its own list, when that shows it ([`request_news::seen_already`]).
+pub(super) async fn settle<D: Discord, M: Model>(
+    inner: Arc<Inner<D, M>>,
+    id: i64,
+    end: PressEnd,
+) -> Option<&'static str> {
     let mut wait = Duration::from_millis(100);
     loop {
         let (now, run) = (inner.now(), inner.requests.run.clone());
@@ -1333,20 +1340,24 @@ pub(super) async fn settle<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, id: i6
             if ids(&tx, others, params![id, run])?.is_empty() {
                 match end {
                     PressEnd::In(end) => {
-                        let moved = go(&tx, id, &[State::Offered, State::Calling], end, now)?;
-                        match moved && end == State::Unknown {
-                            true => request_news::seen_already(&tx, &bot.requests, id, limit, now),
-                            false => Ok(()),
-                        }
+                        go(&tx, id, &[State::Offered, State::Calling], end, now).map(drop)
                     }
                     PressEnd::NotStarted(n) if bot.requests.repeats.newest(id) != n => Ok(()),
                     PressEnd::NotStarted(_) => back(&tx, id, now),
                 }?;
+                let seen = request_news::seen_already(&tx, &bot.requests, id, limit, now)?;
                 tx.commit()?;
+                return Ok(seen);
             }
-            Ok(())
+            Ok(None)
         });
-        let Err(e) = written.await else { break };
+        let e = match written.await {
+            Ok(seen) => {
+                inner.requests.wake.notify_one();
+                return seen;
+            }
+            Err(e) => e,
+        };
         let name = match end {
             PressEnd::In(end) => end.names().0,
             PressEnd::NotStarted(_) => "not started",
@@ -1357,7 +1368,6 @@ pub(super) async fn settle<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, id: i6
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(Duration::from_secs(60));
     }
-    inner.requests.wake.notify_one();
 }
 
 // ---- the loop
@@ -1423,13 +1433,10 @@ impl<D: Discord, M: Model> Bot<D, M> {
             return;
         }
         let words = inner.requests.receiver().map(|r| r.words());
-        let (run, set) = (
-            inner.requests.run.clone(),
-            words.as_ref().map(|w| w.name.clone()),
-        );
-        let now = inner.now();
+        let (bot, set) = (inner.clone(), words.as_ref().map(|w| w.name.clone()));
+        let (now, limit) = (inner.now(), inner.health.lock().unwrap().limit());
         let behind = blocking(inner, move |c| {
-            retire(c, &run, set.as_deref(), now)?;
+            retire(c, &bot.requests, set.as_deref(), limit, now)?;
             // With the state each has come to: what failed for an earlier one is no reason to wait.
             let mut stmt = c.prepare(&format!(
                 "SELECT id, state || ':' || why FROM request

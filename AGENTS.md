@@ -976,7 +976,8 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   of requests to `src/gate/request_news.rs`, which names no makiba. It moves `unknown` to `held` and a held
   row through its steps in `why` (`late`, `taken`, `ended`), only forward, and drops a read that began before
   the kept one. `told_at` is of the DM of the state the row is in (`unknown`, `held late`, `held ended`):
-  every move by `request::go` empties it, but for a repeat's start, and `request::back` leaves it.
+  every move by `request::go` empties it, but for a repeat's start, and `request::back` leaves it. A read
+  moves no `calling` row, so whatever takes one out of `calling` calls `request_news::seen_already`.
 - Names of Issues and the secretary's reason are kept in memory alone, in a type with no `Debug`: in no
   column, event, log line or prompt. "No Issue" and "the answer is gone" are said only of a list that reads,
   "not taken yet" only while the newest list says that it waits.

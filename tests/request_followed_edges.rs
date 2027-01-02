@@ -361,6 +361,72 @@ async fn one_that_was_seen_during_the_hand_over_is_not_told_as_unknown() {
     assert_eq!(rig.told(), []);
 }
 
+/// The screen shows the request while its repeat is under way. However that ends, nobody is told that the
+/// earlier hand-over is not known, and no button stays that hands it over again.
+#[tokio::test(start_paused = true)]
+async fn one_that_was_seen_during_its_repeat_is_held_however_that_ends() {
+    for (name, outcome) in [
+        ("seen-refused", Some(Outcome::Silent)),
+        ("seen-lost", Some(Outcome::Unknown)),
+        ("seen-not-started", None),
+    ] {
+        let rig = Rig::new(db(name), Arc::default(), Box::new(|| {}));
+        rig.lose().await;
+        let again = rig.told()[0].1[0].clone();
+        tokio::time::resume();
+        let (end, ends) = mpsc::channel::<Outcome>();
+        let (at_start, started) = oneshot::channel();
+        rig.at_again(Box::new(move || {
+            at_start.send(()).unwrap();
+            // Nothing started: the other end is dropped.
+            if outcome.is_none() {
+                assert!(ends.recv().is_err());
+                return Err(NotStarted::Failed("made up".to_string()));
+            }
+            Ok(Box::new(End(Box::new(move || ends.recv().unwrap()))))
+        }));
+        let press = rig.bot.handle(button(&again));
+        started.await.unwrap();
+        let taken = json!({"requests": [rig.listed("taken")]});
+        rig.read_of(Some(taken)).await.unwrap();
+        assert_eq!(rig.row("state"), "calling");
+        if let Some(outcome) = outcome {
+            end.send(outcome).unwrap();
+        }
+        drop(end);
+        press.await.unwrap();
+        tokio::time::pause();
+        assert_eq!(rig.row("trim(state || ' ' || why)"), "held taken", "{name}");
+        rig.quiet().await;
+        assert_eq!(rig.told(), [], "{name}");
+        let replies = rig.discord.replies.lock().unwrap().clone();
+        assert_eq!(replies, ["頼みごと 1：makiba が預かりました。"], "{name}");
+    }
+}
+
+/// A run ended during a hand-over. The next one reads the screen before its loop comes to that row.
+#[tokio::test(start_paused = true)]
+async fn one_left_by_an_earlier_run_is_held_when_the_screen_was_read_first() {
+    let rig = Rig::new(db("left"), Arc::default(), Box::new(|| {}));
+    rig.lose().await;
+    rig.told();
+    let conn = Connection::open(&rig.db).unwrap();
+    let left = |run: &str| {
+        let sql = "UPDATE request SET state = 'calling', told_at = NULL, run = ?1";
+        conn.execute(sql, [run]).unwrap();
+    };
+    // Of this run while the screen is read, and of an earlier one as the loop looks next.
+    let run = rig.row("run");
+    left(&run);
+    let taken = json!({"requests": [rig.listed("taken")]});
+    rig.read_of(Some(taken)).await.unwrap();
+    assert_eq!(rig.row("state"), "calling");
+    left("an earlier one");
+    rig.quiet().await;
+    assert_eq!(rig.row("trim(state || ' ' || why)"), "held taken");
+    assert_eq!(rig.told(), []);
+}
+
 /// Discord answers while the repeat is being started: the mark of the DM is written then, and the start
 /// fails only after it.
 #[tokio::test(start_paused = true)]
