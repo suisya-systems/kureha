@@ -234,6 +234,11 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   The gate may be open for that short time, but what a stop holds back is held from the stop's arrival.
   A start with a closed gate counts as a stop of that moment. A message goes in through
   `Bot::handle_message`, with its id. A stop's arrival waits for none of this.
+- What a stop holds is held by its id too: an act with an id from before the resume that opened the gate
+  last was sent before a stop or while stopped, and has no counts, as at a closed gate
+  (`Stops::unless_late`, `tests/act_ids.rs`). So whatever counts the stops for a message, a press or a
+  form as it arrives passes the count through it, with the act's id. A resume at an open gate divides
+  nothing.
 - A stop button closes the gate and ends the model's processes without waiting for Discord
   (`src/bot/stop.rs`). Its acknowledgement goes beside them, with a 3 second limit. When it is
   refused or not answered for, the reply goes to the DM; only a press whose acknowledgement ran out
@@ -1419,7 +1424,8 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
 - A press of "送る" or "警告を承知で送る" numbers nothing once a stop has come since it arrived
   (kureha#309): at arrival it reads the count of the gate's closings, in one locked look with
   whether it is open, and the count of stops asked, and asks both again under the log's lock, so
-  a resume lets no earlier press through. It waits for its acknowledgement for the same 3 seconds;
+  a resume lets no earlier press through. One that arrives after the resume goes by its id
+  (`Stops::unless_late`). It waits for its acknowledgement for the same 3 seconds;
   past that it goes on, and the reply goes to the DM. A send it numbered then gets its button and
   its window from the control DM alone, and the late reply to the press has no button.
 - Before the sender sees a send, its row is written `unknown`, with every check made again; only

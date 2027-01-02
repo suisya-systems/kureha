@@ -717,12 +717,14 @@ pub(super) fn at_arrival<D: Discord, M: Model>(
             ..
         } => {
             if let Some((id, name)) = request_news::parse(custom_id) {
+                // A stop ends a card that waits for its press, but not this button.
+                let (sent, stops) = (Some(interaction.id), answer::stops_on_arrival(inner));
                 return Some(Arrived::Again {
                     channel: *channel,
                     interaction: interaction.clone(),
                     id,
                     name: name.to_string(),
-                    stops: answer::stops_on_arrival(inner),
+                    stops: inner.stops.unless_late(sent, stops),
                 });
             }
             let (press, id, name) = parse(custom_id)?;

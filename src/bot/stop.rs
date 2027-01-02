@@ -146,6 +146,9 @@ pub(super) struct Stops {
     /// When the latest stop was made ([`made_at`]). A start with a closed gate counts as one: what closed
     /// the gate came before it. 0 with none.
     latest: AtomicU64,
+    /// The id of the latest resume that opened the closed gate; 0 with none in this run. A resume at an
+    /// open gate does not move it: what was sent before that one is wanted.
+    reopened: AtomicU64,
 }
 
 /// How far the clocks that Discord's ids are made by may be apart, in milliseconds.
@@ -171,6 +174,7 @@ impl Stops {
             asked: children.stops_asked(),
             closed: watch::Sender::new(0),
             latest: AtomicU64::new(latest),
+            reopened: AtomicU64::new(0),
         }
     }
 
@@ -180,6 +184,22 @@ impl Stops {
     pub(super) fn all_before(&self, resume: Option<u64>) -> bool {
         let latest = self.latest.load(Ordering::SeqCst);
         resume.is_none_or(|id| made_at(id) > latest + CLOCKS_APART)
+    }
+
+    /// The resume with the id `resume` opens the closed gate. To be called before the gate is open, so
+    /// that whoever finds it open finds the id too.
+    pub(super) fn reopens(&self, resume: Option<u64>) {
+        self.reopened
+            .fetch_max(resume.unwrap_or(0), Ordering::SeqCst);
+    }
+
+    /// `counts`, what a stop holds the act with the id `act` by, as read when it arrived; `None` when the
+    /// act was sent before the resume that opened the gate last, so before a stop or while stopped. An
+    /// act handed in without an id goes by its arrival alone.
+    pub(super) fn unless_late<T>(&self, act: Option<u64>, counts: Option<T>) -> Option<T> {
+        // After the look at the gate, which `counts` is from.
+        let reopened = self.reopened.load(Ordering::SeqCst);
+        counts.filter(|_| act.is_none_or(|id| id >= reopened))
     }
 
     pub(super) fn asked(&self) -> u64 {

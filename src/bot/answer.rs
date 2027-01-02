@@ -840,10 +840,15 @@ pub(super) fn press<D: Discord, M: Model>(
 
 /// The counts at the answer press `ev`, read before anything waits: a stop that comes after the
 /// press ends it, and a resume does not let through one that came while the gate was closed or
-/// closing (`None`). `None`, with nothing read, for any other event, so that no other button waits
-/// here.
+/// closing, or was sent before that resume (`None`). `None`, with nothing read, for any other event,
+/// so that no other button waits here.
 pub(super) fn stops_at_press<D, M>(inner: &Inner<D, M>, ev: &Incoming) -> Option<StopCount> {
-    let Incoming::Button { custom_id, .. } = ev else {
+    let Incoming::Button {
+        custom_id,
+        interaction,
+        ..
+    } = ev
+    else {
         return None;
     };
     let answers = parse_pin(custom_id).is_some()
@@ -852,7 +857,8 @@ pub(super) fn stops_at_press<D, M>(inner: &Inner<D, M>, ev: &Incoming) -> Option
     if !answers {
         return None;
     }
-    stops_on_arrival(inner)
+    let sent = Some(interaction.id);
+    inner.stops.unless_late(sent, stops_on_arrival(inner))
 }
 
 /// The counts as an event that a stop must end arrives, read before anything waits; `None` when a

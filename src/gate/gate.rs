@@ -1439,13 +1439,19 @@ struct SendPress {
 }
 
 /// What holds the send press `ev`. Read as it arrives and before anything waits: a stop that
-/// comes after it ends the press, and so does one that is on the way or holds. `None`, with nothing
-/// read, for any other event, so that no other button waits here.
+/// comes after it ends the press, and so does one that is on the way or holds, or whose resume the
+/// press was sent before. `None`, with nothing read, for any other event, so that no other button
+/// waits here.
 pub(super) fn held_at_press<D: Discord, M: Model>(
     inner: &Inner<D, M>,
     ev: &Incoming,
 ) -> Option<(u64, u64)> {
-    let Incoming::Button { custom_id, .. } = ev else {
+    let Incoming::Button {
+        custom_id,
+        interaction,
+        ..
+    } = ev
+    else {
         return None;
     };
     let Pressed::Send(..) = parse(custom_id)? else {
@@ -1457,7 +1463,8 @@ pub(super) fn held_at_press<D: Discord, M: Model>(
     if inner.stops.on_the_way() {
         return None;
     }
-    held_now(inner).filter(|now| now.1 == asked)
+    let held = held_now(inner).filter(|now| now.1 == asked);
+    inner.stops.unless_late(Some(interaction.id), held)
 }
 
 /// While the gate is open: how many times it was closed, and how many stops were asked for. A stop
