@@ -849,7 +849,7 @@ pub(in crate::bot) enum About {
 }
 
 /// The most decisions that one message names, each with a title of any form.
-const NAMED: usize = 5;
+pub(in crate::bot) const NAMED: usize = 5;
 
 /// The program's word on the decisions of an answer: `shown`, each whole, in as many messages as they
 /// need. `gone`: the text of one left the record meanwhile.

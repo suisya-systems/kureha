@@ -1225,7 +1225,7 @@ async fn run_work<D: Discord, M: Model>(
                 let delivery = Arc::new(delivery.ending_with(ending));
                 let parts = parts.into_iter().map(layout::Dm::from).collect();
                 let outbox = &inner.outbox;
-                match outbox.enqueue_answer_of(hold, channel, parts, beneath, delivery) {
+                match outbox.enqueue_answer_looked(hold, channel, parts, beneath, delivery) {
                     true => {
                         let beside = wanted.and_then(|w| ask_for(w, Some(over), None));
                         let names = names(&given);
