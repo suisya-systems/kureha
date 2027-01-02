@@ -949,6 +949,9 @@ pub fn request_words(e: &super::request::Erased) -> String {
             ids.join("、")
         ));
     }
+    if e.answered > 0 {
+        text.push_str("渡し先からの返事をお知らせした DM は残ります。その理由の文に、頼みごとの内容が書かれていることがあります。\n");
+    }
     // Also when all of it was emptied before: the expiry says nothing to the person.
     if e.emptied > 0 || e.emptied_before > 0 {
         text.push_str("頼みごとの文は、次のところに残っていることがあります：これまでに取ったバックアップ、Discord にあるあなたのメッセージ、「届いたか分かりません」とお知らせした DM（文のはじめの部分）、kureha が書き換えられない頼みごとのカード（送ったときに Discord の返事が途切れたもの）。ほかのカードの文は、kureha が動いているときに消します。Discord が受け付けないあいだは、残ります。\n");

@@ -13,10 +13,11 @@
 //! that still waits as new.
 //!
 //! The parts below it know makiba's command and files: `screen.rs` reads its entries, `answer.rs` runs
-//! its answer command, `keys.rs` finds its key files.
+//! its answer command, `keys.rs` finds its key files, `requests.rs` reads what became of the requests.
 
 pub(crate) mod answer;
 pub(crate) mod keys;
+pub(crate) mod requests;
 pub(crate) mod screen;
 
 use crate::store::{self, EventLog, kind};

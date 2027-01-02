@@ -15,8 +15,9 @@ use super::mail_fetch::{Fetches, Unknown};
 use super::outbox::{Hold, Notice, NoticeKind};
 use super::text::{Text, pending_line, with_why};
 use super::{Began, Bot, Discord, Model, ModelError, Outgoing, later, why};
-use super::{awaited, needs_reply, remind};
+use super::{awaited, needs_reply, remind, request_news};
 pub use crate::makiba::screen::{MakibaSource, Source};
+use crate::makiba::{mark_read, requests};
 use crate::{Error, order, screen, store};
 use jiff::Timestamp;
 use rusqlite::Connection;
@@ -336,14 +337,16 @@ fn read_and_mark(
     source: &impl Source,
     events: Option<&store::EventLog>,
     health: &Mutex<Health>,
-) -> Result<screen::View, Error> {
-    let view = source.read().and_then(|text| screen::read(&text));
+) -> Result<(screen::View, String), Error> {
+    let view = source
+        .read()
+        .and_then(|text| Ok((screen::read(&text)?, text)));
     if view.is_ok() {
         health.lock().unwrap().set_unmarked(true);
     }
     let unmarked = health.lock().unwrap().unmarked();
     if let Some(events) = events.filter(|_| unmarked) {
-        match events.with_conn(crate::makiba::mark_read) {
+        match events.with_conn(mark_read) {
             Ok(()) => health.lock().unwrap().set_unmarked(false),
             Err(e) => eprintln!("kureha: could not write that makiba was read: {e}"),
         }
@@ -365,16 +368,31 @@ impl<D: Discord, M: Model> Bot<D, M> {
     }
 
     /// Reads makiba's screen. A good read is marked in the record in the same step, which a stop of
-    /// this run's loops does not cut in two, whatever becomes of the DM after it (kureha#360).
+    /// this run's loops does not cut in two, whatever becomes of the DM after it (kureha#360). What it
+    /// says of the person's requests moves their cards in that step too (kureha#381).
     pub(super) async fn read_screen<S: Source>(
         &self,
         source: &Arc<S>,
     ) -> Result<screen::View, Error> {
-        let (src, events) = (source.clone(), self.inner.events.clone());
-        let health = self.inner.health.clone();
-        tokio::task::spawn_blocking(move || read_and_mark(&*src, events.as_deref(), &health))
-            .await
-            .map_err(|e| Error::Command(e.to_string()))?
+        let (src, inner) = (source.clone(), self.inner.clone());
+        let number = inner.requests.news.number();
+        tokio::task::spawn_blocking(move || {
+            let events = inner.events.as_deref();
+            let (view, text) = read_and_mark(&*src, events, &inner.health)?;
+            if let Some((events, listed)) = events.zip(requests::read(&text)) {
+                let limit = inner.health.lock().unwrap().limit();
+                let now = inner.now();
+                let taken = request_news::take(events, &inner.requests, number, listed, limit, now);
+                if let Err(e) = taken {
+                    inner
+                        .log
+                        .line(&format!("what became of the requests was not kept: {e}"));
+                }
+            }
+            Ok(view)
+        })
+        .await
+        .map_err(|e| Error::Command(e.to_string()))?
     }
 
     /// Reads the source once, records the observations, and when any is new queues one DM to the

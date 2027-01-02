@@ -479,6 +479,7 @@ mod tests {
         let named = [
             "request:take",
             "request:no",
+            "request:again",
             "decision:keep",
             "decision:drop",
             "decision:swap",
