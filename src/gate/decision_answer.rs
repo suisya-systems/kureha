@@ -861,8 +861,8 @@ mod tests {
         }
     }
 
-    /// Nothing of a forgotten one stays on the frame made anew, its date neither: the whole text is
-    /// asserted (kureha#526).
+    /// Of six, the five of the first frame are forgotten: their rows stay, with their dates, and
+    /// nothing of them is on the frame made anew, so the whole text is asserted (kureha#526).
     #[test]
     fn a_frame_whose_decisions_are_all_forgotten_holds_its_lines_alone() {
         struct Quiet;
@@ -873,36 +873,47 @@ mod tests {
         let path = std::env::temp_dir().join(name);
         let _ = std::fs::remove_file(&path);
         let events = EventLog::open(&path).unwrap();
-        // Decision 1, of the other frame, is kept; decision 2, of this one, is gone.
+        // Decision 1 is on the second frame and kept; 2 to 6 are as a forget leaves a row.
         events
             .with_conn(|c| {
-                c.execute_batch(
-                    "INSERT INTO decision (id, account, title, what, why, words, decided_on,
-                         drafted_by, state, made_at, name, channel, form, drawn, adrift, owed)
-                     VALUES (1, 1, '残る', '', '', '[]', '2026-12-26', 'm', 'confirmed',
-                         '2026-12-26T01:00:00Z', 'a', 1, '', 'confirmed', 0, '')",
-                )?;
+                for id in 1..=6 {
+                    let (title, state) = match id {
+                        1 => ("残る", "confirmed"),
+                        _ => ("", "forgotten"),
+                    };
+                    c.execute(
+                        "INSERT INTO decision (id, account, title, what, why, words, decided_on,
+                             drafted_by, state, made_at, name, channel, form, drawn, adrift, owed)
+                         VALUES (?1, 1, ?2, '', '', '[]', '2026-12-26', 'm', ?3,
+                             '2026-12-26T01:00:00Z', ?1, 1, '', ?3, 0, '')",
+                        params![id, title, state],
+                    )?;
+                }
                 Ok::<_, Error>(())
             })
             .unwrap();
-        let look = Look {
-            shown: vec![2],
-            also: Vec::new(),
-            about: Some(said::About::NotSaid),
-            all_shown: vec![2, 1],
-            names: vec![1, 2],
-            today: Date::default(),
-            zone: TimeZone::UTC,
+        let again = |shown: Vec<i64>, about| {
+            let look = Look {
+                shown,
+                also: Vec::new(),
+                about,
+                all_shown: vec![6, 5, 4, 3, 2, 1],
+                names: vec![1, 2, 3, 4, 5, 6],
+                today: Date::default(),
+                zone: TimeZone::UTC,
+            };
+            look.again(&events, &Quiet).unwrap().plain.text
         };
-        let made = look.again(&events, &Quiet).unwrap();
         assert_eq!(
-            made.plain.text,
+            again(vec![6, 5, 4, 3, 2], Some(said::About::NotSaid)),
             "-# 決めごとの記録から\n\
              この答えのもとになった決めごとの一部は、答えているあいだに記録から消えました。\
              この答えは記録に残しません。\n\
              この答えが決めごとに基づくかどうかは、確かめられませんでした。\
              AI に渡した決めごとは次のとおりです。"
         );
+        let second = again(vec![1], None);
+        assert!(second.contains("決めごと 1：残る"), "{second}");
         drop(events);
         let _ = std::fs::remove_file(&path);
     }
