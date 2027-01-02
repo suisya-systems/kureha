@@ -55,7 +55,8 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   left out. Put new knowledge of makiba in `src/makiba/`, not in the list. When a change takes some
   out, the test fails until the list has the lower number.
 - In it `screen.rs` runs `makiba screen model` and reads its format into kureha's own types
-  (`src/screen.rs`), `answer.rs` builds the answer command and `keys.rs` finds the key files. What they
+  (`src/screen.rs`), `requests.rs` reads that output's list of the person's requests and has the words of
+  the DMs about them, `answer.rs` builds the answer command and `keys.rs` finds the key files. What they
   use and is not makiba's is in `src/gate/`: `deadline_run.rs` runs a command to its deadline,
   `path_walk.rs` follows a path through its links. Neither may name makiba.
 - makiba is optional, as mail is (kureha#360). `src/makiba/` decides once, at the start, whether it is
@@ -960,9 +961,10 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   known. Unset, the word is ordinary talk; set but not usable (another value, makiba not connected, no
   protected person key, help without `Since makiba#2908`), the word is answered with "off" and neither
   recorded nor given to the model (`Bot::set_requests_off`). The setting never connects makiba.
-- The day's limit (`Receiver::a_day`) counts the `request` events `calling` since the local day began, but
-  for requests with a `dismissed` after it, in the transaction that writes `calling`, with the time read
-  inside it. So never write `calling` elsewhere, and write `dismissed` after it only when nothing started.
+- The day's limit (`Receiver::a_day`) counts the `request` events `calling` since the local day began, each
+  of a request, but for one with a `dismissed` or an `unknown not_started` after it, in the transaction that
+  writes `calling`, with the time read inside it. So never write `calling` elsewhere, and write these two
+  after it only when nothing started.
 - A press asks first whether its request was pressed, then whether its button is the newest. A row that is
   not there, does not read or is of another request says "not known", never "nothing was handed over". A
   button's name is `<of the request>.<of the send>`: the first part shows a number used again.
@@ -970,6 +972,18 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   byte for byte: whole in every state of the card (`layout::request::fits_whole`) or no card.
 - One press, ever: no state leads back to `offered`, whatever failed. Nothing is handed over twice by
   kureha itself; an end that is not known is told, not tried again.
+- What became of it (kureha#381, `tests/request_followed.rs`): `Bot::read_screen` gives each good read's list
+  of requests to `src/gate/request_news.rs`, which names no makiba. It moves `unknown` to `held` and a held
+  row through its steps in `why` (`late`, `taken`, `ended`), only forward, and drops a read that began before
+  the kept one. `told_at` is of the DM of the state the row is in (`unknown`, `held late`, `held ended`):
+  every move by `request::go` empties it, but for a repeat's start, and `request::back` leaves it. A read
+  moves no `calling` row, so whatever takes one out of `calling` calls `request_news::seen_already`.
+- Names of Issues and the secretary's reason are kept in memory alone, in a type with no `Debug`: in no
+  column, event, log line or prompt. "No Issue" and "the answer is gone" are said only of a list that reads,
+  "not taken yet" only while the newest list says that it waits.
+- The one further press belongs to an end that is not known: the same bytes under the same key, for a
+  receiver that `takes_once`. Each such end has its own name, so one of two presses starts. There 2 and
+  4 are `Outcome::Silent`, which says nothing of the earlier hand-over, and 5 is refused.
 - A stop ends every `offered` row in `EventLog::gate_closed`'s transaction, and a resume does it again in
   `gate_opened`'s, for a stop that could not be written. Message and press are held to the stops counted
   as they arrived; the comparison, the write and `Receiver::start` are in one hold of `gate_op`, in a
