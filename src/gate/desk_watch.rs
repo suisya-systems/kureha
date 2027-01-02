@@ -62,6 +62,9 @@ fn lock<T>(of: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Takes what one question came to into `health`.
 fn heard(desks: &Mutex<HashMap<String, Desk>>, health: &Mutex<Health>, seen: Seen) {
+    if let Seen::Asking(asked) = seen {
+        return asking(desks, health, &asked);
+    }
     let mut desks = lock(desks);
     let mut health = lock(health);
     let now = Instant::now();
@@ -100,6 +103,8 @@ fn heard(desks: &Mutex<HashMap<String, Desk>>, health: &Mutex<Health>, seen: See
                 health.bad_for(&source, Duration::MAX, now);
             }
         }
+        // Returned on above.
+        Seen::Asking(_) => {}
     }
 }
 
@@ -373,14 +378,17 @@ fn off<D: Discord, M: Model>(
     let inner = &bot.inner;
     // A notice the outbox no longer holds goes nowhere: one that was on its way at a stop and then
     // not taken. What it holds is read first, as it asks.
-    let mut held = inner.outbox.held();
-    // One that Discord took and the record did not mark is marked now, not sent again.
+    let held = inner.outbox.held();
+    // One that Discord took and the record did not mark is marked now, also over a stop that
+    // marked it `dropped` since. Until then nothing is judged: the record does not know of it.
     for sent in inner.outbox.desk_unmarked() {
-        let (id, took) = (sent.id, sent.took.as_ref());
-        if events.notice_sent(id, &sent.reference, &sent.detail, sent.message, took) {
-            inner.outbox.desk_marked(id);
-        }
-        held.insert(id);
+        let now = inner.now();
+        events.with_conn(|conn| -> Result<(), Error> {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            store::mark_sent(&tx, &sent, "dropped", now)?;
+            Ok(tx.commit()?)
+        })?;
+        inner.outbox.desk_marked(sent.id);
     }
     let lost: Vec<i64> = events
         .with_conn(queued)?

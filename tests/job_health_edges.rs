@@ -333,6 +333,22 @@ async fn a_warning_taken_after_the_job_ended_still_has_its_recovery() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_stop_before_the_refused_mark_is_written_sends_no_second_dm() {
+    let refuses = "CREATE TRIGGER fails BEFORE UPDATE ON notice WHEN NEW.state = 'sent'
+                   BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;";
+    let rig = rig("unmarked-stop", "0", refuses).await;
+    assert_eq!(rig.discord.ours().len(), 1);
+    rig.say("停止").await;
+    rig.say("再開").await;
+    settle(30).await;
+    assert_eq!(rig.discord.ours().len(), 1, "while the mark is refused");
+    let conn = store::open(&rig.root.join("kureha.db")).unwrap();
+    conn.execute_batch("DROP TRIGGER fails;").unwrap();
+    settle(30).await;
+    assert_eq!(rig.discord.ours().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_dm_whose_mark_the_record_refuses_is_not_sent_again() {
     let refuses = "CREATE TRIGGER fails BEFORE UPDATE ON notice WHEN NEW.state = 'sent'
                    BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;";

@@ -932,6 +932,8 @@ pub(super) enum Seen {
     },
     /// A question about a job at this desk got no answer that reads.
     Failed { desk: String, began: Timestamp },
+    /// The desks about whose jobs anything is still to be asked; about no other one is.
+    Asking(BTreeSet<String>),
 }
 
 /// What a command about a row is for.
@@ -1614,13 +1616,26 @@ impl Jobs {
             Ok(r) => Word::Job(&r.job, &r.command),
             Err(_) => Word::Unclear,
         };
-        match self.settle(q.id, q.no, q.began, word, q.verb == Verb::Show) {
+        let settled = self.settle(q.id, q.no, q.began, word, q.verb == Verb::Show);
+        self.recorded();
+        match settled {
             Ok(true) => reached.ok().map(|r| r.job.state),
             Ok(false) => None,
             Err(e) => {
                 self.failed(q.id, &e);
                 None
             }
+        }
+    }
+
+    /// Tells the watch what is still asked about, once an answer is recorded: after the last one a
+    /// warning must not wait for the watch's next look. What does not read is left to that look.
+    fn recorded(&self) {
+        if lock(&self.memory).watch.is_none() {
+            return;
+        }
+        if let Ok(asked) = self.asked() {
+            lock(&self.memory).tell(Seen::Asking(asked));
         }
     }
 
