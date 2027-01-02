@@ -17,6 +17,7 @@ use super::text::{Text, is_resume_word, is_stop_word, laid, stop_reply_naming};
 use super::{Began, Bot, Children, Discord, Inner, InteractionRef, Model, Outgoing, PAST_PAGE};
 use crate::store::{Dropped, kind};
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -154,9 +155,9 @@ pub(super) struct Stops {
     /// When the latest resume of this run that found the gate open, or opened it, was made. Written
     /// under `gate_op`; only a stop word that was read back is held against it. 0 with none.
     resumed: AtomicU64,
-    /// The id of the last stop word that was read back and carried out. Locked while a stop is counted,
-    /// across no wait, so that a word that is read back and arrives too is counted once.
-    read_back: Mutex<Option<u64>>,
+    /// The ids of the stop words that this run read back and carried out: a few at most. Locked while a
+    /// stop is counted, across no wait, so that a word that is read back and arrives too is counted once.
+    read_back: Mutex<HashSet<u64>>,
     /// How many sessions with Discord began.
     sessions: AtomicU64,
 }
@@ -194,7 +195,7 @@ impl Stops {
     /// carried out already.
     fn count(&self, id: Option<u64>) -> bool {
         let read_back = self.read_back.lock().unwrap();
-        if id.is_some() && *read_back == id {
+        if id.is_some_and(|id| read_back.contains(&id)) {
             return false;
         }
         self.asked.fetch_add(1, Ordering::SeqCst);
@@ -213,7 +214,7 @@ impl Stops {
             return false;
         }
         self.asked.fetch_add(1, Ordering::SeqCst);
-        *read_back = Some(id);
+        read_back.insert(id);
         true
     }
 
@@ -946,12 +947,20 @@ mod tests {
             assert_eq!(sent.len(), 1, "{sent:?}");
         }
 
-        // Nor does it close the gate again once a resume opened it. Another stop does.
-        let (bot, _) = rig(vec![past(10, "停止")]);
-        bot.new_session().await.unwrap();
-        says(&bot, 20, "再開").await.unwrap();
-        says(&bot, 10, "停止").await.unwrap();
-        assert!(bot.children().is_open());
+        // Nor does it close the gate again once a resume opened it, also when another was read back
+        // since. A stop that was not does.
+        let (bot, discord) = rig(Vec::new());
+        for at in [10, 30] {
+            discord.0.lock().unwrap().push(past(at, "停止"));
+            bot.new_session().await.unwrap();
+            assert!(!bot.children().is_open());
+            says(&bot, at + 10, "再開").await.unwrap();
+            assert!(bot.children().is_open());
+        }
+        for at in [10, 30] {
+            says(&bot, at, "停止").await.unwrap();
+            assert!(bot.children().is_open(), "{at}");
+        }
         says(&bot, 11, "停止").await.unwrap();
         assert!(!bot.children().is_open());
     }
