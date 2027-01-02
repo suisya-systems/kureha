@@ -73,7 +73,9 @@ jobs:
           - ubuntu-24.04
           - ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+    # On macos-26-intel the job took 109 minutes in run 53152810807, 90 of them the build, and each
+    # new test file makes the build longer.
+    timeout-minutes: 180
     permissions:
       contents: read
     env:
@@ -218,16 +220,13 @@ jobs:
           cp unpacked/kureha "$HOME/.local/bin/kureha"
 
       # Without the profile the same file must be refused a namespace: otherwise the start below would
-      # show nothing of the profile. 名前空間 (namespace) is in each such refusal of
-      # src/bot/netns.rs. The same words tell of a child that could not be made, so the error must be
-      # the one of a permission, EPERM (1) or EACCES (13).
-      #
-      # All three stages are accepted: the namespaces, the id maps and the loopback. Ubuntu 24.04 may
-      # let `unshare` itself through and refuse what comes after it; Qualys' advisory "Three bypasses
-      # of Ubuntu's unprivileged user namespace restrictions" (2025) shows the write of uid_map
-      # refused. Which line kureha gives here is not proven before the rehearsal. What shows that the
-      # profile works is the pair in this one job: the same file refused with a permission error
-      # before the profile is loaded, and started after it.
+      # show nothing of the profile. Accepted is one refusal alone, NO_MAPS of src/bot/netns.rs: `unshare`
+      # goes through, and the set-up of the id maps after it is refused. Both Ubuntu 24.04 machines gave
+      # it in run 53152810807, with "Permission denied (os error 13)". The error must be the one of a
+      # permission, EPERM (1) or EACCES (13). A refusal at another stage, the namespaces or the loopback,
+      # fails here: it has another cause, or Ubuntu holds namespaces back in another way than before, and
+      # then this step is to be read again. What shows that the profile works is the pair in this one job:
+      # the same file refused before the profile is loaded, and started after it.
       - name: See the file refused without the AppArmor profile
         if: startsWith(matrix.runner, 'ubuntu-24.04')
         run: |
@@ -237,8 +236,8 @@ jobs:
           fi
           printf '%s\n' "$said"
           if ! grep -q '^release-check: doctor:' <<<"$said" ||
-            ! grep -qE '^FAIL KUREHA_MODEL:.*名前空間.*\(os error (1|13)\)' <<<"$said"; then
-            echo "::error::the file was refused for another reason than the permission for namespaces"
+            ! grep -qE '^FAIL KUREHA_MODEL:.*ユーザー名前空間に自分の uid と gid を対応づけられませんでした（[^()]*\(os error (1|13)\)）' <<<"$said"; then
+            echo "::error::the file was refused for another reason than the permission to set up the id maps"
             exit 1
           fi
 
