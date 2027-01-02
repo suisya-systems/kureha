@@ -380,12 +380,13 @@ impl<M: Model> EventHandler for Handler<M> {
         if msg.author.bot {
             return;
         }
-        self.bot.handle(Incoming::Message {
+        let ev = Incoming::Message {
             author: msg.author.id.get(),
             guild: msg.guild_id.map(|g| g.get()),
             channel: msg.channel_id.get(),
             text: msg.content,
-        });
+        };
+        self.bot.handle_message(msg.id.get(), ev);
     }
 
     async fn interaction_create(&self, _ctx: Context, interaction: Interaction) {

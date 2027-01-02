@@ -804,7 +804,9 @@ network could then reach the pages.
 Send the DM `stop`, `停止`, `止めて` or `ストップ` (the whole message), or press the stop button.
 kureha kills every running model call, cancels every waiting send and answers no more model work.
 An answer to makiba you pressed is not sent either, unless it was already on its way.
-To open it again, send `resume` or `再開`. A restart does not resume it. To end the service:
+To open it again, send `resume` or `再開`, more than a second after the last stop: one sent before it, or
+closer to it, leaves kureha stopped, and the reply says so. A restart does not resume it: send `resume` once
+kureha runs again. To end the service:
 `systemctl --user stop kureha.service`, or on macOS the `launchctl bootout` line that
 `kureha service uninstall` prints.
 
