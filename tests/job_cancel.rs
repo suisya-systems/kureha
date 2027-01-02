@@ -840,7 +840,8 @@ async fn a_page_that_was_not_told_is_held_back_for_good() {
     let r = rig("done");
     r.hand_over().await;
     r.cancel_button();
-    r.say("停止").await;
+    // Closed with no stop, which would end the job; so in the tests below.
+    r.bot.children().set_open(false);
     r.answers("show", &not_final(DONE));
     r.pass(31).await;
     assert_eq!(r.get("page").as_deref(), Some(PAGE));
@@ -1036,7 +1037,7 @@ async fn a_page_is_held_back_with_the_settings_wrong_or_gone() {
         let settings = r.set(&[changed]);
         let r = r.restart(settings).await;
         r.cancel_button();
-        r.say("停止").await;
+        r.bot.children().set_open(false);
         r.answers("show", DONE);
         r.pass(31).await;
         assert_eq!(r.state(), "done", "{name}");
@@ -1057,7 +1058,7 @@ async fn the_press_waits_for_no_acknowledgement_and_for_no_gate() {
         let r = rig(&format!("ack-{name}"));
         r.hand_over().await;
         let id = r.cancel_button();
-        r.say("停止").await;
+        r.bot.children().set_open(false);
         r.discord.acks(ack);
         let at = tokio::time::Instant::now();
         let task = r.bot.handle(press(&id));
@@ -1078,7 +1079,7 @@ async fn a_press_that_cannot_be_written_says_so_whatever_discord_heard() {
     let r = rig("unwritten");
     r.hand_over().await;
     let id = r.cancel_button();
-    r.say("停止").await;
+    r.bot.children().set_open(false);
     r.sql(
         "CREATE TRIGGER fails BEFORE UPDATE ON job WHEN NEW.cancel_why = 'person'
          BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;",
@@ -1116,7 +1117,7 @@ async fn a_press_that_finds_nothing_to_end_says_so_and_writes_nothing() {
     // After a page was held back.
     let r = rig("again-withheld");
     r.hand_over().await;
-    r.say("停止").await;
+    r.bot.children().set_open(false);
     r.answers("show", DONE);
     r.pass(31).await;
     let id = r.cancel_button();

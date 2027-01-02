@@ -889,7 +889,8 @@ async fn a_part_that_fails_is_tried_again_and_a_restart_tells_the_whole_again() 
 async fn no_page_stands_below_the_frame_of_another_job() {
     let r = rig("two");
     r.hand_over(ASK).await;
-    r.say("停止").await;
+    // Closed with no stop, which would end the job.
+    r.bot.children().set_open(false);
     r.shows(DONE).await;
     assert_eq!(r.card(), card(1, UNTOLD, &[COST_25]));
     // A second job that ended too, as if it had been handed over before the stop.
@@ -929,8 +930,11 @@ async fn a_page_from_before_a_stop_comes_after_the_resume_and_not_before() {
     let r = rig("stop");
     r.hand_over(ASK).await;
     // It is in the record before the loop looks, and the stop comes first.
-    r.bot.handle(dm("停止")).await.unwrap();
     r.pass(DONE).await;
+    r.bot.handle(dm("停止")).await.unwrap();
+    let untold = "SELECT told_at IS NULL FROM job WHERE id = 1";
+    let untold: bool = r.db().query_row(untold, [], |r| r.get(0)).unwrap();
+    assert!(untold);
     settle(120).await;
     assert_eq!(r.told(), Vec::<String>::new());
     assert_eq!(r.card(), card(1, UNTOLD, &[COST_25]));
