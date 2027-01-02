@@ -506,7 +506,7 @@ async fn a_forget_takes_every_answer_that_may_hold_the_words() {
     let forgot = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let text = forgot.clone();
     *r.model.during.lock().unwrap() = Some(Box::new(move || {
-        let (ok, said) = kureha(&path, &["forget", "--decision", "1"]);
+        let (ok, said) = forget_decision(&path, "1");
         assert!(ok, "{said}");
         *text.lock().unwrap() = said;
     }));
@@ -558,6 +558,8 @@ async fn a_later_decision_that_may_hold_the_words_is_asked_about_and_can_be_kept
             "decision_handed",
         ];
         let all = || tables.map(|t| r.rows(&format!("SELECT * FROM {t}")));
+        // A turn's row takes the machine's own time, and the question says the minute.
+        r.sql("UPDATE decision_source SET at = '2026-12-26T05:05:00Z' WHERE main = 1;");
         let was = all();
 
         let (ok, asked) = r.forget(&["--decision", "1"]);
@@ -565,13 +567,19 @@ async fn a_later_decision_that_may_hold_the_words_is_asked_about_and_can_be_kept
         let expected = |titles: &str, n: usize, code: &str| {
             format!(
                 "まだ何も消していません。\n\
+                 決めごと 1 は、いまの記録では次のものです：\n\
+                 - 決めごと 1（確認済み）：ごみ出しの日\n  決めたこと：\n  \
+                 > 燃えるごみは火曜の朝に出す\n  \
+                 決めた日 2026-12-26、2027-03-31 まで、もと 2026-12-26 14:05 の DM\n\
+                 古い記録に戻したあとは、前に見た番号が別の決めごとのものになっていることがあります。消したいものかどうか、題と決めたことを確かめてください。\n\
                  決めごと 1 を見て書いた kureha の答えも消します。そのあとの会話から残した、確認済みの決めごとが {n}件あります：\n\
                  {titles}\
                  決めごと 1 の内容が、この中に入っているかもしれません。\n\
                  これらも一緒に消すときは、次のように打ってください：\n  \
                  kureha forget --decision 1 --and-those {code}\n\
                  これらを残して、決めごと 1 と答えだけを消すときは、次のように打ってください：\n  \
-                 kureha forget --decision 1 --keep-those {code}\n"
+                 kureha forget --decision 1 --keep-those {code}\n\
+                 違うときは、何も打たなくてかまいません。いまの番号は `kureha decisions` で見られます。\n"
             )
         };
         let two = "- 決めごと 2（確認済み）：ログの時刻\n";
@@ -695,7 +703,7 @@ async fn the_calls_that_were_handed_the_words_are_counted_once_each() {
     r.bot.set_daily_cap(0);
     let sent = r.ask("", ASK).await;
     assert!(sent[0].text.contains("上限"), "{sent:?}");
-    let (ok, text) = r.forget(&["--decision", "1"]);
+    let (ok, text) = forget_decision(&r.path, "1");
     assert!(ok, "{text}");
     let calls = format!(
         "この決めごとと答えは、次のモデル提供元に渡しました。渡した分は kureha からは削除できません\

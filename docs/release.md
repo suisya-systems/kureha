@@ -218,7 +218,8 @@ this design. They are read in a design round of their own before they go into th
 - **Back, when it does not** ("database has schema version N; this kureha knows up to M"): only with the
   copy of step 3, and **only while the new kureha has not been used**: it has sent no DM since the
   update, no button was pressed, nothing was approved on a page, and no command of the person changed
-  what the record holds since the copy (`kureha forget`, `kureha pin set`, `kureha pin unlock`). That
+  what the record holds since the copy (`kureha forget`, `kureha pin set`, `kureha pin unlock`,
+  `kureha folders --open` with a code). That
   `kureha doctor` in step 5 brought the record to the new form does not count. This is the case of a new
   kureha that does not start or does not come online.
   1. End kureha as above.

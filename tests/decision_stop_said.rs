@@ -265,7 +265,7 @@ async fn a_used_decision_that_is_gone_is_not_said_after_a_stop() {
     r.confirmed().await;
     let path = r.path.clone();
     kept_after_a_stop(&r, move || {
-        assert!(kureha(&path, &["forget", "--decision", "1"]).0);
+        assert!(forget_decision(&path, "1").0);
     })
     .await;
     assert_eq!(

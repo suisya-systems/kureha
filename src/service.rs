@@ -87,9 +87,18 @@ pub(crate) fn resolved(db: &Path) -> io::Result<PathBuf> {
 /// Takes the record `db` for this process's bot, or says why the bot does not start. Its folder
 /// must be there. A process that holds a record already takes no other.
 pub fn hold_record(db: &Path) -> Result<(), Error> {
+    match take_record(db)? {
+        true => Ok(()),
+        false => Err(refused(HELD.to_string())),
+    }
+}
+
+/// The same for a command that wants no bot on the record while it works (kureha#342): `false` when
+/// another process holds it.
+pub(crate) fn take_record(db: &Path) -> Result<bool, Error> {
     plain_file(db)?;
     if HOLD.load(Ordering::Relaxed) >= 0 {
-        return Ok(());
+        return Ok(true);
     }
     let mut lock = resolved(db)
         .map_err(|e| unchecked(&format!("{}：{e}", db.display())))?
@@ -108,9 +117,9 @@ pub fn hold_record(db: &Path) -> Result<(), Error> {
     match file.try_lock() {
         Ok(()) => {
             HOLD.store(file.into_raw_fd(), Ordering::Relaxed);
-            Ok(())
+            Ok(true)
         }
-        Err(std::fs::TryLockError::WouldBlock) => Err(refused(HELD.to_string())),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
         Err(std::fs::TryLockError::Error(e)) => Err(cannot(e)),
     }
 }
