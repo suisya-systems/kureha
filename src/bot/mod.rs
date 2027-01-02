@@ -921,8 +921,12 @@ impl<D: Discord, M: Model> Bot<D, M> {
         let stops = answer::stops_at_press(&inner, &ev);
         // The same for a message, once: it may be a request to be reminded, or its answer may bring a
         // card (kureha#373). And for a form that corrects a reminder (kureha#379).
+        let sent = match &ev {
+            Incoming::Words { interaction, .. } => Some(interaction.id),
+            _ => message,
+        };
         let talk_stops = match held_to_stops(&ev) {
-            true => answer::stops_on_arrival(&inner),
+            true => (inner.stops).unless_late(sent, answer::stops_on_arrival(&inner)),
             false => None,
         };
         // The same for a request for new work and a press on its card (kureha#353). It comes before
