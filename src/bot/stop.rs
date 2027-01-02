@@ -175,7 +175,8 @@ impl Stops {
     }
 
     /// Whether the resume with the id `resume` is later than every stop, by more than the clocks may be
-    /// apart. One with no id counts as made when it was taken in.
+    /// apart. Discord gives every message an id; for one handed in without (`Bot::handle`, as the tests
+    /// do), the order in which it and the stops were taken in decides, which the caller looks at.
     pub(super) fn all_before(&self, resume: Option<u64>) -> bool {
         let latest = self.latest.load(Ordering::SeqCst);
         resume.is_none_or(|id| made_at(id) > latest + CLOCKS_APART)
