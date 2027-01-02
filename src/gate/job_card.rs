@@ -85,7 +85,7 @@ struct ToGiveUp {
 }
 
 impl LookUps {
-    fn jobs(&self) -> Option<Arc<Jobs>> {
+    pub(super) fn jobs(&self) -> Option<Arc<Jobs>> {
         self.jobs.lock().unwrap().clone()
     }
 

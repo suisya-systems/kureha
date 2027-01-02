@@ -521,8 +521,8 @@ kureha's local one.
 | ......the desk answers `taken` false | `not_taken`; stops counting | `届いていませんでした。もう一度頼むときは、同じ文を送ってください` |
 | ......the same, after the person's `中止` or a stop | `not_taken`; stops counting | `中止しました`, that the look-up has not begun, and that the text may have reached the desk's program |
 | ......`taken` true: the call landed between | `cancelled`; counts as section 7 says | `届いていましたが、確かめられなかったので中止しました。文は外に渡っています` |
-| The desk's service does not run | `runner_seen_at` is `null`, or older than `KUREHA_UNREADABLE_MINUTES` (a setting kureha has today, default 10) | One DM, one when it is back |
-| `show` fails | Again every 30 s; the job stays open | After `KUREHA_UNREADABLE_MINUTES` one DM, one when it is back. The minutes start anew with each job (`src/bot/health.rs` counts from the last good read, and between jobs nothing is read once the final cost is known) |
+| The desk's service does not run | `runner_seen_at` is `null`, or older than `KUREHA_UNREADABLE_MINUTES` (a setting kureha has today, default 10), in two answers of questions begun 30 s or more apart: one alone may come right after the machine woke (kureha#321) | One DM, one when it is back |
+| `show` or `cancel` fails | Again every 30 s; the job stays open | After `KUREHA_UNREADABLE_MINUTES` one DM, one when it is back. The minutes run from the first failed question since the last good one to the latest failed one, and start anew when nothing is left to ask of that desk: an ended job is asked about only once an hour (kureha#321) |
 | `none` for a job that was taken | `failed` | One DM. Nothing is handed over again |
 | The page twice, or another page later | The first one written down stays | Nothing |
 | A page after a cancel or a stop | Not stored, not shown | The card stays `中止しました` |
@@ -774,7 +774,6 @@ The run of 17 (kureha#313) comes after the slices, as before.
 
 | Not there yet | What it means for the person | Until |
 | --- | --- | --- |
-| Warnings | No DM comes by itself to say that the desk cannot be read, that its service does not run, or that look-ups are off. The reply to `調べて：` or to a press still says why they are off, as `kureha doctor` does | kureha#321 |
 | `forget --job` | No command deletes what was asked, or its page | kureha#326 |
 | Expiry | No text of a job is emptied by its age | kureha#328 |
 | kureha's backstops | kureha itself ends no job that takes too long. The desk's own limits hold; a job whose desk never answers keeps the one place and counts with its limit, or the last reported cost if higher. Both backstop settings are still needed, and are written into each job's row | kureha#323 |

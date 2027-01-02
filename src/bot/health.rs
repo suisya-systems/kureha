@@ -33,6 +33,21 @@ struct Entry {
     told: bool,
     /// Why the last read failed, for a source whose warning says it (the mail program's file).
     why: Option<Unknown>,
+    /// For a source that is timed by its reader ([`Health::bad_for`]): how long the failure had
+    /// lasted at the last read of it. It is judged in place of `last_good`.
+    lasted: Option<Duration>,
+    /// How many reads the reader has told of it by [`Health::bad_for`] and [`Health::well`].
+    reads: u64,
+    /// Nothing reads it any more ([`Health::unread`]): no warning is due until it is read again.
+    void: bool,
+}
+
+impl Entry {
+    fn over(&self, now: Instant, limit: Duration) -> bool {
+        self.lasted
+            .unwrap_or_else(|| now.duration_since(self.last_good))
+            >= limit
+    }
 }
 
 pub(super) struct Health {
@@ -85,7 +100,41 @@ impl Health {
             readable: true,
             told: false,
             why: None,
+            lasted: None,
+            reads: 0,
+            void: false,
         })
+    }
+
+    /// A read of `source` was bad, and had been for `lasted` of the reader's own clock: the warning
+    /// is due by that, not by the time since a good read (kureha#321).
+    pub(super) fn bad_for(&mut self, source: &str, lasted: Duration, now: Instant) {
+        let e = self.entry(source, now);
+        e.readable = false;
+        e.lasted = Some(lasted);
+        e.reads += 1;
+        e.void = false;
+    }
+
+    /// A read of `source`, a source that is timed by its reader, was good.
+    pub(super) fn well(&mut self, source: &str, now: Instant) {
+        self.good(source, now);
+        let e = self.entry(source, now);
+        e.lasted = None;
+        e.reads += 1;
+    }
+
+    /// Nothing reads `source` any more: a warning that was not told is no longer due. A told one
+    /// stays told until a good read, also one that Discord takes only after this.
+    pub(super) fn unread(&mut self, source: &str) {
+        if let Some(e) = self.sources.get_mut(source) {
+            e.void = true;
+        }
+    }
+
+    /// The count of reads of `source`.
+    pub(super) fn reads(&self, source: &str) -> u64 {
+        self.sources.get(source).map_or(0, |e| e.reads)
     }
 
     /// As [`Health::failed`], for a source whose warning says `why`.
@@ -105,7 +154,7 @@ impl Health {
         let limit = self.limit;
         let e = self.entry(source, now);
         e.readable = false;
-        !e.told && now.duration_since(e.last_good) >= limit
+        !e.told && e.over(now, limit)
     }
 
     /// A read of `source` was good; true when a recovery is due now.
@@ -124,7 +173,7 @@ impl Health {
             return false;
         };
         if dm.warning {
-            !e.told && !e.readable && now.duration_since(e.last_good) >= self.limit
+            !e.told && !e.readable && !e.void && e.over(now, self.limit)
         } else {
             e.told && e.readable
         }

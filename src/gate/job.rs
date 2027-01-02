@@ -61,6 +61,10 @@ const ENDED_AT_ONCE: usize = 8;
 /// How long the thread of [`Jobs::spawn`] sleeps between two passes.
 const EVERY: Duration = Duration::from_secs(1);
 
+/// The rows of which the desk is still to be asked something, now or later.
+const ASKED: &str = "state IN ('calling', 'unknown', 'open')
+    OR (state IN ('done', 'failed', 'cancelled') AND cost_final = 0)";
+
 /// The rows whose end the person is still to be told: a page, or that there is none. A cancel that kureha
 /// or the person asked for is on the card alone, and a page held back is told no more.
 const DUE: &str =
@@ -287,6 +291,8 @@ struct Question {
     desk: String,
     key: String,
     command: Vec<String>,
+    /// Its place among the questions of this process.
+    seq: u64,
     /// Held until the answer is written.
     _running: Running,
 }
@@ -891,6 +897,43 @@ struct Memory {
     running: HashMap<i64, Vec<Kind>>,
     /// The rows of which the desk said to such a `cancel` that the job has ended.
     ended_there: HashSet<i64>,
+    /// How many questions this process has begun. Each takes the count as its number.
+    questions: u64,
+    /// For each desk, the number of the newest question whose outcome was passed on.
+    newest: HashMap<String, u64>,
+    /// Who is told what the questions came to (kureha#321).
+    watch: Option<Watching>,
+    /// What came before anyone watched.
+    unheard: Vec<Seen>,
+}
+
+impl Memory {
+    fn tell(&mut self, seen: Seen) {
+        match &mut self.watch {
+            Some(watch) => watch(seen),
+            None if self.unheard.len() < UNHEARD => self.unheard.push(seen),
+            None => {}
+        }
+    }
+}
+
+type Watching = Box<dyn FnMut(Seen) + Send>;
+
+/// The most outcomes kept until someone watches.
+const UNHEARD: usize = 64;
+
+/// What the questions about the jobs show of a desk.
+pub(super) enum Seen {
+    /// The desk of this name answered a question that began at `began`.
+    Answered {
+        desk: String,
+        began: Timestamp,
+        runner_seen_at: Option<i64>,
+    },
+    /// A question about a job at this desk got no answer that reads.
+    Failed { desk: String, began: Timestamp },
+    /// The desks about whose jobs anything is still to be asked; about no other one is.
+    Asking(BTreeSet<String>),
 }
 
 /// What a command about a row is for.
@@ -1568,11 +1611,14 @@ impl Jobs {
         let reached = self
             .caller
             .reach(self.set(), &q.command, &q.desk, &q.key, q.verb);
+        self.saw(&q.desk, q.seq, q.began, &reached);
         let word = match &reached {
             Ok(r) => Word::Job(&r.job, &r.command),
             Err(_) => Word::Unclear,
         };
-        match self.settle(q.id, q.no, q.began, word, q.verb == Verb::Show) {
+        let settled = self.settle(q.id, q.no, q.began, word, q.verb == Verb::Show);
+        self.recorded();
+        match settled {
             Ok(true) => reached.ok().map(|r| r.job.state),
             Ok(false) => None,
             Err(e) => {
@@ -1580,6 +1626,52 @@ impl Jobs {
                 None
             }
         }
+    }
+
+    /// Tells the watch what is still asked about, once an answer is recorded: after the last one a
+    /// warning must not wait for the watch's next look. What does not read is left to that look.
+    fn recorded(&self) {
+        if lock(&self.memory).watch.is_none() {
+            return;
+        }
+        if let Ok(asked) = self.asked() {
+            lock(&self.memory).tell(Seen::Asking(asked));
+        }
+    }
+
+    /// Passes on what the question numbered `seq` came to, unless a later one about this desk
+    /// has been passed on: an older outcome says nothing any more.
+    fn saw(
+        &self,
+        desk: &str,
+        seq: u64,
+        began: Timestamp,
+        reached: &Result<desk::Reached, desk::Unread>,
+    ) {
+        let mut memory = lock(&self.memory);
+        if memory.newest.get(desk).is_some_and(|newest| *newest > seq) {
+            return;
+        }
+        memory.newest.insert(desk.to_string(), seq);
+        let desk = desk.to_string();
+        memory.tell(match reached {
+            Ok(r) => Seen::Answered {
+                desk,
+                began,
+                runner_seen_at: r.job.runner_seen_at,
+            },
+            Err(_) => Seen::Failed { desk, began },
+        });
+    }
+
+    /// Has `watch` told of every outcome from now on, and first of those that came before. It is
+    /// called with the memory held, so it must ask nothing of [`Jobs`].
+    pub(super) fn watch(&self, mut watch: impl FnMut(Seen) + Send + 'static) {
+        let mut memory = lock(&self.memory);
+        for seen in std::mem::take(&mut memory.unheard) {
+            watch(seen);
+        }
+        memory.watch = Some(Box::new(watch));
     }
 
     /// Gives the row `id` to a new question, unless another has it or `verb` has none for it.
@@ -1592,7 +1684,7 @@ impl Jobs {
             return Ok(None);
         };
         let left = lock(&self.memory).left.get(&id).copied();
-        let question = self.write(|tx| {
+        let mut question = self.write(|tx| {
             let now = self.now();
             let Some(mut row) = Row::one(tx, id)?.filter(|r| !r.claimed(now, left.as_ref())) else {
                 return Ok::<_, Error>(None);
@@ -1619,11 +1711,15 @@ impl Jobs {
                 desk: row.desk,
                 key: row.key,
                 command: row.command,
+                seq: 0,
                 _running: running,
             }))
         })?;
-        if question.is_some() {
-            lock(&self.memory).left.remove(&id);
+        if let Some(question) = &mut question {
+            let mut memory = lock(&self.memory);
+            memory.left.remove(&id);
+            memory.questions += 1;
+            question.seq = memory.questions;
         }
         Ok(question)
     }
@@ -1683,11 +1779,21 @@ impl Jobs {
         all
     }
 
+    /// The desks of which something is still asked, now or later. A row under way that does not read
+    /// is asked about from memory.
+    pub(super) fn asked(&self) -> Result<BTreeSet<String>, Error> {
+        let read = Row::each(&lock(&self.conn), ASKED)?;
+        let rows = read.into_iter().filter_map(|(_, row)| row.ok());
+        let mut desks: BTreeSet<String> = rows.map(|row| row.desk).collect();
+        let memory = lock(&self.memory);
+        let known = memory.known.values();
+        desks.extend(known.filter_map(|known| known.desk.clone()));
+        Ok(desks)
+    }
+
     /// One look: gives each row that is due a short-lived thread that asks about it, and gives
     /// those threads.
     pub fn pass(self: &Arc<Self>) -> Result<Vec<JoinHandle<()>>, Error> {
-        const ASKED: &str = "state IN ('calling', 'unknown', 'open')
-            OR (state IN ('done', 'failed', 'cancelled') AND cost_final = 0)";
         // While the mark of a stop is refused, so is every claim. The log was told of it at the stop.
         let owed = lock(&self.memory).owed;
         let refused = owed.is_some() && self.write(|_| Ok::<_, Error>(())).is_err();
@@ -1787,7 +1893,7 @@ impl Jobs {
         let now = self.now();
         let mut threads = Vec::new();
         for id in ids {
-            let (known, running) = {
+            let (known, running, seq) = {
                 let mut memory = lock(&self.memory);
                 let Some(known) = memory.known.get(&id).cloned() else {
                     continue;
@@ -1806,13 +1912,15 @@ impl Jobs {
                 }
                 let kind = Kind::FromMemory;
                 memory.running.insert(id, vec![kind]);
+                memory.questions += 1;
+                let seq = memory.questions;
                 let memory = self.memory.clone();
-                (known, Running { memory, id, kind })
+                (known, Running { memory, id, kind }, seq)
             };
             let jobs = self.clone();
             let thread = std::thread::Builder::new().spawn(move || {
                 let _running = running;
-                jobs.cancel_from_memory(id, &known);
+                jobs.cancel_from_memory(id, &known, seq);
             });
             match thread {
                 Ok(thread) => threads.push(thread),
@@ -1822,16 +1930,18 @@ impl Jobs {
         threads
     }
 
-    fn cancel_from_memory(&self, id: i64, known: &Known) {
+    fn cancel_from_memory(&self, id: i64, known: &Known, seq: u64) {
         // A row whose own command does not read is tried by the one that is set.
         let command = known.command.as_deref().or(self.set());
         let (Some(key), Some(desk), Some(command)) = (&known.key, &known.desk, command) else {
             // The pass told the log that the row does not read.
             return;
         };
+        let began = self.now();
         let reached = self
             .caller
             .reach(self.set(), command, desk, key, Verb::Cancel);
+        self.saw(desk, seq, began, &reached);
         let ended = |state| {
             use State::{Cancelled, Done, Failed, Forgotten};
             matches!(state, Done | Failed | Cancelled | Forgotten)
