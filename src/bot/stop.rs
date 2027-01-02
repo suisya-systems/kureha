@@ -1,7 +1,8 @@
 //! Stop: no model call, and no lock held while a model runs. It closes the gate, kills every
 //! model process group, cancels every waiting send and aborts the work in flight, then replies
 //! directly, past the closed gate. The closed gate is written down, so that a restart keeps it
-//! closed until the person's resume word (`resume.rs`). Nothing of this waits for Discord: a
+//! closed until the person's resume word (`resume.rs`). In the same write every look-up under way
+//! outside is ended; its `cancel` is called beside the stop. Nothing of this waits for Discord: a
 //! button press is acknowledged beside it (kureha#288). The presses that cancel a send or dismiss a
 //! mail acknowledge and reply the same way (kureha#305): [`acknowledge`] and [`answer_press`]. A
 //! press that sends waits for the acknowledgement no longer than that (kureha#309).
@@ -9,9 +10,9 @@
 //! The person is told of each question that a stop left unanswered ([`Question`], kureha#488).
 
 use super::layout::{Dm, Sheet, said};
-use super::pin;
 use super::text::{Text, laid, stop_reply_naming};
 use super::{Began, Children, Discord, Inner, InteractionRef, Model, Outgoing};
+use super::{job_card, pin};
 use crate::store::{Dropped, kind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -359,10 +360,11 @@ async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
 
     // The closed gate is written down while the processes are stopped, off the async runtime,
     // so the write never delays the kill.
-    let closing = inner
-        .events
-        .clone()
-        .map(|events| tokio::task::spawn_blocking(move || events.gate_closed()));
+    // With it every look-up under way outside is marked as ended (kureha#324).
+    let closing = inner.events.clone().map(|events| {
+        let inner = inner.clone();
+        tokio::task::spawn_blocking(move || job_card::close_gate(&inner, &events))
+    });
     let stopped = inner.children.stop_all(inner.config.stop_limit).await;
     let unconfirmed = if stopped.left > 0 {
         inner.children.pids()
@@ -379,10 +381,15 @@ async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
     // The sends that waited in their undo window, cancelled in the record with the closed gate
     // and counted there for the resume reply (kureha#105).
     let mut record_cancelled = 0;
+    let (mut jobs, mut jobs_written) = (0, true);
     let gate_unsaved = match closing {
         None => false,
         Some(task) => {
-            let failed = match task.await {
+            let gate = task.await.map(|closed| {
+                (jobs, jobs_written) = (closed.jobs, closed.written);
+                closed.gate
+            });
+            let failed = match gate {
                 Ok(Ok(n)) => {
                     record_cancelled = n;
                     None
@@ -488,19 +495,20 @@ async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
     };
     drop(op);
 
-    let mut replies = vec![stop_reply_naming(
-        &stopped,
-        cancelled + record_cancelled,
-        &unconfirmed,
+    let first = stop_reply_naming(&stopped, cancelled + record_cancelled, &unconfirmed);
+    let mut replies = vec![job_card::with_stopped(
+        said::fixed(first),
+        jobs,
+        jobs_written,
     )];
     if unsaved > 0 {
-        replies.push(Text::StopDropUnsaved { n: unsaved });
+        replies.push(said::fixed(Text::StopDropUnsaved { n: unsaved }));
     }
     if gate_unsaved {
-        replies.push(Text::StopGateUnsaved);
+        replies.push(said::fixed(Text::StopGateUnsaved));
     }
     if count_unsaved {
-        replies.push(Text::StopCountUnsaved);
+        replies.push(said::fixed(Text::StopCountUnsaved));
     }
     // Each in a task of its own: an edit that Discord does not answer holds back neither the
     // other notes' edits, nor a reply, nor the record of the stop.
@@ -532,8 +540,8 @@ async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
         }
         origin => (origin, None),
     };
-    for text in replies {
-        let sent = super::answer_past_stop(&inner, &to, said::fixed(text)).await;
+    for reply in replies {
+        let sent = super::answer_past_stop(&inner, &to, reply).await;
         if let Err(e) = sent {
             inner.log.line(&format!("stop reply failed: {e}"));
         }
@@ -545,8 +553,8 @@ async fn run<D: Discord, M: Model>(inner: Arc<Inner<D, M>>, origin: Origin) {
     if let Some(events) = inner.events.clone() {
         let _ = tokio::task::spawn_blocking(move || events.record(kind::STOP, "bot", how)).await;
     }
-    if let Some((press, text)) = late {
-        answer_late(&inner, &press, said::fixed(text)).await;
+    if let Some((press, reply)) = late {
+        answer_late(&inner, &press, reply).await;
     }
     for edit in edits {
         let _ = edit.await;

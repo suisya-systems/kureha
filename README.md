@@ -386,8 +386,8 @@ file's path, not one that begins with `file:`). This is not guarded, so keep to 
 waited in the copy and voids every approval that could still lead to a send, and says so in one DM with the
 number of each. No reply, draft or reminder goes out and no model is asked until you send `resume`; then it
 shows you each draft that waits again, and a reply goes only after you approved it again. A look-up that was
-already handed over is still asked about, and ended by its limits, as after a stop. kureha does not know
-what you did after the copy was made, so look at this before you resume:
+already handed over is still asked about, and ended by its limits: this start ends none, unlike `stop`.
+kureha does not know what you did after the copy was made, so look at this before you resume:
 
 - A reply that was sent since can look as if it still waits.
 - What you deleted with `kureha forget` can be back. Run it again.
@@ -510,10 +510,10 @@ no new list names an event; a list that was made before and could not be sent ye
 
 ### Asking to look something up
 
-Leave this off until a first trial can begin. It needs all of these, and not all are there yet: the
-outside program can look a question up; its workspace at the model provider has its key and a monthly
-spend limit; one or two real jobs of it have been run (suisya-systems/shirabe#8); and kureha shows the
-page that comes back, ends a job with `中止`, and ends it with `stop`
+Leave this off until a first trial can begin. It needs all of these: the outside program can look a
+question up; its workspace at the model provider has its key and a monthly spend limit; and one or two
+real jobs of it have been run (suisya-systems/shirabe#8). kureha's own part is there: it shows the page
+that comes back, ends a job with `中止`, and ends it with `stop`
 (`docs/outside-job.md`, "The first trial, and the order after it").
 
 Some guards are built only after the trial has begun. Until then `kureha forget` deletes neither what you
@@ -547,8 +547,9 @@ press.
   look-up, again and again until that answers, and the card says when it has ended. A page that is back
   already is not sent any more; a part on its way can still come. It works also while kureha is stopped
   or look-ups are off. What was spent, and the text that went out, cannot be taken back.
-- A stop does not end a look-up that is under way. A page that comes back meanwhile is shown after the
-  resume, unless you press `中止` before.
+- `stop` ends every look-up under way for good, as `中止` does, also while look-ups are off. Its reply says
+  how many, and the reply to `resume` what became of each. A page that was back before the stop, and not
+  sent yet, is sent after the resume, unless you press `中止` before.
 - kureha does not tell you yet when the outside program cannot be reached.
 - Whoever holds your Discord account can press the button too.
 
@@ -804,9 +805,12 @@ network could then reach the pages.
 Send the DM `stop`, `停止`, `止めて` or `ストップ` (the whole message), or press the stop button.
 kureha kills every running model call, cancels every waiting send and answers no more model work.
 An answer to makiba you pressed is not sent either, unless it was already on its way.
+It also has the outside program end every look-up under way, and does not wait for that. The reply says so
+when kureha could not write this down: until it can, such a look-up can go on if kureha itself ends.
 To open it again, send `resume` or `再開`, more than a second after the last stop: one sent before it, or
-closer to it, leaves kureha stopped, and the reply says so. A restart does not resume it: send `resume` once
-kureha runs again. To end the service:
+closer to it, leaves kureha stopped, and the reply says so. No look-up is started again, and kureha stays
+stopped for as long as it cannot write down that those look-ups end. A restart does not resume it: send
+`resume` once kureha runs again. To end the service:
 `systemctl --user stop kureha.service`, or on macOS the `launchctl bootout` line that
 `kureha service uninstall` prints.
 

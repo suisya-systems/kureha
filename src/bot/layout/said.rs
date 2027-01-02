@@ -185,6 +185,16 @@ pub(in crate::bot) fn fixed(text: Text) -> Dm {
     }
 }
 
+/// `dm` with the entry `name` as one line more, in its frame and in its plain text.
+pub(in crate::bot) fn with_line(mut dm: Dm, name: &str, holes: &[(&str, String)]) -> Dm {
+    let line = text::laid(name, holes);
+    dm.plain.text = format!("{}\n{line}", dm.plain.text);
+    if let Laying::Said(said) = &mut dm.laying {
+        said.lines.push(Md(line));
+    }
+    dm
+}
+
 fn unread(minutes: u64, error: &str, what: Hole, title: &str, means: &str) -> Said {
     Said::new(Tone::Trouble, about("say_unread", what))
         .title(Md::fixed(title, vec![("minutes", n(minutes))]))

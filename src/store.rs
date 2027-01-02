@@ -1560,9 +1560,20 @@ impl EventLog {
     /// reached makiba's command yet ends in it too (kureha#9), and so does every card of a request
     /// that waits for a press (kureha#353).
     pub fn gate_closed(&self) -> Result<usize, Error> {
+        Ok(self.gate_closed_with(None)?.0)
+    }
+
+    /// The same, and with `jobs`, the time of the stop, every job under way outside is marked as ended by
+    /// it in that transaction (kureha#324); gives the marked ones too. `Jobs::stop` alone calls it with one.
+    pub(crate) fn gate_closed_with(
+        &self,
+        jobs: Option<Timestamp>,
+    ) -> Result<(usize, Vec<i64>), Error> {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn.transaction()?;
         close_gate(&tx, Timestamp::now())?;
+        let jobs = jobs.map(|at| crate::bot::job::stop_all(&tx, at));
+        let jobs = jobs.transpose()?.unwrap_or_default();
         let cancelled = crate::bot::gate::cancel_waiting(&tx, Timestamp::now())?;
         crate::bot::request::end_offered(&tx, Timestamp::now())?;
         tx.execute(
@@ -1570,7 +1581,7 @@ impl EventLog {
             params![cancelled as i64],
         )?;
         tx.commit()?;
-        Ok(cancelled)
+        Ok((cancelled, jobs))
     }
 
     /// Adds what one stop dropped to the closed gate's counters.
@@ -1590,8 +1601,21 @@ impl EventLog {
     /// had dropped and sets those counters back to 0. A card of a request that still waits is one a
     /// stop could not end, and ends here (kureha#353).
     pub fn gate_opened(&self) -> Result<Dropped, Error> {
+        Ok(self.gate_opened_with(None)?.0)
+    }
+
+    /// The same, and with `owed`, the time of a stop whose mark on the jobs outside is not written yet,
+    /// that mark comes first (kureha#324): both are written or neither. Gives the jobs marked here, and all
+    /// that stops ended since the resume before.
+    pub(crate) fn gate_opened_with(
+        &self,
+        owed: Option<Timestamp>,
+    ) -> Result<(Dropped, Vec<i64>, Vec<crate::bot::job::Stopped>), Error> {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn.transaction()?;
+        let marked = owed.map(|at| crate::bot::job::stop_all(&tx, at));
+        let marked = marked.transpose()?.unwrap_or_default();
+        let stopped = crate::bot::job::stopped_since_resume(&tx)?;
         crate::bot::request::end_offered(&tx, Timestamp::now())?;
         let d = tx.query_row(
             "SELECT dropped_sends, dropped_notices, stopped_calls FROM gate WHERE id = 1",
@@ -1620,7 +1644,7 @@ impl EventLog {
             ),
         )?;
         tx.commit()?;
-        Ok(d)
+        Ok((d, marked, stopped))
     }
 
     /// Marks a queued notice `sent`, with its `notice_sent` event, in one transaction; called

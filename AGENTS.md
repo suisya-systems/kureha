@@ -721,7 +721,17 @@ such as one under `src/gate/`; a new single file elsewhere cannot be listed befo
   page is kept and no row is opened. `save` writes no `forgotten_at` and no `request`.
 - The person's `中止` is `Jobs::cancel` (kureha#322), one transaction that decides by the row's state then. It
   alone writes `withheld_at`, in `done` and not told, and empties the page with it. Neither mark is ever
-  taken back; `cancel_why` goes from `missing` to `person` at a press and never back.
+  taken back; `cancel_why` goes from `missing` to `person` at a press or `stop` at a stop, and never back.
+- **A stop reaches the jobs outside too (kureha#324).** `EventLog::gate_closed_with` closes the gate and has
+  `stop_all` mark every job in `calling`, `unknown` and `open`, in one transaction under the lock of `Jobs`
+  (`Jobs::stop`); the stop's reply waits for no desk. At a closed gate no command that carries a text runs.
+- A stop whose transaction failed is owed, in memory. Every write of `Jobs` goes through `Jobs::write`, which
+  marks the jobs first, so no answer gets past it. The gate opens only in the transaction that holds
+  the mark (`Jobs::resume`). Never write the table `job` by another way, or open the gate without it.
+- Where the record fails at any step for a job that is to be ended, the pass has the desk cancel it from
+  memory (`cancel_known`), with no claim. `Running` keeps that apart from every other command about the job; it
+  holds in one process, and `service::hold_record` lets only one bot run on a record.
+- The event `job_stop` names the jobs a stop ended; the resume's reply tells those since the last resume.
 - `called_at` puts a job in its month and never changes once the text is out; waits run from `wait_from`.
 - What a job counts with is in `counted` alone. The figures are the desk's word.
 - Which ends are still to be told is the condition `DUE` alone, and only `Jobs::told` writes `told_at`, once

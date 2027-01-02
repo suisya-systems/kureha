@@ -3,11 +3,12 @@
 //! is written down before it opens; when that cannot be written the gate stays closed. The reply
 //! says what the stops had dropped; nothing dropped is sent, except notices whose drop the stop could
 //! not write down and said so, and the DMs of what the person asked to be told of, which the reply then
-//! names (`remind.rs`).
+//! names (`remind.rs`). It also says what became of each look-up outside that a stop ended; none is
+//! started again.
 
 use super::layout::said;
 use super::text::Text;
-use super::{Discord, Inner, Model};
+use super::{Discord, Inner, Model, job_card};
 use crate::store::Dropped;
 use std::sync::Arc;
 
@@ -32,18 +33,24 @@ pub(super) async fn run<D: Discord, M: Model>(
         drop(op);
         return leave(&inner, channel).await;
     }
+    // The look-ups outside that stops ended (kureha#324).
+    let mut ended = Vec::new();
     let reply = if inner.children.is_open() {
         Text::AlreadyOpen
     } else {
         let opened = match inner.events.clone() {
-            Some(events) => tokio::task::spawn_blocking(move || events.gate_opened())
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r.map_err(|e| e.to_string())),
-            None => Ok(Dropped::default()),
+            Some(events) => {
+                let inner = inner.clone();
+                tokio::task::spawn_blocking(move || job_card::open_gate(&inner, &events))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()))
+            }
+            None => Ok(Default::default()),
         };
         match opened {
-            Ok(stored) => {
+            Ok((stored, jobs)) => {
+                ended = jobs;
                 // What this run's stops could not write to the gate row is added here.
                 let kept = std::mem::take(&mut *inner.dropped.lock().unwrap());
                 inner.children.set_open(true);
@@ -74,6 +81,7 @@ pub(super) async fn run<D: Discord, M: Model>(
     if let Some(words) = alone {
         dm.plain.text = words;
     }
+    let dm = job_card::with_resumed(dm, &ended);
     super::send_direct(&inner, turn, channel, dm).await;
 }
 
