@@ -623,9 +623,14 @@ mod tests {
             assert_eq!(read, [(502, 1, "再開", true), (501, 1, "停止", false)]);
         }
         let asked = double.await.unwrap();
-        for (line, query) in asked.iter().zip(["limit=100", "limit=100&before=503"]) {
-            let path = format!("/channels/1001/messages?{query} ");
-            assert!(line.starts_with("GET ") && line.contains(&path), "{line}");
+        let want = [vec!["limit=100"], vec!["limit=100", "before=503"]];
+        for (line, want) in asked.iter().zip(want) {
+            let (path, query) = line.split_once('?').unwrap();
+            assert_eq!(path, "GET /api/v10/channels/1001/messages");
+            // serenity begins the query with an empty part: `?&limit=100`.
+            let query = query.strip_suffix(" HTTP/1.1").unwrap();
+            let parts: Vec<_> = query.split('&').filter(|p| !p.is_empty()).collect();
+            assert_eq!(parts, want, "{line}");
         }
     }
 
