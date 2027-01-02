@@ -185,6 +185,31 @@ pub(in crate::bot) fn fixed(text: Text) -> Dm {
     }
 }
 
+/// The reply to a stop word that was read back from the DM, sent there at `when`: that comes first.
+pub(in crate::bot) fn stopped_late(when: &str, reply: Text) -> Dm {
+    let late = Md::fixed("stopped_late", vec![("when", n(when))]);
+    let mut dm = fixed(reply);
+    dm.plain.text = format!("{}\n{}", late.0, dm.plain.text);
+    if let Laying::Said(said) = &mut dm.laying {
+        // Behind the line of the state.
+        said.lines.insert(1, late);
+    }
+    dm
+}
+
+/// The DM could not be read back for `minutes`.
+pub(in crate::bot) fn dm_unread(minutes: u64) -> Dm {
+    let stop_words = Hole::Md(Md(text::stop_words_quoted()));
+    let words = Md::fixed(
+        "dm_unread",
+        vec![("minutes", n(minutes)), ("stop_words", stop_words)],
+    );
+    let plain = Outgoing::composed(words.0.clone());
+    Said::new(Tone::Trouble, about("say_unread", n("Discord")))
+        .line(words)
+        .dm(plain)
+}
+
 fn unread(minutes: u64, error: &str, what: Hole, title: &str, means: &str) -> Said {
     Said::new(Tone::Trouble, about("say_unread", what))
         .title(Md::fixed(title, vec![("minutes", n(minutes))]))
@@ -1245,6 +1270,28 @@ mod tests {
             assert!(!text.contains('{'), "an unfilled hole: {text}");
             assert!(!text.contains("保留"), "{text}");
         }
+    }
+
+    /// What is said of a stop word that was read back from the DM.
+    #[test]
+    fn a_late_stop_says_first_when_it_was_sent() {
+        let reply = Text::Stopped {
+            cancelled: usize::MAX,
+            asked: usize::MAX,
+        };
+        let usual = text_of(&fixed(reply.clone()));
+        let (late, unread) = (stopped_late("1月5日 09:00", reply), dm_unread(u64::MAX));
+        for dm in [&late, &unread] {
+            let text = text_of(dm);
+            assert!(units(&text) <= PLAIN_LIMIT && !text.contains('{'), "{text}");
+            assert_eq!(dm.laying.stand_in(Vec::new()).unwrap().text, text);
+        }
+        let text = text_of(&late);
+        let mut lines: Vec<&str> = text.lines().collect();
+        let first = lines.remove(1);
+        let sent = "1月5日 09:00に送られた停止の言葉";
+        assert!(first.starts_with(sent), "{text}");
+        assert_eq!(lines.join("\n"), usual);
     }
 
     /// kureha#455: the same for decisions that were replaced.

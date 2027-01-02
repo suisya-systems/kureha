@@ -810,6 +810,13 @@ kureha runs again. To end the service:
 `systemctl --user stop kureha.service`, or on macOS the `launchctl bootout` line that
 `kureha service uninstall` prints.
 
+After a break in which Discord did not keep what you sent, and at every start, kureha looks back through the
+DM, at most 1,000 messages. A stop word there with no `resume` more than a second after it stops kureha
+then, and the reply says when you sent it. A message you edited into `resume` does not count. It cannot find
+a stop further back, one you deleted or edited into something else, or a stop button you pressed, and does
+not tell you so: send the word again. Until it has looked, work goes on. If it cannot read the DM for
+`KUREHA_UNREADABLE_MINUTES`, it tells you once, but not while it is stopped.
+
 ### Forget
 
 ```sh
@@ -939,7 +946,7 @@ All are optional.
 | `KUREHA_STALE_MINUTES` | 60 | Minutes a source may go unread before you are told |
 | `KUREHA_AWAITED_DAYS` | 3 | Days without an answer before a thread is listed as awaited |
 | `KUREHA_BODY_DAYS` | 30 | Days after which a mail body is emptied, and the text of a request, counted from when it came to its present state. A request you have not pressed by then ends |
-| `KUREHA_UNREADABLE_MINUTES` | 10 | Minutes makiba or a folder may be unreadable, or a request of yours may wait at makiba for its secretary, before you are told |
+| `KUREHA_UNREADABLE_MINUTES` | 10 | Minutes makiba, a folder or the DM, when kureha looks back through it, may be unreadable, or a request of yours may wait at makiba for its secretary, before you are told |
 | `KUREHA_STALLED_HOURS` | 72 | Age at which a pending entry is marked as stalled |
 | `KUREHA_HISTORY_TURNS` | 10 | Earlier DM turns the model is given |
 | `KUREHA_HISTORY_CHARS` | 4000 | Their length at most, in characters |
